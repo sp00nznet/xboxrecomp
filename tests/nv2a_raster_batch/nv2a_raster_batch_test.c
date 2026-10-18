@@ -1,13 +1,16 @@
-/* The software rasteriser drawing a batch of triangles on the worker pool.
+/* The software rasteriser drawing batches of triangles on its workers.
  *
- * A batch's triangles are queued and rasterised together, worker k taking
- * rows y % n == k of every triangle in submission order. Two ways that can go
- * wrong, both silent in a game frame:
+ * A batch's triangles become a job, drawn by the workers after the executor
+ * has moved on; worker k takes rows y % n == k of every triangle in
+ * submission order. Three ways that can go wrong, all silent in a game frame:
  *
  *   - a row nobody owns (a wrong first row for some worker): a stripe of
  *     pixels never drawn;
  *   - triangles out of order within a row: where they overlap, an earlier
- *     triangle shows through a later one.
+ *     triangle shows through a later one;
+ *   - a job drawn with the state of a later batch rather than its own. A
+ *     batch here follows with colour writes off, so a batch that read the
+ *     live state instead of its copy comes out with holes.
  *
  * So: many overlapping, pixel-aligned solid quads in one batch, with four
  * raster threads. Pixel centres sit at .5, never on a quad edge, so which quad
@@ -63,6 +66,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL; }
 
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+extern void nv2a_pb_exec_sync(void);
 extern int nv2a_raster_pool_size(void);
 extern int nv2a_raster_last_workers(void);
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
@@ -111,9 +115,8 @@ static void put_vertex(uint32_t n, float x, float y, uint32_t c)
 /* A deadline, so a pool that never finishes a batch says so.
  *
  * The failure this guards is a deadlock, not a wrong answer: a worker that
- * waits without re-checking the generation counter misses the broadcast, the
- * pending count never reaches zero, and the dispatching thread waits on the
- * join forever. Left to itself the test would hang and report nothing, and the
+ * sleeps without re-checking the job counter misses the wake-up, its own
+ * counter never moves on, and the executor waits for it forever. Left to itself the test would hang and report nothing, and the
  * run would only fail by whatever timeout ctest applies. Name the stage it
  * died in instead.
  *
@@ -128,8 +131,8 @@ static void watchdog_fail(void)
     fprintf(stderr, "\nFAIL -- timed out after %d s during: %s\n",
             WATCHDOG_SECS, s_stage);
     fprintf(stderr, "        the raster pool never finished a batch; a worker "
-                    "that misses the\n        broadcast leaves pending above "
-                    "zero and the join never returns\n");
+                    "that misses the\n        wake-up never counts the job as "
+                    "drawn and the executor waits for it\n");
     fflush(stderr);
     _exit(1);
 }
@@ -263,6 +266,12 @@ int main(void)
     s_stage = "the first batch";
     clear_surface();
     draw_quads(0, QUADS);
+    /* No sync: the same quads again with colour writes off, which must draw
+     * nothing -- and must not reach the batch above, still being drawn. */
+    m(0x0358, 0);                            /* SET_COLOR_MASK: none */
+    draw_quads(0, QUADS);
+    nv2a_pb_exec_sync();                     /* as the pushbuffer walk does */
+    m(0x0358, 0x01010101u);
     pool = nv2a_raster_pool_size();
     workers = nv2a_raster_last_workers();
     bad = verify(QUADS, &drawn);
@@ -288,21 +297,22 @@ int main(void)
 
     /* ── the pool, used again ───────────────────────────────────────────
      *
-     * Workers wait on a generation counter rather than a plain signal,
-     * because a batch that starts and finishes before a worker reaches its
-     * wait would lose one and hang the join. That only ever matters on a
-     * later batch, so one batch proves none of it. The same quads in the same
-     * order over three batches must draw the same picture, and the pool must
-     * still be splitting rows by the last of them. */
+     * Workers wait on a job counter rather than a plain signal, because a
+     * batch that is published before a worker reaches its wait would lose one
+     * and hang the executor. That only ever matters on a later batch, so one
+     * batch proves none of it. The same quads in the same order over three
+     * batches must draw the same picture, and the pool must still be splitting
+     * rows by the end. */
     s_stage = "three batches over the same pool";
     clear_surface();
     draw_quads(0, QUADS / 3);
     draw_quads(QUADS / 3, 2 * QUADS / 3);
     draw_quads(2 * QUADS / 3, QUADS);
+    nv2a_pb_exec_sync();
     workers = nv2a_raster_last_workers();
     bad = verify(QUADS, &drawn);
-    printf("three batches: %d covered pixels, %d wrong, %d worker(s) on the "
-           "last\n", drawn, bad, workers);
+    printf("three batches: %d covered pixels, %d wrong, %d worker(s)\n",
+           drawn, bad, workers);
     if (bad) {
         printf("FAIL -- the pool draws a different picture when reused\n");
         return 1;
@@ -313,29 +323,26 @@ int main(void)
         return 1;
     }
 
-    /* ── below the threshold ────────────────────────────────────────────
+    /* ── small batches ──────────────────────────────────────────────────
      *
-     * Waking workers costs more than it saves for a small batch, so under
-     * NV_RASTER_MT_MIN_PIXELS the caller draws every row itself. A real frame
-     * is mostly these -- thousands of small triangles -- and that path had no
-     * cover at all: it has to be both serial and right. */
-    qx0[0] =  8; qy0[0] =  8; qx1[0] =  48; qy1[0] =  48; qc[0] = colour(3);
-    qx0[1] = 32; qy0[1] = 32; qx1[1] =  72; qy1[1] =  72; qc[1] = colour(9);
-    s_stage = "a batch below the multithreading threshold";
-    emit_quads(0, 2);
+     * A real frame is mostly these: hundreds of batches of a few triangles
+     * each, many more than the executor may have waiting at once. One quad a
+     * batch, with nothing waiting for the workers in between. */
+    s_stage = "many small batches";
     clear_surface();
-    draw_quads(0, 2);                        /* 2 x 40x40 = 3200 px < 8192 */
+    for (i = 0; i < QUADS; i++)
+        draw_quads(i, i + 1);
+    nv2a_pb_exec_sync();
     workers = nv2a_raster_last_workers();
-    bad = verify(2, &drawn);
-    printf("small batch: %d covered pixels, %d wrong, %d worker(s)\n",
+    bad = verify(QUADS, &drawn);
+    printf("small batches: %d covered pixels, %d wrong, %d worker(s)\n",
            drawn, bad, workers);
     if (bad) {
-        printf("FAIL -- a batch below the threshold draws wrong\n");
+        printf("FAIL -- small batches draw a different picture\n");
         return 1;
     }
-    if (workers != 1) {
-        printf("FAIL -- a batch of %d pixels woke %d workers; under "
-               "NV_RASTER_MT_MIN_PIXELS the caller draws it\n", drawn, workers);
+    if (pool > 1 && workers < 2) {
+        printf("FAIL -- small batches were drawn on one worker\n");
         return 1;
     }
 

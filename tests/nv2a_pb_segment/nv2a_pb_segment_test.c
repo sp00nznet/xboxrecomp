@@ -52,6 +52,8 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 0;
 }
 void nv2a_pb_exec_report(void) {}
+static int s_sync_n;                        /* methods sent when it last waited */
+void nv2a_pb_exec_sync(void) { s_sync_n = s_n; }
 void xbox_Nv2aAckBusyBits(void) {}
 void nv2a_pb_exec_walk_begin(void) {}
 
@@ -115,6 +117,7 @@ int main(void)
         nv2a_pb_scan_segment(seg, seg + 12);
         CHECK(s_n == 2);
         CHECK(s_last_method == 0x0100 && s_last_param == 7);
+        CHECK(s_sync_n == 2);      /* drawn, before the caller moves GET */
     }
 
     /* A CALL whose target is past the window (here its first byte, the

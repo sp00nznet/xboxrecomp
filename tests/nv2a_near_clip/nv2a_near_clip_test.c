@@ -47,6 +47,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL;
 
 /* ---- driving the executor ---------------------------------------------- */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+extern void nv2a_pb_exec_sync(void);
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
 static void put32(uint32_t at, uint32_t v) { memcpy(s_mem + at, &v, 4); }
 static void putf(uint32_t at, float f) { memcpy(s_mem + at, &f, 4); }
@@ -110,6 +111,7 @@ int main(void)
     m(0x17FC, 5);                               /* BEGIN_END: triangles */
     m(0x1810, 2u << 24);                        /* DRAW_ARRAYS: start 0, 3 vertices */
     m(0x17FC, 0);
+    nv2a_pb_exec_sync();                     /* as the pushbuffer walk does */
 
     for (y = 0; y < H; y++)
         for (x = 0; x < 11; x++)

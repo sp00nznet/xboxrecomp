@@ -67,6 +67,14 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 1;
 }
 void nv2a_pb_exec_report(void) {}
+/* The walk's wait for everything it sent to be drawn. */
+static int s_sync_n;                        /* methods sent when it last waited */
+static uint32_t s_sync_get;                 /* and the GET a title saw meanwhile */
+void nv2a_pb_exec_sync(void)
+{
+    s_sync_n = s_n;
+    s_sync_get = s_get_reg;
+}
 void xbox_Nv2aAckBusyBits(void) {}
 void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
 
@@ -134,6 +142,9 @@ int main(void)
     CHECK(s_seen[3].get == 0x110);
     CHECK(s_seen[4].get == 0x400);
     CHECK(s_get_reg == 0x408);
+    /* GET == PUT means the GPU is done, so it says that only after the last
+     * command is drawn, not merely sent. */
+    CHECK(s_sync_n == 5 && s_sync_get == 0x400);
 
     /* Reaching PUT again does nothing: the walk keeps its own GET. */
     nv2a_pb_scan(0x408);

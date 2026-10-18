@@ -46,6 +46,7 @@ extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
+extern void nv2a_pb_exec_sync(void);
 
 /* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
  * skinning title's stream, take the executor's short path (see
@@ -455,6 +456,11 @@ void nv2a_pb_scan(uint32_t put_phys)
         unknown++;
     }
 
+    /* Drawn before GET says all of it is consumed. Up to here GET was only the
+     * fetch pointer, which on the console too runs ahead of the drawing; what
+     * tells a title that something is drawn (semaphores, reports, flips)
+     * waits for it in the executor. */
+    nv2a_pb_exec_sync();
     if (get_reg) {                            /* what the poll thread writes too */
         *get_reg = s_get;
         s_pub = s_get;
@@ -592,6 +598,7 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
     }
     words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
+    nv2a_pb_exec_sync();       /* drawn before the caller publishes DMA_GET */
 
     s_tot_words += words;
     s_tot_unknown += unknown;
