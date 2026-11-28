@@ -12277,8 +12277,15 @@ void xbox_kernel_bridge_init(void)
      * Halo that hung main() in a file-enumeration loop before it reached any
      * initialisation.
      *
-     * Only entries still carrying the ordinal marker are touched, so scanning
-     * back over unrelated .rdata is harmless.
+     * A preceding run ends in its own NULL terminator, so the word just below
+     * the base must be NULL or there is no run to find. The scan then stops at
+     * the first word that is neither a NULL separator nor a marker with an
+     * ordinal the kernel exports. The table often opens its section, so the
+     * words below it belong to whatever precedes: on BLiNX 1 and Spartan the
+     * tail of the XPP code section, whose bytes (C3 5B C9 C3, ret / pop ebx /
+     * leave / ret) carry the high bit. Taking those for ordinals parked two
+     * garbage thunks above the run and overwrote the title's own bytes with
+     * synthetic VAs.
      */
     {
         const int LOOKBEHIND = 16;   /* entries, i.e. 64 bytes */
@@ -12288,13 +12295,19 @@ void xbox_kernel_bridge_init(void)
         VirtualProtect((LPVOID)((uintptr_t)low + g_xbox_mem_offset),
                        LOOKBEHIND * 4, PAGE_READWRITE, &scan_protect);
 
-        for (i = 1; i <= LOOKBEHIND; i++) {
+        /* i = 1 is the terminator itself; the loop runs only when it is NULL. */
+        for (i = 2; BRIDGE_MEM32(g_thunk_table_base - 4) == 0 && i <= LOOKBEHIND; i++) {
             uint32_t va = g_thunk_table_base - i * 4;
             uint32_t current = BRIDGE_MEM32(va);
+            uint32_t ordinal = current & 0x7FFFFFFF;
             int slot;
 
-            if (!(current & 0x80000000)) {
-                continue;            /* NULL separator or ordinary data */
+            if (current == 0) {
+                continue;            /* NULL separator between runs */
+            }
+            if (!(current & 0x80000000) || ordinal == 0
+                || ordinal >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
+                break;               /* not a thunk: the runs end here */
             }
             slot = g_thunk_table_count + i;   /* park these above the main run */
             if (slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
