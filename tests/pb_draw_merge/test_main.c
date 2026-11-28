@@ -24,7 +24,10 @@
  *              own vertices) only what the backend's merge_placed takes
  *              is merged: nothing without the hook or when it says no,
  *              the strips as stock when it says yes, which it is asked
- *              with the batch's program flag, 1 for a program batch;
+ *              with the batch's program flag, 1 for a program batch
+ *              and for a fixed-function one with a composite matrix sent,
+ *              whose synthesised program is in place for the question
+ *              (the merge-aspect fix);
  *              a no mid-chain draws the chain held so far and leaves
  *              that batch alone
  *   placed     nv2a_merge_placed takes only a settled 3D program batch
@@ -79,12 +82,18 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 #define TEX0_OFF    0x1B00u     /* SET_TEXTURE_OFFSET(0) */
 #define TEX0_CTL0   0x1B0Cu     /* SET_TEXTURE_CONTROL0(0), bit 30 enables */
 #define XFORM_MODE  0x1E94u     /* SET_TRANSFORM_EXECUTION_MODE, 2: PROGRAM */
+#define COMPOSITE   0x0680u     /* SET_COMPOSITE_MATRIX(0) */
 #define CULL_ENABLE 0x0308u
 #define CULL_FACE   0x039Cu     /* 0x404 FRONT, 0x405 BACK, 0x408 both */
 #define FRONT_FACE  0x03A0u     /* 0x900 CW, 0x901 CCW */
 #define VA_OFF0     0x1720u     /* SET_VERTEX_DATA_ARRAY_OFFSET(0) */
 #define VA_FMT0     0x1760u     /* SET_VERTEX_DATA_ARRAY_FORMAT(0) */
 #define XFORM_CONST 0x0B80u     /* SET_TRANSFORM_CONSTANT(0) */
+#define DEPTH_TEST  0x030Cu     /* SET_DEPTH_TEST_ENABLE */
+#define LIGHTING    0x0314u     /* SET_LIGHTING_ENABLE */
+#define LIGHT_CTL   0x0294u     /* SET_LIGHT_CONTROL, bit 16 local eye */
+#define SPECULAR    0x03B8u     /* SET_SPECULAR_ENABLE */
+#define LIGHT_MASK  0x03BCu     /* SET_LIGHT_ENABLE_MASK, 2 bits a light, 3 spot */
 
 #define MAX_DRAWS 16
 static struct {
@@ -120,11 +129,13 @@ static const struct nv2a_pb_backend s_rec = {
  * when s_placed_seq is set, its call'th character, '1' for yes) and
  * records what it was asked. */
 static int s_placed, s_placed_calls, s_placed_program = -1;
+static int s_placed_ff;     /* the last call saw a synthesised program in place */
 static const char *s_placed_seq;
 static int rec_merge_placed(int program)
 {
     s_placed_calls++;
     s_placed_program = program;
+    s_placed_ff = (nv2a_pb_vsh_state()->prog_dwords & 0x80000000u) != 0;
     if (s_placed_seq)
         return s_placed_seq[s_placed_calls - 1] == '1';
     return s_placed;
@@ -511,6 +522,10 @@ int main(int argc, char **argv)
         o.aspect_h = 9;
         nv2a_host_opts_set(&o);
     }
+    /* The real gates refuse depth off first, and the walker spares a
+     * fixed-function batch the question then; the cases below ask with it
+     * on so the stand-in gate is reached. */
+    M(DEPTH_TEST, 1);
     s_draws = 0;
     batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
     batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
@@ -568,6 +583,87 @@ int main(int argc, char **argv)
           s_placed_calls == 2 && s_placed_program == 1 && s_draws == 1
           && s_draw[0].prim == NV_PRIM_TRIANGLES);
     M(XFORM_MODE, 0);
+    /* A fixed-function batch with a composite matrix sent draws through
+     * its synthesised program, so it is asked with 1 and that program in
+     * place, then the stream's program is back; the probe leaves the
+     * fixed-function batch count to the draws. */
+    {
+        const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+        static uint32_t prog0[NV2A_VSH_SLOTS][4];
+        static float c0[NV2A_FF_LC_ROWS][4];
+        uint32_t ff0, dw0, long0;
+        int r;
+        for (r = 0; r < 16; r++)
+            M(COMPOSITE + 4u * (uint32_t)r, r % 5 ? 0u : 0x3F800000u);
+        s_placed = 1;
+        s_placed_calls = 0;
+        s_placed_program = -1;
+        s_placed_ff = 0;
+        s_draws = 0;
+        ff0 = v->batches_ff;
+        dw0 = v->prog_dwords;
+        memcpy(prog0, v->prog, sizeof prog0);
+        memcpy(c0, &v->c[NV2A_FF_LC_BASE], sizeof c0);
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+        check("aspect: a fixed-function batch held so far", s_draws == 0);
+        check("aspect: it is asked with program 1 and its program in place",
+              s_placed_calls == 3 && s_placed_program == 1 && s_placed_ff);
+        check("aspect: the stream's program is back after the question",
+              v->prog_dwords == dw0 && v->batches_ff == ff0);
+        check("aspect: its program slots and light rows are back too",
+              !memcmp(prog0, v->prog, sizeof prog0)
+              && !memcmp(c0, &v->c[NV2A_FF_LC_BASE], sizeof c0));
+        M(BLEND, 0);
+        check("aspect: fixed-function strips merge as stock", s_draws == 1
+              && draw_is(0, NV_PRIM_TRIANGLES, chain, 15)
+              && s_draw[0].batches == 3 && v->batches_ff == ff0 + 1);
+        s_placed = 0;
+        s_placed_calls = 0;
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        check("aspect: a fixed-function no draws every batch on its own",
+              s_draws == 2 && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+              && s_placed_calls == 2 && v->prog_dwords == dw0);
+        /* Depth off: not asked, so no program swap; drawn one by one. */
+        M(DEPTH_TEST, 0);
+        s_placed = 1;
+        s_placed_calls = 0;
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        check("aspect: a fixed-function batch with depth off is not asked",
+              s_placed_calls == 0 && s_draws == 2 && v->batches_ff == ff0 + 5);
+        M(DEPTH_TEST, 1);
+        /* Eight local-eye spot lights with specular do not fit the slots:
+         * the probe says so without asking or counting, the batch is not
+         * held, and each draw skips it and counts it once. */
+        M(LIGHTING, 1);
+        M(LIGHT_MASK, 0xFFFF);
+        M(LIGHT_CTL, 0x10000);
+        M(SPECULAR, 1);
+        long0 = v->ff_too_long;
+        s_placed_calls = 0;
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        check("aspect: a fixed-function program too long is not held or asked",
+              s_placed_calls == 0 && s_draws == 0 && v->ff_too_long == long0 + 2
+              && v->prog_dwords == dw0);
+        M(LIGHTING, 0);
+        M(LIGHT_MASK, 0);
+        M(LIGHT_CTL, 0);
+        M(SPECULAR, 0);
+        /* The stream has no method that unsends the composite matrix; clear
+         * the walker's flag so the snap cases below are pass-through
+         * batches again. */
+        ((struct nv2a_pb_vsh *)v)->ff_composite = 0;
+    }
     nv2a_pb_set_backend(&s_rec);
 
     {

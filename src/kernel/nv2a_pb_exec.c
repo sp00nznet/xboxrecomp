@@ -3088,8 +3088,10 @@ static struct {
  * title's slots and rows back before the next method. Returns 1 if it did,
  * 0 for a batch that is not this path's, and -1 for one whose program does
  * not fit the 136 slots: drawn as screen space its object-space vertices
- * would only smear rectangles over the frame, so the caller skips it. */
-static int ff_begin(void)
+ * would only smear rectangles over the frame, so the caller skips it.
+ * probe: the walker's question at a batch's END (merge_on), before the
+ * draw's own ff_begin; it leaves the batch counts to the draw. */
+static int ff_begin(int probe)
 {
     uint64_t key;
     uint32_t fields[NV2A_FF_KEY_WORDS];
@@ -3138,6 +3140,8 @@ static int ff_begin(void)
                     s_vsh.ff.texmat[3], s_vsh.ff.fog_enable, s_vsh.ff.fog_gen);
     }
     if (s_ff_cache[e].n <= 0) {
+        if (probe)
+            return -1;
         if (s_vsh.ff_too_long++ == 0)
             fprintf(stderr, "  [VSH] a fixed-function program (lighting %u,"
                             " mask 0x%X) needs more than %d slots: its batches"
@@ -3156,7 +3160,8 @@ static int ff_begin(void)
     s_vsh.start = 0;
     s_vsh.prog_dwords = 0x80000000u | s_ff_cache[e].serial;
     s_ff_active = 1;
-    s_vsh.batches_ff++;
+    if (!probe)
+        s_vsh.batches_ff++;
     return 1;
 }
 
@@ -6675,7 +6680,7 @@ static void draw_primitive(void)
 
     if (s_gpu.color_keep != 0xFFFFFFFFu)   /* a depth/stencil-only pass draws no colour */
         present_note(0);
-    if (ff_begin() < 0) {
+    if (ff_begin(0) < 0) {
         s_perf.batches += s_draw_batches;
         return;
     }
@@ -6960,11 +6965,31 @@ static int merge_mode(void)
 
 static int merge_on(void)
 {
+    int ff;
+
     if (!merge_mode() || !s_backend->merge_draws || !s_backend->on_draw)
         return 0;
     if (!nv2a_host_opts()->aspect_w && !nv2a_snap_2d_on(nv2a_host_render_scale()))
         return 1;
-    return s_backend->merge_placed && s_backend->merge_placed(vsh_batch_active());
+    if (!s_backend->merge_placed)
+        return 0;
+    if (vsh_batch_active())
+        return s_backend->merge_placed(1);
+    /* A fixed-function batch with a transform behind it draws through its
+     * synthesised program (ff_begin at the draw), so it is asked with that
+     * program in place: the backend's gate for it is the one its draws
+     * feed; asked with 0 they never merged under Hor+ or snap_2d
+     * (the merge-aspect fix). A batch whose program does not fit is skipped at the
+     * draw: not held. Both gates refuse depth off first, so the HUD, the
+     * sprites and most 2D skip the program swap. */
+    if (!s_vsh.depth_enable)
+        return 0;
+    ff = ff_begin(1);
+    if (ff <= 0)
+        return !ff && s_backend->merge_placed(0);
+    ff = s_backend->merge_placed(1);
+    ff_end();
+    return ff;
 }
 
 /* Draw the held batches. Runs before the method that ended the chain is

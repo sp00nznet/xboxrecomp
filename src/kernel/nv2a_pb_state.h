@@ -415,11 +415,12 @@ struct nv2a_pb_backend {
     /* merge_placed (optional; NULL: no merging under Hor+ or snap_2d):
      * whether the batch about to end, drawn with the current state, would
      * be placed the same from any vertices (nv2a_merge_placed). `program`
-     * is 1 for a title program batch (transform mode PROGRAM). A
-     * fixed-function batch asks with 0, even one that will draw through
-     * its synthesised program: ff_begin runs at the draw, after END, so
-     * fixed-function batches never merge under Hor+ or snap_2d. Walker
-     * thread, at the batch's END. */
+     * is 1 when the batch draws through a vertex program: a title program
+     * (transform mode PROGRAM), or a fixed-function batch's synthesised
+     * one, which the walker puts in place for the call (as ff_begin does
+     * at the draw) so the state the hook reads is the draw's. 0 is a
+     * pass-through batch, or fixed-function with no composite matrix sent
+     * or with pb_ff=0. Walker thread, at the batch's END. */
     int  (*merge_placed)(int program);
     /* on_blit (optional; NULL: nv2a_pb_blit_guest): a 2D-engine blit, in
      * pushbuffer order with the draws. A backend that renders into its own
