@@ -55,6 +55,7 @@
 #include "nv2a_backend_common.h"
 #include "nv2a_pb_cost.h"
 #include "nv2a_opts_at.h"
+#include "nv2a_scene_ao.h"
 #include "nv2a_tex_pack.h"
 #include "nv2a_zbuf_cache.h"
 #include "../video/video_player.h"   /* xbox_FramebufferWindowFrameStats */
@@ -1374,6 +1375,15 @@ static void opts_at_flip(uint32_t flip)
             xbox_PacingSetMode(e->pacing);
             fprintf(stderr, "[PB] opts_at: present.pacing=%s\n",
                     xbox_PacingMode() == XBOX_PACING_SLEEP ? "sleep" : "spin");
+            continue;
+        }
+        if (e->ao >= 0) {
+            /* As the menu's toggle (enhance_menu.c set_ao): the backends
+             * read it at their next flip. */
+            struct nv2a_ao_cfg c = *nv2a_ao_cfg();
+            c.on = e->ao;
+            nv2a_ao_cfg_set(&c);
+            fprintf(stderr, "[PB] opts_at: render.ao=%d\n", e->ao);
             continue;
         }
         o = *nv2a_host_opts();

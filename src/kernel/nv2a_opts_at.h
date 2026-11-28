@@ -6,7 +6,8 @@
  *
  * Syntax: <flip>:<key>=<value>,...  Keys: scale, filter
  * (nearest|linear|integer), fullscreen, aniso, movie (black|fit|fill),
- * overscan, snap_2d (0|1), pacing (spin|sleep).
+ * overscan, snap_2d (0|1), pacing (spin|sleep), ao (0|1: render.ao, as the
+ * menu's toggle).
  */
 #ifndef NV2A_OPTS_AT_H
 #define NV2A_OPTS_AT_H
@@ -22,6 +23,7 @@ struct nv2a_opts_at {
     unsigned mask;              /* NV2A_OPT_* of the field set in o; 0 for pacing */
     struct nv2a_host_opts o;
     int pacing;                 /* XBOX_PACING_* or -1 */
+    int ao;                     /* render.ao 0 or 1, or -1 */
 };
 
 /* Parses spec (NULL or "" is no entries) into out[0..NV2A_OPTS_AT_MAX).

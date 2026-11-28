@@ -733,6 +733,16 @@ static void occ_result_in(struct nv2a_occ *o, const struct nv2a_occ_report *p,
     for (b = 0; b < NV2A_OCC_AGES - 1 && age >= edge[b]; b++)
         ;
     o->age[b]++;
+    /* The ordinal's count, unless a later flip's is there already. */
+    if (p->ord < NV2A_OCC_ORDS) {
+        struct nv2a_occ_ord *d = &o->byord[p->ord];
+        if (!d->have || d->flip <= p->flip) {
+            d->count = count;
+            d->t0 = p->t0;
+            d->flip = p->flip;
+            d->have = 1;
+        }
+    }
     for (i = 0; i < o->nlast; i++)
         if (o->last[i].va == p->va) {
             if (o->last[i].t0 <= p->t0) {
@@ -904,6 +914,8 @@ void nv2a_occ_settle(struct nv2a_occ *o)
     for (i = 0; i < o->npend; i++) {
         struct nv2a_occ_report *p = &o->pend[i];
         uint32_t count = NV2A_OCC_VISIBLE;
+        /* have: 1 the address's own last count, 2 a lone test's slot
+         * beside, 3 the ordinal's count from the frame before, 0 none. */
         int have = 0, kn = -1, lone = !occ_crowded(o, i);
         /* A last count older than NV2A_OCC_LATE_US belongs to another
          * screen (BLiNX 2's LOAD GAME reuses a slot its boot tested, with
@@ -930,20 +942,35 @@ void nv2a_occ_settle(struct nv2a_occ *o)
             count = o->last[kn].count;
             have = 2;
         }
+        /* Still none: what the same ordinal got in the frame before (or
+         * the one before that; Quantum Redshift's flares;
+         * nv2a_backend_common.h). Older than two flips the index names an
+         * unrelated object, and a screen change within NV2A_OCC_LATE_US
+         * would hand down its zeros. */
+        if (!have && p->ord < NV2A_OCC_ORDS) {
+            const struct nv2a_occ_ord *d = &o->byord[p->ord];
+            if (d->have && d->flip < p->flip && d->flip + 2 >= p->flip
+                    && now - d->t0 <= NV2A_OCC_LATE_US) {
+                count = d->count;
+                have = 3;
+            }
+        }
         nv2a_report_write(o->mem, p->va, count);
         o->vis += count != 0;
         o->settled++;
         if (have == 1)
             o->stale++;
+        else if (have == 3)
+            o->ordinal++;
         else if (have)
             o->beside++;
         else
             o->first++;
         if (o->trace && o->trace_n < 64) {
             o->trace_n++;
-            fprintf(stderr, "[OCC] settle (flip %llu) va 0x%08X count %u (%s) age %llu us\n",
-                    (unsigned long long)o->flips, p->va, count,
-                    have == 1 ? "stale" : have ? "beside" : "first",
+            fprintf(stderr, "[OCC] settle (flip %llu) va 0x%08X ord %u count %u (%s) age %llu us\n",
+                    (unsigned long long)o->flips, p->va, p->ord, count,
+                    have == 1 ? "stale" : have == 3 ? "ordinal" : have ? "beside" : "first",
                     (unsigned long long)(now - p->t0));
         }
         if (o->nret >= NV2A_OCC_PENDING) {
@@ -964,7 +991,7 @@ void nv2a_occ_summary(const struct nv2a_occ *o, const char *tag)
 {
     fprintf(stderr, "%s occ totals: %llu reports, %llu visible, %llu late,"
             " %llu superseded,"
-            " settled %llu (stale %llu, beside %llu, first %llu),"
+            " settled %llu (stale %llu, ordinal %llu, beside %llu, first %llu),"
             " %llu amended,"
             " %llu retired dropped,"
             " settle wait %llu us (%llu waits, %llu polls),"
@@ -975,6 +1002,7 @@ void nv2a_occ_summary(const struct nv2a_occ *o, const char *tag)
             (unsigned long long)o->super,
             (unsigned long long)o->settled,
             (unsigned long long)o->stale,
+            (unsigned long long)o->ordinal,
             (unsigned long long)o->beside,
             (unsigned long long)o->first,
             (unsigned long long)o->amended,
@@ -1072,6 +1100,11 @@ void nv2a_occ_report(struct nv2a_occ *o, uint32_t va, int sync)
     p->overflow = o->ovf;
     p->t0 = o->ops->now_us(o->ops->ctx);
     p->flip = o->flips;
+    if (o->ord_flip != o->flips) {
+        o->ord_flip = o->flips;
+        o->ord_next = 0;
+    }
+    p->ord = o->ord_next++;
     for (i = 0; i < o->nseg; i++)
         p->q[i] = o->seg[i];
     /* The report owns them now; a report with no clear before the next one

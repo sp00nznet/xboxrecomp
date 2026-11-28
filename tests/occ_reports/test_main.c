@@ -270,8 +270,10 @@ static int case_rotation(void)
         s_clock += 16600;
         nv2a_occ_poll(&s_o, 0);
     }
-    /* Only slot 0 has no count beside it; the rest settle beside. */
-    CHECK(s_o.settled == 40 && s_o.first == 1 && s_o.beside == SLOTS - 1);
+    /* Only slot 0 has no count beside it; the rest settle beside (a lone
+     * test a flip: the ordinal is never asked). */
+    CHECK(s_o.settled == 40 && s_o.first == 1 && s_o.beside == SLOTS - 1
+          && s_o.ordinal == 0);
     CHECK(s_o.amended == 40);
     CHECK(drained());
     return 0;
@@ -294,7 +296,7 @@ static int case_near(void)
     nv2a_occ_flip(&s_o);
     CHECK(count_at(S0 + 32) == 310 && status_at(S0 + 32) == 0);
     CHECK(count_at(S0 + 0x400) == NV2A_OCC_VISIBLE);
-    CHECK(s_o.beside == 1 && s_o.first == 1 && s_o.stale == 0);
+    CHECK(s_o.beside == 1 && s_o.first == 1 && s_o.stale == 0 && s_o.ordinal == 0);
     s_clock += 5000;
     nv2a_occ_poll(&s_o, 0);
     CHECK(count_at(S0 + 32) == 320 && count_at(S0 + 0x400) == 330);
@@ -314,7 +316,7 @@ static int case_near_zero(void)
     vtest(S0 + 16, 5000, 40);
     nv2a_occ_flip(&s_o);
     CHECK(count_at(S0 + 16) == 0 && status_at(S0 + 16) == 0);
-    CHECK(s_o.beside == 1 && s_o.first == 0);
+    CHECK(s_o.beside == 1 && s_o.first == 0 && s_o.ordinal == 0);
     s_clock += 5000;
     nv2a_occ_poll(&s_o, 0);
     CHECK(count_at(S0 + 16) == 40 && s_o.amended == 1);
@@ -323,8 +325,9 @@ static int case_near_zero(void)
 }
 
 /* Several objects tested beside each other every flip (JSRF's lights,
- * SSX 3's flares): a new slot among them borrows from none, whether their
- * counts are in or still pending, and settles to visible. */
+ * SSX 3's flares): a new slot among them borrows from none of them, whether
+ * their counts are in or still pending: a new ordinal settles to
+ * visible, one the frame before had takes that frame's count. */
 static int case_crowd(void)
 {
     enum { S0 = 0x800 };
@@ -347,8 +350,93 @@ static int case_crowd(void)
     vtest(S0 + 16, 5000, 0);
     vtest(S0 + 48, 5000, 60);
     nv2a_occ_flip(&s_o);
-    CHECK(count_at(S0 + 48) == NV2A_OCC_VISIBLE && s_o.beside == 0);
+    CHECK(count_at(S0 + 48) == 50 && s_o.beside == 0 && s_o.ordinal == 1);
     CHECK(count_at(S0 + 16) == 0 && s_o.stale == 2);
+    CHECK(drained());
+    return 0;
+}
+
+/* Quantum Redshift's flares: N tests a frame in one order, each
+ * in a fresh slot, every result past the budget. Each settles to the count
+ * its ordinal got the frame before, never visible, and the amend brings
+ * the true count when it lands; only the first frame has no history. */
+static int case_ordinal(void)
+{
+    enum { N = 6, SLOT0 = 0x800 };
+    uint32_t va = SLOT0;
+    int f, k;
+    fresh();
+    for (f = 0; f < 5; f++) {
+        for (k = 0; k < N; k++) {
+            vtest(va, 9500, (uint64_t)(100 * (k + 1) + f));
+            va += 16;
+        }
+        nv2a_occ_flip(&s_o);
+        for (k = 0; k < N; k++) {
+            uint32_t at = va - 16 * (uint32_t)(N - k);
+            CHECK(status_at(at) == 0);
+            CHECK(count_at(at) == (f ? (uint32_t)(100 * (k + 1) + f - 1)
+                                     : NV2A_OCC_VISIBLE));
+        }
+        s_clock += 16600;               /* the results land */
+        nv2a_occ_poll(&s_o, 0);
+        for (k = 0; k < N; k++)
+            CHECK(count_at(va - 16 * (uint32_t)(N - k)) == (uint32_t)(100 * (k + 1) + f));
+    }
+    CHECK(s_o.settled == 5 * N && s_o.first == N && s_o.ordinal == 4 * N
+          && s_o.beside == 0 && s_o.stale == 0 && s_o.amended == 5 * N);
+    /* An ordinal's count from another screen is no history: visible. */
+    s_clock += 10 * NV2A_OCC_LATE_US;
+    nv2a_occ_poll(&s_o, 1);
+    vtest(va, 9500, 7);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(va) == NV2A_OCC_VISIBLE && s_o.first == N + 1);
+    CHECK(drained());
+    return 0;
+}
+
+/* The ordinal's history reaches two flips back, no further: an index
+ * present three flips ago but absent since names another object (or
+ * another screen's zeros, well within NV2A_OCC_LATE_US), so it settles
+ * visible; one from the flip before last is still taken. */
+static int case_ordinal_bound(void)
+{
+    enum { SLOT0 = 0x400, STEP = 0x110 };    /* over NV2A_OCC_NEAR apart: no slot beside */
+    uint32_t va = SLOT0;
+    int f;
+    fresh();
+    /* Two tests a frame, late, for one frame: ordinals 0 and 1 have counts. */
+    vtest(va, 9500, 70); va += STEP;
+    vtest(va, 9500, 71); va += STEP;
+    nv2a_occ_flip(&s_o);
+    s_clock += 16600;
+    nv2a_occ_poll(&s_o, 0);
+    /* One test a frame for two frames: ordinal 1 goes unused. */
+    for (f = 0; f < 2; f++) {
+        vtest(va, 9500, 80 + f); va += STEP;
+        nv2a_occ_flip(&s_o);
+        s_clock += 16600;
+        nv2a_occ_poll(&s_o, 0);
+    }
+    /* Ordinal 1 is back after three flips: no history. Ordinal 0's count
+     * from the flip before is taken. */
+    vtest(va, 9500, 90); va += STEP;
+    vtest(va, 9500, 91);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(va - STEP) == 81 && count_at(va) == NV2A_OCC_VISIBLE);
+    CHECK(s_o.first == 3 && s_o.ordinal == 3 && s_o.beside == 0);
+    s_clock += 16600;
+    nv2a_occ_poll(&s_o, 0);
+    CHECK(count_at(va - STEP) == 90 && count_at(va) == 91);
+    /* Two flips back is still history: skip one frame, test again. */
+    nv2a_occ_flip(&s_o);
+    s_clock += 16600;
+    va += STEP;
+    vtest(va, 9500, 92);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(va) == 90 && s_o.ordinal == 4);
+    s_clock += 16600;
+    nv2a_occ_poll(&s_o, 0);
     CHECK(drained());
     return 0;
 }
@@ -485,7 +573,7 @@ static int case_bound(void)
     CHECK(count_at(A) == 11 && s_o.settled == 0);
     vtest(B, NV2A_OCC_SETTLE_US + 1000, 22);    /* later than the budget */
     nv2a_occ_flip(&s_o);
-    CHECK(count_at(B) == NV2A_OCC_VISIBLE && s_o.settled == 1);
+    CHECK(count_at(B) == 11 && s_o.settled == 1 && s_o.ordinal == 1);  /* A's, the same ordinal */
     CHECK(s_o.settle_wait_us >= NV2A_OCC_SETTLE_US);
     CHECK(drained());
 
@@ -600,7 +688,7 @@ static int case_accounting(void)
  * loop, and the title reads the same. One script, the default budget, a
  * clock that runs 10 us a poll: results in time (exact), one later than the
  * budget (settled stale, then amended by its late result), one never in
- * (first: visible, retired, dropped), and walk-end settles beside flips. */
+ * (settled by ordinal, retired, dropped), and walk-end settles beside flips. */
 struct occ_run {
     uint32_t mem[16];
     uint64_t settled, stale, first, amended, vis, wait_us, polls, owaits;
@@ -626,7 +714,7 @@ static void wait_script(const struct nv2a_occ_ops *ops, int spin, int can,
     vtest(C, 500, 0);                   /* hidden, in time */
     nv2a_occ_flip(&s_o);
     s_clock += 16600;
-    vtest(D, 1000000000ull, 44);        /* never: first, visible */
+    vtest(D, 1000000000ull, 44);        /* never: the ordinal's count, A's 33 */
     nv2a_occ_flip(&s_o);
     s_clock += 16600;                   /* A's 33 is in */
     vtest(B, 100, 55);
@@ -666,11 +754,11 @@ static int case_wait(void)
     CHECK(!memcmp(spin.mem, cant.mem, sizeof spin.mem));
     CHECK(spin.mem[0] == 33 && spin.mem[1] == 0);           /* A amended */
     CHECK(spin.mem[4] == 55 && spin.mem[8] == 0);           /* B, C exact */
-    CHECK(spin.mem[12] == NV2A_OCC_VISIBLE);                /* D first */
+    CHECK(spin.mem[12] == 33);                              /* D by ordinal */
     CHECK(wait.settled == spin.settled && wait.stale == spin.stale
           && wait.first == spin.first && wait.amended == spin.amended
           && wait.vis == spin.vis);
-    CHECK(spin.settled == 2 && spin.stale == 1 && spin.first == 1
+    CHECK(spin.settled == 2 && spin.stale == 1 && spin.first == 0
           && spin.amended == 1);
     /* The spin polls every 10 us of the wait; the wait polls once a wake. */
     CHECK(spin.waits == 0 && none.waits == 0);
@@ -756,6 +844,8 @@ int main(void)
         { "a count from the slot beside", case_near },
         { "a borrowed count of 0", case_near_zero },
         { "no borrow among tests beside each other", case_crowd },
+        { "fresh slots every frame settle by ordinal", case_ordinal },
+        { "the ordinal's history reaches two flips back", case_ordinal_bound },
         { "retired full drops an armed report", case_retired_full },
         { "settled after a walk", case_walk },
         { "superseded within a frame", case_supersede },

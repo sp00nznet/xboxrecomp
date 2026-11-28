@@ -1663,10 +1663,12 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
  *
  * Settled before the title can read (nv2a_occ_settle): a report still pending
  * there is written complete with the last completed count for its address,
- * or NV2A_OCC_VISIBLE when the address has none younger than
- * NV2A_OCC_LATE_US. The executor has the backend settle (its on_poll) at the
- * end of each walk, before GET is stored, and before a semaphore release
- * that follows a GET_REPORT; the backend settles again at the flip
+ * else a lone test's slot beside, else the count the same ordinal got in
+ * the frame before (both below), or NV2A_OCC_VISIBLE when the address has
+ * none younger than NV2A_OCC_LATE_US and the fallbacks have nothing. The
+ * executor has the backend settle (its on_poll) at the end of each walk,
+ * before GET is stored, and before a semaphore release that follows a
+ * GET_REPORT; the backend settles again at the flip
  * (nv2a_occ_flip). On the console the GPU writes a test's count ahead of
  * anything later in the stream, so the title never reads one incomplete;
  * BLiNX 2's LOAD GAME screen reads its two tests 4-12 ms after their
@@ -1710,8 +1712,27 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
  * fix. It applies only to one test rotating: when another report within
  * NV2A_OCC_NEAR is pending in the same settle or was issued in the same
  * flip, the slots hold different objects at once (JSRF's lights, SSX 3's
- * flares), a neighbour's count says nothing about this one, and the
- * report settles to visible as before.
+ * flares), a neighbour's count says nothing about this one.
+ * After the neighbours, a crowded report with no count of its own takes
+ * the count the same ordinal got in the frame before, or the one before
+ * that (byord[]: the k-th GET_REPORT of a flip, its result in within
+ * NV2A_OCC_LATE_US and no more than two flips back): a title that tests
+ * the same objects in the same order every frame and takes a fresh slot
+ * for each test gets each object's own last count. Quantum
+ * Redshift does: a dozen to forty tests a frame from a slot
+ * allocator that comes back to an address seconds later, its flares and
+ * specular points scaled by the counts, and read in the frame of the test.
+ * At render scale 3 on the Deck the results land 9-10 ms after the report,
+ * past the settle budget, so every test of the frame settled, each one
+ * visible with no history at its address: every flare at full strength,
+ * a flash on each late frame, worse with the scene AO pass's GPU time and
+ * still there with it off. With the ordinal's count the flare keeps the
+ * frame before's brightness for the frame, and the amend corrects the slot
+ * when the result lands. Two flips is the bound because QRS's results land
+ * 9-10 ms after the report, in before the next settle; further back the
+ * index names another object, or another screen's zeros. The ordinal is a
+ * guess, as the neighbour's is: an object that leaves the list shifts the
+ * ones after it by one for a frame.
  * One window is accepted: a title that reset the slot for frame N+1 before
  * frame N's report settles reads frame N's count where the console would
  * read incomplete; the next GET_REPORT makes it pending again.
@@ -1726,6 +1747,7 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
 #define NV2A_OCC_AGES     8         /* result-age histogram buckets */
 #define NV2A_OCC_SETTLE_US 8000u    /* settle wait budget a frame, default */
 #define NV2A_OCC_NEAR     0x100u    /* "beside": report slots this close */
+#define NV2A_OCC_ORDS     128       /* reports a flip with a count by ordinal */
 
 struct nv2a_occ_ops {
     void *(*get)(void *ctx);                        /* NULL if none */
@@ -1749,6 +1771,7 @@ struct nv2a_occ_report {
     int      n, overflow;
     uint64_t t0;
     uint64_t flip;                      /* o->flips at GET_REPORT */
+    unsigned ord;                       /* its place among the flip's reports */
     /* Retired: the count the settle wrote, and whether a late result may
      * still amend the report (no GET_REPORT at va since). */
     uint32_t settled;
@@ -1762,6 +1785,14 @@ struct nv2a_occ_report {
 struct nv2a_occ_last {
     uint32_t va, count;
     uint64_t t0, flip;
+};
+
+/* The last completed count of the k-th report of a flip, and the push time
+ * and flip of the report it came from (see byord[] above). */
+struct nv2a_occ_ord {
+    uint32_t count;
+    uint64_t t0, flip;
+    int      have;
 };
 
 struct nv2a_occ {
@@ -1779,17 +1810,22 @@ struct nv2a_occ {
     int      nret;
     struct nv2a_occ_last last[NV2A_OCC_LAST];
     int      nlast, last_next;          /* filled, next to replace when full */
+    struct nv2a_occ_ord byord[NV2A_OCC_ORDS];
+    /* The flip the next report's ordinal counts in, and the ordinal. */
+    uint64_t ord_flip;
+    unsigned ord_next;
     /* For the flip log: reports, completed visible (count != 0, fallbacks
      * and settles included), late fallbacks, superseded, and microseconds
      * waited in sync mode. */
     uint64_t reports, vis, late, super, sync_us;
-    /* Settled (stale: with the address's last count; beside: with the
-     * youngest count of a slot beside it; first: no count yet, visible),
-     * retired results dropped unread, and microseconds waited
-     * before settling (settle_us), in all and in the current frame. */
+    /* Settled (stale: with the address's last count; ordinal: with the
+     * count its ordinal got in an earlier flip; beside: with the youngest
+     * count of a slot beside it; first: no count yet, visible), retired
+     * results dropped unread, and microseconds waited before settling
+     * (settle_us), in all and in the current frame. */
     uint64_t settled, stale, first, ret_drop, settle_wait_us, frame_wait_us;
     /* Settled reports a late result amended. */
-    uint64_t amended, beside;
+    uint64_t amended, beside, ordinal;
     /* Settle waits through ops->wait, and the polls the settle made after
      * its first (one a wake with the wait op, one a loop turn without). */
     uint64_t waits, settle_polls;

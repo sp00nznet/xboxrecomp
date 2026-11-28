@@ -373,7 +373,8 @@ renderer's `SDL_SetRenderVSync` and the Metal layer's
 `displaySyncEnabled` (a renderer that refuses keeps its vsync and logs
 it once, until the value changes again). Each shows
 within two flips. `RECOMP_DEBUG=opts_at=<flip>:<key>=<value>,...` makes the
-same requests at given flips, to check a switch without the menu.
+same requests at given flips, to check a switch without the menu; its
+`ao=0|1` entries toggle `render.ao` the way the Render page does.
 
 - **`render.scale = N`** (1..4; outside that it is clamped, with a line).
   Metal and D3D11 allocate every colour and depth target at N times its
