@@ -781,10 +781,15 @@ static int host_main(void)
      * BlockUntilVerticalBlank and the title's vblank callback on its DPC;
      * without it the boot stops in D3D's first vblank wait. Nothing is
      * delivered until the title connects the ISR and enables the interrupt,
-     * so a title that never asks for it only pays a 60 Hz timer. An explicit
-     * RECOMP_VBLANK in the environment still wins (=0 turns it off). */
+     * so a title that never asks for it only pays a 60 Hz timer. "paced" is
+     * the 60 Hz schedule with the KickOff ack watch, what BLiNX 1 and 2,
+     * Quantum Redshift and Breakdown run on. The plain tick ("1") raised
+     * one vblank per flip in Breakdown: D3D's DPC loop sat on the timer
+     * thread and the intro movies ran at 15 fps, 60 paced. An explicit
+     * RECOMP_VBLANK in the environment still wins (=0 turns it off, "1" is
+     * the plain tick). */
     if (!recomp_env(RENV_VBLANK))
-        recomp_env_set(RENV_VBLANK, "1");
+        recomp_env_set(RENV_VBLANK, "paced");
 
     /* D3D8 builds the KEVENT its vblank DPC sets inline, without
      * KeInitializeEvent. The toolkit gives such an event a host event only on

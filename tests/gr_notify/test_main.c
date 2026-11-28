@@ -10,7 +10,12 @@
  * method; PGRAPH_FIFO = 1; return INTR re-read. Its DPC calls it while it
  * returns non-zero. Checked: which parameters are delivered (method 5,
  * never the swap), what the raise latches, that the handler finds and runs
- * method 5 with its data, that the serviced test sees only a full pass,
+ * method 5 with its data, that InsertCallback's methods 6 and 7 are
+ * delivered when asked (gr_callbacks) with the callback and context the
+ * title put in the clear-value registers (a queued one with its own, after
+ * the executor moved on; a Clear mirrored after a walk gave up on a raised
+ * callback leaves what its late handler reads alone),
+ * that the serviced test sees only a full pass,
  * that a clear ends the DPC's loop, that a late write-back is taken down by
  * a second clear, the enable gate, the pending/queue state (one raised at a
  * time, the rest queued in order and raised once the line is free, a full
@@ -37,6 +42,8 @@ static uint32_t *regs;
 
 static int methods_run, last_method;
 static uint32_t last_data;
+/* What the handler's case 6/7 would call: the two registers as read. */
+static uint32_t last_cb, last_ctx;
 
 /* The handler as steps, so a test can put another thread's action between
  * any two. */
@@ -63,6 +70,10 @@ static int service_step(Pass *p, uint32_t *ret)
             methods_run++;
             last_method = (int)(data & 0x1Fu);
             last_data = data >> 5;
+            if (last_method == 6 || last_method == 7) {
+                last_cb = R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE);
+                last_ctx = R(NV2A_GR_PGRAPH_COLORCLEARVALUE);
+            }
         }
         return 0;
     case 6: R(NV2A_GR_PGRAPH_FIFO) = 1; return 0;
@@ -149,7 +160,7 @@ int main(void)
     int passes;
     Nv2aGrState st;
 
-    regs = calloc(1, 0x401000u);
+    regs = calloc(1, 0x402000u);        /* through ZSTENCILCLEARVALUE */
     if (!regs)
         return 1;
 
@@ -161,8 +172,29 @@ int main(void)
     check(!nv2a_gr_notify_wanted((0x2F4000u << 5) | 1u, 0xFFFFFFFFu),
           "the swap (method 1) never, whatever the mask");
     check(!nv2a_gr_notify_wanted(0, 0xFFFFFFFFu), "parameter 0 is a plain NOP");
-    check(!nv2a_gr_notify_wanted(6, NV2A_GR_NOTIFY_DEFAULT_MASK),
-          "a callback (method 6) is not in the default mask");
+    check(!nv2a_gr_notify_wanted(6, NV2A_GR_NOTIFY_DEFAULT_MASK)
+              && !nv2a_gr_notify_wanted(7, NV2A_GR_NOTIFY_DEFAULT_MASK),
+          "the callbacks (methods 6 and 7) are not in the default mask");
+    check(nv2a_gr_notify_wanted(7, NV2A_GR_NOTIFY_DEFAULT_MASK
+                                       | NV2A_GR_NOTIFY_CALLBACK_MASK)
+              && nv2a_gr_notify_wanted((4u << 5) | 6u,
+                                       NV2A_GR_NOTIFY_DEFAULT_MASK
+                                       | NV2A_GR_NOTIFY_CALLBACK_MASK)
+              && nv2a_gr_notify_wanted(5, NV2A_GR_NOTIFY_DEFAULT_MASK
+                                          | NV2A_GR_NOTIFY_CALLBACK_MASK),
+          "gr_callbacks on adds the two and keeps method 5");
+    check(nv2a_gr_notify_is_callback(7) && nv2a_gr_notify_is_callback((9u << 5) | 6u)
+              && !nv2a_gr_notify_is_callback(5),
+          "6 and 7 are the callback methods, 5 is not");
+    /* The gr_callbacks forms (off unless asked). */
+    check(!nv2a_gr_callbacks_on(NULL) && !nv2a_gr_callbacks_on(""),
+          "gr_callbacks unset, or empty (key=): off");
+    check(!nv2a_gr_callbacks_on("0") && !nv2a_gr_callbacks_on("off")
+              && !nv2a_gr_callbacks_on("05"),
+          "gr_callbacks =0, =off, or a value starting with 0: off");
+    check(nv2a_gr_callbacks_on("1") && nv2a_gr_callbacks_on("on")
+              && nv2a_gr_callbacks_on("yes"),
+          "gr_callbacks =1, =on or any other value (a game default): on");
 
     /* The raise latches what the handler reads. */
     R(NV2A_GR_PMC_INTR_0) = 1u << 24;            /* a vblank already up */
@@ -445,6 +477,100 @@ int main(void)
           "occ defer =off (run_ahead's word): off");
     check(nv2a_occ_defer_on("1", 0) && nv2a_occ_defer_on("1", 1),
           "occ defer asked for: on, deterministic or not");
+
+    /* InsertCallback: the callback and context go through the clear-value
+     * registers. A WRITE callback raised on a free line is run with the
+     * values the executor mirrored last; one queued behind a pending notify
+     * is raised later with the values of its own post, though the executor
+     * has mirrored the next frame's by then; and a Clear mirrored while a
+     * raised callback waits for its handler (the walk gave up on it) leaves
+     * PGRAPH at the callback's values, which the late handler is still to
+     * read. */
+    memset(&st, 0, sizeof st);
+    R(NV2A_GR_PMC_INTR_EN_0) = 1;
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E870u);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000001u);
+    check(R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E870u
+              && R(NV2A_GR_PGRAPH_COLORCLEARVALUE) == 1u,
+          "the executor's mirror lands in PGRAPH's two registers");
+    check(nv2a_gr_post(&st, regs, 0, 7) == NV2A_GR_RAISED, "a WRITE callback is raised");
+    service();
+    check(nv2a_gr_poll(&st, regs, 1) && last_method == 7
+              && last_cb == 0x0018E870u && last_ctx == 1u,
+          "its handler finds the callback and its context");
+    nv2a_gr_post(&st, regs, 0, 5);                 /* the line is busy */
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E8C0u);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000002u);
+    check(nv2a_gr_post(&st, regs, 0, 7) == NV2A_GR_QUEUED, "a callback queues behind it");
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E870u);    /* the next frame's */
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000003u);
+    check(R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E870u,
+          "a mirror under a pending method 5 reaches PGRAPH");
+    service();
+    nv2a_gr_poll(&st, regs, 1);
+    check(nv2a_gr_due(&st), "the callback is due once method 5 is serviced");
+    nv2a_gr_raise_next(&st, regs);
+    service();
+    check(nv2a_gr_poll(&st, regs, 1) && last_method == 7
+              && last_cb == 0x0018E8C0u && last_ctx == 2u,
+          "a queued callback is raised with the values of its own post");
+    check(R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E8C0u,
+          "and the registers hold them while its handler runs");
+    nv2a_gr_post(&st, regs, 0, 5);
+    nv2a_gr_post(&st, regs, 0, (2u << 5) | 5u);
+    service();
+    nv2a_gr_poll(&st, regs, 1);
+    nv2a_gr_raise_next(&st, regs);
+    check(R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E8C0u,
+          "a queued method 5 leaves the registers alone");
+    service();
+    nv2a_gr_poll(&st, regs, 1);
+
+    /* The walk gave up: a callback raised on a free line, no handler yet,
+     * and the next frame's Clear mirrors its depth value and colour. */
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E870u);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000004u);
+    check(nv2a_gr_post(&st, regs, 0, 7) == NV2A_GR_RAISED
+              && R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E870u
+              && R(NV2A_GR_PGRAPH_COLORCLEARVALUE) == 4u,
+          "a callback raised on a free line carries the latest values");
+    nv2a_gr_mirror_clear(&st, regs, 1, 0xFFFFFFFFu);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0xFF00FF00u);
+    check(R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E870u
+              && R(NV2A_GR_PGRAPH_COLORCLEARVALUE) == 4u,
+          "a Clear mirrored under the raised callback is held back");
+    service();
+    check(nv2a_gr_poll(&st, regs, 1) && last_method == 7
+              && last_cb == 0x0018E870u && last_ctx == 4u,
+          "the late handler still finds the callback and its context");
+    nv2a_gr_mirror_clear(&st, regs, 0, 0xFF00FF01u);
+    check(R(NV2A_GR_PGRAPH_COLORCLEARVALUE) == 0xFF00FF01u,
+          "with the line free the mirror reaches PGRAPH again");
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E8C0u);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000005u);
+    check(nv2a_gr_post(&st, regs, 0, 7) == NV2A_GR_RAISED
+              && R(NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE) == 0x0018E8C0u
+              && R(NV2A_GR_PGRAPH_COLORCLEARVALUE) == 5u,
+          "the next callback is raised with the values mirrored last");
+    service();
+    nv2a_gr_poll(&st, regs, 1);
+    /* A callback queued behind a raised one snapshots the executor's
+     * latest, not PGRAPH's held copy. */
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E870u);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000006u);
+    nv2a_gr_post(&st, regs, 0, 7);
+    nv2a_gr_mirror_clear(&st, regs, 1, 0x0018E8C0u);
+    nv2a_gr_mirror_clear(&st, regs, 0, 0x00000007u);
+    check(nv2a_gr_post(&st, regs, 0, 7) == NV2A_GR_QUEUED
+              && R(NV2A_GR_PGRAPH_COLORCLEARVALUE) == 6u,
+          "a second callback queues behind the first, PGRAPH at the first's");
+    service();
+    check(nv2a_gr_poll(&st, regs, 1) && last_ctx == 6u,
+          "the first's handler saw its own context");
+    nv2a_gr_raise_next(&st, regs);
+    service();
+    check(nv2a_gr_poll(&st, regs, 1) && last_cb == 0x0018E8C0u && last_ctx == 7u,
+          "the queued one is raised with the values mirrored for it");
 
     free(regs);
     printf("%s\n", failures ? "FAILED" : "all passed");

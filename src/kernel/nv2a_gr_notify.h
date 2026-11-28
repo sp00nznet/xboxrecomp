@@ -11,7 +11,14 @@
  * EmuNV2A_PGRAPH.cpp). D3D's ServiceGrInterrupt reads those registers and
  * runs software method (param & 0x1F) with data (param >> 5): 1 is the swap,
  * 5 sets the event BlockOnTime sleeps on when the GPU is more than 8 KB
- * behind the fence it waits for.
+ * behind the fence it waits for, and 6 and 7 are D3DDevice_InsertCallback's
+ * READ and WRITE callbacks: InsertCallback writes the callback pointer and
+ * its context through SET_ZSTENCIL_CLEAR_VALUE and SET_COLOR_CLEAR_VALUE,
+ * which PGRAPH keeps in ZSTENCILCLEARVALUE (0x401A88) and COLORCLEARVALUE
+ * (0x40186C), then the NOP; the handler reads the two registers back and
+ * calls the pointer (XDK 5659's D3D8, Breakdown's, at ServiceGrInterrupt's
+ * case 6/7). A title counts its frames in flight with such a callback and
+ * spins until it has run: without the trap it spins for good (Breakdown).
  *
  * Here nothing raised it, which was harmless only while the KickOff flush
  * ack kept the title within one segment of the walker: BlockOnTime never
@@ -20,8 +27,20 @@
  * sleeps forever on an event nothing sets.
  *
  * Where this model differs from the console:
- *   - Only the methods in the mask are trapped (5 by default); the rest of
- *     the non-zero parameters pass as before, where PGRAPH traps them all.
+ *   - Only the methods in the mask are trapped: 5 by default, and 6 and 7
+ *     when a game or RECOMP_DEBUG=gr_callbacks asks (nv2a_gr_callbacks_on;
+ *     opt-in until the other games' goldens have run with them, since a
+ *     title that inserts callbacks gains a guest ISR/DPC call and a walker
+ *     stall it never had). The rest of the non-zero parameters pass as
+ *     before, where PGRAPH traps them all. The two clear-value registers
+ *     are plain RAM the executor mirrors the methods into
+ *     (nv2a_gr_mirror_clear), and the walk goes on past a raised callback
+ *     where PFIFO would stop, so the next frame's Clear would overwrite the
+ *     pointer and context a late handler is still to read: while a
+ *     callback is raised and not yet serviced the mirror holds the new
+ *     values back (the state keeps the executor's latest), and a raise
+ *     writes the values its callback was posted with, from the queue or
+ *     the live ones.
  *     The method numbers are XDK D3D's, checked against XDK 5849's D3D8;
  *     another build may number them differently.
  *   - TRAPPED_ADDR's channel field is left 0 and PGRAPH_INTR_EN is not
@@ -62,6 +81,10 @@
 #define NV2A_GR_PGRAPH_TRAPPED_ADDR 0x400704u
 #define NV2A_GR_PGRAPH_TRAPPED_DATA 0x400708u
 #define NV2A_GR_PGRAPH_FIFO         0x400720u
+/* Where PGRAPH keeps SET_ZSTENCIL_CLEAR_VALUE and SET_COLOR_CLEAR_VALUE
+ * (xemu nv2a_regs.h); D3D's callback pointer and context travel in them. */
+#define NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE 0x401A88u
+#define NV2A_GR_PGRAPH_COLORCLEARVALUE    0x40186Cu
 /* What the raise leaves in PGRAPH_FIFO, and what the ack thread leaves
  * over a pass in flight (nv2a_gr_poll): the handler writes only 0 and 1,
  * and the title never reads it. */
@@ -69,10 +92,30 @@
 #define NV2A_GR_FIFO_MARK           0x3u
 #define NV2A_GR_NOP_METHOD          0x100u
 
-/* Software methods delivered by default: 5, BlockOnTime's event. Never 1:
- * the swap is the flip hold's (nv2a_flip_hold.h), and its handler would
- * program a scanout this runtime does not have. */
+/* Software methods delivered by default: 5, BlockOnTime's event. The
+ * callbacks 6 (READ) and 7 (WRITE), which a title waits on whether the
+ * walker runs ahead or not, join the mask on request (RECOMP_DEBUG=
+ * gr_callbacks or a game default; nv2a_gr_callbacks_on). Never 1: the swap
+ * is the flip hold's (nv2a_flip_hold.h), and its handler would program a
+ * scanout this runtime does not have. */
+#define NV2A_GR_NOTIFY_CALLBACK_MASK ((1u << 6) | (1u << 7))
 #define NV2A_GR_NOTIFY_DEFAULT_MASK (1u << 5)
+
+/* Whether InsertCallback's methods are delivered, from the gr_callbacks
+ * value e (NULL when unset). Off unless asked: a title that inserts
+ * callbacks then gets a guest ISR/DPC call and a walker stall it never had
+ * here, and only Breakdown has run with them so far; a game whose title
+ * waits on one turns it on in its defaults, deterministic mode or not
+ * (without it the title spins for good, so there is no stock behaviour to
+ * keep). An empty value (`key=`) counts as unset, as for run_ahead. A
+ * value starting with '0', or "off" (run_ahead's word), is off; `=1`,
+ * `=on` or any other value is on. */
+static inline int nv2a_gr_callbacks_on(const char *e)
+{
+    if (!e || !*e)
+        return 0;
+    return *e != '0' && strcmp(e, "off") != 0;
+}
 
 #define NV2A_GR_REG(regs, off) \
     (*(volatile uint32_t *)((volatile char *)(regs) + (off)))
@@ -82,6 +125,23 @@ static inline int nv2a_gr_notify_wanted(uint32_t param, uint32_t mask)
 {
     uint32_t m = param & 0x1Fu;
     return param != 0 && m != 1u && ((mask >> m) & 1u);
+}
+
+/* One of InsertCallback's methods: owed to the title at any pacing, where
+ * method 5 matters only to a walker running ahead. */
+static inline int nv2a_gr_notify_is_callback(uint32_t param)
+{
+    return ((NV2A_GR_NOTIFY_CALLBACK_MASK >> (param & 0x1Fu)) & 1u) != 0;
+}
+
+/* A clear value into PGRAPH's register, as the hardware keeps it: the
+ * handler of a callback reads the two back. The executor goes through
+ * nv2a_gr_mirror_clear, which knows when to hold a value back. */
+static inline void nv2a_gr_write_clear(volatile void *regs, int zstencil,
+                                       uint32_t value)
+{
+    NV2A_GR_REG(regs, zstencil ? NV2A_GR_PGRAPH_ZSTENCILCLEARVALUE
+                               : NV2A_GR_PGRAPH_COLORCLEARVALUE) = value;
 }
 
 /* Latch the trap and raise the line's status bits. The interrupt itself is
@@ -149,8 +209,38 @@ typedef struct Nv2aGrState {
     int marked;                         /* the ack thread's, per raise */
     uint32_t head, tail;
     uint32_t subch[NV2A_GR_QUEUE_LEN], param[NV2A_GR_QUEUE_LEN];
+    /* The clear values as they stood at the post: a callback's pointer and
+     * context, written to PGRAPH by its raise. */
+    uint32_t zclear[NV2A_GR_QUEUE_LEN], cclear[NV2A_GR_QUEUE_LEN];
+    /* The executor's latest clear values (the walker's thread's), and
+     * whether the notify raised is a callback: PGRAPH's copy is then held
+     * at the callback's until the handler has run (nv2a_gr_mirror_clear). */
+    uint32_t zlive, clive;
+    int cb_raised;
     long queued, dropped;
 } Nv2aGrState;
+
+/* The executor's mirror of a clear-value method. Into PGRAPH as the
+ * hardware keeps it, except while a callback is raised and not yet
+ * serviced: PFIFO would have stopped at the trap, but the walk here goes
+ * on after its give-up, and the next frame's Clear must not overwrite the
+ * pointer and context the late handler is still to read (it would call the
+ * depth clear value with the clear colour as context). The value is kept
+ * for the next callback's raise, which writes the latest. The walker's
+ * thread only, like the queue; a service landing after the pending read
+ * leaves PGRAPH at the callback's values until the next raise, which no
+ * one reads meanwhile. */
+static inline void nv2a_gr_mirror_clear(Nv2aGrState *s, volatile void *regs,
+                                        int zstencil, uint32_t value)
+{
+    if (zstencil)
+        s->zlive = value;
+    else
+        s->clive = value;
+    if (s->cb_raised && __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE) != 0)
+        return;
+    nv2a_gr_write_clear(regs, zstencil, value);
+}
 
 enum { NV2A_GR_DROPPED = -1, NV2A_GR_QUEUED = 0, NV2A_GR_RAISED = 1 };
 
@@ -221,6 +311,7 @@ static inline void nv2a_gr_raise_now(Nv2aGrState *s, volatile void *regs,
     /* The raise before pending: PGRAPH_FIFO still reads the last service's
      * 1 until the raise overwrites it. */
     s->marked = 0;
+    s->cb_raised = nv2a_gr_notify_is_callback(param);
     nv2a_gr_notify_raise(regs, subch, param);
     __atomic_store_n(&s->pending, 1, __ATOMIC_SEQ_CST);
 }
@@ -237,9 +328,20 @@ static inline int nv2a_gr_post(Nv2aGrState *s, volatile void *regs,
         }
         s->subch[s->tail % NV2A_GR_QUEUE_LEN] = subch;
         s->param[s->tail % NV2A_GR_QUEUE_LEN] = param;
+        /* The executor's latest, not PGRAPH's: those may be held at the
+         * pending callback's. */
+        s->zclear[s->tail % NV2A_GR_QUEUE_LEN] = s->zlive;
+        s->cclear[s->tail % NV2A_GR_QUEUE_LEN] = s->clive;
         s->tail++;
         __atomic_fetch_add(&s->queued, 1, __ATOMIC_RELAXED);
         return NV2A_GR_QUEUED;
+    }
+    /* A callback's handler reads the executor's latest values: into PGRAPH
+     * now, since the mirror held them back while the last callback was
+     * pending. */
+    if (nv2a_gr_notify_is_callback(param)) {
+        nv2a_gr_write_clear(regs, 1, s->zlive);
+        nv2a_gr_write_clear(regs, 0, s->clive);
     }
     nv2a_gr_raise_now(s, regs, subch, param);
     return NV2A_GR_RAISED;
@@ -255,6 +357,10 @@ static inline int nv2a_gr_due(Nv2aGrState *s)
 static inline uint32_t nv2a_gr_raise_next(Nv2aGrState *s, volatile void *regs)
 {
     uint32_t i = s->head++ % NV2A_GR_QUEUE_LEN;
+    if (nv2a_gr_notify_is_callback(s->param[i])) {
+        nv2a_gr_write_clear(regs, 1, s->zclear[i]);
+        nv2a_gr_write_clear(regs, 0, s->cclear[i]);
+    }
     nv2a_gr_raise_now(s, regs, s->subch[i], s->param[i]);
     return s->param[i];
 }

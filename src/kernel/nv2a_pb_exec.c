@@ -73,6 +73,9 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
+/* The clear-value methods into PGRAPH's registers, where D3D's InsertCallback
+ * passes a callback and its context (xbox_memory_layout.c). */
+extern void xbox_Nv2aGrMirrorClear(int zstencil, uint32_t value);
 
 /* Would writing this surface land on the title's own image?
  *
@@ -2976,7 +2979,12 @@ static int vsh_method(uint32_t method, uint32_t param)
     case NV097_SET_DEPTH_FUNC_M:        s_vsh.depth_func = param;       return 1;
     case NV097_SET_DEPTH_MASK_M:        s_vsh.depth_mask = param != 0;  return 1;
     case NV097_SET_SURFACE_ZETA_OFFSET_M: s_vsh.zeta_offset = param;    return 1;
-    case NV097_SET_ZSTENCIL_CLEAR_VALUE_M: s_vsh.zclear = param;        return 1;
+    case NV097_SET_ZSTENCIL_CLEAR_VALUE_M:
+        /* Also PGRAPH's copy: D3D's InsertCallback carries the callback
+         * pointer in it, read back by the notify's handler. */
+        s_vsh.zclear = param;
+        xbox_Nv2aGrMirrorClear(1, param);
+        return 1;
     case NV097_SET_STENCIL_TEST_ENABLE_M: s_vsh.stencil_enable = param != 0; return 1;
     case NV097_SET_STENCIL_MASK_M:      s_vsh.stencil_wmask = param & 0xFFu; return 1;
     case NV097_SET_STENCIL_FUNC_M:      s_vsh.stencil_func = param & 0xFu;   return 1;
@@ -7626,7 +7634,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.color_offset = param;
         break;
     case NV097_SET_COLOR_CLEAR_VALUE:
+        /* Also PGRAPH's copy: D3D's InsertCallback carries the callback's
+         * context in it, read back by the notify's handler. */
         s_gpu.clear_color = param;
+        xbox_Nv2aGrMirrorClear(0, param);
         break;
     case NV097_SET_CLEAR_RECT_HORIZONTAL:
         s_gpu.clear_rect_h = param;
@@ -7865,14 +7876,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     case NV097_NO_OPERATION:
         /* Non-zero, it is one of D3D's software methods, which the GPU traps
-         * to D3D's interrupt handler on the console. Only the swap's interval
-         * matters here (nv2a_flip_hold.h); the rest stays a no-op. */
+         * to D3D's interrupt handler on the console. The swap's interval is
+         * the flip hold's (nv2a_flip_hold.h); BlockOnTime's event and
+         * InsertCallback's callbacks are raised as the PGRAPH notify
+         * (nv2a_gr_notify.h); the rest stays a no-op. */
         if (param) {
             extern int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param);
             xbox_FlipHoldSwap(&s_flip_hold, param);
-            /* RECOMP_DEBUG=run_ahead: the trap BlockOnTime's sleep waits
-             * on (nv2a_gr_notify.h). The walk stalls in it, as PFIFO does
-             * on the console, until the handler has run. */
+            /* The walk stalls in it, as PFIFO does on the console, until
+             * the handler has run. */
             (void)xbox_Nv2aGrNotify(subch, param);
         }
         return;

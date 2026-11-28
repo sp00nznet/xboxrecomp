@@ -789,6 +789,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | xbox_Nv2aKickReport | last_cpu | local_static | keep | - | kick report statistics |
 | src/kernel/xbox_memory_layout.c | - | g_run_ahead | file_static | keep | - | kick and run-ahead config from env |
 | src/kernel/xbox_memory_layout.c | - | g_gr_notify_mask | file_static | keep | - | kick and run-ahead config from env |
+| src/kernel/xbox_memory_layout.c | - | g_gr_callbacks | file_static | keep | - | kick and run-ahead config from env |
 | src/kernel/xbox_memory_layout.c | - | g_run_ahead_depth | file_static | keep | - | kick and run-ahead config from env |
 | src/kernel/xbox_memory_layout.c | - | g_walk_acks | file_static | reset | pgraph | acks given in the walk in progress |
 | src/kernel/xbox_memory_layout.c | - | g_gr | file_static | reset | pgraph | pending and queued PGRAPH notify state |
@@ -1911,6 +1912,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_self | file_static | reset | renderer.d3d11 | self-sample copy of a guest frame target |
 | src/d3d/nv2a_pb_d3d11.c | - | s_self_copies | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_d3d11.c | rt_self_copy | said | local_static | keep | - | log-once guard |
+| src/d3d/nv2a_pb_d3d11.c | - | s_win | file_static | reset | renderer.d3d11 | window copy of a guest frame target (a texture inside it) |
+| src/d3d/nv2a_pb_d3d11.c | - | s_win_copies | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_d3d11.c | rt_window_copy | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | rt_texture | off | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | - | s_last_rc | file_static | keep | - | paired with setup_pixel memo; reset both or neither |
 | src/d3d/nv2a_pb_d3d11.c | - | s_last_rc_on | file_static | keep | - | per-batch flag, rewritten before use |

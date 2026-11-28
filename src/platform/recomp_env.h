@@ -67,6 +67,11 @@ extern "C" {
  * were opt-in). A game that keeps one off gives D(OCC_SEMA_DEFER, "0")
  * under this test, since its public pin may predate the rows. */
 #define RECOMP_ENV_HAVE_OCC_DEFER_DEFAULT 1
+/* GR_CALLBACKS (RECOMP_DEBUG=gr_callbacks) delivers D3D's InsertCallback
+ * methods, off when unset. A game whose title waits on one gives
+ * D(GR_CALLBACKS, "1") under this test, since its public pin may predate
+ * the row. */
+#define RECOMP_ENV_HAVE_GR_CALLBACKS_ROW 1
 
 #ifdef RECOMP_ENV_HAVE_GAME_KEYS
 #include "recomp_env_game.h"
@@ -275,6 +280,7 @@ extern "C" {
     X(FAST_KICK,         DEBUG, "fast_kick",       "RECOMP_FAST_KICK",         "=0: ack loop ticks at Sleep(1)") \
     X(KICK_EVENT,        DEBUG, "kick_event",      NULL,                       "=1: the ack loop sleeps until the guest pokes it instead of polling the KickOff every ~50 us (default off)") \
     X(RUN_AHEAD,         DEBUG, "run_ahead",       NULL,                       "=N (1-1024): the walker publishes GET as it walks and acks the KickOff flush with up to N segments submitted past its walk; D3D's notify NOPs raise the PGRAPH interrupt. Unset: on at 64, off in the deterministic mode. =0 or =off (or a game default of 0): the old lockstep. A bare run_ahead, =on or any other non-number is depth 1, not 64 (docs/env.md)") \
+    X(GR_CALLBACKS,      DEBUG, "gr_callbacks",    NULL,                       "=1 or =on (any value not starting with 0, other than off): D3D's InsertCallback software methods (6 READ, 7 WRITE) are raised as the PGRAPH notify at any pacing, run-ahead or lockstep, deterministic or not; a title that counts frames in flight with a WRITE callback spins for good without them (Breakdown's default). Unset, empty, =0 or =off: not delivered (the default until the other games' goldens have run with them; docs/env.md)") \
     X(HOST_CPUS,         DEBUG, "host_cpus",       NULL,                       "=mask (hex): the whole process on these logical CPUs from start (Windows; a Deck-shaped PC run: 0xFF = 4 cores, 8 threads); default every CPU") \
     X(KICK_NAP,          DEBUG, "kick_nap",        NULL,                       "=hybrid|timer|delay|spin|yield|spindelay[:US]: how the ack loop naps between its ~50 us polls (docs/env.md)") \
     X(FORCE_RETURN,      DEBUG, "force_return",    "RECOMP_FORCE_RETURN",      "honour forced returns in the build") \

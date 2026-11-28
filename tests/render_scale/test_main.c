@@ -554,6 +554,49 @@ int main(void)
         CHECK(!nv2a_rt_pitch_alias(0x11, 320, 240, 0x203, 640));    /* linear read, swizzled target */
         CHECK(!nv2a_rt_pitch_alias(0x0C, 1280, 256, 0x108, 2560));  /* DXT1 */
         CHECK(!nv2a_rt_pitch_alias(0x0E, 1280, 256, 0x108, 2560));  /* DXT3 */
+        /* A texture inside a target (nv2a_rt_tex_window): Breakdown's post
+         * pass reads its 640x480 pitch-2560 frame at 0x00718000 as a
+         * 640x448 LIN_A8R8G8B8 at 0x00722000, 16 rows down. */
+        {
+            uint32_t x = 99, y = 99;
+            CHECK(nv2a_rt_tex_window(0x00722000, 0x12, 2560, 640, 448,
+                                     0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(x == 0 && y == 16);
+            /* Either memory window of the same bytes. */
+            CHECK(nv2a_rt_tex_window(0x80722000, 0x12, 2560, 640, 448,
+                                     0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(x == 0 && y == 16);
+            /* Along a row too: 32 texels in, 8 rows down, 256x128 of it. */
+            CHECK(nv2a_rt_tex_window(0x00718000 + 8 * 2560 + 32 * 4, 0x12, 2560, 256, 128,
+                                     0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(x == 32 && y == 8);
+            /* The base is the whole-target bind, not a window. */
+            CHECK(!nv2a_rt_tex_window(0x00718000, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            /* Before the target, past its rows, past its columns, a
+             * texel split across bytes, another pitch, a swizzled read or
+             * target, a 16-bit read of a 32-bit target: none. */
+            CHECK(!nv2a_rt_tex_window(0x00710000, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x12, 2560, 640, 480,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00718000 + 32 * 4, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722002, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x12, 1280, 320, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x06, 0, 512, 256,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x208, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x11, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            /* A 16-bit target read as 16-bit, two rows down. */
+            CHECK(nv2a_rt_tex_window(0x00100000 + 2 * 640, 0x11, 640, 320, 238,
+                                     0x00100000, 0x103, 640, 320, 240, &x, &y));
+            CHECK(x == 0 && y == 2);
+        }
         CHECK(!nv2a_rt_pitch_alias(0x0F, 1280, 256, 0x108, 2560));  /* DXT5 */
         CHECK(!nv2a_rt_pitch_alias(0x12, 0, 480, 0x108, 2560));     /* no pitch */
         CHECK(!nv2a_rt_pitch_alias(0x12, 2560, 480, 0x108, 0));

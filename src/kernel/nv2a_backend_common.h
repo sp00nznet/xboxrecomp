@@ -511,6 +511,39 @@ static inline int nv2a_rt_pitch_alias(uint32_t color, uint32_t tex_pitch, uint32
            && tex_pitch && tex_pitch < rt_pitch && tex_height > 1;
 }
 
+/* A linear texture that starts inside a linear target rather than at its
+ * base: at a whole number of target rows down (and whole texels along),
+ * at the target's pitch, with every row inside it. Then *x, *y (guest
+ * pixels) is the window of the target the texture reads, which a backend
+ * that writes no target back binds as a copy of that rectangle: decoded
+ * from guest memory it reads black. Breakdown's post pass samples its
+ * 640x480 frame as a 640x448 LIN_A8R8G8B8 texture at the surface 16 rows
+ * down (the letterbox rows it never draws). The base read (offset 0) is
+ * the whole-target bind, not a window; a read whose rows overrun the
+ * target, or that starts partway along a row at another pitch, is not
+ * one either (nv2a_rt_pitch_alias). The low 27 bits of the addresses
+ * compare, as the whole-target match does. */
+static inline int nv2a_rt_tex_window(uint32_t tex_addr, uint32_t color, uint32_t tex_pitch,
+                                     uint32_t tex_w, uint32_t tex_h, uint32_t rt_addr,
+                                     uint32_t rt_fmt, uint32_t rt_pitch, uint32_t rt_w,
+                                     uint32_t rt_h, uint32_t *x, uint32_t *y)
+{
+    uint32_t a = tex_addr & 0x07FFFFFFu, b = rt_addr & 0x07FFFFFFu;
+    uint32_t off, bpp;
+    int rt_swizzled = ((rt_fmt >> 8) & 0xFu) == 2u;   /* SURFACE_FORMAT type */
+
+    if (rt_swizzled || a <= b || !rt_pitch || !tex_w || !tex_h
+        || !nv2a_rt_tex_reads(color, tex_pitch, rt_fmt, rt_pitch))
+        return 0;
+    off = a - b;
+    bpp = nv2a_tex_texel_bytes(nv2a_tex_linear_twin(color));
+    if (!bpp || (off % rt_pitch) % bpp)
+        return 0;
+    *y = off / rt_pitch;
+    *x = (off % rt_pitch) / bpp;
+    return *y + tex_h <= rt_h && *x + tex_w <= rt_w;
+}
+
 /* Whether a (target format, target pitch, texture format, texture pitch)
  * key is new to one trace's seen-set, so a trace says each distinct pair
  * once. A small open-addressed set (NV2A_PAIR_SET slots, the caller's);

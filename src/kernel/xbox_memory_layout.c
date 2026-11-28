@@ -2004,6 +2004,20 @@ static struct {
 
 int xbox_Nv2aRunAheadOn(void) { return g_run_ahead; }
 
+/* InsertCallback's methods delivered (RECOMP_DEBUG=gr_callbacks or the
+ * game's default); the ack thread's watch and the report run for them with
+ * the run-ahead off. */
+static int g_gr_callbacks;
+
+/* The executor's clear-value methods, kept where PGRAPH keeps them: D3D's
+ * InsertCallback passes the callback and its context through them and the
+ * handler of software method 6/7 reads them back (nv2a_gr_notify.h). */
+void xbox_Nv2aGrMirrorClear(int zstencil, uint32_t value)
+{
+    if (g_nv2a_memory)
+        nv2a_gr_mirror_clear(&g_gr, g_nv2a_memory, zstencil, value);
+}
+
 int xbox_Nv2aGrPending(void)
 {
     return nv2a_gr_pending(&g_gr);
@@ -2083,7 +2097,9 @@ static int gr_raise_due(void)
  * gave up, a late DPC looped for good). */
 static void gr_ack_tick(void)
 {
-    if (!g_run_ahead || !g_nv2a_memory)
+    /* Also with the run-ahead off when callbacks are delivered: one is
+     * raised at any pacing, and its handler is watched the same way. */
+    if (!g_nv2a_memory || (!g_run_ahead && !g_gr_callbacks))
         return;
     if (xbox_Nv2aGrPending()) {
         uint64_t t0 = nv2a_pb_now_ns();
@@ -2189,8 +2205,11 @@ int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param)
     uint64_t t0;
     int r;
 
-    if (!g_run_ahead || !g_nv2a_memory
-        || !nv2a_gr_notify_wanted(param, g_gr_notify_mask))
+    if (!g_nv2a_memory || !nv2a_gr_notify_wanted(param, g_gr_notify_mask))
+        return 0;
+    /* BlockOnTime's event (5) matters only to a walker running ahead; a
+     * callback (6, 7) is the title's to wait on at either pacing. */
+    if (!g_run_ahead && !nv2a_gr_notify_is_callback(param))
         return 0;
     t0 = nv2a_pb_now_ns();
     /* Releases queued behind a report (occ_sema_defer) reach memory before
@@ -2256,6 +2275,16 @@ static void run_ahead_init(void)
      * first guest join, after this. */
     depth = nv2a_run_ahead_depth(e, recomp_env_on(RENV_DETERMINISTIC));
     g_run_ahead = depth != 0;
+    /* InsertCallback's methods, delivered whatever the pacing once a game
+     * or an A/B asks (RECOMP_DEBUG=gr_callbacks; off by default,
+     * nv2a_gr_callbacks_on). */
+    g_gr_callbacks = nv2a_gr_callbacks_on(recomp_env(RENV_GR_CALLBACKS));
+    if (g_gr_callbacks) {
+        g_gr_notify_mask |= NV2A_GR_NOTIFY_CALLBACK_MASK;
+        fprintf(stderr, "  [NV2A] gr_callbacks: D3D's InsertCallback methods"
+                " (6, 7) delivered as the PGRAPH notify%s\n",
+                g_run_ahead ? "" : " with the run-ahead off");
+    }
     if (!g_run_ahead) {
         if (e && *e)
             fprintf(stderr, "  [NV2A] run ahead: off (run_ahead=%s, RECOMP_DEBUG or the game default);"
@@ -2277,7 +2306,7 @@ static void run_ahead_report(void)
     extern void xbox_Nv2aGrDeliveryStats(long *delivered, long *claimed);
     long delivered, claimed;
 
-    if (!g_run_ahead)
+    if (!g_run_ahead && !g_gr_callbacks)
         return;
     xbox_Nv2aGrDeliveryStats(&delivered, &claimed);
     fprintf(stderr, "[PACING]   run ahead: checkpoints %ld early_acks %ld"

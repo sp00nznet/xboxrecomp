@@ -2732,6 +2732,14 @@ static ID3D11PixelShader *combiner_ps(const NV2ACombinerState *st)
  * The CPU path reads the same thing: the surface memory as drawn so far. */
 static RenderTarget     s_self;         /* tex/srv/w/h of the copy */
 static uint64_t         s_self_copies;
+/* A texture that starts inside a target, at a whole number of rows down
+ * (nv2a_rt_tex_window): the base match above finds no target, and the
+ * guest bytes under the window are empty too, so the batch gets a copy of
+ * that rectangle of the target, at host scale, the texture's size. Made
+ * from the target being drawn into as well (a copy, not a read, of a
+ * bound target). Breakdown's post pass reads its frame 16 rows down. */
+static RenderTarget     s_win;          /* tex/srv/w/h of the window copy */
+static uint64_t         s_win_copies;
 
 static RenderTarget *rt_self_copy(RenderTarget *rt)
 {
@@ -2777,6 +2785,67 @@ static RenderTarget *rt_self_copy(RenderTarget *rt)
     return &s_self;
 }
 
+static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UINT y)
+{
+    D3D11_BOX box;
+    UINT n = rt->n ? rt->n : 1u;
+
+    if (s_win.tex && (s_win.w != t->width || s_win.h != t->height
+                      || s_win.hw != t->width * n || s_win.hh != t->height * n)) {
+        if (s_win.srv) ID3D11ShaderResourceView_Release(s_win.srv);
+        ID3D11Texture2D_Release(s_win.tex);
+        s_win.tex = NULL;
+        s_win.srv = NULL;
+    }
+    if (!s_win.tex) {
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D_GetDesc(rt->tex, &td);
+        td.Width = t->width * n;
+        td.Height = t->height * n;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = 0;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_win.tex)))
+            return NULL;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(
+                    s_dev, (ID3D11Resource *)s_win.tex, NULL, &s_win.srv))) {
+            ID3D11Texture2D_Release(s_win.tex);
+            s_win.tex = NULL;
+            return NULL;
+        }
+        s_win.w = t->width;
+        s_win.h = t->height;
+        s_win.hw = t->width * n;
+        s_win.hh = t->height * n;
+    }
+    /* The window's stock columns: past the hor+ pad, which the copy has
+     * none of (an unpadded target to the placement, as a square is). */
+    box.left = (rt->pad + x) * n;
+    box.top = y * n;
+    box.front = 0;
+    box.right = box.left + t->width * n;
+    box.bottom = box.top + t->height * n;
+    box.back = 1;
+    ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)s_win.tex, 0, 0, 0, 0,
+                                              (ID3D11Resource *)rt->tex, 0, &box);
+    s_win.offset = t->offset;
+    s_win.addr = rt->addr + y * rt->pitch;
+    s_win.pad = 0;
+    s_win.n = n;
+    s_win.pitch = rt->pitch;
+    s_win.fmt = rt->fmt;
+    s_win.last_draw = rt->last_draw;
+    s_win.last_clear = rt->last_clear;
+    s_win_copies++;
+    {
+        static int said;
+        if (!said++)
+            fprintf(stderr, LOGP "surface 0x%08X sampled %ux%u at +%u,%u (texture 0x%08X):"
+                    " bound as a copy of that window\n", rt->offset, t->width, t->height,
+                    x, y, t->offset);
+    }
+    return &s_win;
+}
+
 static int aspect_trace(void);
 
 static RenderTarget *rt_texture(const Stage *t)
@@ -2818,7 +2887,20 @@ static RenderTarget *rt_texture(const Stage *t)
             return NULL;
         return rt;
     }
-    return self ? rt_self_copy(self) : NULL;
+    if (self)
+        return rt_self_copy(self);
+    /* No target starts at the texture: one may hold it as a window. */
+    for (i = 0; i < RT_MAX; i++) {
+        RenderTarget *rt = &s_rt[i];
+        uint32_t x, y;
+        if (!rt->tex || !nv2a_rt_tex_window(t->offset, t->color, t->pitch, t->width, t->height,
+                                            rt->addr, rt->fmt, rt->pitch, rt->w, rt->h, &x, &y))
+            continue;
+        if (rt_drop_if_stale(rt, "bind"))
+            continue;
+        return rt_window_copy(rt, t, x, y);
+    }
+    return NULL;
 }
 
 /* The combiner state of the batch being drawn (for the trace), and whether
@@ -3147,7 +3229,8 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         s_stage_src[n] = !t->mode ? "none" : t->mode == 4 ? "passthru" : "cache";
         if (src) {
             s_stage_src[n] = src == &s_self ? "render-target(self copy)"
-                                            : "render-target";
+                             : src == &s_win ? "render-target(window copy)"
+                                             : "render-target";
             nv2a_ps_consts_rt(&pc, n, t, src->w, src->h);
             if (nv2a_rt_no_alpha(nv2a_tex_linear_twin(t->color)))
                 pc.alpha_only[n] = 2;
