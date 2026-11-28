@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "file_watch.h"
 #include "platform/recomp_exe_dir.h"
 #include "recomp_cfg.h"
 
@@ -309,39 +310,22 @@ const struct shader_param_kinds *shader_param_kinds_builtin(void)
  * next time the rows are built). */
 static struct shader_param_kinds s_prof;
 static char s_prof_path[1024];
-static long long s_prof_mtime = -1, s_prof_nsec = -1, s_prof_size = -1;
-
-/* The sub-second part of st's time where the host keeps one: a save and a
- * hand edit inside one second, of the same size, still read again. */
-static long long stat_nsec(const struct stat *st)
-{
-#if defined(__APPLE__)
-    return (long long)st->st_mtimespec.tv_nsec;
-#elif defined(__linux__) || defined(__unix__)
-    return (long long)st->st_mtim.tv_nsec;
-#else
-    (void)st;
-    return 0;
-#endif
-}
+static struct file_stamp s_prof_stamp;
 
 const struct shader_param_kinds *shader_param_kinds_profile_file(const char *path)
 {
-    struct stat st;
+    struct file_stamp st;
     char err[256];
     char *text;
 
-    if (!path || !*path || stat(path, &st)) {
+    if (!file_stamp_read(path, &st)) {
         s_prof_path[0] = 0;
         return NULL;
     }
-    if (!strcmp(path, s_prof_path) && (long long)st.st_mtime == s_prof_mtime
-        && stat_nsec(&st) == s_prof_nsec && (long long)st.st_size == s_prof_size)
+    if (!strcmp(path, s_prof_path) && file_stamp_eq(&st, &s_prof_stamp))
         return &s_prof;
     snprintf(s_prof_path, sizeof s_prof_path, "%s", path);
-    s_prof_mtime = (long long)st.st_mtime;
-    s_prof_nsec = stat_nsec(&st);
-    s_prof_size = (long long)st.st_size;
+    s_prof_stamp = st;
     memset(&s_prof, 0, sizeof s_prof);
     if ((text = read_text(path))) {
         /* A profile that does not parse is the profile loader's to report. */

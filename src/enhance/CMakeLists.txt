@@ -36,6 +36,11 @@
 #                  and header, a config value as TOML (enhance_files.h)
 #   shader_param_kinds.c a parameter as a toggle, a choice or a slider: the
 #                  sidecar and a profile's [param_kinds] (shader_param_kinds.h)
+#   file_watch.c   a file changed on disk: stat stamps and a two-poll
+#                  debounce (file_watch.h)
+#   placement_delta.c a placement delta file: parse, validate against the
+#                  guest tables, apply and revert with a journal
+#                  (placement_delta.h)
 #   enhance_text.c menu text with input glyphs: {pad:} {key:} {mouse:}
 #                  {act:} tokens (enhance_text.h)
 #   enhance_menu_layout.c the menu's geometry for the draw, the wrap and the
@@ -59,7 +64,7 @@
 add_library(xbox_enhance STATIC recomp_cfg.c enhance_cfg.c enhance.c enhance_input.c
     enhance_actions.c mod.c hud_anchor.c hud_capture.c mod_describe.c enhance_menu.c
     shader_profile.c shader_profile_req.c shader_profile_edit.c file_browser.c
-    shader_param_kinds.c enhance_files.c)
+    shader_param_kinds.c enhance_files.c file_watch.c placement_delta.c)
 target_include_directories(xbox_enhance PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xbox_enhance PUBLIC recomp_env xbox_kernel xbox_input xbox_usb)
 target_sources(xbox_enhance PRIVATE enhance_text.c enhance_menu_layout.c)

@@ -189,3 +189,10 @@ On those pins a mod uses plain addresses, in named `#define`s.
 | `RECOMP_MODS_DESCRIBE=json` | Writes every descriptor [as JSON](config.md#the-descriptor-dump) and exits. No mod inits. |
 | `RECOMP_DEBUG=mod_set_at=<frame>:<key>=<value>,...` | Changes a setting at a frame, to test without the menu. Needs the actions tick armed, by the menu or by a key on. |
 | `[ENHANCE] mods=` | [What runs now.](config.md#the-mods-line) |
+
+## Helpers
+
+| Helper | For |
+| --- | --- |
+| [`placement_delta`](placement-delta.md) | Move, remove or add a stage's placements from a TOML delta, with a journal to undo it. |
+| `file_watch` ([placement-delta.md](placement-delta.md#watching-the-file)) | Notice a file another program saved, once it stopped changing. |

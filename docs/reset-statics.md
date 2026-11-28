@@ -3650,9 +3650,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/shader_param_kinds.c | - | s_builtin_path | file_static | constant | - | built-in kinds file path |
 | src/enhance/shader_param_kinds.c | - | s_prof | file_static | keep | - | profile's param kinds, keyed by path and mtime |
 | src/enhance/shader_param_kinds.c | - | s_prof_path | file_static | keep | - | profile kinds cache path |
-| src/enhance/shader_param_kinds.c | - | s_prof_mtime | file_static | keep | - | profile kinds cache mtime |
-| src/enhance/shader_param_kinds.c | - | s_prof_nsec | file_static | keep | - | profile kinds cache mtime nsec |
-| src/enhance/shader_param_kinds.c | - | s_prof_size | file_static | keep | - | profile kinds cache size |
+| src/enhance/shader_param_kinds.c | - | s_prof_stamp | file_static | keep | - | profile kinds cache file stamp (mtime, nsec, size) |
 
 ### src/enhance/shader_profile_edit.c
 

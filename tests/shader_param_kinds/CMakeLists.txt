@@ -21,6 +21,7 @@ set(XR_TP ${XR_ROOT}/third_party)
 add_executable(shader_param_kinds_test
     test_main.c
     ${XR_SRC}/enhance/shader_param_kinds.c
+    ${XR_SRC}/enhance/file_watch.c
     ${XR_SRC}/enhance/recomp_cfg.c
     ${XR_SRC}/kernel/nv2a_present_chain.c
     ${XR_SRC}/platform/recomp_exe_dir.c)
