@@ -395,6 +395,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_hal.c | - | s_irq_mode | file_static | keep | - | IRQ config from env |
 | src/kernel/kernel_hal.c | - | s_irq_force | file_static | keep | - | IRQ config from env |
 | src/kernel/kernel_hal.c | - | s_dpc_on | file_static | keep | - | IRQ config from env |
+| src/kernel/kernel_hal.c | - | s_dpc_wake | file_static | keep | - | IRQ config from env |
 | src/kernel/kernel_hal.c | - | t_guest_thread | tls | reset | kernel | marks this thread as a guest thread |
 | src/kernel/kernel_hal.c | - | t_in_dpc | tls | reset | kernel | thread is inside an ISR or DPC |
 | src/kernel/kernel_hal.c | - | s_irq_wait_ns | file_static | keep | - | IRQ config from env |
@@ -2962,7 +2963,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/usb/ohci.c | ohci_do_td | n | local_static | keep | - | env cache or stats |
 | src/usb/ohci.c | ohci_do_td | rumble | local_static | keep | - | env cache |
 | src/usb/ohci.c | ohci_walk_eds | n | local_static | keep | - | env cache or stats |
-| src/usb/ohci.c | ohci_run_periodic_list | stats | local_static | keep | - | env cache or stats |
+| src/usb/ohci.c | - | s_stats | file_static | keep | - | env cache (RECOMP_USB_STATS) |
+| src/usb/ohci.c | - | s_ctrl_t0 | file_static | keep | - | stats: control transfer latency, host ticks only |
+| src/usb/ohci.c | - | s_ctrl_lat_max | file_static | keep | - | stats: control transfer latency |
+| src/usb/ohci.c | - | s_ctrl_lat_last | file_static | keep | - | stats: control transfer latency |
+| src/usb/ohci.c | - | s_wdh_wait | file_static | keep | - | stats: passes waiting on the WDH ack |
+| src/usb/ohci.c | - | s_wdh_wait_max | file_static | keep | - | stats: passes waiting on the WDH ack |
+| src/usb/ohci.c | - | s_holdoff_max | file_static | keep | - | stats: passes held off by guest IRQL |
 | src/usb/ohci.c | ohci_run_periodic_list | last | local_static | keep | - | env cache or stats |
 | src/usb/ohci.c | ohci_run_periodic_list | total | local_static | keep | - | env cache or stats |
 | src/usb/ohci.c | - | s_posting_hc | file_static | reset | usb | controller posting an IRQ |

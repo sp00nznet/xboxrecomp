@@ -1187,6 +1187,7 @@ int     xbox_DpcDrainTimer(int *ran);
 void    xbox_DpcMarkGuestThread(void);  /* this thread runs guest code */
 int     xbox_DpcIsGuestThread(void);    /* 1 after xbox_DpcMarkGuestThread here */
 int     xbox_DpcOnRaise(void);  /* gate on and RECOMP_DPC_ON_RAISE not 0 */
+int     xbox_DpcWakeOn(void);   /* RECOMP_DPC_WAKE=1: a queued DPC wakes the timer thread without the gate */
 
 typedef struct {
     long posted[XBOX_IRQ_LINES];       /* posts that found the gate held */

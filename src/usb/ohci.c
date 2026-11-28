@@ -170,6 +170,7 @@ typedef struct {
     unsigned reads, writes, decode_fail;
     int      index;
     int      periodic_seen;
+    int      dead_ed_said;      /* the unreachable-head line, once        */
     int      ple_seen;
     /* Bumped every time the driver writes HcInterruptStatus. The interrupt
      * thread watches it to tell a source nobody is servicing from one that
@@ -707,6 +708,18 @@ static uint32_t ohci_absent_cc(void)
     return usb_gamepad_source() ? TD_CC_DEVICENOTRESPONDING : TD_CC_NOERROR;
 }
 
+/* For the ctest: walk one endpoint list on HC0 as a pass would, returning
+ * what the walk retired; *dead_said reports the unreachable-head line. */
+static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head);
+int xbox_OhciWalkForTest(uint32_t ed, int *dead_said)
+{
+    uint32_t done = 0;
+    int n = ohci_walk_eds(&s_hc[0], ed, &done);
+    if (dead_said)
+        *dead_said = s_hc[0].dead_ed_said;
+    return n;
+}
+
 uint32_t xbox_OhciNoDeviceForTest(uint32_t addr)
 {
     return ohci_pad_for(addr & 0x7Fu) < 0 ? ohci_absent_cc() : 0xFFFFFFFFu;
@@ -715,6 +728,17 @@ uint32_t xbox_OhciNoDeviceForTest(uint32_t addr)
 /* Transfer counts for RECOMP_USB_STATS: input reports served, control
  * transfer stages, and OUT packets (rumble) by endpoint. */
 static unsigned long s_n_report, s_n_ctrl, s_n_out_ep0, s_n_out_other;
+/* For the stats line: the latency of an IN control transfer as the driver
+ * sees it (SETUP retired to the first ep0 OUT retired, which is the STATUS
+ * stage of an IN transfer such as GET_CAPABILITIES but only the DATA stage
+ * of an OUT one such as the SET_REPORT rumble; the longest since the last
+ * line), and the longest streaks of passes that walked no list because the
+ * driver still owed a WDH ack, or delivered no interrupt because a guest
+ * thread was at raised IRQL. XAPI gives a control transfer 50 ms and cancels
+ * it past that, so these three say how close a run comes. */
+static unsigned long s_ctrl_t0, s_ctrl_lat_max, s_ctrl_lat_last;
+static unsigned s_wdh_wait, s_wdh_wait_max, s_holdoff_max;
+static int s_stats;                     /* RECOMP_USB_STATS, read at init */
 
 /* Move one transfer descriptor. Returns the condition code to report. */
 static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
@@ -748,6 +772,7 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
     if (dp == TD_DP_SETUP) {
         /* Eight bytes of setup, kept for the data stage that follows. */
         s_n_ctrl++;
+        s_ctrl_t0 = (unsigned long)GetTickCount();
         if (len >= 8) {
             const uint8_t *p = td_buf(td, cbp, 8);
             if (!p) return TD_CC_NOERROR;
@@ -859,6 +884,14 @@ static uint32_t ohci_do_td(OhciController *hc, uint32_t ed0, uint32_t td)
         if (endpoint == 0) {
             g_setup_pending = 0;
             s_n_out_ep0++;
+            /* The first ep0 OUT after the SETUP closes the ctrl-lat window:
+             * the STATUS stage of an IN transfer, the DATA stage of an OUT. */
+            if (s_ctrl_t0) {
+                s_ctrl_lat_last = (unsigned long)GetTickCount() - s_ctrl_t0;
+                if (s_ctrl_lat_last > s_ctrl_lat_max)
+                    s_ctrl_lat_max = s_ctrl_lat_last;
+                s_ctrl_t0 = 0;
+            }
         } else {
             s_n_out_other++;
         }
@@ -909,14 +942,69 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
                 fflush(stderr);
             }
         }
-        if (ed0 & ED_SKIP) { ed = rd32(ed + 12) & ED_PTR_MASK; continue; }
-        if (head & ED_HEAD_HALT) { ed = rd32(ed + 12) & ED_PTR_MASK; continue; }
+        /* An endpoint the driver has paused (sKip) or one a failed transfer
+         * halted is the driver's to edit; the trace names the first few,
+         * since a pause in play is XAPI cancelling a transfer (see below). */
+        if ((ed0 & ED_SKIP) || (head & ED_HEAD_HALT)) {
+            static unsigned n;
+            if (s_trace && tail && n++ < 12) {
+                fprintf(stderr, "  [OHCI%d] ED %08X %s: info %08X head %08X "
+                        "tail %08X fm %u\n", hc->index, ed,
+                        (ed0 & ED_SKIP) ? "skipped" : "halted", ed0, head, tail,
+                        hc->reg[HcFmNumber / 4]);
+                fflush(stderr);
+            }
+            ed = rd32(ed + 12) & ED_PTR_MASK; continue;
+        }
+
+        /* A head that is neither the tail nor a descriptor this controller
+         * can read is an endpoint nobody will service again, and from the
+         * title it looks like a pad that stopped. The one seen: XAPI's
+         * cancel of a transfer whose TD the controller had already retired
+         * (its done-queue completion had not yet taken the URB off the
+         * cancel list) rewrites HeadP from the dummy TD's NextTD, which is
+         * -1 on a TD that came off the free list; Breakdown's pad stopped
+         * with head FFFFFFF0 that way when its XInputGetCapabilities timed
+         * out at 50 ms and the cancel ran beside the USB DPC (a title's
+         * DISPATCH_LEVEL code and a DPC never interleave on the console:
+         * RECOMP_DISPATCH_GATE). Said once; the stats line keeps showing
+         * the endpoint. */
+        if ((head & ED_PTR_MASK) != tail && !guest_ok(head & ED_PTR_MASK, 16)
+            && !hc->dead_ed_said) {
+            hc->dead_ed_said = 1;
+            fprintf(stderr, "  [OHCI%d] ED %08X head %08X is not a descriptor "
+                    "(tail %08X info %08X frame %u): the endpoint will never be "
+                    "serviced again (a cancelled transfer racing its "
+                    "completion? RECOMP_DISPATCH_GATE=1 serializes the two)\n",
+                    hc->index, ed, head, tail, ed0, hc->reg[HcFmNumber / 4]);
+            fflush(stderr);
+        }
+        {
+            uint32_t head0 = head;
+            int here = 0;
 
         while ((head & ED_PTR_MASK) != tail
             && guest_ok(head & ED_PTR_MASK, 16) && ++tguard < 64) {
             uint32_t td = head & ED_PTR_MASK;
             uint32_t next = rd32(td + 8) & ED_PTR_MASK;
-            uint32_t cc = ohci_do_td(hc, ed0, td);
+            uint32_t cc;
+
+            /* The link out of a TD the driver has freed is -1 (XAPI's
+             * free list); seeing one here is the race above in the act. */
+            if (next != tail && !guest_ok(next, 16)) {
+                static unsigned n;
+                if ((s_trace || s_stats) && n++ < 4) {
+                    fprintf(stderr, "  [OHCI%d] ED %08X TD %08X next %08X "
+                            "not a TD: td=%08X %08X %08X %08X sw=%08X %08X %08X "
+                            "%08X ed=%08X %08X %08X %08X fm %u\n", hc->index,
+                            ed, td, next, rd32(td), rd32(td + 4), rd32(td + 8),
+                            rd32(td + 12), rd32(td + 16), rd32(td + 20),
+                            rd32(td + 24), rd32(td + 28), rd32(ed), rd32(ed + 4),
+                            rd32(ed + 8), rd32(ed + 12), hc->reg[HcFmNumber / 4]);
+                    fflush(stderr);
+                }
+            }
+            cc = ohci_do_td(hc, ed0, td);
 
             /* Report the outcome where the driver reads it, then put the
              * descriptor on the done queue, newest first. */
@@ -924,12 +1012,31 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
             wr32(td + 8, *done_head);
             *done_head = td;
             completed++;
+            here++;
 
             head = next | (head & ED_HEAD_TOGGLE);
             if (cc != TD_CC_NOERROR) {
                 head |= ED_HEAD_HALT;       /* a stall halts the endpoint */
                 break;
             }
+        }
+        if (s_trace || s_stats) {
+            /* The driver wrote the ED while this walk had it: legal under
+             * its sKip-and-wait-a-frame protocol only if nothing was retired
+             * here; stats-only, to tell which side a dead endpoint came from. */
+            uint32_t cur = rd32(ed + 8), cur0 = rd32(ed);
+            if (cur != head0 || ((cur0 ^ ed0) & ED_SKIP)) {
+                static unsigned n;
+                if (n++ < 8) {
+                    fprintf(stderr, "  [OHCI%d] ED %08X changed under the "
+                            "walk: head %08X -> %08X (writing %08X, %d retired) "
+                            "info %08X -> %08X tail %08X fm %u\n", hc->index, ed,
+                            head0, cur, head, here, ed0, cur0, rd32(ed + 4),
+                            hc->reg[HcFmNumber / 4]);
+                    fflush(stderr);
+                }
+            }
+        }
         }
         wr32(ed + 8, head);
         ed = rd32(ed + 12) & ED_PTR_MASK;
@@ -1004,25 +1111,27 @@ static int ohci_run_periodic_list(OhciController *hc, uint32_t *done_head)
      * register trace is far too much to leave on for the minutes it takes to
      * reach one. */
     {
-        static int stats = -1;
         static unsigned long last;
         static unsigned total;
         unsigned long now;
         total += (unsigned)completed;
-        if (stats < 0)
-            stats = recomp_env(RENV_USB_STATS) != NULL;
         now = (unsigned long)GetTickCount();
-        if (stats && now - last >= 5000) {
+        if (s_stats && now - last >= 5000) {
             uint32_t seen[8] = {0};
             int nseen = 0, i;
             last = now;
             fprintf(stderr, "  [OHCI%d] stats: %u periodic transfers; "
                     "reports %lu setups %lu out0 %lu outN %lu; "
-                    "ctl=%08X ien=%08X ists=%08X irql-depth=%d",
+                    "ctl=%08X ien=%08X ists=%08X irql-depth=%d "
+                    "ctrl-lat max %lu ms (last %lu) wdh-wait max %u passes "
+                    "holdoff max %u",
                     hc->index, total, s_n_report, s_n_ctrl, s_n_out_ep0,
                     s_n_out_other, hc->reg[HcControl / 4],
                     hc->reg[HcInterruptEnable / 4],
-                    hc->reg[HcInterruptStatus / 4], xbox_IrqlRaisedCount());
+                    hc->reg[HcInterruptStatus / 4], xbox_IrqlRaisedCount(),
+                    s_ctrl_lat_max, s_ctrl_lat_last, s_wdh_wait_max,
+                    s_holdoff_max);
+            s_ctrl_lat_max = 0; s_wdh_wait_max = 0; s_holdoff_max = 0;
             ohci_print_res();
             {
                 uint32_t c = hc->reg[HcControlHeadED / 4] & ED_PTR_MASK;
@@ -1640,8 +1749,12 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          * gamepad's reports starting. Leaving the descriptors on their
          * endpoints for another pass costs a few milliseconds of latency
          * and is what the controller is specified to do. */
-        if (hc->reg[HcInterruptStatus / 4] & INTR_WDH)
+        if (hc->reg[HcInterruptStatus / 4] & INTR_WDH) {
+            if (++s_wdh_wait > s_wdh_wait_max)
+                s_wdh_wait_max = s_wdh_wait;
             goto deliver;
+        }
+        s_wdh_wait = 0;
 
         /* PeriodicListEnable, bit 2 of HcControl. */
         if (control & 0x04u) {
@@ -1727,6 +1840,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             gated = xbox_DispatchGateOn() ? xbox_DispatchGateTryEnter()
                                           : !xbox_IrqlBlocksInterrupts();
             if (!gated && ++held_off <= OHCI_IRQ_HOLDOFF) {
+                if (held_off > s_holdoff_max)
+                    s_holdoff_max = held_off;
                 if (!held_off_warned) {
                     held_off_warned = 1;
                     fprintf(stderr, "  [OHCI%d] irq held off by guest IRQL "
@@ -1801,6 +1916,7 @@ void xbox_OhciInit(void)
 
     s_enabled = 1;
     s_trace   = recomp_env(RENV_USB_TRACE) != NULL;
+    s_stats   = recomp_env(RENV_USB_STATS) != NULL;
     {
         const char *hcspec = recomp_env(RENV_USB_HC);
         const char *ndpspec = recomp_env(RENV_USB_NDP);

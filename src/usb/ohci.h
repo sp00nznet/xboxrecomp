@@ -69,6 +69,9 @@ uint32_t xbox_OhciWriteForTest(uint32_t off, uint32_t v);
 /* The condition code a transfer to function address `addr` completes with
  * when no plugged pad holds that address, or 0xFFFFFFFF when one does. */
 uint32_t xbox_OhciNoDeviceForTest(uint32_t addr);
+/* Walk one ED list on HC0 (physical address); retired TDs, and whether the
+ * unreachable-head warning has been printed. */
+int xbox_OhciWalkForTest(uint32_t ed, int *dead_said);
 
 /* Report counts at exit, so a run says whether the driver ever looked. */
 void xbox_OhciReport(void);

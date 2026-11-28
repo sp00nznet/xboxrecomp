@@ -15,6 +15,9 @@
  *    back, on the holder;
  *  - (c) a queued DPC ends the timer thread's sleep at once; a wake before
  *    the sleep is kept for it; an unwoken sleep lasts;
+ *  - (h) without the gate a queued DPC leaves the sleep alone (the drain
+ *    takes no lock there, so an immediate wake would run the DPC beside a
+ *    title thread at DISPATCH); RECOMP_DPC_WAKE=1 opts the wake back in;
  *  - (d) the model thread's own gate release never runs a queued DPC, nor
  *    does an unmarked thread's raise;
  *  - (e) dpc_on_raise=0: the raise returns with the DPC still queued (the
@@ -340,6 +343,54 @@ static void timer_wake(void)
     CloseHandle(ev_started);
 }
 
+/* Without the gate the wake is off unless dpc_wake says so: Breakdown's pad
+ * died on a DPC run beside the title's DISPATCH-level cancel, and
+ * the wake moved that race closer. The config is reloaded through the env
+ * table, as (e) does for dpc_on_raise. */
+static void timer_wake_no_gate(void)
+{
+    HANDLE t;
+
+    reset();
+    recomp_env_set(RENV_DISPATCH_GATE, "0");
+    xbox_IrqReloadConfig();
+    check(!xbox_DispatchGateOn() && !xbox_DpcOnRaise() && !xbox_DpcWakeOn(),
+          "(h) gate off: no DPCs on raise, and no wake by default");
+    ev_started = CreateEventW(NULL, FALSE, FALSE, NULL);
+    t = CreateThread(NULL, 0, sleeper, (LPVOID)(uintptr_t)30, 0, NULL);
+    WaitForSingleObject(ev_started, 10000);
+    Sleep(5);
+    xbox_DpcQueue(kdpc_va(), 0, 0);
+    WaitForSingleObject(t, 10000);
+    CloseHandle(t);
+    check(s_slept_ns >= 25 * MS,
+          "(h) without the gate a queued DPC leaves the timer thread's sleep alone");
+    printf("    (slept %.2f ms)\n", (double)s_slept_ns / MS);
+    drain_on_main();
+    check(s_dpc_runs == 1, "(h) the drain takes it");
+
+    recomp_env_set(RENV_DPC_WAKE, "1");
+    xbox_IrqReloadConfig();
+    check(xbox_DpcWakeOn(), "(h) dpc_wake=1");
+    t = CreateThread(NULL, 0, sleeper, (LPVOID)(uintptr_t)500, 0, NULL);
+    WaitForSingleObject(ev_started, 10000);
+    Sleep(5);
+    xbox_DpcQueue(kdpc_va(), 0, 0);
+    WaitForSingleObject(t, 10000);
+    CloseHandle(t);
+    check(s_slept_ns < 50 * MS, "(h) dpc_wake=1: the queued DPC ends the sleep");
+    printf("    (woke after %.2f ms)\n", (double)s_slept_ns / MS);
+    drain_on_main();
+    check(s_dpc_runs == 2, "(h) and the drain takes it");
+    CloseHandle(ev_started);
+
+    recomp_env_set(RENV_DPC_WAKE, NULL);
+    recomp_env_set(RENV_DISPATCH_GATE, "1");
+    xbox_IrqReloadConfig();
+    check(xbox_DispatchGateOn() && xbox_DpcOnRaise() && !xbox_DpcWakeOn(),
+          "(h) the gate back on: DPCs on raise, dpc_wake off");
+}
+
 static void unmarked_thread(void)
 {
     Guest g = {0};
@@ -432,6 +483,7 @@ int main(void)
     raise_holds_cpu();
     lower_runs_it();
     timer_wake();
+    timer_wake_no_gate();
     unmarked_thread();
     old_ordering();
     requeue();

@@ -3243,9 +3243,19 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
     BRIDGE_MEM8(dpc + 2) = 1;
     g_dpc_tail = next;
     LeaveCriticalSection(&g_dpc_lock);
-    /* The timer thread may be asleep to its next vblank edge, 10 ms away:
-     * a DPC that no guest thread picks up at a raise would wait it out. */
-    if (xbox_DpcOnRaise())
+    /* With the gate (and DPCs on raise), the timer thread is woken so a DPC
+     * that no guest thread picks up at a raise does not wait out its sleep
+     * to the next vblank edge, up to 16.7 ms on the paced loop. Without the
+     * gate the wake is opt-in (RECOMP_DPC_WAKE=1): kernel_drain_dpcs takes
+     * no lock then, so an immediate wake runs the DPC on this thread beside
+     * a title thread still at DISPATCH, the interleave the console's one
+     * CPU never has (Breakdown's pad died on exactly that race, with the
+     * wake and without the gate). The gate is the guarantee, and
+     * the games that time a control transfer out set it. The switch stays
+     * for the A/B on the paced titles without the gate: XAPI's 50 ms
+     * control-transfer timeout counts the edges each done queue waits for
+     * before the driver acknowledges it. */
+    if (xbox_DpcOnRaise() || xbox_DpcWakeOn())
         xbox_HostTimerWake();
     return 1;
 }

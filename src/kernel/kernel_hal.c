@@ -359,6 +359,7 @@ static void (*s_irq_release_hook)(void);   /* tests: the lower's window */
 static int s_irq_mode;          /* irq_safe_points, under the gate */
 static int s_irq_force;
 static int s_dpc_on;            /* dpc_on_raise, under the gate */
+static int s_dpc_wake;          /* dpc_wake: KeInsertQueueDpc wakes the timer thread without the gate */
 /* A thread that runs guest code (guest-main, a spawned worker): the only
  * kind that drains queued DPCs at its raise and release (dpc_run_here). */
 static XBOX_THREAD_LOCAL int t_guest_thread;
@@ -396,6 +397,7 @@ static void irq_config(void)
     s_dpc_on = s_gate_on
                && (recomp_env(RENV_DPC_ON_RAISE)
                    ? (int)recomp_env_int(RENV_DPC_ON_RAISE, 1) != 0 : 1);
+    s_dpc_wake = recomp_env_on(RENV_DPC_WAKE);
     if (s_gate_on) {
         fprintf(stderr, "  [IRQ] one-CPU DISPATCH gate on (RECOMP_DISPATCH_GATE),"
                 " DPCs on raise %s\n", s_dpc_on ? "on" : "off");
@@ -447,6 +449,12 @@ int xbox_DpcOnRaise(void)
 {
     irq_config_once();
     return s_dpc_on;
+}
+
+int xbox_DpcWakeOn(void)
+{
+    irq_config_once();
+    return s_dpc_wake;
 }
 
 void xbox_DpcMarkGuestThread(void)

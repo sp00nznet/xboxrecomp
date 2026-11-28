@@ -133,6 +133,36 @@ int main(int argc, char **argv)
 
         check(a && b && c == 0x80000000u + hp && d,
               "contiguous blocks for the resolution cases", NULL);
+
+        /* An endpoint whose head is not a descriptor: the walk retires
+         * nothing, leaves HeadP as it found it and says so once. It is what
+         * XAPI's cancel of an already-retired transfer leaves behind when it
+         * interleaves with the DPC completing it (HeadP rewritten from the
+         * dummy TD's -1 link): Breakdown's pad stopped with head FFFFFFF0. */
+        {
+            uint32_t ed = pa + 0x100u, dummy = pa + 0x200u;
+            uint32_t *e = (uint32_t *)(s_base + a + 0x100u);
+            int said = -1, n;
+
+            e[0] = 0x00201081u;             /* FA 1, EN 1, IN, MPS 32 */
+            e[1] = dummy;                   /* TailP */
+            e[2] = dummy;                   /* HeadP == TailP: idle */
+            e[3] = 0;
+            n = xbox_OhciWalkForTest(ed, &said);
+            snprintf(detail, sizeof detail, "retired %d said %d", n, said);
+            check(n == 0 && said == 0, "an idle endpoint walks clean",
+                  detail);
+            e[2] = 0xFFFFFFF0u;             /* a freed TD's NextTD, masked */
+            n = xbox_OhciWalkForTest(ed, &said);
+            snprintf(detail, sizeof detail, "retired %d said %d head %08X",
+                     n, said, e[2]);
+            check(n == 0 && said == 1 && e[2] == 0xFFFFFFF0u,
+                  "an unreachable head retires nothing and is reported",
+                  detail);
+            n = xbox_OhciWalkForTest(ed, &said);
+            check(n == 0 && said == 1, "and reported once", NULL);
+            e[2] = dummy;
+        }
         g_xbox_image_lo = pa < pb ? pa : pb;
         g_xbox_image_hi = (pa < pb ? pb + 0x1000u : pa + 0x2000u);
 
