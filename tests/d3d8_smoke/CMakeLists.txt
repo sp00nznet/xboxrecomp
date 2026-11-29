@@ -41,9 +41,13 @@ if(WIN32)
 
     # Combiner shaders: one compile per HLSL text, and no lookup while the
     # state is unchanged, on WARP.
+    # The fork splits the parser and the HLSL emitter out of d3d8_combiners.c
+    # (shared with the Metal backend), so the test links them as d3d8_a8 does.
     add_executable(d3d8_combiner_reuse
         test_combiner_reuse.c
         ../../src/d3d/d3d8_combiners.c
+        ../../src/d3d/d3d8_combiners_parse.c
+        ../../src/d3d/d3d8_combiners_hlsl.c
     )
     target_include_directories(d3d8_combiner_reuse PRIVATE ../../src/d3d)
     target_link_libraries(d3d8_combiner_reuse PRIVATE platform d3d11 dxgi dxguid d3dcompiler)
