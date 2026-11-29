@@ -2387,6 +2387,46 @@ static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, flo
     return 1;
 }
 
+/* Hor+: a squeeze pass draws the whole padded frame into a target the pad
+ * leaves alone (neither 4:3 nor square, nv2a_host_pad), squeezed across its
+ * stock width. Breakdown's glow takes the frame's 640x448 window into a
+ * 256x128 bright pass, blurs that into the top half of a 256x256 square
+ * and adds the square back over the frame. The 256x128 had no
+ * pad, so the bright pass read the frame's guest columns only, the blur
+ * taps were centred into the square's stock columns (a flat source,
+ * nv2a_aspect_place), and the wake-up blur and the glow ended at the old
+ * 4:3 edges. Squeezed, the target holds the wide frame, a pass from it is
+ * stretched over the square's ratio region as a padded source's is, and the
+ * glow spans the wide frame. nv2a_rt_squeeze_pass decides which batches
+ * are one. This returns the share of the squeezed width that one side's
+ * pad takes for the source w x h with pad (or, unpadded, the share it
+ * already holds as a squeezed target, squeeze), or 0 when the source rules
+ * the pass out: a square is a reflection or glow map, not the frame
+ * (Burnout 3's unpadded 640x464 frame samples padded squares), and a
+ * target wider than its source is no downsample. The pad is tested first:
+ * a squeezed target that grew padded holds a frame of its own. Stock never
+ * pads, so never squeezes. */
+static inline float nv2a_rt_squeeze_src(uint32_t w, uint32_t h, uint32_t pad, float squeeze,
+                                        uint32_t dst_w)
+{
+    if (dst_w > w)
+        return 0.0f;
+    if (!pad)
+        return squeeze > 0.0f ? squeeze : 0.0f;
+    if (w == h)
+        return 0.0f;
+    return (float)pad / (float)(w + 2u * pad);
+}
+
+/* Hor+: how a centred batch reads a squeezed target (nv2a_rt_squeeze_src's
+ * share f a side): its stock picture is the middle 1 - 2f of the width. A
+ * stretched batch, or another squeeze pass, reads it whole. */
+static inline void nv2a_rt_squeeze_read(float f, float *scale, float *off)
+{
+    *scale = 1.0f - 2.0f * f;
+    *off = f;
+}
+
 /* Per vertex program: whether its batches are 2D. Every BLiNX 2 batch is a
  * program (the XDK's fixed function is one too), so the program's own
  * output decides: every vertex on one screen layer (nv2a_aspect_layer_w)
@@ -2504,6 +2544,171 @@ int nv2a_aspect_screen_quad(const uint32_t prog[][4], uint32_t start, float c[][
 uint32_t nv2a_aspect_uv_sample(const uint32_t prog[][4], uint32_t start, float c[][4],
                                const float *vf, unsigned nf4, const int *slot, uint32_t count,
                                unsigned stage, float (*xy)[2], float (*uv)[2], uint32_t max);
+
+/* Hor+: one texture stage of a batch into an unpadded target, for
+ * nv2a_rt_squeeze_pass. kind: NV2A_SQUEEZE_NONE for a stage that is off or
+ * samples nothing the pass cares about (a passthrough, a flat colour or
+ * gradient below nv2a_aspect_picture), NV2A_SQUEEZE_RT for a render target
+ * (w, h, pad, squeeze its own, spans: nv2a_rt_squeeze_spans over the
+ * stage's texcoords), NV2A_SQUEEZE_PICTURE for any other texture that is a
+ * picture by nv2a_aspect_picture: a guest image, a cube or a shadow map.
+ * Both backends fill it the same way, so they decide alike. */
+enum { NV2A_SQUEEZE_NONE = 0, NV2A_SQUEEZE_RT, NV2A_SQUEEZE_PICTURE };
+struct nv2a_squeeze_stage {
+    int      kind;
+    uint32_t w, h, pad;
+    float    squeeze;
+    int      spans;
+};
+
+/* Hor+: whether n screen points (a 2D batch's vertices, surface pixels)
+ * cover the whole w x h target, 2 pixels of slack a side
+ * (nv2a_aspect_full_width on each axis). A strip filled across the width
+ * only (a sky band, a letterbox source) does not. */
+static inline int nv2a_rt_squeeze_covers(const float (*xy)[2], uint32_t n, uint32_t w,
+                                         uint32_t h)
+{
+    float lo_x, hi_x, lo_y, hi_y;
+    uint32_t j;
+
+    if (!n)
+        return 0;
+    lo_x = hi_x = xy[0][0];
+    lo_y = hi_y = xy[0][1];
+    for (j = 0; j < n; j++) {
+        if (!isfinite(xy[j][0]) || !isfinite(xy[j][1]))
+            return 0;
+        lo_x = fminf(lo_x, xy[j][0]);
+        hi_x = fmaxf(hi_x, xy[j][0]);
+        lo_y = fminf(lo_y, xy[j][1]);
+        hi_y = fmaxf(hi_y, xy[j][1]);
+    }
+    return nv2a_aspect_full_width(lo_x, hi_x, w) && nv2a_aspect_full_width(lo_y, hi_y, h);
+}
+
+/* Hor+: whether a stage's n texcoords span its whole tw x th texture, a
+ * 32nd of a side of slack (a blur's offset taps, half-texel centres). su,
+ * sv scale them to texels: the texture's size for a swizzled texture's
+ * normalised coordinates, 1 for a linear one's texels. tw x th is the
+ * guest texture's size, which the coordinates address, not the target's
+ * (aspect_copy_tracks measures a copy's placement, so it takes the
+ * target's). A full-screen pass
+ * that zooms into the frame (a scope, a heat or radial blur) reads a
+ * middle rectangle and is no squeeze: squeezed, it would label a crop
+ * with the pad's share. */
+static inline int nv2a_rt_squeeze_spans(const float (*uv)[2], uint32_t n, float su, float sv,
+                                        uint32_t tw, uint32_t th)
+{
+    float lo_u, hi_u, lo_v, hi_v, eu = (float)tw / 32.0f, ev = (float)th / 32.0f;
+    uint32_t j;
+
+    if (!n || !tw || !th)
+        return 0;
+    lo_u = hi_u = uv[0][0] * su;
+    lo_v = hi_v = uv[0][1] * sv;
+    for (j = 0; j < n; j++) {
+        float u = uv[j][0] * su, v = uv[j][1] * sv;
+        if (!isfinite(u) || !isfinite(v))
+            return 0;
+        lo_u = fminf(lo_u, u);
+        hi_u = fmaxf(hi_u, u);
+        lo_v = fminf(lo_v, v);
+        hi_v = fmaxf(hi_v, v);
+    }
+    return lo_u <= eu && hi_u >= (float)tw - eu && lo_v <= ev && hi_v >= (float)th - ev;
+}
+
+/* Hor+: the share a side of the wide frame a batch into the dst_w-wide
+ * target with pad dst_pad squeezes (nv2a_rt_squeeze_src), or 0 when it is
+ * no squeeze pass. One is a 2D batch of at most NV2A_ASPECT_UV_MAX
+ * vertices (a long batch is no full-screen pass) that covers the target
+ * (covers: nv2a_rt_squeeze_covers), samples at least one render target
+ * and every one of them across its whole texture (nv2a_rt_squeeze_spans)
+ * and as a source of the wide frame (nv2a_rt_squeeze_src), and samples no
+ * other picture. The sources of one pass are one frame (a window copy, a
+ * squeezed downsample, a blur's taps of it), so the first stage's share
+ * stands for them all. Padded targets never squeeze: hor+ widens them. */
+static inline float nv2a_rt_squeeze_pass(const struct nv2a_squeeze_stage st[4],
+                                         uint32_t dst_w, uint32_t dst_pad, uint32_t count,
+                                         int covers)
+{
+    float f = 0.0f;
+    int k;
+
+    if (dst_pad || !covers || !count || count > NV2A_ASPECT_UV_MAX)
+        return 0.0f;
+    for (k = 0; k < 4; k++) {
+        float fk;
+        if (st[k].kind == NV2A_SQUEEZE_PICTURE)
+            return 0.0f;
+        if (st[k].kind != NV2A_SQUEEZE_RT)
+            continue;
+        fk = nv2a_rt_squeeze_src(st[k].w, st[k].h, st[k].pad, st[k].squeeze, dst_w);
+        if (!fk || !st[k].spans)
+            return 0.0f;
+        if (!f)
+            f = fk;   /* the first stage's: one frame */
+    }
+    return f;
+}
+
+/* Whether a batch's blend leaves nothing of the destination: blending
+ * off, or a destination factor of zero with a source factor and equation
+ * that read no destination (min, max and reverse subtract do). A covering
+ * alpha or additive quad (a decay fade over a trail buffer, a vignette)
+ * keeps what it draws over. */
+static inline int nv2a_blend_replaces(int enable, uint32_t sfactor, uint32_t dfactor,
+                                      uint32_t equation)
+{
+    uint32_t sf = nv2a_blend_from_gl(sfactor);
+
+    if (!enable)
+        return 1;
+    if (nv2a_blend_from_gl(dfactor) != NV2A_BF_ZERO)
+        return 0;
+    if (equation == 0x8007 || equation == 0x8008 || equation == 0x800B || equation == 0xF005)
+        return 0;
+    return sf != NV2A_BF_DST_ALPHA && sf != NV2A_BF_INV_DST_ALPHA && sf != NV2A_BF_DST_COLOR
+           && sf != NV2A_BF_INV_DST_COLOR && sf != NV2A_BF_SRC_ALPHA_SAT
+           && sf != NV2A_BF_UNKNOWN;
+}
+
+/* Hor+: the squeeze mark an unpadded target keeps after a batch (pass:
+ * nv2a_rt_squeeze_pass's answer). It marks what the target holds, not what
+ * last drew there: a sprite, a HUD piece, a partial pass or a blended
+ * covering quad over a squeezed glow leaves it squeezed, and only a batch
+ * that covers the target (nv2a_rt_squeeze_covers) with a blend that
+ * replaces it (nv2a_blend_replaces), without squeezing, clears the mark:
+ * the caller passes covers for both. Any batch the 2D test does not cover
+ * (a 3D batch, a long one) keeps the mark. A full colour clear and a grow
+ * reset it on their own. */
+static inline float nv2a_rt_squeeze_mark(float mark, float pass, int covers)
+{
+    if (pass > 0.0f)
+        return pass;
+    return covers ? 0.0f : mark;
+}
+
+/* Hor+: the squeeze mark of a copy of a w-wide window from x of a target
+ * whose own mark is squeeze, as nv2a_rt_window_pad gives its pad: a
+ * window across the target's width holds the squeezed frame, any other is
+ * a crop of it. */
+static inline float nv2a_rt_window_squeeze(uint32_t x, uint32_t tex_w, uint32_t rt_w,
+                                           float squeeze)
+{
+    return x == 0 && tex_w == rt_w ? squeeze : 0.0f;
+}
+
+/* Hor+: whether a batch that is no squeeze pass reads the middle of a
+ * squeezed source (nv2a_rt_squeeze_read; src_squeeze its mark). Not when
+ * it stretches or covers (whole: it wants the wide frame across its
+ * target), nor when its own target holds a squeezed frame too (dst_squeeze,
+ * the mark after this batch): a feedback batch reading its target's self
+ * or window copy, both in squeezed space, reads it as is. */
+static inline int nv2a_rt_squeeze_remap(float src_squeeze, float dst_squeeze, int whole)
+{
+    return src_squeeze > 0.0f && dst_squeeze <= 0.0f && !whole;
+}
 
 /* The thirds of a w x h frame a letterbox band lies in (nv2a_aspect_third). */
 #define NV2A_BAND_TOP 1u

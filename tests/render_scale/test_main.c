@@ -586,6 +586,107 @@ int main(void)
             CHECK(nv2a_rt_window_pad(0, 640, 640, 0) == 0);
             CHECK(nv2a_rt_window_pad(32, 256, 640, 107) == 0);
             CHECK(nv2a_rt_window_pad(0, 256, 640, 107) == 0);
+            /* Hor+ squeeze: Breakdown's bright pass draws the
+             * padded 640x448 window into its unpadded 256x128, a pad's
+             * share 107 / 854 a side; a pass from the squeezed 256x128
+             * keeps that share. A square, an unpadded source, or a
+             * target wider than its source is no squeeze. */
+            {
+                float f = nv2a_rt_squeeze_src(640, 448, 107, 0.0f, 256), sc, off;
+                CHECK(fabsf(f - 107.0f / 854.0f) < 1e-6f);
+                CHECK(nv2a_rt_squeeze_src(256, 128, 0, f, 256) == f);
+                CHECK(nv2a_rt_squeeze_src(256, 256, 75, 0.0f, 256) == 0.0f);
+                CHECK(nv2a_rt_squeeze_src(640, 448, 0, 0.0f, 256) == 0.0f);
+                CHECK(nv2a_rt_squeeze_src(256, 128, 0, f, 512) == 0.0f);
+                /* A centred read takes the stock picture from the middle:
+                 * u 0 and 1 land on the frame's 4:3 edges, 107 and 747. */
+                nv2a_rt_squeeze_read(f, &sc, &off);
+                CHECK(fabsf(off * 854.0f - 107.0f) < 1e-3f);
+                CHECK(fabsf((sc + off) * 854.0f - 747.0f) < 1e-3f);
+                /* The pad comes before a stale mark: a squeezed target that
+                 * grew to a padded 640x480 holds a frame of its own. */
+                CHECK(fabsf(nv2a_rt_squeeze_src(640, 480, 107, 0.2f, 256) - 107.0f / 854.0f)
+                      < 1e-6f);
+            }
+            /* The decision (nv2a_rt_squeeze_pass), both backends': the
+             * bright pass is a quad over the whole 256x128 reading the
+             * whole 640x448 window copy in texels. */
+            {
+                const float quad[4][2] = {{0, 0}, {256, 0}, {256, 128}, {0, 128}};
+                const float strip[4][2] = {{0, 0}, {256, 0}, {256, 32}, {0, 32}};
+                const float win[4][2] = {{0.5f, 0.5f}, {640.5f, 0.5f}, {640.5f, 448.5f},
+                                         {0.5f, 448.5f}};
+                const float zoom[4][2] = {{160, 112}, {480, 112}, {480, 336}, {160, 336}};
+                const float norm[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+                const float nan_xy[2][2] = {{0, 0}, {NAN, 128}};
+                struct nv2a_squeeze_stage st[4];
+                float f = 107.0f / 854.0f;
+                int cov = nv2a_rt_squeeze_covers(quad, 4, 256, 128);
+                CHECK(cov);
+                CHECK(!nv2a_rt_squeeze_covers(strip, 4, 256, 128));
+                CHECK(!nv2a_rt_squeeze_covers(nan_xy, 2, 256, 128));
+                CHECK(!nv2a_rt_squeeze_covers(quad, 0, 256, 128));
+                CHECK(nv2a_rt_squeeze_spans(win, 4, 1.0f, 1.0f, 640, 448));
+                CHECK(nv2a_rt_squeeze_spans(norm, 4, 256.0f, 128.0f, 256, 128));
+                CHECK(!nv2a_rt_squeeze_spans(zoom, 4, 1.0f, 1.0f, 640, 448));
+                memset(st, 0, sizeof st);
+                st[0].kind = NV2A_SQUEEZE_RT;
+                st[0].w = 640;
+                st[0].h = 448;
+                st[0].pad = 107;
+                st[0].spans = 1;
+                CHECK(fabsf(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) - f) < 1e-6f);
+                /* Not covering, a padded target, no vertices, a long batch. */
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, 0) == 0.0f);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 75, 4, cov) == 0.0f);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 0, cov) == 0.0f);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, NV2A_ASPECT_UV_MAX + 1, cov) == 0.0f);
+                /* A zoom into the frame, a guest picture (or cube, or
+                 * shadow map) on another stage. */
+                st[0].spans = 0;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                st[0].spans = 1;
+                st[2].kind = NV2A_SQUEEZE_PICTURE;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                /* The blur: taps of the squeezed 256x128 on two stages. */
+                memset(st, 0, sizeof st);
+                st[0].kind = st[1].kind = NV2A_SQUEEZE_RT;
+                st[0].w = st[1].w = 256;
+                st[0].h = st[1].h = 128;
+                st[0].squeeze = st[1].squeeze = f;
+                st[0].spans = st[1].spans = 1;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == f);
+                /* An unsqueezed flat target on one tap rules it out; no
+                 * render target at all is no pass. */
+                st[1].squeeze = 0.0f;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                memset(st, 0, sizeof st);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                /* The mark: a pass sets it, a sprite or partial pass keeps
+                 * it, a covering batch that is no pass replaces it. */
+                CHECK(nv2a_rt_squeeze_mark(0.0f, f, 1) == f);
+                CHECK(nv2a_rt_squeeze_mark(f, 0.0f, 0) == f);
+                CHECK(nv2a_rt_squeeze_mark(f, 0.0f, 1) == 0.0f);
+                /* A window copy: across the width it carries the mark, a
+                 * crop does not. */
+                CHECK(nv2a_rt_window_squeeze(0, 256, 256, f) == f);
+                CHECK(nv2a_rt_window_squeeze(0, 128, 256, f) == 0.0f);
+                CHECK(nv2a_rt_window_squeeze(16, 240, 256, f) == 0.0f);
+                /* A batch into a squeezed target reads a squeezed copy of it
+                 * as is; into a flat one, its middle; a stretch, whole. */
+                CHECK(nv2a_rt_squeeze_remap(f, 0.0f, 0));
+                CHECK(!nv2a_rt_squeeze_remap(f, f, 0));
+                CHECK(!nv2a_rt_squeeze_remap(f, 0.0f, 1));
+                CHECK(!nv2a_rt_squeeze_remap(0.0f, 0.0f, 0));
+                /* Only a blend that keeps nothing of the target clears it. */
+                CHECK(nv2a_blend_replaces(0, 0x0302, 0x0303, 0x8006));
+                CHECK(nv2a_blend_replaces(1, 0x0001, 0x0000, 0x8006));
+                CHECK(nv2a_blend_replaces(1, 0x0302, 0x0000, 0x8006));
+                CHECK(!nv2a_blend_replaces(1, 0x0302, 0x0303, 0x8006)); /* alpha fade */
+                CHECK(!nv2a_blend_replaces(1, 0x0001, 0x0001, 0x8006)); /* additive */
+                CHECK(!nv2a_blend_replaces(1, 0x0306, 0x0000, 0x8006)); /* reads dst */
+                CHECK(!nv2a_blend_replaces(1, 0x0001, 0x0000, 0x8008)); /* max */
+            }
             /* Before the target, past its rows, past its columns, a
              * texel split across bytes, another pitch, a swizzled read or
              * target, a 16-bit read of a 32-bit target: none. */

@@ -256,6 +256,7 @@ typedef struct {
     uint32_t       bar_flip[2]; /* hor+ band bars per third (nv2a_aspect_bar_mark) */
     int            copy;       /* made by a 2D blit (metal_on_blit), not drawn since */
     uint32_t       copy_flip;  /* the flip of the blit that last filled it */
+    float          squeeze;    /* hor+: holds the wide frame squeezed, a pad's share (nv2a_rt_squeeze_src) */
 } RenderTarget;
 
 static RenderTarget  s_rt[RT_MAX];
@@ -846,6 +847,7 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
     rt->hh = hh;
     rt->pad = pad;
     rt->n = n;
+    rt->squeeze = 0.0f;   /* grown, it holds a frame of its own (nv2a_rt_squeeze_src) */
     /* The cached depth buffer is the old size; begin_pass would attach it to
      * the larger colour texture. The next depth draw attaches one at the
      * grown size (depth_target), fresh. */
@@ -1105,6 +1107,7 @@ static void metal_on_clear(uint32_t param)
         c[3] = (double)(argb >> 24) / 255.0;
         s_clears++;
         if (b[0] == 0 && b[1] == 0 && b[2] == rt->w && b[3] == rt->h) {
+            rt->squeeze = 0.0f;   /* no squeezed frame left (nv2a_rt_squeeze_mark) */
             begin_encoder(rt, 1, c);
             return;
         }
@@ -1112,6 +1115,7 @@ static void metal_on_clear(uint32_t param)
             begin_encoder(rt, 0, NULL);
         pso = clear_pso(s_enc_dt ? 1 : 0);
         if (!pso) {
+            rt->squeeze = 0.0f;   /* cleared whole, as above */
             begin_encoder(rt, 1, c);
             return;
         }
@@ -2725,6 +2729,7 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, uint32_t x
     s_win.offset = t->offset;
     s_win.addr = rt->addr + y * rt->pitch;
     s_win.pad = pad;
+    s_win.squeeze = nv2a_rt_window_squeeze(x, t->width, rt->w, rt->squeeze);
     s_win.n = n;
     s_win.pitch = rt->pitch;
     s_win.fmt = rt->fmt;
@@ -2821,6 +2826,7 @@ static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
     }
     s_self.offset = self->offset;
     s_self.pad = self->pad;
+    s_self.squeeze = self->squeeze;   /* a feedback pass reads it as it reads the target */
     s_self.n = self->n;
     s_self_copies++;
     {
@@ -2882,6 +2888,26 @@ static int aspect_copy_tracks(const RenderTarget *src, const Stage *t, unsigned 
                     ok ? "tracks, stretched" : "does not track");
     }
     return ok;
+}
+
+/* RECOMP_ASPECT_TRACE: a squeeze pass (nv2a_rt_squeeze_pass), said once per
+ * target and share. */
+static void aspect_log_squeeze(uint32_t hash, const RenderTarget *rt, float f)
+{
+    static uint32_t said[16][2];
+    static unsigned n;
+    uint32_t key = (uint32_t)(f * 65536.0f);
+    unsigned i;
+    for (i = 0; i < n; i++)
+        if (said[i][0] == rt->offset && said[i][1] == key)
+            return;
+    if (n >= 16)
+        return;
+    said[n][0] = rt->offset;
+    said[n++][1] = key;
+    fprintf(stderr, LOGP "aspect: squeeze, vs %08X flip %u: target 0x%08X %ux%u holds"
+            " the wide frame, %.4f a side\n", hash, nv2a_pb_gpu_state()->flips, rt->offset,
+            rt->w, rt->h, f);
 }
 
 static void aspect_log(uint32_t hash, uint32_t count, uint32_t ntri, float lo_x,
@@ -3506,6 +3532,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
     unsigned bump_src;
     int full_w = 0, guest_tex = 0, flat_rt = 0, two_d = 0, have_x = 0, tris = 0, flat = 0;
     int padded_rt = 0;
+    float squeeze = 0.0f;
     int lift = 0, wide = 0;
     int vary_z = 0;     /* a program's 2D batch off one oPos.z (nv2a_aspect_gate) */
     int scan;
@@ -3801,7 +3828,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     if (nv2a_rt_no_alpha(nv2a_tex_linear_twin(t->color)))
                         mpc.b.alpha_only[k] = 2;
                     srcs[k] = src;
-                    if (!src->pad)
+                    if (!src->pad && !src->squeeze)
                         flat_rt = 1;
                     else
                         padded_rt = 1;
@@ -3822,6 +3849,68 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             s_tex_sgn = 0;
             if (textured)
                 s_draws_tex++;
+        }
+        /* Hor+: a squeeze pass (nv2a_rt_squeeze_pass), as d3d11's
+         * aspect_squeeze. The 2D test above runs on padded targets (and for
+         * render.snap_2d), so a batch into an unpadded one is tested here,
+         * once its stages are known, when it samples a padded or squeezed
+         * target or the target holds a squeezed frame whose mark a covering
+         * batch replaces. Without hor+ nothing is padded or marked. */
+        if (!rt->pad && (padded_rt || rt->squeeze > 0.0f) && count
+                && count <= NV2A_ASPECT_UV_MAX) {
+            struct nv2a_squeeze_stage st[4];
+            float bxy[NV2A_ASPECT_UV_MAX][2];
+            int covers = 0;
+            if (!d->program && nf4 > 0) {
+                for (i = 0; i < count; i++) {
+                    bxy[i][0] = vf[(size_t)i * nf4 * 4u];
+                    bxy[i][1] = vf[(size_t)i * nf4 * 4u + 1];
+                }
+                covers = nv2a_rt_squeeze_covers((const float (*)[2])bxy, count, rt->w, rt->h);
+            } else if (d->program) {
+                /* A gate of its own: the program's cadence is the 2D test's. */
+                struct nv2a_aspect_gate gq = { .two_d = 1 };
+                float lq, hq;
+                covers = nv2a_aspect_scan(&gq, (const uint32_t (*)[4])v->prog, v->start,
+                                          (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
+                                          bxy, &lq, &hq)
+                         && nv2a_rt_squeeze_covers((const float (*)[2])bxy, count, rt->w,
+                                                   rt->h);
+            }
+            for (k = 0; k < 4; k++) {
+                const Stage *t = &s_stage[k];
+                memset(&st[k], 0, sizeof st[k]);
+                if (srcs[k]) {
+                    float uxy[NV2A_ASPECT_UV_MAX][2], uv[NV2A_ASPECT_UV_MAX][2];
+                    uint32_t m = covers ? nv2a_aspect_uv_sample(
+                                              d->program ? (const uint32_t (*)[4])v->prog : NULL,
+                                              v->start, (float (*)[4])(uintptr_t)v->c, vf, nf4,
+                                              slot, count, k, uxy, uv, NV2A_ASPECT_UV_MAX)
+                                        : 0u;
+                    /* As aspect_copy_tracks: a swizzled texture's
+                     * coordinates are normalised, a linear one's texels. */
+                    int norm = nv2a_tex_size_from_format(t->color);
+                    st[k].kind = NV2A_SQUEEZE_RT;
+                    st[k].w = srcs[k]->w;
+                    st[k].h = srcs[k]->h;
+                    st[k].pad = srcs[k]->pad;
+                    st[k].squeeze = srcs[k]->squeeze;
+                    st[k].spans = nv2a_rt_squeeze_spans((const float (*)[2])uv, m,
+                                                        norm ? (float)t->width : 1.0f,
+                                                        norm ? (float)t->height : 1.0f,
+                                                        t->width, t->height);
+                } else if (t->mode && t->mode != 4
+                           && nv2a_aspect_picture(t->width, rt->w, bump_src >> k & 1)) {
+                    st[k].kind = NV2A_SQUEEZE_PICTURE;
+                }
+            }
+            squeeze = nv2a_rt_squeeze_pass(st, rt->w, rt->pad, count, covers);
+            if (squeeze > 0.0f && aspect_trace())
+                aspect_log_squeeze(ve ? ve->hash : 0, rt, squeeze);
+            rt->squeeze = nv2a_rt_squeeze_mark(
+                rt->squeeze, squeeze,
+                covers && nv2a_blend_replaces((int)g->blend_enable, g->blend_sfactor,
+                                              g->blend_dfactor, g->blend_equation));
         }
         nv2a_pb_cost_mark(&ct, NV2A_COST_PX_STAGES);
         /* Hor+: a perspective screen quad over padded targets is a
@@ -3911,9 +4000,18 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         for (k = 0; k < 4; k++) {
             const RenderTarget *src = srcs[k];
             float sc, off;
-            if (!src || !src->pad)
+            /* A squeeze pass reads its sources whole; a squeezed target is
+             * read whole by a stretch or by a batch into a squeezed target
+             * (nv2a_rt_squeeze_remap), its middle by anything else. */
+            if (!src || squeeze > 0.0f)
                 continue;
-            if (place != NV2A_PLACE_STRETCH && place != NV2A_PLACE_COVER)
+            if (!src->pad) {
+                if (!nv2a_rt_squeeze_remap(src->squeeze, rt->squeeze,
+                                           place == NV2A_PLACE_STRETCH
+                                               || place == NV2A_PLACE_COVER))
+                    continue;
+                nv2a_rt_squeeze_read(src->squeeze, &sc, &off);
+            } else if (place != NV2A_PLACE_STRETCH && place != NV2A_PLACE_COVER)
                 nv2a_rt_guest_read(src->w, src->pad, &sc, &off);
             /* Not a square's overscan: a stretch spans the ratio's pad. */
             else if (!nv2a_rt_stretch_read(src->w, src->h, src->pad, &sc, &off))
@@ -5594,6 +5692,10 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
     dst->dirty = 1;   /* the copy is on the GPU only: an eviction writes it back */
     dst->copy = 1;
     dst->copy_flip = (uint32_t)s_presents;
+    /* Hor+: a whole copy holds the source's squeezed frame, as it holds its
+     * pads; a partial one lands in what the twin held, which keeps its own. */
+    if (whole)
+        dst->squeeze = src->squeeze;
     rt_own_reset(dst);
     return 1;
 }

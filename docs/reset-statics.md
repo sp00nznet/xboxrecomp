@@ -1989,6 +1989,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | aspect_trace | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_squeeze | said | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_post | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_post | used | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_flat | set | local_static | keep | - | log-once key set |
@@ -2317,6 +2319,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | aspect_trace | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | aspect_log | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_metal.m | aspect_log_squeeze | said | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_metal.m | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_metal.m | aspect_log_flat | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log_flat | used | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_metal.m | aspect_log_post | set | local_static | keep | - | log-once key set |
