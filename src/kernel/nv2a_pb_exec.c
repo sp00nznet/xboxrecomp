@@ -940,7 +940,8 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
          * one there, which is why the offset test is on the other side of this
          * branch. */
         size_t at = (size_t)a->offset + (size_t)index * a->stride;
-        if (at + 4 > (size_t)s_gpu.inline_count * 4)
+        uint32_t comp;
+        if (at + nv2a_vtx_bytes(a->type, a->size, &comp) > (size_t)s_gpu.inline_count * 4)
             return 0;
         p = (const uint8_t *)s_gpu.inline_buf + at;
     } else {
@@ -6843,9 +6844,17 @@ static void draw_primitive(void)
  * The title's own attribute table is saved and put back: these offsets and
  * strides are ours, and it has not stopped using its.
  *
- * ponytail: each attribute is padded to a whole dword. That is exact for the
- * float and D3DCOLOR formats every inline batch actually uses; a packed
- * sub-dword attribute would need the unpadded layout.
+ * The payload is packed: each attribute takes its natural size (two bytes a
+ * short, one a byte, four a float or a D3DCOLOR, one dword a CMP) and starts
+ * at a multiple of its component size, as xemu's pgraph_bind_inline_array
+ * lays it out (it rounds the offset up to the component size before and
+ * after each attribute; the second rounding is a no-op, every element being
+ * a whole number of components). So UBYTE3 + float2 puts the floats at 4,
+ * S1x3 + float2 at 8, and the float and D3DCOLOR-only layouts every other
+ * title used are unchanged. Breakdown's captions are QUADS of NORMSHORT2
+ * position + float2 texcoord (12 bytes); padding the shorts to eight bytes
+ * read 16-byte vertices, found three in a 48-byte glyph and the QUADS
+ * converter dropped every one, so no caption ever drew.
  */
 static void draw_inline_array(void)
 {
@@ -6855,17 +6864,13 @@ static void draw_inline_array(void)
     memcpy(saved, s_gpu.attr, sizeof saved);
 
     for (a = 0; a < NV_VERTEX_ATTRS; a++) {
-        uint32_t bytes;
+        uint32_t bytes, comp;
         if (!s_gpu.attr[a].size)
             continue;
-        switch (s_gpu.attr[a].type) {
-        case 0:  bytes = 4;                        break;  /* D3DCOLOR   */
-        case 2:  bytes = 4 * s_gpu.attr[a].size;   break;  /* float      */
-        case 4:  bytes = s_gpu.attr[a].size;       break;  /* ubyte norm */
-        default: bytes = 4 * s_gpu.attr[a].size;   break;
-        }
+        bytes = nv2a_vtx_bytes(s_gpu.attr[a].type, s_gpu.attr[a].size, &comp);
+        off = (off + comp - 1) & ~(comp - 1);
         s_gpu.attr[a].offset = off;
-        off += (bytes + 3u) & ~3u;
+        off += bytes;
     }
     vsize = off;
     if (!vsize)

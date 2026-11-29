@@ -962,6 +962,24 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
 
 /* SET_VERTEX_DATA_ARRAY_FORMAT type codes: NV2A_VTX_* (d3d8_vsh_parse.h). */
 
+/* One element of `size` components of `type`: its byte size, and in *comp
+ * the component size, which is also what an INLINE_ARRAY payload aligns the
+ * element to (xemu's VertexAttribute size: 1 for bytes and a D3DCOLOR, 2 for
+ * shorts, 4 for floats and the packed CMP dword). A type with no decoder is
+ * sized as floats, as it always was. */
+static inline uint32_t nv2a_vtx_bytes(uint32_t type, uint32_t size,
+                                      uint32_t *comp)
+{
+    switch (type) {
+    case NV2A_VTX_D3DCOLOR: *comp = 1; return 4;
+    case NV2A_VTX_UBYTE:    *comp = 1; return size;
+    case NV2A_VTX_S1:
+    case NV2A_VTX_S32K:     *comp = 2; return 2 * size;
+    case NV2A_VTX_CMP:      *comp = 4; return 4;
+    default:                *comp = 4; return 4 * size;
+    }
+}
+
 /* One attribute of `size` components of `type` at p as float4, missing
  * components (0,0,0,1). Returns 0 for a type with no decoder (out is then
  * (0,0,0,1)). Decoded the way xemu hands them to GL. */

@@ -124,6 +124,9 @@ if(NOT WIN32)
     # And DRAW_ARRAYS runs expanded into indices up to the batch's cap.
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_draw_arrays
                      ${CMAKE_CURRENT_BINARY_DIR}/pb_draw_arrays)
+    # And INLINE_ARRAY payloads laid out packed, at each attribute's size.
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_inline_layout
+                     ${CMAKE_CURRENT_BINARY_DIR}/pb_inline_layout)
     # And the vertex-constant write generation the D3D11 backend's c[]
     # upload skip trusts.
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_vsh_cgen

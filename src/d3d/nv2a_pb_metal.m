@@ -1080,7 +1080,8 @@ static int fetch(const struct nv2a_pb_draw *d, const VertexAttr *a,
     out[3] = 1.0f;
     if (d->inline_data) {
         size_t at = (size_t)a->offset + (size_t)index * a->stride;
-        if (at + 4 > d->inline_bytes)
+        uint32_t comp;
+        if (at + nv2a_vtx_bytes(a->type, a->size, &comp) > d->inline_bytes)
             return 0;
         p = (const uint8_t *)d->inline_buf + at;
     } else {
