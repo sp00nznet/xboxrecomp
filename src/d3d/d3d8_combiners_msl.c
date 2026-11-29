@@ -248,6 +248,7 @@ int d3d8_combiners_generate_msl(const NV2ACombinerState *state,
                 || (NV2A_TEXMODE_DOT_ON(state, i) && !nv2a_texmode_samples(m)))
             continue;
         EMIT(",\n                        %s tex%d [[texture(%d)]], sampler samp%d [[sampler(%d)]]",
+             nv2a_depth_stage(state, i) ? "depth2d<float>" :   /* a shadow map */
              m == NV2A_TEXMODE_3D ? "texture3d<float>" :
              nv2a_texmode_cube_decl(m, state->bump_on && state->tex_cube[i])
                  ? "texturecube<float>" : "texture2d<float>",
@@ -319,6 +320,25 @@ int d3d8_combiners_generate_msl(const NV2ACombinerState *state,
             if (m == NV2A_TEXMODE_BUMPENVMAP_LUM)
                 EMIT("        x%d *= %s%d.r * pc.bumpls[%d].x + pc.bumpls[%d].y;\n",
                      8 + i, IN_REG(state, in), 8 + in, i, i);
+            EMIT("    }\n");
+        } else if (nv2a_depth_stage(state, i)) {
+            /* As the HLSL: a shadow-map read, the sampler's compare
+             * function doing the test (sample_compare). */
+            EMIT("    {\n");
+            EMIT("        float4 tc = i.t%d;\n", i);
+            EMIT("        float2 uv = tc.xy;\n");
+            EMIT("        float ref = 0.0;\n");
+            EMIT("        if (pc.tex_mode[%d] == 2u) { if (tc.w != 0.0) { uv /= tc.w;"
+                 " ref = tc.z / tc.w; } }\n", i);
+            EMIT("        else if (tc.w != 0.0 && tc.w != 1.0) uv /= tc.w;\n");
+            EMIT("        ref = saturate(ref * (1.0 / %s));\n",
+                 state->tex_depth[i] == 24 ? "16777215.0" : "65535.0");
+            if (state->rt_offset)
+                EMIT("        uv = uv * pc.tex_scale[%d].xy + float2(pc.tex_scale[%d].w, 0.0);\n",
+                     i, i);
+            else
+                EMIT("        uv *= pc.tex_scale[%d].xy;\n", i);
+            EMIT("        x%d = float4(tex%d.sample_compare(samp%d, uv, ref));\n", 8 + i, i, i);
             EMIT("    }\n");
         } else {
             /* As the HLSL: only a stage declared texture2d. */

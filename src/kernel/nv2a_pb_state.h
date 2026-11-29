@@ -199,6 +199,10 @@ struct nv2a_pb_vsh {
                                          * stage 2 in 4-6, stage 3 in 8-10 */
     uint32_t clip_plane_mode;           /* SET_SHADER_CLIP_PLANE_MODE: per stage
                                          * and component, kill at >= 0 (1) or < 0 */
+    /* SET_SHADOW_DEPTH_FUNC and SET_SHADOW_ZSLOPE_THRESHOLD: how a stage
+     * over a depth texture compares (nv2a_tex_depth_bits); the threshold
+     * is kept, not applied (xemu applies none). */
+    uint32_t shadow_func, shadow_zslope;
     int      rc_set, shader_set, fog_enable, atest_enable;
     uint32_t atest_func, atest_ref;
     int      poly_offset;

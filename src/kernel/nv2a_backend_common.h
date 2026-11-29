@@ -60,6 +60,10 @@ static inline uint32_t nv2a_tex_linear_twin(uint32_t fmt)
     case 0x28: return 0x17;             /* G8B8      -> LIN_G8B8      */
     case 0x29: return 0x16;             /* R8B8      -> LIN_R8B8      */
     case 0x32: return 0x35;             /* Y16       -> LIN_Y16       */
+    case 0x2A: return 0x2E;             /* D24S8     -> LIN_D24S8     */
+    case 0x2B: return 0x2F;             /* F24S8     -> LIN_F24S8     */
+    case 0x2C: return 0x30;             /* D16       -> LIN_D16       */
+    case 0x2D: return 0x31;             /* F16       -> LIN_F16       */
     case 0x38: return 0x3D;             /* R5G5B5A1  -> LIN_R5G5B5A1  */
     case 0x39: return 0x3E;             /* R4G4B4A4  -> LIN_R4G4B4A4  */
     case 0x3A: return 0x3F;             /* A8B8G8R8  -> LIN_A8B8G8R8  */
@@ -74,10 +78,11 @@ static inline uint32_t nv2a_tex_linear_twin(uint32_t fmt)
 static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
 {
     switch (lin) {
-    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41: return 4;
+    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41:
+    case 0x2E: case 0x2F: return 4;
     case 0x10: case 0x1C: case 0x11: case 0x1D: case 0x24: case 0x25:
     case 0x20: case 0x37: case 0x35: case 0x3D: case 0x3E:
-    case 0x17: case 0x16: return 2;
+    case 0x17: case 0x16: case 0x30: case 0x31: return 2;
     case 0x13: case 0x1F: case 0x1B: case 0x0B: return 1;
     default: return 0;
     }
@@ -88,6 +93,43 @@ static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
 static inline int nv2a_tex_size_from_format(uint32_t fmt)
 {
     return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+}
+
+/* The depth textures: the bits of depth a texel holds, 16 (D16 0x2C, F16
+ * 0x2D, LIN_D16 0x30, LIN_F16 0x31) or 24 (D24S8 0x2A, F24S8 0x2B,
+ * LIN_D24S8 0x2E, LIN_F24S8 0x2F), 0 for any other format. The NV2A's
+ * texture unit reads such a stage as a shadow map (xemu psh.c
+ * psh_append_shadowmap): the texel, scaled to the format's depth range, is
+ * compared with the stage's projected z (PROJECT3D: tc.z / tc.w, in depth
+ * units; 0 for a 2D stage) under SET_SHADOW_DEPTH_FUNC, and the stage
+ * reads 1 where the compare passes, 0 elsewhere, in every channel. The GPU
+ * backends bind the zeta surface's own depth buffer, which holds z / zmax,
+ * and compare against the reference over the same range. The float forms
+ * are read as the fixed ones (xemu does the same for its fixed path). */
+static inline uint32_t nv2a_tex_depth_bits(uint32_t fmt)
+{
+    switch (fmt) {
+    case 0x2C: case 0x2D: case 0x30: case 0x31: return 16;
+    case 0x2A: case 0x2B: case 0x2E: case 0x2F: return 24;
+    default: return 0;
+    }
+}
+
+/* SET_SHADOW_DEPTH_FUNC (0 NEVER, 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER, 5
+ * NOTEQUAL, 6 GEQUAL, 7 ALWAYS) passes where `texel func ref`. A host
+ * comparison sampler (D3D11 SampleCmp, Metal sample_compare) passes where
+ * `ref func texel`, so the ordered functions swap sides; the host's code
+ * is then this value in the same numbering (D3D11_COMPARISON_NEVER + it,
+ * MTLCompareFunctionNever + it). */
+static inline uint32_t nv2a_shadow_func_host(uint32_t func)
+{
+    switch (func & 7u) {
+    case 1: return 4;   /* LESS    -> GREATER */
+    case 3: return 6;   /* LEQUAL  -> GEQUAL */
+    case 4: return 1;   /* GREATER -> LESS */
+    case 6: return 3;   /* GEQUAL  -> LEQUAL */
+    default: return func & 7u;
+    }
 }
 
 /* Level l's size: halved per level, never below 1. */
@@ -822,7 +864,13 @@ static inline int nv2a_tex_decode_texel(uint32_t fmt, const uint8_t *p,
               | (t & 0xFFu);
         return 1;
     case 0x35:                                      /* LIN_Y16: top byte */
+    case 0x30: case 0x31:                           /* LIN_D16, LIN_F16: as Y16 */
         t = ((const uint16_t *)p)[u] >> 8;
+        *argb = 0xFF000000u | t * 0x010101u;
+        return 1;
+    case 0x2E: case 0x2F:                           /* LIN_D24S8, LIN_F24S8: the
+                                                     * depth's top byte, as Y16 */
+        t = ((const uint32_t *)p)[u] >> 24;
         *argb = 0xFF000000u | t * 0x010101u;
         return 1;
     case 0x37:                                      /* LIN_R6G5B5 */
@@ -1508,6 +1556,25 @@ static inline uint32_t nv2a_stage_ps_mode(const struct nv2a_stage *t, int n)
     if (m == 3 && nv2a_stage_cube_bind(t, m))
         return 3;
     return m && m != 4 ? 1u : m;
+}
+
+/* The shadow-map half of a GPU backend's pixel-shader key: for each stage
+ * that reads a depth texture (nv2a_tex_depth_bits) as 2D, the bits / 8 (2
+ * for 16, 3 for 24) in two bits from bit 2 n; 0 for a stock draw. The
+ * backends bind such a stage to the zeta's depth buffer with a comparison
+ * sampler (SET_SHADOW_DEPTH_FUNC) and the combiner generators emit the
+ * compare (NV2ACombinerState.tex_depth). */
+static inline uint32_t nv2a_ps_depth_key(const struct nv2a_stage st[4])
+{
+    uint32_t key = 0;
+    int n;
+    for (n = 0; n < 4; n++) {
+        const struct nv2a_stage *t = &st[n];
+        if (t->mode && t->mode != 4 && nv2a_stage_ps_mode(t, n) == 1u
+                && nv2a_tex_depth_bits(t->color))
+            key |= (nv2a_tex_depth_bits(t->color) / 8u) << (2 * n);
+    }
+    return key;
 }
 
 /* The texture-shader half of a GPU backend's pixel-shader key: *modes

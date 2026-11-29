@@ -1855,6 +1855,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | rt_drop_if_stale | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | rt_grow | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dt | file_static | reset | renderer.d3d11 | depth targets keyed by guest zeta offset |
+| src/d3d/nv2a_pb_d3d11.c | - | s_depth_tex_seen | file_static | keep | - | a depth texture was bound: depth buffers made readable from then on |
+| src/d3d/nv2a_pb_d3d11.c | - | s_zonly | file_static | reset | renderer.d3d11 | the colour side of depth-only passes (never in s_rt) |
+| src/d3d/nv2a_pb_d3d11.c | zonly_surface | said | local_static | keep | - | warn-once guard |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dss | file_static | keep | - | depth-stencil states keyed by state key |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dss_count | file_static | keep | - | DSS cache fill count |
 | src/d3d/nv2a_pb_d3d11.c | - | s_zclears | file_static | keep | - | stats counter |
@@ -1881,6 +1884,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_stage | file_static | reset | renderer.d3d11 | stages decoded from guest texture registers |
 | src/d3d/nv2a_pb_d3d11.c | - | s_stage_src | file_static | reset | renderer.d3d11 | per-stage SRV source, trace |
 | src/d3d/nv2a_pb_d3d11.c | - | s_stage_rt | file_static | reset | renderer.d3d11 | per-stage pointers into s_rt |
+| src/d3d/nv2a_pb_d3d11.c | - | s_stage_cmp | file_static | keep | - | per-stage shadow compare, set again on each draw |
+| src/d3d/nv2a_pb_d3d11.c | - | s_depth_far_srv | file_static | keep | - | fixed far-plane depth texture view |
+| src/d3d/nv2a_pb_d3d11.c | depth_far | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_d3d11.c | - | s_stage_fail | file_static | keep | - | a shadow-map stage with nothing to bind this draw, set again on each draw |
+| src/d3d/nv2a_pb_d3d11.c | depth_texture | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_d3d11.c | depth_texture | n_said | local_static | keep | - | warn-once guard (per texture) |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tc | file_static | reset | renderer.d3d11 | textures keyed by guest offset/format, from guest memory |
 | src/d3d/nv2a_pb_d3d11.c | tex_cache_n | n | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tc_clock | file_static | keep | - | monotonic texture LRU clock |
@@ -2183,6 +2192,14 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_enc_rt | file_static | reset | renderer.metal | points into s_rt: encoder target |
 | src/d3d/nv2a_pb_metal.m | - | s_enc_dt | file_static | reset | renderer.metal | points into s_dt: encoder depth |
 | src/d3d/nv2a_pb_metal.m | - | s_dt | file_static | reset | renderer.metal | depth targets keyed by guest zeta offset |
+| src/d3d/nv2a_pb_metal.m | - | s_depth_tex_seen | file_static | keep | - | a depth texture was bound: depth buffers made readable from then on |
+| src/d3d/nv2a_pb_metal.m | - | s_depth_far | file_static | keep | - | fixed far-plane depth texture |
+| src/d3d/nv2a_pb_metal.m | depth_far | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_metal.m | - | s_stage_cmp | file_static | keep | - | per-stage shadow compare, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_zonly | file_static | reset | renderer.metal | the colour side of depth-only passes (never in s_rt) |
+| src/d3d/nv2a_pb_metal.m | zonly_surface | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_metal.m | depth_texture | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_metal.m | depth_texture | n_said | local_static | keep | - | warn-once guard (per texture) |
 | src/d3d/nv2a_pb_metal.m | - | s_tick | file_static | keep | - | monotonic LRU clock |
 | src/d3d/nv2a_pb_metal.m | - | s_zclears | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_draws_z | file_static | keep | - | stats counter |

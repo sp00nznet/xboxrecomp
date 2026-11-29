@@ -628,6 +628,57 @@ static void rt_free(RenderTarget *rt)
     memset(rt, 0, sizeof *rt);
 }
 
+/* ---- depth textures -----------------------------------------------------
+ *
+ * A stage over a depth texture (nv2a_tex_depth_bits: D16, D24S8 and their
+ * linear forms) is the NV2A's shadow-map read: the texel compared with the
+ * stage's projected z under SET_SHADOW_DEPTH_FUNC, 1 or 0 out (the
+ * combiner generators emit it, sample_compare). The guest bytes under such
+ * a texture are a zeta surface never written back, so the zeta's own
+ * buffer is bound, made readable, with a comparison sampler. Breakdown
+ * draws three swizzled Z16 shadow maps a frame (two 512x512, one 256x256),
+ * colour writes off, and reads them as D16 over the character and the
+ * room. A depth texture with no buffer behind it (never drawn, or the
+ * buffer of the pass being drawn) reads the far plane; with no far plane to
+ * read either (its 1x1 could not be made) the draw is skipped, never given
+ * a colour texture in a depth2d slot. As the D3D11 backend's
+ * depth_texture. */
+static int s_depth_tex_seen;     /* a depth texture was bound: buffers are made readable */
+static id<MTLTexture> s_depth_far;   /* 1x1 depth 1.0 */
+/* Per stage: 1 + the host compare function (nv2a_shadow_func_host) of a
+ * shadow-map stage bound this draw, 0 for a plain stage: the sampler's
+ * compareFunction and its key. */
+static int s_stage_cmp[4];
+
+/* d made again with ShaderRead, its depth kept (a blit between the two),
+ * so a shadow map read in the frame that drew it keeps its picture. */
+static int depth_readable(DepthTarget *d)
+{
+    MTLTextureDescriptor *td;
+    id<MTLTexture> nt;
+    id<MTLBlitCommandEncoder> b;
+
+    if (d->readable)
+        return 1;
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                            width:d->hw height:d->hh mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    nt = [s_dev newTextureWithDescriptor:td];
+    if (!nt)
+        return 0;
+    end_encoder();
+    ensure_cmd();
+    b = [s_cmd blitCommandEncoder];
+    [b copyFromTexture:d->tex toTexture:nt];
+    [b endEncoding];
+    [d->tex release];
+    d->tex = nt;
+    d->readable = 1;
+    d->fresh = 0;
+    return 1;
+}
+
 /* The depth buffer for the zeta surface now set, at w x h; made on first
  * use (fresh), the least recently used one giving way when all are taken. */
 static DepthTarget *depth_target(uint32_t w, uint32_t h)
@@ -637,23 +688,16 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     MTLTextureDescriptor *td;
     int i;
 
-    /* render.ao samples the buffer: ShaderRead only then, since it can
-     * cost the buffer's lossless compression, so stock keeps the usage it
-     * always had. One made before the option was turned on (at the last
-     * flip, so before this frame's draws) is made again (fresh: the next
-     * pass clears it, as a new one). */
-    int readable = s_ao_on;
+    /* render.ao and a depth texture sample the buffer: ShaderRead only
+     * then, since it can cost the buffer's lossless compression, so stock
+     * keeps the usage it always had. One made before the option was turned
+     * on (at the last flip) or the first depth texture was seen is made
+     * again readable, its depth kept (depth_readable). */
+    int readable = s_ao_on || s_depth_tex_seen;
     for (i = 0; i < DT_MAX; i++) {
         DepthTarget *d = &s_dt[i];
-        if (d->tex && d->zeta == zeta && d->w == w && d->h == h && readable && !d->readable) {
-            if (s_enc_dt == d)
-                end_encoder();
-            for (int j = 0; j < RT_MAX; j++)
-                if (s_rt[j].dt == d)
-                    s_rt[j].dt = NULL;
-            [d->tex release];
-            memset(d, 0, sizeof *d);
-        }
+        if (d->tex && d->zeta == zeta && d->w == w && d->h == h && readable && !d->readable)
+            depth_readable(d);
         if (d->tex && d->zeta == zeta && d->w == w && d->h == h) {
             d->last_use = s_tick;
             return d;
@@ -814,6 +858,71 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
 /* The render target for the surface at color_offset, at least the size of
  * its clip extent (the D3D11 backend's rule), made on first use. A new one
  * starts from the guest's bytes (rt_seed). */
+/* The colour side of a depth-only pass: a draw with no colour surface
+ * (SET_SURFACE_COLOR_OFFSET 0; Breakdown's shadow-map passes, into
+ * swizzled Z16 zeta surfaces with colour writes masked) still runs under a
+ * target, so its depth lands in the zeta's buffer and a depth texture over
+ * it can read it (depth_texture). Never in s_rt: not presented, written
+ * back, sampled or matched to guest memory; its colour writes are masked
+ * whatever the mask says (pipeline). Two, at their clips' sizes:
+ * Breakdown's maps are 512x512 and 256x256 in one frame. As the D3D11
+ * backend's s_zonly. */
+#define ZONLY_MAX 2
+static RenderTarget s_zonly[ZONLY_MAX];
+
+static int is_zonly(const RenderTarget *rt)
+{
+    return rt >= s_zonly && rt < s_zonly + ZONLY_MAX;
+}
+
+static void zonly_free(RenderTarget *z)
+{
+    if (s_enc_rt == z)
+        end_encoder();
+    [z->tex release];
+    memset(z, 0, sizeof *z);
+}
+
+static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
+{
+    const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    unsigned n = nv2a_host_render_scale();
+    RenderTarget *z = NULL;
+    int i;
+
+    if (!v->zeta_offset || !w || !h || w > 4096 || h > 4096)
+        return NULL;
+    s_tick++;
+    for (i = 0; i < ZONLY_MAX; i++) {
+        RenderTarget *c = &s_zonly[i];
+        if (c->tex && c->w == w && c->h == h && c->n == n) {
+            z = c;
+            break;
+        }
+        if (!z || !c->tex || (z->tex && c->last_use < z->last_use))
+            z = c;
+    }
+    if (z->tex && (z->w != w || z->h != h || z->n != n))
+        zonly_free(z);
+    if (!z->tex) {
+        static int said;
+        z->pad = nv2a_host_pad(w, h);
+        z->n = nv2a_host_size(w + 2u * z->pad, h, n, METAL_MAX_DIM, &z->hw, &z->hh);
+        z->tex = rt_texture_new(z->hw, z->hh);
+        if (!z->tex)
+            return NULL;
+        z->w = w;
+        z->h = h;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth-only pass: zeta 0x%08X drawn %ux%u with no colour"
+                    " surface\n", v->zeta_offset, w, h);
+    }
+    z->fmt = g->format;
+    z->last_use = s_tick;
+    return z;
+}
+
 static RenderTarget *surface(void)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
@@ -823,7 +932,9 @@ static RenderTarget *surface(void)
     unsigned n;
     int i;
 
-    if (!g->color_offset || !w || !h || w > 4096 || h > 4096)
+    if (!g->color_offset)
+        return zonly_surface(w, h);
+    if (!w || !h || w > 4096 || h > 4096)
         return NULL;
     s_tick++;
     for (i = 0; i < RT_MAX; i++) {
@@ -1154,7 +1265,8 @@ typedef struct {
 static struct { PsoKey k; id<MTLRenderPipelineState> pso; } s_pso[PSO_MAX];
 static int s_pso_n, s_pso_last;
 
-static id<MTLRenderPipelineState> pipeline(id<MTLFunction> vs, id<MTLFunction> fs)
+/* `masked`: every colour write off (the depth-only target, s_zonly). */
+static id<MTLRenderPipelineState> pipeline(id<MTLFunction> vs, id<MTLFunction> fs, int masked)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     MTLRenderPipelineDescriptor *pd;
@@ -1171,7 +1283,7 @@ static id<MTLRenderPipelineState> pipeline(id<MTLFunction> vs, id<MTLFunction> f
     key[0] = g->blend_enable ? 1 : 0;
     key[1] = key[0] ? g->blend_sfactor : 0;
     key[2] = key[0] ? g->blend_dfactor : 0;
-    key[3] = g->color_keep;             /* SET_COLOR_MASK, inverted */
+    key[3] = masked ? 0xFFFFFFFFu : g->color_keep;   /* SET_COLOR_MASK, inverted */
     key[4] = key[0] ? (uint32_t)blend_op(g->blend_equation) : 0;
     key[5] = s_enc_dt ? 1 : 0;          /* the open pass has a depth buffer */
     if (s_pso_last < s_pso_n && !memcmp(&s_pso[s_pso_last].k, &pk, sizeof pk))
@@ -1608,6 +1720,106 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
     return tex;
 }
 
+/* ---- depth textures, the bind (the buffers: depth_readable above) ---- */
+
+static id<MTLTexture> depth_far(void)
+{
+    static int said;
+    MTLTextureDescriptor *td;
+    MTLRenderPassDescriptor *rp;
+    id<MTLRenderCommandEncoder> e;
+
+    if (s_depth_far)
+        return s_depth_far;
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                            width:1 height:1 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    s_depth_far = [s_dev newTextureWithDescriptor:td];
+    if (!s_depth_far) {
+        if (!said++)
+            fprintf(stderr, LOGP "far-plane depth texture could not be made: the draws reading"
+                    " it are skipped\n");
+        return nil;
+    }
+    /* Cleared to the far plane by an empty pass. */
+    end_encoder();
+    ensure_cmd();
+    rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = s_depth_far;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    rp.depthAttachment.clearDepth = 1.0;
+    rp.stencilAttachment.texture = s_depth_far;
+    rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.stencilAttachment.storeAction = MTLStoreActionStore;
+    rp.stencilAttachment.clearStencil = 0;
+    e = [s_cmd renderCommandEncoderWithDescriptor:rp];
+    [e endEncoding];
+    return s_depth_far;
+}
+
+/* The texture a shadow-map stage t samples (nil: nothing to bind, the
+ * draw is skipped), the buffer's guest size for nv2a_ps_consts_rt (the
+ * texture's own when it reads the far plane) and the buffer's hor+ pad (0
+ * for the far plane), so the stage reads its guest columns
+ * (nv2a_rt_guest_read). */
+static id<MTLTexture> depth_texture(const Stage *t, uint32_t *w, uint32_t *h, uint32_t *pad)
+{
+    const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    DepthTarget *d = NULL;
+    int i;
+
+    *w = t->width;
+    *h = t->height;
+    *pad = 0;
+    s_depth_tex_seen = 1;
+    /* The zeta's latest buffer: an older one at another size may still sit
+     * in s_dt. */
+    for (i = 0; i < DT_MAX; i++) {
+        DepthTarget *c = &s_dt[i];
+        if (c->tex && !((c->zeta ^ t->offset) & 0x07FFFFFFu) && (!d || c->last_use > d->last_use))
+            d = c;
+    }
+    if (!d) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth texture 0x%08X (%ux%u, %u-bit) has no depth buffer:"
+                    " read as the far plane\n", t->offset, t->width, t->height,
+                    nv2a_tex_depth_bits(t->color));
+        return depth_far();
+    }
+    if (!((d->zeta ^ v->zeta_offset) & 0x07FFFFFFu)
+            && (v->depth_enable || (v->stencil_enable && ((g->format >> 4) & 0xF) == 2))) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth texture 0x%08X is the buffer of the pass drawing it:"
+                    " read as the far plane\n", t->offset);
+        return depth_far();
+    }
+    if (!depth_readable(d))
+        return depth_far();
+    {
+        /* Once per texture: the maps a title reads. */
+        static uint32_t said[8];
+        static int n_said;
+        for (i = 0; i < n_said && said[i] != t->offset; i++)
+            ;
+        if (i == n_said && n_said < 8) {
+            said[n_said++] = t->offset;
+            fprintf(stderr, LOGP "depth texture 0x%08X (%ux%u, %u-bit): zeta 0x%08X's %ux%u"
+                    " depth buffer bound, shadow compare %u\n", t->offset, t->width,
+                    t->height, nv2a_tex_depth_bits(t->color), d->zeta, d->w, d->h,
+                    v->shadow_func);
+        }
+    }
+    *w = d->w;
+    *h = d->h;
+    *pad = d->pad;
+    return d->tex;
+}
+
 /* The entry tex_bind's last texture came from (NULL for magenta or black). */
 static TexEntry *s_tex_last;
 
@@ -1993,6 +2205,8 @@ static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t sca
     uint64_t key;
     int bc = 0;
     struct nv2a_stage_lod lod;
+    /* A shadow-map stage compares (sample_compare) with this function. */
+    int cmp = s_stage_cmp[t - s_stage];
 
     if (point < 0)
         point = recomp_env(RENV_METAL_POINT) != NULL;
@@ -2008,7 +2222,7 @@ static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t sca
      * bit: a bump source in one draw and plain in the next gets its own. */
     an = nv2a_stage_aniso(t, guest_mip, mn, bump_source);
     key = u | v << 4 | (uint64_t)mn << 8 | (uint64_t)mg << 9 | (uint64_t)mip << 10
-        | (uint64_t)an << 35 | (uint64_t)bc << 40 | lod.key;
+        | (uint64_t)an << 35 | (uint64_t)bc << 40 | lod.key | (uint64_t)cmp << 52;
     if (guest_mip)
         key |= (uint64_t)t->lod_min << 25 | (uint64_t)t->lod_max << 29;
     for (i = 0; i < s_smp_n; i++)
@@ -2033,6 +2247,11 @@ static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t sca
         sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.mipFilter = MTLSamplerMipFilterLinear;
         sd.maxAnisotropy = an;
+    }
+    if (cmp) {
+        sd.compareFunction = (MTLCompareFunction)(MTLCompareFunctionNever + (cmp - 1));
+        sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sd.maxAnisotropy = 1;
     }
     st = [s_dev newSamplerStateWithDescriptor:sd];
     [sd release];
@@ -2292,9 +2511,9 @@ static id<MTLFunction> fs_select(const struct nv2a_pb_vsh *v, int w)
 static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
 {
     static char msl[65536];
-    static struct { int valid; uint32_t r[38]; id<MTLFunction> fn; } memo;
+    static struct { int valid; uint32_t r[39]; id<MTLFunction> fn; } memo;
     NV2ACombinerState st;
-    uint32_t key[38], modes = 0, inputs = 0, hash;
+    uint32_t key[39], modes = 0, inputs = 0, hash;
     FsEntry *e = NULL;
     char what[32];
     int n;
@@ -2319,6 +2538,7 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
             | nv2a_ps_signed_key(s_stage) << 8    /* SET_TEXTURE_FILTER signed */
             | s_fs_sraw << 24;   /* ... read from the stock bytes */
     key[37] = inputs;
+    key[38] = nv2a_ps_depth_key(s_stage);   /* the shadow-map stages */
     if (memo.valid && !memcmp(memo.r, key, sizeof key))
         return memo.fn;
 
@@ -2341,6 +2561,7 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
         st.tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
         st.dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
         st.tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
+        st.tex_depth[n] = (int)((key[38] >> (2 * n)) & 3u) * 8;   /* shadow maps */
     }
     st.bump_on = 1;
     hash = fnv(&st, sizeof st);
@@ -3259,8 +3480,9 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
          * ao_dump, and a wait resets them). A batch that writes nothing
          * reaches here only under a visibility test, and is no step of the
          * trigger on either backend. */
-        if (s_ao_on && (g->color_keep != 0xFFFFFFFFu || (v->depth_enable && v->depth_mask)
-                        || use_s))
+        if (s_ao_on && !is_zonly(rt)
+                && (g->color_keep != 0xFFFFFFFFu || (v->depth_enable && v->depth_mask)
+                    || use_s))
             ao_on_draw(rt, rt->dt != NULL || use_z, v->depth_enable && v->depth_mask,
                        g->color_keep != 0xFFFFFFFFu,
                        nv2a_ao_flat_draw(v->depth_enable, v->depth_func,
@@ -3438,6 +3660,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 s_stage_pack[k][2] = 0;
                 s_stage_hash[k] = 0;
                 s_stage_detile[k] = 0;
+                s_stage_cmp[k] = 0;
                 if (!t->mode || t->mode == 4)
                     continue;
                 textured = 1;
@@ -3456,6 +3679,29 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     comb_only |= 1u << k;
                     if (sg && !(s_tex_last && s_tex_last->biased))
                         s_fs_sraw |= 1u << k;
+                } else if (s_fs_comb && nv2a_stage_ps_mode(t, k) == 1u
+                           && nv2a_tex_depth_bits(t->color)) {
+                    /* A shadow-map stage: only the combiners' shader does
+                     * the compare (fs_basic samples the guest bytes, as the
+                     * CPU path does). */
+                    uint32_t dw, dh, dpad;
+                    stex[k] = depth_texture(t, &dw, &dh, &dpad);
+                    if (!stex[k]) {
+                        s_draws_skipped++;
+                        return;
+                    }
+                    s_stage_cmp[k] = 1 + (int)nv2a_shadow_func_host(v->shadow_func);
+                    nv2a_ps_consts_rt(&mpc.b, k, t, dw, dh);
+                    if (dpad) {
+                        /* Hor+: the map was drawn into a padded buffer, its
+                         * guest columns between the pads, as a padded render
+                         * target's (the loop below; tex_scale.w, rt_offset). */
+                        float sc, off;
+                        nv2a_rt_guest_read(dw, dpad, &sc, &off);
+                        mpc.b.tex_scale[k][0] *= sc;
+                        mpc.b.tex_scale[k][3] = off;
+                    }
+                    s_rtt_binds++;
                 } else if ((src = rt_texture(t, rt)) != NULL) {
                     if (sg)
                         s_fs_sraw |= 1u << k;
@@ -3625,7 +3871,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
 
         if (!s_enc || s_enc_rt != rt)
             begin_encoder(rt, 0, NULL);
-        pso = pipeline(vfn, ffn);
+        pso = pipeline(vfn, ffn, is_zonly(rt));
         if (!pso) {
             s_draws_skipped++;
             skip_note("no pipeline", d);
@@ -5095,6 +5341,9 @@ static void scale_drop(void)
                 rt_free(rt);
             }
         }
+        for (i = 0; i < ZONLY_MAX; i++)
+            if (s_zonly[i].tex)
+                zonly_free(&s_zonly[i]);
         for (i = 0; i < DT_MAX; i++) {
             DepthTarget *d = &s_dt[i];
             if (!d->tex)
