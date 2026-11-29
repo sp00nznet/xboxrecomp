@@ -5670,12 +5670,16 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
  * in RECOMP_FB_DUMP_AT are written too, as <prefix>flip_NNNNN.png named by
  * present number (= flip number), so a golden run can pick its frames by an
  * event's flip rather than every 60th present. */
-/* w x h 32-bit pixels (B8G8R8A8, `pitch` bytes a row) as a debug image
- * (img_dump.h; the alpha kept, as the 32-bit BMP of old kept it), with the
- * dump's one line either way. */
+/* w x h 32-bit pixels (B8G8R8A8, `pitch` bytes a row) as an RGB debug image
+ * (img_dump.h), with the dump's one line either way. The alpha is dropped,
+ * as Metal's dumps drop it and as the display does (an HWND swap chain and
+ * DXVK's opaque composite ignore it): the target's alpha is whatever the
+ * game left there, not part of the picture. Breakdown's post pass writes its
+ * glow luminance to it, near 0 in the dark, and an RGBA PNG of that frame
+ * shows near-white over a viewer's white background. */
 static int write_bmp32(const char *path, const uint8_t *px, size_t pitch, UINT w, UINT h)
 {
-    int ok = img_dump_write(path, px, pitch, w, h, 4, IMG_DUMP_ALPHA);
+    int ok = img_dump_write(path, px, pitch, w, h, 4, 0);
 
     /* A PNG is still being deflated here; its bytes are reserved, so the
      * file lands (img_dump.h). */
