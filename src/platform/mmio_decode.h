@@ -91,9 +91,8 @@ static inline uint64_t *mmio_ctx_reg(mmio_ctx_t *c, int reg)
     return (uint64_t *)&c->uc_mcontext.gregs[greg[reg & 0xF]];
 }
 
-/* The XMM file sits in the FXSAVE image the kernel saved for the signal.
- * fpregs points at it; __fpregs_mem is the in-ucontext copy for the case where
- * it does not, and the kernel reloads XMM from whichever fpregs names. */
+/* The XMM file sits in the FXSAVE image in the signal frame, which fpregs
+ * points at and sigreturn restores from. */
 static inline uint8_t *mmio_ctx_xmm(mmio_ctx_t *c, int reg)
 {
     struct _libc_fpstate *fp = c->uc_mcontext.fpregs;

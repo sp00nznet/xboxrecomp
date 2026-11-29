@@ -186,8 +186,8 @@ extern "C" {
     X(CMDLINE,           CONFIG, "RECOMP_CMDLINE",           NULL, "launch-data command line handed to the title") \
     X(FMV_HOST,          CONFIG, "RECOMP_FMV_HOST",          NULL, "play the title's movies through the host player") \
     X(RASTER_THREADS,    CONFIG, "RECOMP_RASTER_THREADS",    NULL, "CPU raster threads, 1..16 (default: cores - 4)") \
-    X(APU_PACE_FRAMES,   CONFIG, "RECOMP_APU_PACE_FRAMES",   NULL, "0: pace the APU every 8 frames as before; default on: every rendered frame paces the output queue (upstream v0.18)") \
-    X(APU_SSL_ADVANCE,   CONFIG, "RECOMP_APU_SSL_ADVANCE",   NULL, "1: a starved SSL stream skips the missing frames and carries on (default off; one title so far)") \
+    X(APU_PACE_FRAMES,   CONFIG, "RECOMP_APU_PACE_FRAMES",   NULL, "0: pace the APU a period (8 voice frames) at a time, as before; default on: each 32-sample voice-processor frame is paced on its own, about 0.67 ms apart (upstream v0.18)") \
+    X(APU_SSL_ADVANCE,   CONFIG, "RECOMP_APU_SSL_ADVANCE",   NULL, "1: a stream voice goes on through an empty segment list to the other list and never replays a list it has played (default off; one title so far)") \
     X(HEAP_SPLIT,        CONFIG, "RECOMP_HEAP_SPLIT",        NULL, "0: heap reuse hands a freed block over whole; default on: a block with 64 KB or more to spare is split") \
     X(PHYS_RAM_ALIAS,    CONFIG, "RECOMP_PHYS_RAM_ALIAS",    NULL, "0: MmGetPhysicalAddress names a heap page by its identity; default on: by its alias in the first RAM mirror") \
     X(VIDEO_WIDESCREEN,  CONFIG, "RECOMP_VIDEO_WIDESCREEN",  NULL, "1: XGetVideoFlags reports widescreen") \
@@ -240,7 +240,7 @@ extern "C" {
     X(STORE_TRACE_OUT,   TRACE, "stores_out",      NULL,                       "=path: the store-trace file (store_trace.bin); read it with python -m tools.recomp.store_trace") \
     X(STORE_TRACE_MAX,   TRACE, "stores_max",      NULL,                       "=n: store-trace rows before it stops (4194304, 128 MB; 0: no limit)") \
     X(IRQL_TRACE,        TRACE, "irql",            "RECOMP_IRQL_TRACE",        "first IRQL transitions") \
-    X(WAIT_LOG,          TRACE, "wait",            "RECOMP_WAIT_LOG",          "[WAIT] line per guest wait that blocks: object, timeout, how long, result") \
+    X(WAIT_LOG,          TRACE, "wait",            "RECOMP_WAIT_LOG",          "[WAIT] line per single-object guest wait that times out or lasts 500 ms or more: thread, handle, timeout, how long, result") \
     X(APU_TRACE,         TRACE, "apu",             "RECOMP_APU_TRACE",         "APU register and frame trace; [APU-IRQ] line every 5 s") \
     X(AUDIO_HOST,        TRACE, "audio_host",      NULL,                       "host audio playback vs wall clock; [AUDIO-HOST] starve lines (on with apu)") \
     X(APU_LOCK_TRACE,    TRACE, "apu_lock",        NULL,                       "APU model lock: [APU-LOCK] hold and wait histograms per holder every 5 s") \
