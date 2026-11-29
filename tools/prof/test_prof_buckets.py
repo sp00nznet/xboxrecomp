@@ -2,6 +2,8 @@ import json
 import struct
 import subprocess
 
+import pytest
+
 from tools.prof import prof_buckets
 from tools.prof.prof_buckets import (
     buckets,
@@ -223,3 +225,86 @@ def test_main_reads_names(tmp_path, monkeypatch, capsys):
     prof_buckets.main(args)
     b = json.loads(capsys.readouterr().out)["buckets"]["threads"]["?"]["buckets"]
     assert b == {"kernel": 300}
+
+
+GEN = """/*
+ * sub_00010000
+ * Original: 0x00010000 - 0x00010040 (64 bytes, 10 insns)
+ */
+void sub_00010000(void)
+{
+    #define fp_push(v) do { double _fp_value = (v); \\
+        g_fp_top = (g_fp_top + 7u) & 7u; } while (0)
+    ebp = g_ebp;  /* frameless: caller's frame */
+    int _flags = 0; /* fallback flag var */
+    fp_push(MEMF(esp + 4)); /* fld */
+    fp_top() *= MEMF(esp + 8); /* fmul */
+    MEMF(esp) = (float)fp_top(); fp_pop(); /* fstp */
+    mm0 = MMX_MEM(eax); /* movq */
+    xmm0 = XMM_SCALAR(MEMF(esp + 0x4C)); /* movss */
+    ecx++;
+    sub_00020000(); /* frame stays current across calls */
+    if (CMP_L(_fas, _fbs)) goto loc_00010030; /* jl: less (signed <) */
+}
+
+void sub_00020000(void)
+{
+    eax = 0; /* xor self */
+    xmm1 = XMM_SCALAR(MEMF(esp)); /* movss */
+}
+"""
+
+
+def test_guest_top_table_and_gen_hint(tmp_path):
+    gen = tmp_path / "gen"
+    gen.mkdir()
+    (gen / "recomp_0000.c").write_text(GEN)
+    top = {
+        "guest": {"sub_00010000": 60, "sub_00020000": 30, "sub_00030000": 10},
+        "kernel": {"xbox_NtClose": 100},
+    }
+    rows = prof_buckets.guest_top(top, 2, 200, str(gen))
+    assert [r["fn"] for r in rows] == ["sub_00010000", "sub_00020000"]
+    assert rows[0]["guest_share"] == 60.0 and rows[0]["all_share"] == 30.0
+    m = rows[0]["mix"]
+    # 3 x87 lines of the header's 10 insns. The lifter's own notes
+    # (frameless, fallback, frame ...) start with f but are not x87, the
+    # #define is no instruction, and mm0/xmm0 split movq from movss.
+    assert (m["x87"], m["mmx"], m["sse"], m["insns"]) == (3, 1, 1, 10)
+    assert m["x87_share"] == 30.0 and m["sse_share"] == 10.0
+    # No header: the commented lines are the base.
+    assert rows[1]["mix"]["insns"] == 2 and rows[1]["mix"]["sse_share"] == 50.0
+
+
+def test_main_top_in_json_and_text(tmp_path, monkeypatch, capsys):
+    exe = fake_pe(tmp_path / "g.exe")
+    (tmp_path / "g.pdb").write_bytes(b"")
+    fake_tools(monkeypatch)
+    prof = tmp_path / "prof.txt"
+    prof.write_text(
+        "# recomp-prof 1 hz 100 rounds 1000 samples 300 dropped 0 mode all\n"
+        "thread 0 10 1000 ?\n"
+        "module 0 0x140000000 C:\\game\\g.exe\n"
+        f"s 0 0 0x{0x1000 + 256 + 8:x} 200\n"
+        f"s 0 0 0x{0x1000 + 4096 + 8:x} 100\n"
+    )
+    args = [str(prof), "--exe", exe, "--nm", "nm", "--pdbutil", "pdbutil"]
+    prof_buckets.main(args + ["--top", "5", "--json"])
+    b = json.loads(capsys.readouterr().out)["buckets"]
+    assert b["guest_top"] == [
+        {
+            "fn": "sub_0004BC80",
+            "samples": 200,
+            "guest_share": 100.0,
+            "all_share": 66.67,
+        }
+    ]
+    assert b["guest_head"]["1"] == 100.0
+    prof_buckets.main(args + ["--top", "5"])
+    out = capsys.readouterr().out
+    assert "sub_0004BC80" in out and "top 1/5/10/20" in out
+    prof_buckets.main(args + ["--json"])
+    assert "guest_top" not in json.loads(capsys.readouterr().out)["buckets"]
+    # --gen only feeds the --top table; alone it is an error, not a no-op.
+    with pytest.raises(SystemExit):
+        prof_buckets.main(args + ["--gen", str(tmp_path)])

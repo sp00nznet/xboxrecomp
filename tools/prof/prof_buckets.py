@@ -2,7 +2,7 @@
 
   python3 -m tools.prof.prof_buckets PROF.txt --exe GAME.exe --log game-stdio.log
       [--names config/symbols.toml] [--spin sub_X,sub_Y] [--nm NM]
-      [--pdbutil llvm-pdbutil] [--json]
+      [--pdbutil llvm-pdbutil] [--top N [--gen src/recomp/gen]] [--json]
 
 The in-process sampler (src/platform/host_prof.c) counts program counters per
 thread and writes them as module offsets. This names them with the exe's
@@ -29,6 +29,12 @@ parallel: the frame's cost is the busiest pipeline stage (the guest thread,
 the walker, DXVK's cs thread, the GPU), not their sum. The [D3D11-PROF]
 per-flip lines (RECOMP_TRACE=d3d11_prof=all) and the [PB-PERF] lines
 (RECOMP_TRACE=flip) are summarised next to it when the log has them.
+
+--top N adds the N guest functions with the most samples in the guest
+bucket, with their share of it and of all samples. With --gen (the game's
+generated C) each gets a rough instruction mix: the share of its guest
+instructions that are x87, MMX and SSE, read from the mnemonic comment the
+lifter puts on each instruction's line.
 
 Sampler modes: "all" (Wine: every thread every round, so a thread's samples
 outside the wait modules are its busy time), "running-since" (native
@@ -99,6 +105,14 @@ PBPERF_RE = re.compile(
     # settle is the line's last field; older logs have none.
     r"(?:.* settle ([\d.]+))?"
 )
+# The lifter ends an instruction's line with its mnemonic, /* fld */ or
+# /* movq */; an x87 one starts with f, but so do some of its own notes.
+MNEMONIC_RE = re.compile(r"/\* ([a-z0-9]+)\b")
+NOT_X87 = frozenset(("frame", "frameless", "fallback", "fallthrough", "flags"))
+SSE_RE = re.compile(r"\bxmm[0-7]\b|\bXMM_|_mm_|g_mxcsr")
+MMX_RE = re.compile(r"\bmm[0-7]\b|\bMMX_")
+GEN_FN_RE = re.compile(r"^void (\w+)\(void\)\s*$")
+GEN_INSNS_RE = re.compile(r"^ \* Original: .*\((\d+) bytes, (\d+) insns\)")
 D11P_RE = re.compile(r"^\[D3D11-PROF\] flip (\d+) gpu ([\d.]+) ms present ([\d.]+) ms")
 
 
@@ -355,8 +369,94 @@ def log_summaries(log_text, last=None):
     return out
 
 
+def insn_mix(lines):
+    """x87, MMX and SSE instruction counts of one generated function's body:
+    a line with a mnemonic comment is one guest instruction. MMX and SSE
+    share mnemonics (movq, movd, pxor), so their registers decide."""
+    mix = {"lines": 0, "x87": 0, "mmx": 0, "sse": 0}
+    for line in lines:
+        m = MNEMONIC_RE.search(line)
+        if not m:
+            continue
+        mix["lines"] += 1
+        op = m.group(1)
+        if op[0] == "f" and op not in NOT_X87:
+            mix["x87"] += 1
+        elif SSE_RE.search(line):
+            mix["sse"] += 1
+        elif MMX_RE.search(line):
+            mix["mmx"] += 1
+    return mix
+
+
+def gen_hints(gen_dir, wanted):
+    """{function: instruction mix} for the wanted functions of a gen dir.
+    The share's base is the header's insns count (lines without a comment,
+    ecx++ and the like, are instructions too); the commented lines stand in
+    when a function has no header."""
+    wanted = set(wanted)
+    out = {}
+    for f in sorted(os.listdir(gen_dir)):
+        if not f.endswith(".c") or not wanted - out.keys():
+            continue
+        with open(os.path.join(gen_dir, f), encoding="utf-8", errors="replace") as fh:
+            insns, body, name = None, None, None
+            for line in fh:
+                if body is not None:
+                    if line.startswith("}"):
+                        mix = insn_mix(body)
+                        n = insns or mix["lines"]
+                        mix["insns"] = n
+                        for k in ("x87", "mmx", "sse"):
+                            mix[k + "_share"] = round(100.0 * mix[k] / n, 1) if n else 0
+                        out[name] = mix
+                        body, insns = None, None
+                    else:
+                        body.append(line)
+                    continue
+                m = GEN_INSNS_RE.match(line)
+                if m:
+                    insns = int(m.group(2))
+                    continue
+                m = GEN_FN_RE.match(line)
+                if m and m.group(1) in wanted:
+                    name, body = m.group(1), []
+                elif m:
+                    insns = None
+    return out
+
+
+def guest_top(top, n, total, gen_dir=None):
+    """The n guest functions with the most samples: their share of the guest
+    bucket and of every sample, and with gen_dir their instruction mix."""
+    g = top.get("guest", {})
+    gsum = sum(g.values())
+    rows = [
+        {
+            "fn": fn,
+            "samples": s,
+            "guest_share": round(100.0 * s / gsum, 2) if gsum else 0,
+            "all_share": round(100.0 * s / total, 2) if total else 0,
+        }
+        for fn, s in sorted(g.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+    ]
+    if gen_dir:
+        hints = gen_hints(gen_dir, [r["fn"] for r in rows])
+        for r in rows:
+            r["mix"] = hints.get(r["fn"])
+    return rows
+
+
 def buckets(
-    prof, exe=None, nm=None, spin=(), fps=None, pdbutil=None, guest_names=frozenset()
+    prof,
+    exe=None,
+    nm=None,
+    spin=(),
+    fps=None,
+    pdbutil=None,
+    guest_names=frozenset(),
+    top_n=0,
+    gen_dir=None,
 ):
     mods = prof["modules"]
     hz = float(prof["header"].get("hz", 0)) or 1.0
@@ -403,7 +503,7 @@ def buckets(
     for d in per_thread.values():
         for k, v in d.items():
             totals[k] += v
-    return {
+    res = {
         "hz": hz,
         "mode": prof["header"].get("mode"),
         "rounds": rounds,
@@ -421,6 +521,18 @@ def buckets(
             if b != "wait"
         },
     }
+    if top_n:
+        res["guest_top"] = guest_top(top, top_n, sum(totals.values()), gen_dir)
+        gs = sum(top.get("guest", {}).values())
+        res["guest_samples"] = gs
+        res["guest_functions"] = len(top.get("guest", {}))
+        # How much of the bucket the head holds: 1, 5, 10, 20 functions.
+        ranked = sorted(top.get("guest", {}).values(), reverse=True)
+        res["guest_head"] = {
+            k: round(100.0 * sum(ranked[:k]) / gs, 1) if gs else 0
+            for k in (1, 5, 10, 20)
+        }
+    return res
 
 
 def report(res, logsum):
@@ -475,6 +587,33 @@ def report(res, logsum):
     w("")
     for b, items in res["top"].items():
         w("top %s: %s" % (b, ", ".join("%s %d" % kv for kv in items[:6])))
+    if "guest_top" in res:
+        w("")
+        head = "/".join(str(v) for v in res["guest_head"].values())
+        w(
+            f"guest bucket: {res['guest_samples']} samples over"
+            f" {res['guest_functions']} functions; the top 1/5/10/20 hold"
+            f" {head}% of it"
+        )
+        mix = any(r.get("mix") for r in res["guest_top"])
+        w(
+            "  #  function                 samples  guest%   all%"
+            + ("  insns   x87%   mmx%   sse%" if mix else "")
+        )
+        for i, r in enumerate(res["guest_top"], 1):
+            line = (
+                f"{i:3d}  {r['fn'][:24]:<24} {r['samples']:7d}"
+                f"  {r['guest_share']:6.2f}  {r['all_share']:5.2f}"
+            )
+            m = r.get("mix")
+            if m:
+                line += (
+                    f"  {m['insns']:5d}  {m['x87_share']:5.1f}"
+                    f"  {m['mmx_share']:5.1f}  {m['sse_share']:5.1f}"
+                )
+            elif mix:
+                line += "  (not in gen)"
+            w(line)
     return "\n".join(out)
 
 
@@ -501,8 +640,22 @@ def main(argv=None):
         help="the game's config/symbols.toml: the guest functions it names"
         " (the lifter emits them under those names)",
     )
+    ap.add_argument(
+        "--top",
+        type=int,
+        default=0,
+        metavar="N",
+        help="a table of the N guest functions with the most samples",
+    )
+    ap.add_argument(
+        "--gen",
+        help="with --top: the game's generated C (src/recomp/gen), for the"
+        " x87/MMX/SSE share of each listed function",
+    )
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.gen and not a.top:
+        ap.error("--gen needs --top N")
     with open(a.prof, encoding="utf-8", errors="replace") as f:
         prof = parse_prof(f.read())
     log = ""
@@ -520,6 +673,8 @@ def main(argv=None):
         fps,
         a.pdbutil,
         guest_names_from(a.names) if a.names else frozenset(),
+        a.top,
+        a.gen,
     )
     logsum = log_summaries(log, last=nflips or None) if log else {}
     if a.json:
