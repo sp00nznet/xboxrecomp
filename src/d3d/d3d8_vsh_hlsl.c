@@ -468,7 +468,14 @@ int d3d8_vsh_generate_hlsl_ex(const NV2AVshProgram *program, unsigned flags,
              * block (nv2a_vp_tie_fill); 0 at stock. */
             "    oPos.xy -= vp_off.zw * (float2)(frac(oPos.xy) == 0.5)\n"
             "             * (float)(oPos.w == 1.0);\n"
-            "    float  pw = (oPos.w == 0.0) ? 1.0 : oPos.w;\n"
+            /* w 0 (a program that never divided) and +inf (the
+             * reciprocal of a pre-transformed vertex's 0 RHW: 2D
+             * quads, movies) both draw at w 1, as the CPU path does
+             * (nv2a_pb_exec.c, upstream b43e8dbf); +inf made every
+             * coordinate NaN and the triangle vanished. By bits, as
+             * the fog test below: vkd3d has no isinf. */
+            "    float  pw = (oPos.w == 0.0 || asuint(oPos.w) == 0x7F800000u)\n"
+            "                ? 1.0 : oPos.w;\n"
             "    o.oPos = float4((oPos.xy * vp_scale.xy + vp_off.xy) * pw,\n"
             "                    oPos.z * vp_scale.z * pw, pw);\n"
             /* As the MSL: the NV2A culls beyond zmax only with the depth test
