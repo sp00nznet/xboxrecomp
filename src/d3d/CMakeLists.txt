@@ -75,6 +75,7 @@ else()
         # metal_compile.m: the compile options it shares with the window's
         # present shaders (src/video/fb_present_metal.m).
         target_sources(xbox_d3d8 PRIVATE nv2a_pb_metal.m metal_compile.m)
+        set_property(GLOBAL PROPERTY XBOXRECOMP_METAL_COMPILE_BUILT ON)
         target_include_directories(xbox_d3d8 PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/../kernel ${CMAKE_CURRENT_SOURCE_DIR}/..)
         target_link_libraries(xbox_d3d8 PUBLIC

@@ -20,6 +20,16 @@ else()
         # The window's CAMetalLayer present for the Metal backend (manual
         # retain/release, like nv2a_pb_metal.m).
         target_sources(xbox_video PRIVATE fb_present_metal.m)
+        # metal_compile.h lives with the Metal backend. An embedder that
+        # leaves out the bundled xbox_d3d8 (XBOXRECOMP_BUILD_D3D8=OFF, or its
+        # own target: tests/cmake_d3d8_consumer) still gets the window's
+        # present, so the compile helper comes along here instead.
+        target_include_directories(xbox_video PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../d3d)
+        get_property(_xr_metal_compile GLOBAL PROPERTY XBOXRECOMP_METAL_COMPILE_BUILT)
+        if(NOT _xr_metal_compile)
+            target_sources(xbox_video PRIVATE ../d3d/metal_compile.m)
+        endif()
         target_link_libraries(xbox_video PUBLIC
             "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics"
             "-framework Foundation" "-framework AppKit")
@@ -36,7 +46,10 @@ target_include_directories(xbox_video PUBLIC
 )
 # xbox_input: the windows record keys in its key table (keyboard.c).
 # xbox_nv2a: the window scans out the PVIDEO overlay (nv2a_mmio_hook.c).
-target_link_libraries(xbox_video PUBLIC xbox_d3d8 xbox_input xbox_nv2a)
+target_link_libraries(xbox_video PUBLIC xbox_input xbox_nv2a)
+if(TARGET xbox_d3d8)
+    target_link_libraries(xbox_video PUBLIC xbox_d3d8)
+endif()
 if(WIN32)
     # gpu_present.c: the framebuffer window's D3D11 presenter.
     target_sources(xbox_video PRIVATE gpu_present.c)

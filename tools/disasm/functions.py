@@ -79,6 +79,8 @@ class FunctionDetector:
 
         # Candidate function starts: address -> (confidence, method)
         self._candidates: Dict[int, Tuple[float, str]] = {}
+        # Never function starts ("not_function" seed entries).
+        self.not_functions: Set[int] = set()
 
         # Final function list
         self.functions: Dict[int, Function] = {}
@@ -550,15 +552,21 @@ class FunctionDetector:
         """The code each alias in a gap owns, measured as its own body.
 
         A method reached only through a table is an alias here, not a
-        function, so its bytes look like a gap. Swept as a start, Jet Set
-        Radio Future's vtable method 0x000304F0 was then cut at a weak
-        immediate-reference start on one of its own switch arms: three of its
-        four arms fell outside the body, the dispatch became an indirect tail
-        jump that missed at run time, and the method returned with its frame
-        still on the stack. Out-of-line tails that only an alias reaches by a
-        jcc were split off the same way. Measured to its own ret, not to the
-        next start, so a real function past the alias's padding is still
-        found.
+        function, so its bytes look like a gap. Swept as a start, a title's
+        vtable method that opens with `sub esp` after a ret and padding was
+        then cut at a weak immediate-reference start on one of its own
+        switch arms: three of its four arms fell outside the body, the
+        dispatch became an indirect tail jump that missed at run time, and
+        the method returned with its frame still on the stack. Out-of-line
+        tails that only an alias reaches by a jcc were split off the same
+        way, so each jcc became a call.
+
+        An alias's measured body counts as covered. It is measured to its
+        own ret, not to the next start, so a real function past the alias's
+        padding is still found. A gap alias that tail jumps forward within
+        its gap covers the target too: the sweep leaves that target to be
+        lifted inline through the alias, as before the sweep existed, and
+        any call, table word or immediate naming it still makes it a start.
         """
         body_starts = [b[0] for b in bodies]
         out = []
@@ -638,6 +646,8 @@ class FunctionDetector:
 
     def _add_candidate(self, addr: int, confidence: float, method: str) -> None:
         """Add a function start candidate, keeping highest confidence."""
+        if addr in self.not_functions:
+            return
         if (addr in self.mid_instruction_starts
                 and method not in self._STRONG_STARTS):
             return

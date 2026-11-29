@@ -178,13 +178,62 @@ def _parse_operand(cs, cs_op, insn_obj):
 class Disassembler:
     """Capstone-based x86-32 disassembler."""
 
-    def __init__(self):
+    def __init__(self, cache_cfg_decodes=False):
         self._cs = Cs(CS_ARCH_X86, CS_MODE_32)
         self._cs.detail = True
+        self._lite = Cs(CS_ARCH_X86, CS_MODE_32)
         _init_reg_names(self._cs)
+        # disassemble_cfg only: (address, the 15 bytes there) -> Instruction or
+        # None. An x86 instruction is at most 15 bytes and decodes the same
+        # whatever follows it, so the key fixes the result. Callers that keep
+        # one decoder for many CFGs over the same image (the sweep's callback
+        # probes) decode each instruction once. The instructions are shared:
+        # with the cache on, callers must not modify them.
+        self._cfg_cache = {} if cache_cfg_decodes else None
+        # Every decode: (address, its bytes) -> Instruction. Discovery decodes
+        # each function about three times; the same key decodes the same way.
+        self._decoded = {}
+
+    def _cfg_decode_at(self, raw_bytes, offset, address):
+        """One instruction at raw_bytes[offset], or None where Capstone
+        decodes none, through the cache."""
+        window = bytes(raw_bytes[offset:offset + 15])
+        key = (address, window)
+        cache = self._cfg_cache
+        if key in cache:
+            return cache[key]
+        insn = None
+        for cs_insn in self._cs.disasm(window, address, 1):
+            insn = self._decode_instruction(cs_insn)
+        cache[key] = insn
+        return insn
+
+    def _cfg_stream(self, raw_bytes, offset, size, entry):
+        """Instructions from `entry` up to the end of raw_bytes[:size], the way
+        Capstone's disasm walks them: it stops at the first undecodable byte."""
+        if self._cfg_cache is None:
+            # A batch at a time: the walk usually stops long before `size`.
+            for cs_insn in disasm_lazily(self._cs, raw_bytes[offset:size], entry):
+                yield self._decode_instruction(cs_insn)
+            return
+        address = entry
+        while offset < size:
+            insn = self._cfg_decode_at(raw_bytes, offset, address)
+            if insn is None or offset + insn.size > size:
+                return
+            yield insn
+            offset += insn.size
+            address += insn.size
 
     def _decode_instruction(self, cs_insn):
         """Convert one Capstone instruction into the translator model."""
+        key = (cs_insn.address, bytes(cs_insn.bytes))
+        insn = self._decoded.get(key)
+        if insn is None:
+            insn = self._decoded[key] = self._decode_uncached(cs_insn)
+        return insn
+
+    def _decode_uncached(self, cs_insn):
         insn = Instruction(
             address=cs_insn.address,
             size=cs_insn.size,
@@ -277,51 +326,29 @@ class Disassembler:
 
         return [decoded[a] for a in sorted(decoded)]
 
-    def _stream(self, raw_bytes, start_va, size, entry, cache):
-        """Instructions from `entry` on, as disasm_lazily would decode them.
-
-        `cache` (address -> Instruction) is shared by calls on one image: the
-        disassembler's data-pointer pass proves about 100,000 CFGs on BLiNX 2,
-        mostly over the same bodies, and decoding them again was 650 of the
-        1,146 seconds a profiled run took. A decode depends only on the address and the instruction's
-        own bytes, so a cached one is used only where this buffer holds the
-        same bytes in full; anything else (a buffer ending inside it, bytes
-        patched since) is decoded afresh.
-        """
-        if cache is None:
-            for cs_insn in disasm_lazily(self._cs, raw_bytes[entry - start_va:size], entry):
-                yield self._decode_instruction(cs_insn)
-            return
-        end_va = start_va + size
-        addr = entry
-        while addr < end_va:
-            insn = cache.get(addr)
-            offset = addr - start_va
-            if (insn is not None and insn.end_address <= end_va
-                    and raw_bytes[offset:offset + insn.size].hex() == insn.bytes_hex):
-                yield insn
-                addr = insn.end_address
-                continue
-            n = 0
-            for cs_insn in self._cs.disasm(raw_bytes[offset:min(offset + 32 * 15, size)], addr, 32):
-                n += 1
-                insn = self._decode_instruction(cs_insn)
-                # Kept only when 15 more bytes follow it here, so no buffer end
-                # can have shaped the decode.
-                if insn.end_address + 15 <= end_va:
-                    cache[insn.address] = insn
-                yield insn
-                addr = insn.end_address
-            if n == 0:
-                return
+    def scan_function(self, raw_bytes, start_va, end_va):
+        """A linear decode with mnemonics, operand text and direct targets
+        only: several times faster than disassemble_function, for a pass
+        over every function that needs no operand detail."""
+        size = end_va - start_va
+        if size <= 0 or size > len(raw_bytes):
+            return []
+        out = []
+        for address, length, mnemonic, op_str in self._lite.disasm_lite(
+                raw_bytes[:size], start_va):
+            insn = Instruction(address=address, size=length, mnemonic=mnemonic,
+                               op_str=op_str, bytes_hex="")
+            if (insn.is_call or insn.is_branch) and op_str.startswith("0x"):
+                if insn.is_call:
+                    insn.call_target = int(op_str, 16)
+                else:
+                    insn.jump_target = int(op_str, 16)
+            out.append(insn)
+        return out
 
     def disassemble_cfg(self, raw_bytes, start_va, end_va, entry_points,
-                        stop_addresses=None, stop_mnemonics=(), cache=None):
-        """Decode reachable instruction streams from an explicit worklist.
-
-        `cache`: see _stream. The Instructions in it are shared, so a caller
-        that passes one must not change what it gets back.
-        """
+                        stop_addresses=None, stop_mnemonics=()):
+        """Decode reachable instruction streams from an explicit worklist."""
         size = end_va - start_va
         if size <= 0 or size > len(raw_bytes):
             return []
@@ -333,7 +360,8 @@ class Disassembler:
             entry = worklist.pop()
             if not (start_va <= entry < end_va) or entry in decoded:
                 continue
-            for insn in self._stream(raw_bytes, start_va, size, entry, cache):
+            offset = entry - start_va
+            for insn in self._cfg_stream(raw_bytes, offset, size, entry):
                 if insn.address != entry and insn.address in stop_addresses:
                     break
                 if insn.address >= end_va or insn.address in decoded:

@@ -57,12 +57,12 @@ def test_an_alias_body_counts_the_site_once():
     ft.translate_function(JOIN_JE, db[JOIN_JE])     # alias: enters at the je
     ft.translate_function(BASE, db[BASE])
     summary = ft.flag_fallbacks.summary()
-    # The alias body still falls back at its entry (out of scope: no edge
-    # of that body exists to write the flags); the owner joins in g_eflags.
-    assert summary['unique_sites'] == 1, ft.flag_fallbacks.sites
-    site = ft.flag_fallbacks.sites[(JOIN_JE, 'je')]
-    assert site['reason'] == 'entry block' and site['class'] == 'function-entry'
-    assert summary['live_unassigned'] == 2
+    # The alias body's je reads its caller's flags, so it starts from the
+    # g_eflags its callers publish (upstream fdebc22b) and is no fallback;
+    # the owner joins in g_eflags with the mul edge unassigned.
+    assert summary['unique_sites'] == 0, ft.flag_fallbacks.sites
+    assert ft.flag_fallbacks.sites == {}
+    assert summary['live_unassigned'] == 1
 
 
 def test_an_in_block_clobber_is_reported_as_such():

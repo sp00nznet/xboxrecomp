@@ -43,7 +43,7 @@ LOCKED = f"f00fb10d{D32}75f6c3"
 # L: cmp eax, ebx ; jl L ; ret
 REG_ONLY = "39d87cfcc3"
 # L: cmp [DATA], eax ; jge out ; jmp L ; out: ret
-TWO_BLOCK = f"3905{D32}7d02ebf8c3"
+TWO_BLOCK = f"3905{D32}7d02ebf6c3"
 # L: inc esi ; cmp dword [esi], 0 ; jne L ; ret
 INC_ADDR = "46833e0075fac3"
 

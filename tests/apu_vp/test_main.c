@@ -37,6 +37,15 @@
  *   - sample_reads_take_the_data_resolver: written with the data/phys split, so
  *     it pins it: PCM and ADPCM samples come from mcpx_apu_phys_data, the
  *     voice and SGE tables from mcpx_apu_phys.
+ *   - mono_hrtf_*: a mono 3D voice was filtered into two HRTF channels, but
+ *     the bin mixer still selected channels using the one-channel source
+ *     format and copied the left result into every bin.
+ *   - voice_fields_*: voice_set_mask was a plain read-modify-write, so the
+ *     frame thread's envelope write could put back a VOICE_OFF's active bit.
+ *   - idle_traps_*: each frame trapped on the first idle voice in the list,
+ *     so one the title left listed hid every idle voice behind it.
+ *   - ssl_*: a stream voice stayed on an empty segment list for good and
+ *     replayed a list it had played (RECOMP_APU_SSL_ADVANCE).
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -804,6 +813,212 @@ static void sample_reads_take_the_data_resolver(void)
     free(data);
 }
 
+static void mono_hrtf_keeps_binaural_channels(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const uint16_t v = 0;
+    const uint32_t vola_binaural =
+        0xFFFFFFFFu &
+        ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0 &
+        ~NV_PAVS_VOICE_TAR_VOLA_VOLUME1;
+    HrtfFilter *hrtf;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    memset(mixbins, 0, sizeof(mixbins));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.vp.hrtf_submix[0] = 6;
+    d.vp.hrtf_submix[1] = 7;
+    d.vp.hrtf_submix[2] = 8;
+    d.vp.hrtf_submix[3] = 9;
+
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
+                  NV_PAVS_VOICE_CFG_FMT_MULTIPASS | (20u << 16));
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE,
+                  NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_HRTF_TARGET, 0);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA, vola_binaural);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+        mixbins[20][i] = 1.0f;
+
+    hrtf = &d.vp.filters[v].hrtf;
+    hrtf->ch[0].hrir_coeff_cur[0] = 1.0f;
+    hrtf->ch[0].hrir_coeff_tar[0] = 1.0f;
+    hrtf->ch[1].hrir_coeff_cur[0] = -1.0f;
+    hrtf->ch[1].hrir_coeff_tar[0] = -1.0f;
+
+    voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+        if (fabsf(mixbins[6][i] - 1.0f) > 1e-6f ||
+            fabsf(mixbins[7][i] + 1.0f) > 1e-6f) {
+            CHECK(0,
+                  "mono HRTF sample %d routed left/right as %f/%f, expected 1/-1",
+                  i, mixbins[6][i], mixbins[7][i]);
+            break;
+        }
+    }
+}
+
+/* voice_set_mask from two threads on two fields of one word, as the frame
+ * thread's envelope and a title's VOICE_OFF share PAR_STATE: each thread
+ * counts its own half up, so a write that puts back the other half's old
+ * value shows as a count that comes up short. */
+#define FIELD_RACE_N 300000
+static MCPXAPUState s_race_d;
+static volatile LONG s_race_go;
+
+static DWORD WINAPI field_race_thread(LPVOID arg)
+{
+    uint32_t mask = (uint32_t)(uintptr_t)arg;
+    while (!s_race_go)
+        ;
+    for (int i = 0; i < FIELD_RACE_N; i++) {
+        uint32_t n = voice_get_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, mask);
+        voice_set_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, mask, (n + 1) & 0xFFFF);
+    }
+    return 0;
+}
+
+static void voice_fields_survive_concurrent_writes(void)
+{
+    HANDLE t[2];
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&s_race_d, 0, sizeof(s_race_d));
+    s_race_d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    s_race_go = 0;
+    t[0] = CreateThread(NULL, 0, field_race_thread, (LPVOID)(uintptr_t)0x0000FFFFu, 0, NULL);
+    t[1] = CreateThread(NULL, 0, field_race_thread, (LPVOID)(uintptr_t)0xFFFF0000u, 0, NULL);
+    InterlockedExchange(&s_race_go, 1);
+    WaitForMultipleObjects(2, t, TRUE, INFINITE);
+    CloseHandle(t[0]);
+    CloseHandle(t[1]);
+
+    uint32_t lo = voice_get_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, 0x0000FFFFu);
+    uint32_t hi = voice_get_mask(&s_race_d, 5, NV_PAVS_VOICE_PAR_STATE, 0xFFFF0000u);
+    CHECK(lo == (FIELD_RACE_N & 0xFFFF) && hi == (FIELD_RACE_N & 0xFFFF),
+          "a field write lost the other field's update: low %u, high %u, expected %u each",
+          lo, hi, FIELD_RACE_N & 0xFFFF);
+}
+
+/* Two idle voices left listed (0xF2 then 0xF4, as DirectSound leaves a
+ * stopped two-voice stream until its last voice's notice): the front end
+ * traps on one per frame, and the ISR resumes it between frames. Each must
+ * get its turn; starting from the list head every frame, 0xF4 never did. */
+static void idle_traps_take_turns(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    static const uint16_t expect[4] = { 0xF2, 0xF4, 0xF2, 0xF4 };
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    d.regs[NV_PAPU_TVL2D] = 0xF2;
+    d.regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d.vp.idle_trap_last = 0xFFFF;
+    voice_set_mask(&d, 0xF2, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xF4);
+    voice_set_mask(&d, 0xF4, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+
+    for (int f = 0; f < 4; f++) {
+        mcpx_apu_vp_frame(&d, mixbins);
+        CHECK((d.regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+                  == NV_PAPU_FECTL_FEMETHMODE_TRAPPED,
+              "frame %d raised no idle-voice trap", f);
+        CHECK(d.regs[NV_PAPU_FEDECPARAM] == expect[f],
+              "frame %d trapped on voice 0x%X, expected 0x%X",
+              f, d.regs[NV_PAPU_FEDECPARAM], expect[f]);
+        d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* the ISR resumes */
+    }
+}
+
+/* Stream voice 1: 16-bit mono, persistent, lists A (page 0) and B (page 1)
+ * of one 32-sample segment each. A segment's samples all hold its tag, so
+ * the level tells which segment played. */
+#define SSL_BASE 0x40000u
+static void ssl_segment(unsigned page, unsigned slot, int16_t tag)
+{
+    uint32_t at = DATA_BASE + slot * 0x100u;
+    uint32_t desc[2] = { at, NUM_SAMPLES_PER_FRAME
+                             | (NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 16) };
+    for (unsigned i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+        memcpy(s_ram + at + i * 2, &tag, 2);
+    memcpy(s_ram + SSL_BASE + page * 8, desc, sizeof(desc));
+}
+
+static float ssl_frame(MCPXAPUState *d)
+{
+    float samples[NUM_SAMPLES_PER_FRAME][2];
+    memset(samples, 0, sizeof(samples));
+    return voice_get_samples(d, 1, samples, NUM_SAMPLES_PER_FRAME) > 0
+         ? samples[0][0] * 32768.0f : 0.0f;
+}
+
+static void ssl_set(MCPXAPUState *d, int list, unsigned base, unsigned count)
+{
+    d->regs[NV_PAPU_FECV] = 1;
+    fe_method(d, list ? NV1BA0_PIO_SET_VOICE_SSL_B : NV1BA0_PIO_SET_VOICE_SSL_A,
+              (base << 8) | count);
+}
+
+/* What DirectSound does when the packet after list B comes late: B plays
+ * out with A empty, and the next packet goes in B, the list that finished.
+ * The voice must go on to it through the empty A, and must not replay a
+ * list it has played. */
+static void ssl_empty_list_passes_on(void)
+{
+    static MCPXAPUState d;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_VPSSLADDR] = SSL_BASE;
+    set_voice_reg(1, NV_PAVS_VOICE_CFG_FMT,
+                  NV_PAVS_VOICE_CFG_FMT_DATA_TYPE | NV_PAVS_VOICE_CFG_FMT_PERSIST
+                  | (NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16 << 28)
+                  | ((uint32_t)NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_B16 << 30));
+    ssl_segment(0, 0, 100);
+    ssl_segment(1, 1, 200);
+    ssl_set(&d, 0, 0, 1);
+    ssl_set(&d, 1, 1, 1);
+
+    s_ssl_advance = 1;
+    CHECK(ssl_frame(&d) == 100.0f, "list A did not play first");
+    CHECK(ssl_frame(&d) == 200.0f, "list B did not play second");
+    CHECK(ssl_frame(&d) == 0.0f, "a played list A was replayed");
+    CHECK(ssl_frame(&d) == 0.0f, "a played list was replayed");
+
+    ssl_segment(2, 2, 300);             /* the late packet, in list B */
+    ssl_set(&d, 1, 2, 1);
+    CHECK(ssl_frame(&d) == 300.0f, "the voice stayed on the empty list A");
+    CHECK(ssl_frame(&d) == 0.0f, "the late packet was replayed");
+
+    /* With the switch off the fork's dry switch still applies
+     * (5e534290): a persist stream on an empty list plays the list the
+     * title re-armed after it, here B with the late packet. Upstream's
+     * default (xemu's rule, the voice stays on the empty list for good)
+     * is not ours; see the v0.18.0 sync design. */
+    memset(&d.vp.ssl, 0, sizeof(d.vp.ssl));
+    s_ssl_advance = 0;
+    ssl_set(&d, 0, 0, 1);
+    ssl_set(&d, 1, 1, 1);
+    ssl_frame(&d); ssl_frame(&d);
+    ssl_set(&d, 0, 0, 0);
+    ssl_set(&d, 1, 2, 1);
+    {
+        float f1 = ssl_frame(&d), f2 = ssl_frame(&d);
+        CHECK(f1 == 300.0f || f2 == 300.0f,
+              "default: the dry switch did not play the re-armed list");
+    }
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -827,6 +1042,10 @@ int main(void)
     stream_end_final_frame_reaches_mix_bins();
     gain_ramps_across_a_frame();
     sample_reads_take_the_data_resolver();
+    mono_hrtf_keeps_binaural_channels();
+    voice_fields_survive_concurrent_writes();
+    idle_traps_take_turns();
+    ssl_empty_list_passes_on();
 
     free(s_ram);
     if (s_failures) {
@@ -839,6 +1058,8 @@ int main(void)
          "first list armed, never a previous stream's; the frame a voice ends in "
          "is mixed (one-shot at rate 1 and 0.5, stream end); volume changes "
          "ramp across a frame; samples are read through the data resolver and the "
-         "voice and SGE tables through the other.");
+         "voice and SGE tables through the other; mono HRTF keeps both output "
+         "channels; voice fields survive concurrent writes; idle-voice traps "
+         "take turns; a stream voice passes through an empty segment list.");
     return 0;
 }

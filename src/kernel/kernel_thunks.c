@@ -443,9 +443,12 @@ void xbox_kernel_init(void)
         if (rc > 0)
             xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
                 "open-file limit raised from %llu to %llu", was, now);
-        else if (rc < 0)
+        else if (rc < 0 && was)
             xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
                 "open-file limit stays at %llu (could not raise it)", was);
+        else if (rc < 0)
+            xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
+                "open-file limit could not be read");
     }
 #endif
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(usb_ohci_posix_test C)
 # The OHCI register model behind a real POSIX fault: a PROT_NONE aperture, a
-# SIGBUS/SIGSEGV handler and the host's decoder (A64, or x86-64 on Linux).
+# SIGBUS/SIGSEGV handler and an arch decoder (A64 on arm64, x86-64 on Linux).
 # Needs a POSIX arm64 or x86-64 Linux host; elsewhere the model stays off by
 # design and the test exits 77 (skipped).
 include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)

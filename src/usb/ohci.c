@@ -555,7 +555,12 @@ static int guest_ok(uint32_t va, uint32_t bytes)
  * the same number: Jet Set Radio Future's XAPI reads each input report into
  * a heap buffer at 0x010DE0CA, on a page the arena also owns, so the reports
  * went to the window, the title's buffer never changed, and the pad looked
- * plugged in with nothing pressed. */
+ * plugged in with nothing pressed.
+ *
+ * By default that heap page's name is its alias in the first RAM mirror
+ * (xbox_PhysRamName, RECOMP_PHYS_RAM_ALIAS); it is folded back to the heap
+ * address first, as mcpx_apu_phys does, since guest_ok only admits RAM below
+ * the mapped size. */
 /* Which rule resolved each address, counted apart for descriptor words and
  * data buffers so RECOMP_USB_STATS (and RECOMP_USB_TRACE at exit) show what a
  * title leans on. Plain counters: the controller thread does almost all the
@@ -581,7 +586,12 @@ static uint32_t bus_resolve(uint32_t addr, unsigned long *count)
 {
     int cls;
     uint32_t out = addr;
+    uint32_t alias = xbox_PhysRamAlias();
 
+    if (alias && addr >= alias && addr - alias < XBOX_CONTIG_SIZE) {
+        count[RES_RAMNAME]++;
+        return addr - alias;
+    }
     if (addr >= g_xbox_image_lo && addr < g_xbox_image_hi)
         cls = RES_IMAGE;
     else if (addr && addr < (64u << 20) && xbox_PhysRamNameMap()[addr >> 12])

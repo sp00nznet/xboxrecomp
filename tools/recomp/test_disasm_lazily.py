@@ -45,13 +45,12 @@ def test_cfg_with_a_shared_cache_matches_without(seed):
     image = b''.join(rng.choice(parts) for _ in range(300))
     base = 0x10000
     d = Disassembler()
-    cache = {}
+    cached = Disassembler(cache_cfg_decodes=True)
     for _ in range(60):
         lo = base + rng.randrange(0, len(image) // 2)
         hi = rng.randrange(lo + 1, base + len(image) + 1)
         raw = image[lo - base:hi - base]
         entries = {rng.randrange(lo, hi) for _ in range(3)}
         cold = d.disassemble_cfg(raw, lo, hi, entries, stop_mnemonics=('ud2',))
-        warm = d.disassemble_cfg(raw, lo, hi, entries, stop_mnemonics=('ud2',),
-                                 cache=cache)
+        warm = cached.disassemble_cfg(raw, lo, hi, entries, stop_mnemonics=('ud2',))
         assert _fields(warm) == _fields(cold)

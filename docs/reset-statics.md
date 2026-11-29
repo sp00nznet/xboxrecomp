@@ -227,6 +227,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | - | g_thunk_table_count | file_static | constant | - | thunk table address parsed from the XBE header |
 | src/kernel/kernel_bridge.c | - | g_ordinal_remap | file_static | constant | - | per-title ordinal remap the game sets |
 | src/kernel/kernel_bridge.c | - | g_ordinal_remap_count | file_static | constant | - | per-title ordinal remap the game sets |
+| src/kernel/kernel_bridge.c | bridge_NtSetTimerEx | warned | local_static | keep | - | warn-once guard |
 
 ### src/kernel/kernel_file.c
 
@@ -244,6 +245,9 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_file.c | - | s_saves_stamp | file_static | keep | - | save write stamp and generation, monotonic host counters |
 | src/kernel/kernel_file.c | - | s_saves_gen | file_static | keep | - | save write stamp and generation, monotonic host counters |
 | src/kernel/kernel_file.c | - | s_saves_lock | file_static | keep | - | host lock guarding module state |
+| src/kernel/kernel_file.c | - | s_utility_sectors_per_cluster | file_static | reset | kernel | utility cluster size from the XBE init flags; set again by the layout init |
+| src/kernel/kernel_file.c | - | s_cache_vol | file_static | reset | kernel | guest volume handles opened on a cache partition |
+| src/kernel/kernel_file.c | handle_granted_access | query | local_static | constant | - | host ntdll entry point resolved once |
 
 ### src/kernel/kernel_guest_cpu.c
 
@@ -510,7 +514,6 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_path.c | - | s_initialized | file_static | keep | - | host path config resolved at path init |
 | src/kernel/kernel_path.c | xbox_path_init | subs | local_static | constant | - | fixed path substitution tables |
 | src/kernel/kernel_path.c | xbox_path_init | names | local_static | constant | - | fixed path substitution tables |
-| src/kernel/kernel_path.c | - | s_case_warned | file_static | keep | - | host path config resolved at path init |
 | src/kernel/kernel_path.c | xbox_path_adopt_legacy_saves | names | local_static | constant | - | fixed legacy save names |
 
 ### src/kernel/kernel_prof.c
@@ -580,6 +583,9 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_rtl.c | crt_lock_trace | all | local_static | keep | - | CRT lock trace env cache |
 | src/kernel/kernel_rtl.c | crt_lock_trace | watch | local_static | keep | - | CRT lock trace env cache |
 | src/kernel/kernel_rtl.c | crt_lock_trace | watch_va | local_static | keep | - | CRT lock trace env cache |
+| src/kernel/kernel_rtl.c | - | g_cs_sem_memo | file_static | reset | kernel | guest CS address to host semaphore memo |
+| src/kernel/kernel_rtl.c | - | g_cs_sem_lock | file_static | keep | - | host lock guarding module state |
+| src/kernel/kernel_rtl.c | - | g_cs_sem_once | once | keep | - | no rerun: host lock init only |
 
 ### src/kernel/kernel_sync.c
 
@@ -654,6 +660,17 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_xbox.c | - | xbox_LaunchDataPage | global | constant | - | host-native kernel data; bridge uses guest copies instead |
 | src/kernel/kernel_xbox.c | - | s_tz | file_static | constant | - | host time zone, read once |
 | src/kernel/kernel_xbox.c | tz_init | done | local_static | constant | - | time zone read-once guard |
+
+### src/kernel/recomp_diff.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/recomp_diff.c | - | g_trace | file_static | keep | - | debug diff trace ring, per-run debug state |
+| src/kernel/recomp_diff.c | - | g_trace_written | file_static | keep | - | debug diff trace ring, per-run debug state |
+| src/kernel/recomp_diff.c | - | g_filter_begin | file_static | keep | - | debug diff trace filter from env |
+| src/kernel/recomp_diff.c | - | g_filter_end | file_static | keep | - | debug diff trace filter from env |
+| src/kernel/recomp_diff.c | - | g_ring | file_static | keep | - | debug diff trace ring, per-run debug state |
+| src/kernel/recomp_diff.c | - | g_written | file_static | keep | - | debug diff trace ring, per-run debug state |
 
 ### src/kernel/recomp_hook.c
 
@@ -927,6 +944,8 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | heap_quarantine_limit | limit | local_static | keep | - | quarantine limit env cache |
 | src/kernel/xbox_memory_layout.c | heap_trace_va | init | once | keep | - | no rerun: env trace VA read only |
 | src/kernel/xbox_memory_layout.c | heap_trace_va | va | local_static | keep | - | heap trace VA env cache |
+| src/kernel/xbox_memory_layout.c | xbox_PhysRamAlias | alias | local_static | keep | - | env cache |
+| src/kernel/xbox_memory_layout.c | heap_alloc_locked | split | local_static | keep | - | env cache |
 
 ### src/kernel/kernel_reset_probe.c
 
@@ -1655,6 +1674,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/d3d8_combiners.c | - | g_combiner_cb | file_static | keep | - | host D3D11 PS constant buffer object |
 | src/d3d/d3d8_combiners.c | - | g_cache | file_static | keep | - | compiled PS keyed by full combiner-state content |
 | src/d3d/d3d8_combiners.c | - | g_frame_counter | file_static | keep | - | LRU clock for combiner cache, host only |
+| src/d3d/d3d8_combiners.c | - | g_last_entry | file_static | reset | hle_d3d8 | last combiner-state hit; derived from guest render states |
+| src/d3d/d3d8_combiners.c | - | g_texts | file_static | keep | - | compiled PS keyed by HLSL text content |
+| src/d3d/d3d8_combiners.c | - | g_ntexts | file_static | keep | - | compiled PS keyed by HLSL text content |
+| src/d3d/d3d8_combiners.c | - | g_text_compiles | file_static | keep | - | shader cache statistics |
+| src/d3d/d3d8_combiners.c | - | g_text_reuses | file_static | keep | - | shader cache statistics |
+| src/d3d/d3d8_combiners.c | compile_combiner_shader | text_cache | local_static | keep | - | env cache |
 
 ### src/d3d/d3d8_device.c
 
@@ -2411,8 +2436,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/apu/apu_core.c | - | g_waveout | file_static | keep | - | host waveOut device |
 | src/apu/apu_core.c | - | g_hs | file_static | keep | - | host stream stats |
 | src/apu/apu_core.c | waveout_submit | fill | local_static | keep | - | host stream staging |
-| src/apu/apu_core.c | mcpx_apu_pace_step | shown | local_static | keep | - | host log guard or debug state |
 | src/apu/apu_core.c | apu_mixer_play | play_log_count | local_static | keep | - | host log guard or debug state |
+| src/apu/apu_core.c | pace_watch_stall | shown | local_static | keep | - | host log guard or debug state |
+| src/apu/apu_core.c | apu_frame_gap_check | shown | local_static | keep | - | host log guard or debug state |
 
 ### src/apu/apu_dsp.c
 
@@ -2546,6 +2572,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/apu/apu_vp.c | voice_process | hrtf_on | local_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_pos_frames | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | mcpx_apu_vp_frame | queue_full_warned | local_static | keep | - | trace or dump state, env gated |
+| src/apu/apu_vp.c | - | s_ssl_advance | file_static | keep | - | SSL advance switch from env |
 
 ### src/apu/apu_wav.c
 
@@ -2840,6 +2867,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/img_dump.c | - | s_old_int | file_static | keep | - | the handlers the drain chains to, saved once per process |
 | src/platform/img_dump.c | - | s_old_term | file_static | keep | - | the handlers the drain chains to, saved once per process |
 
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+
 ### src/platform/mem_stats.c
 
 | file | scope | name | kind | class | hook | why |
@@ -2923,17 +2954,16 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/win32_compat.c | - | t_self_obj | tls | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | t_tid | tls | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_next_tid | file_static | keep | - | monotonic host thread ids |
-| src/platform/win32_compat.c | - | s_files_lock | file_static | keep | - | POSIX Win32 emulation, host objects |
-| src/platform/win32_compat.c | - | s_files | file_static | keep | - | host file objects; kernel hook closes guest files |
-| src/platform/win32_compat.c | - | s_files_cap | file_static | keep | - | POSIX Win32 emulation, host objects |
-| src/platform/win32_compat.c | - | s_files_used | file_static | keep | - | POSIX Win32 emulation, host objects |
-| src/platform/win32_compat.c | - | s_files_live | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_process_mask | file_static | constant | - | host CPU affinity mask |
 | src/platform/win32_compat.c | - | s_process_heap | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | exec_dropped | said | local_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_views | file_static | keep | - | host mapping views; guest RAM kept in place |
 | src/platform/win32_compat.c | - | s_views_lock | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | anon_map_fd | map_counter | local_static | keep | - | POSIX Win32 emulation, host objects |
+| src/platform/win32_compat.c | - | s_htab | file_static | keep | - | host handle table; kernel hook closes guest files |
+| src/platform/win32_compat.c | - | s_htab_len | file_static | keep | - | POSIX Win32 emulation, host objects |
+| src/platform/win32_compat.c | - | s_htab_lock | file_static | keep | - | POSIX Win32 emulation, host objects |
+| src/platform/win32_compat.c | - | s_open_files | file_static | keep | - | POSIX Win32 emulation, host objects |
 
 ### src/usb/ohci.c
 
@@ -3109,6 +3139,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present.c | fb_thread | frames | local_static | keep | - | host window or present stats |
 | src/video/fb_present.c | fb_thread | tc | local_static | keep | - | host window or present stats |
 | src/video/fb_present.c | xbox_FramebufferWindowStart | said | local_static | keep | - | host window or present stats |
+| src/video/fb_present.c | - | s_present_lock | file_static | keep | - | host lock guarding module state |
 
 ### src/video/fb_present_metal.m
 

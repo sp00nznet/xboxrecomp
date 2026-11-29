@@ -42,6 +42,7 @@ set(KERNEL_SOURCES
     recomp_hook.c
     recomp_hook_run.c
     recomp_guest_call.c
+    recomp_diff.c
     nv2a_pb_scan.c
     nv2a_pb_exec.c
     nv2a_pb_cost.c

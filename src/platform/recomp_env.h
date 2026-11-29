@@ -186,6 +186,13 @@ extern "C" {
     X(CMDLINE,           CONFIG, "RECOMP_CMDLINE",           NULL, "launch-data command line handed to the title") \
     X(FMV_HOST,          CONFIG, "RECOMP_FMV_HOST",          NULL, "play the title's movies through the host player") \
     X(RASTER_THREADS,    CONFIG, "RECOMP_RASTER_THREADS",    NULL, "CPU raster threads, 1..16 (default: cores - 4)") \
+    X(APU_PACE_FRAMES,   CONFIG, "RECOMP_APU_PACE_FRAMES",   NULL, "0: pace the APU every 8 frames as before; default on: every rendered frame paces the output queue (upstream v0.18)") \
+    X(APU_SSL_ADVANCE,   CONFIG, "RECOMP_APU_SSL_ADVANCE",   NULL, "1: a starved SSL stream skips the missing frames and carries on (default off; one title so far)") \
+    X(HEAP_SPLIT,        CONFIG, "RECOMP_HEAP_SPLIT",        NULL, "0: heap reuse hands a freed block over whole; default on: a block with 64 KB or more to spare is split") \
+    X(PHYS_RAM_ALIAS,    CONFIG, "RECOMP_PHYS_RAM_ALIAS",    NULL, "0: MmGetPhysicalAddress names a heap page by its identity; default on: by its alias in the first RAM mirror") \
+    X(VIDEO_WIDESCREEN,  CONFIG, "RECOMP_VIDEO_WIDESCREEN",  NULL, "1: XGetVideoFlags reports widescreen") \
+    X(VIDEO_480P,        CONFIG, "RECOMP_VIDEO_480P",        NULL, "1: XGetVideoFlags reports HDTV 480p") \
+    X(PS_TEXT_CACHE,     CONFIG, "RECOMP_PS_TEXT_CACHE",     NULL, "D3D8 combiners: 0 compiles every state, no shader reuse by HLSL text (default on)") \
     /* ── trace: RECOMP_TRACE=key[=value],... ─────────────────────────── */ \
     X(FLIP_LOG,          TRACE, "flip",            "RECOMP_FLIP_LOG",          "one line per flip, machine-readable") \
     X(PRESENT_TRACE,     TRACE, "present",         "RECOMP_PRESENT_TRACE",     "present-surface choices") \
@@ -232,6 +239,7 @@ extern "C" {
     X(STORE_TRACE_OUT,   TRACE, "stores_out",      NULL,                       "=path: the store-trace file (store_trace.bin); read it with python -m tools.recomp.store_trace") \
     X(STORE_TRACE_MAX,   TRACE, "stores_max",      NULL,                       "=n: store-trace rows before it stops (4194304, 128 MB; 0: no limit)") \
     X(IRQL_TRACE,        TRACE, "irql",            "RECOMP_IRQL_TRACE",        "first IRQL transitions") \
+    X(WAIT_LOG,          TRACE, "wait",            "RECOMP_WAIT_LOG",          "[WAIT] line per guest wait that blocks: object, timeout, how long, result") \
     X(APU_TRACE,         TRACE, "apu",             "RECOMP_APU_TRACE",         "APU register and frame trace; [APU-IRQ] line every 5 s") \
     X(AUDIO_HOST,        TRACE, "audio_host",      NULL,                       "host audio playback vs wall clock; [AUDIO-HOST] starve lines (on with apu)") \
     X(APU_LOCK_TRACE,    TRACE, "apu_lock",        NULL,                       "APU model lock: [APU-LOCK] hold and wait histograms per holder every 5 s") \
@@ -297,7 +305,7 @@ extern "C" {
     X(GUEST_PRIORITY,    DEBUG, "guest_priority",  NULL,                       "=0: KeSetBasePriorityThread leaves host thread priorities alone and KeQueryBasePriorityThread reads 0; default 1: the title's priorities reach its host threads where they exclude (native Windows, not Wine, guest threads pinned to one core, guest CPU lock off); =2: everywhere (A/B)") \
     X(GUEST_QUANTUM,     DEBUG, "guest_quantum",   "RECOMP_GUEST_QUANTUM",     "=ms: a guest thread that has held the guest CPU (RECOMP_GUEST_LOCK) this long with another waiting hands it over at its next kernel call (default 4; 0: at every kernel call)") \
     X(GUEST_SCHED,       DEBUG, "guest_sched",     NULL,                       "=1: with the guest CPU lock on and guest_priority not 0, the guest CPU follows the title's thread priorities: a release goes to the highest-priority waiter, a holder that outranks every waiter keeps it, the priority query reads the stored value and another guest thread's suspend is counted guest-side (default 0: FIFO, priorities as guest_priority says)") \
-    X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock") \
+    X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock; =guest: the guest's own structure") \
     X(ASYNC_IO,          DEBUG, "async_io",        "RECOMP_ASYNC_IO",          "asynchronous file I/O") \
     X(UNIMPL_TRAP,       DEBUG, "unimpl_trap",     "RECOMP_UNIMPL_TRAP",       "stop at an unimplemented instruction") \
     X(D3D11_MEMO,        DEBUG, "d3d11_memo",      "RECOMP_D3D11_MEMO",        "=0: no D3D11 memo (state shadows, texture stages, stage-loop views)") \

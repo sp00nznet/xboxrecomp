@@ -98,6 +98,20 @@ def _reason_class(reason):
     return "join"
 
 
+# mul and imul set CF and OF (upstream 47ea2b63 took them out of
+# _FLAGS_UNDEFINED); a condition they cannot answer reads SF, ZF, AF or PF,
+# which the ISA leaves undefined after them.
+_PRODUCT_SETTERS = frozenset({"mul", "imul"})
+
+
+def undefined_after(state):
+    """The reason for a flag a setter's state cannot answer because the ISA
+    leaves it undefined, or None."""
+    if state and state[0] in _PRODUCT_SETTERS:
+        return f"undefined after {state[0]}"
+    return None
+
+
 def _flag_names(bits):
     return ",".join(name for bit, _, name in _L.FLAG_BITS if bits & bit)
 
@@ -108,6 +122,8 @@ def _in_block_reason(insns, k, cond):
     instruction that clears the state. None means the state came in empty."""
     for j in range(k - 1, -1, -1):
         m = insns[j].mnemonic
+        if m in _PRODUCT_SETTERS:
+            return f"in-block undefined after {m}"
         if m in _SETTERS or m.startswith("rep"):
             return f"in-block {m} cannot answer {cond}"
         if m in _L._FLAGS_UNDEFINED:

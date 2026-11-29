@@ -1,10 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 project(kernel_regressions_test C)
-include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)
-if(NOT WIN32)
-    xr_test_refuse("This synthetic-memory regression uses Windows VirtualAlloc")
-    return()
-endif()
 set(CMAKE_C_STANDARD 11)
 # Under tests/CMakeLists.txt the whole suite shares one runtime build.
 if(NOT TARGET xboxrecomp)

@@ -43,10 +43,11 @@ def test_a_join_with_two_readers_writes_only_the_bits_read():
 
 
 def test_cf_at_a_join_comes_from_the_carry_local():
-    # test ecx,ecx; jz alt; cmp eax,1; jmp join; alt: stc; mul ecx;
-    # join: jb out; nop; out: ret. mul leaves no lazy state, but every edge
+    # test ecx,ecx; jz alt; cmp eax,1; jmp join; alt: stc; rdtsc;
+    # join: jb out; nop; out: ret. rdtsc leaves no lazy state, but every edge
     # keeps _cf current, so jb reads it and nothing is written to g_eflags.
-    code, ff = lift('85c97405' '83f801' 'eb03' 'f9f7e1' '7201' '90' 'c3')
+    # (This used mul, which has a CF rule since upstream 47ea2b63.)
+    code, ff = lift('85c97405' '83f801' 'eb03' 'f90f31' '7201' '90' 'c3')
     assert 'if (_cf /* join eflags */)' in code, code
     assert 'g_eflags' not in body(code).replace('/* join eflags */', '')
     assert ff.summary()['live_unassigned'] == 0
@@ -89,18 +90,19 @@ def test_a_predecessor_ending_in_a_jcc_writes_before_it():
     assert ff.summary()['live_unassigned'] == 0
 
 
-def test_a_merge_whose_later_reader_it_cannot_answer_becomes_a_join():
+def test_a_read_after_a_call_takes_the_callees_flags():
     # test ecx,ecx; jz alt; cmp eax,1; jmp join; alt: cmp bl,1;
-    # join: call next; next: js out; nop; out: ret. The merged compare
-    # cannot give js (the widths differ), and the js sits past a call, so
-    # the merge block reads g_eflags and both edges write SF. The read after
-    # the call is listed: the callee may rewrite g_eflags.
+    # join: call next; next: js out; nop; out: ret. Since upstream fdebc22b
+    # a call leaves the flags in g_eflags (a callee whose returned flags are
+    # read publishes them, _flag_boundaries), so the js reads g_eflags and
+    # the compares before the call write nothing for it. This used to make
+    # the merge block a join whose edges wrote SF, listed as across-call.
     code, ff = lift('85c97405' '83f801' 'eb03' '80fb01' 'e800000000'
                     '7801' '90' 'c3')
     assert '_flags /*' not in body(code), code
-    assert len(edge_writes(code)) == 2, code
-    (join,) = ff.to_json()['join_eflags']['partial_joins']
-    assert [e['class'] for e in join['edges']] == ['across-call']
+    assert '((g_eflags >> 7) & 1u) /* eflags */' in code, code
+    assert edge_writes(code) == [], code
+    assert ff.to_json()['join_eflags']['partial_joins'] == []
 
 
 def test_stc_after_a_join_keeps_the_join_state():

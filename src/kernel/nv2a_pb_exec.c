@@ -3306,8 +3306,11 @@ static void vsh_transform(uint32_t index, XfVert *xv)
      * already surface units): use w = 1, as the D3D11/Metal epilogues do and
      * as xemu's clampAwayZeroInf keeps such a vertex in front of the eye.
      * 1 rather than xemu's 2^-64: 1/w then cannot overflow the CPU LOD
-     * quotient, and the triangle keeps the unit-w fast path. */
-    if (xv->w == 0.0f)
+     * quotient, and the triangle keeps the unit-w fast path. +inf is the
+     * reciprocal of a pre-transformed vertex's 0 RHW (2D quads, movies) and
+     * is drawn at w = 1 too (upstream b43e8dbf); the "finite" test below
+     * would otherwise drop it. */
+    if (xv->w == 0.0f || (isinf(xv->w) && xv->w > 0.0f))
         xv->w = 1.0f;
     for (k = 0; k < 4; k++) {
         float c = o.o[NV2A_VSH_O_D0][k], s = o.o[NV2A_VSH_O_D1][k];

@@ -2,13 +2,19 @@ cmake_minimum_required(VERSION 3.20)
 project(mmx_integer_test C)
 set(CMAKE_C_STANDARD 11)
 add_executable(mmx_integer_test test_main.c)
-# _mm_shuffle_pi16 and the extract/insert forms are SSE, not baseline MMX.
-# Only x86 compilers know the flags; elsewhere the test builds its stub and
-# skips (exit 77).
-# The processor name's case varies by host (AMD64 on Windows, amd64 on BSD).
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" mmx_cpu)
-if(NOT MSVC AND mmx_cpu MATCHES "^(x86_64|amd64|i[3-6]86|x86)$")
-    target_compile_options(mmx_integer_test PRIVATE -mmmx -msse)
+# Shuffle and extract/insert need SSE. Preserve the existing flags for x86
+# targets, but omit them when any target architecture is non-x86.
+if(NOT MSVC)
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("
+#if !defined(__i386__) && !defined(__x86_64__) && !defined(_M_IX86) && !defined(_M_X64)
+#error not x86
+#endif
+int main(void) { return 0; }
+" MMX_TEST_TARGET_X86)
+    if(MMX_TEST_TARGET_X86)
+        target_compile_options(mmx_integer_test PRIVATE -mmmx -msse)
+    endif()
 endif()
 enable_testing()
 add_test(NAME mmx_integer_test COMMAND mmx_integer_test)

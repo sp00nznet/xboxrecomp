@@ -34,6 +34,32 @@
 #define DPRINTF(fmt, ...) do { } while (0)
 #endif
 
+/* RECOMP_APU_SSL_ADVANCE=1: a stream voice passes through an empty segment
+ * list to the other one, and a list it has played is empty until the title
+ * writes it again.
+ *
+ * xemu leaves a stream voice whose next list is empty on that list for good,
+ * repeating its done notification every frame, and replays a finished list
+ * the title has not refilled yet. DirectSound (XDK 5849) refills the list
+ * that just finished and expects the voice to go on through an empty one:
+ * starved for a moment, it puts the next packet in the other list. Under
+ * xemu's rule that packet waited behind the empty list, was played after
+ * later segments or replayed, and DirectSound's lists stayed out of step
+ * with the voice for the rest of the stream. Burnout 3's attract-mode
+ * trailer then dropped 15-40 ms at every packet (every 0.8-1.5 s) from the
+ * first starved moment to the end of the movie. With this the stream misses
+ * one frame or a few and carries on. Off by default: one title so far. */
+static int s_ssl_advance = -1;
+
+static bool apu_ssl_advance(void)
+{
+    if (s_ssl_advance < 0) {
+        const char *e = recomp_env(RENV_APU_SSL_ADVANCE);
+        s_ssl_advance = e && *e && strcmp(e, "0");
+    }
+    return s_ssl_advance != 0;
+}
+
 /* ============================================================
  * Voice list register table
  * ============================================================ */
@@ -133,7 +159,13 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
  * That makes updates of disjoint bits safe only. A caller that reads a field,
  * computes from it and writes it back (envelope state and counters, CBO, an
  * end-of-buffer voice_off decided from a CBO read earlier) can still lose to
- * the other thread writing the same field in between. */
+ * the other thread writing the same field in between.
+ *
+ * The same race cost Burnout 3 a VOICE_OFF landing between the frame thread's
+ * read and write of PAR_STATE: the voice played its sample out, and StopEx,
+ * waiting for the idle-voice trap, froze the game 79-929 ms about once in
+ * 5000 stops (upstream fixed it per field with InterlockedCompareExchange;
+ * this CAS is the same fix). */
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                            hwaddr offset, uint32_t mask, uint32_t val)
 {
@@ -1407,6 +1439,24 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                          ssl_now(), v, 'A' + ssl_index, count);
         }
 
+        /* An empty list is passed through like a finished one when the
+         * other holds segments the title wrote since it was played
+         * (apu_ssl_advance; played lists are emptied below). */
+        if (count == 0 && persist && apu_ssl_advance()
+                && d->vp.ssl[v].count[ssl_index ^ 1] != 0) {
+            set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE + ssl_index,
+                              NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+            ssl_index ^= 1;
+            ssl_seg = 0;
+            d->vp.ssl[v].ssl_index = ssl_index;
+            d->vp.ssl[v].ssl_seg = 0;
+            voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
+                           NV_PAVS_VOICE_PAR_OFFSET_CBO, 0);
+            cbo = 0;
+            page = d->vp.ssl[v].base[ssl_index];
+            count = d->vp.ssl[v].count[ssl_index];
+        }
+
         if (count == 0) {
             if (s_ssl_on > 0 && persist && !s_ssl_dry_at[v]) {
                 s_ssl_dry_at[v] = apu_irq_stats.se_frames | 1u;
@@ -1577,6 +1627,8 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                 /* Move to next segment */
             } else {
                 int next_index = (ssl_index + 1) % 2;
+                if (apu_ssl_advance())
+                    d->vp.ssl[v].count[ssl_index] = 0;
                 d->vp.ssl[v].ssl_index = next_index;
                 d->vp.ssl[v].ssl_seg = 0;
                 qatomic_and(&d->vp.ssl[v].armed, ~(1u << ssl_index));
@@ -1714,6 +1766,7 @@ static void voice_process(MCPXAPUState *d,
     bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
     unsigned int channels = stereo ? 2 : 1;
+    unsigned int output_channels = channels;
     bool paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                  NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
 
@@ -1890,6 +1943,7 @@ static void voice_process(MCPXAPUState *d,
                                      NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
         if (hrtf_handle != HRTF_NULL_HANDLE) {
             hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
+            output_channels = 2;
         }
     }
 
@@ -1913,7 +1967,8 @@ static void voice_process(MCPXAPUState *d,
         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
         f->gain_prev[b] = g;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += (g0 + step * (i + 1)) * samples[i][b % channels];
+            mixbins[bin[b]][i] +=
+                (g0 + step * (i + 1)) * samples[i][b % output_channels];
         }
     }
     d->vp.filters[v].gain_valid = true;
@@ -2076,6 +2131,11 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 {
     VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
 
+    /* Idle voices found by the walk: the first in walk order, and the first
+     * after the voice trapped last time. */
+    uint16_t first_idle = 0xFFFF, next_idle = 0xFFFF;
+    bool past_last = d->vp.idle_trap_last == 0xFFFF;
+
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
     /* Walk the lists first and process after, as xemu does, so the hold can
@@ -2101,13 +2161,10 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 
             if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                /* One trap at a time: once the front end is trapped, a second
-                 * idle voice in the same frame would overwrite FEDECPARAM
-                 * before the ISR has read the first. The rest trap on later
-                 * frames, after the ISR has resumed the front end. */
-                if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
-                        != NV_PAPU_FECTL_FEMETHMODE_TRAPPED)
-                    fe_method(d, SE2FE_IDLE_VOICE, v);
+                if (first_idle == 0xFFFF)
+                    first_idle = v;
+                if (past_last && next_idle == 0xFFFF)
+                    next_idle = v;
             } else if (vwd->queue_len < MCPX_HW_MAX_VOICES) {
                 vwd->queue[vwd->queue_len].voice = v;
                 vwd->queue[vwd->queue_len].list = list;
@@ -2119,6 +2176,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                     DPRINTF("Voice work queue full, voice %u not mixed\n", v);
                 }
             }
+            if (v == d->vp.idle_trap_last)
+                past_last = true;
             d->regs[current] = d->regs[next];
         }
     }
@@ -2130,6 +2189,25 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         voice_process(d, mixbins, d->vp.sample_buf,
                       (uint16_t)vwd->queue[i].voice, vwd->queue[i].list);
     vwd->queue_len = 0;
+
+    /* One trap at a time: a second idle voice in the same frame would
+     * overwrite FEDECPARAM before the ISR has read the first; the rest trap
+     * on later frames, once the ISR has resumed the front end. Each frame
+     * takes the next idle voice after the one trapped last, wrapping round.
+     * Starting from the list head every frame starved the voices behind one
+     * the title leaves listed: DirectSound frees a multi-voice stream only on
+     * its last voice's notice and ignores the others, and MechAssault spun
+     * for ever stopping its menu music (voice 0xF2 trapped every frame, 0xF4
+     * never). */
+    {
+        uint16_t pick = next_idle != 0xFFFF ? next_idle : first_idle;
+        if (pick != 0xFFFF
+                && (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+                       != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+            fe_method(d, SE2FE_IDLE_VOICE, pick);
+            d->vp.idle_trap_last = pick;
+        }
+    }
 
     vp_trace_positions(d);
     vp_stat_report(d);
@@ -2200,6 +2278,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
     memset(d->vp.hold_exempt, 0, sizeof(d->vp.hold_exempt));
+    d->vp.idle_trap_last = 0xFFFF;
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }

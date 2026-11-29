@@ -1342,14 +1342,20 @@ int xbox_ramfs_query_volume(HANDLE h, PXBOX_IO_STATUS_BLOCK ios, PVOID info,
     } else if (cls == XboxFileFsSizeInformation) {
         PXBOX_FILE_FS_SIZE_INFORMATION s = (PXBOX_FILE_FS_SIZE_INFORMATION)info;
         uint64_t cap = cap_bytes();
+        /* The store backs the cache partitions, which XMountUtilityDrive
+         * checks against the cluster size the XBE's init flags ask for
+         * (Turok: Evolution, 64 KB): a fixed 16 KB fails the mount. Usage is
+         * still counted in FATX's 16 KB clusters (RAMFS_CLUSTER). */
+        ULONG spc = xbox_utility_sectors_per_cluster();
+        uint64_t cs = 512ull * spc;
         s->BytesPerSector = 512;
-        s->SectorsPerAllocationUnit = 32;
-        s->TotalAllocationUnits.QuadPart = (LONGLONG)(cap / RAMFS_CLUSTER);
+        s->SectorsPerAllocationUnit = spc;
+        s->TotalAllocationUnits.QuadPart = (LONGLONG)(cap / cs);
         /* What a write could get: the seeds make_room would drop count as
          * free, so a title that checks before it writes sees the room too. */
         uint64_t used = s_used - droppable_bytes(NULL);
         s->AvailableAllocationUnits.QuadPart =
-            (LONGLONG)(used < cap ? (cap - used) / RAMFS_CLUSTER : 0);
+            (LONGLONG)(used < cap ? (cap - used) / cs : 0);
         ios->Status = *st = STATUS_SUCCESS;
         ios->Information = sizeof *s;
     } else if (cls == XboxFileFsVolumeInformation) {

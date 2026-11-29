@@ -41,3 +41,6 @@ tools/split/output/
 # tests/tex_pack fixtures, written to the working directory when the test
 # runs outside its build dir
 /*.pack
+
+# tools.capture output holds extracted game bytes
+cases/local/

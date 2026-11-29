@@ -15,8 +15,9 @@ One test per mode, one process each, because the switches are read once and cach
 
 | Test | What it checks |
 |---|---|
-| `memory_regressions_default` | No switch set. Pins what every title gets today: reuse hands a freed block over whole, a freed contiguous block is reused (this fork's first-fit contiguous arena works in every mode), an explicit high base is not honoured. A change to the default fails here. Every mode but `heap_quarantine` also checks that a page allocation owns whole pages: `NtAllocateVirtualMemory` of 0x46500 bytes reports 0x47000, and the next small block starts past it. Before, it started in the last page, so when JSRF made that buffer read-only, zeroing the next block faulted on 4 KB host pages (Proton). |
+| `memory_regressions_default` | No switch set. Pins what every title gets today: reuse splits a freed block with 64 KB or more to spare and hands a smaller one over whole, a freed contiguous block is reused (this fork's first-fit contiguous arena works in every mode), an explicit high base is not honoured. A change to the default fails here. Every mode but `heap_quarantine` also checks that a page allocation owns whole pages: `NtAllocateVirtualMemory` of 0x46500 bytes reports 0x47000, and the next small block starts past it. Before, it started in the last page, so when JSRF made that buffer read-only, zeroing the next block faulted on 4 KB host pages (Proton). |
 | `memory_regressions_reclaim_zero` | `RECOMP_HEAP_RECLAIM=0`, which must mean off: a game may default the switch on, and 0 is how a run turns it back off. The default mode's checks. |
+| `memory_regressions_heap_split_off` | `RECOMP_HEAP_SPLIT=0`: reuse hands a freed block over whole, as before the split. |
 | `memory_regressions_heap_reclaim` | `RECOMP_HEAP_RECLAIM=1`. The first table below. |
 | `memory_regressions_heap_quarantine` | `RECOMP_HEAP_RECLAIM=1` with `RECOMP_HEAP_QUARANTINE=64`. The quarantine table below. |
 | `memory_regressions_contig_avoid_image` | `RECOMP_CONTIG_AVOID_IMAGE=1`, the default spelled out: a contiguous block lands outside the loaded image, as in every mode but the next. |

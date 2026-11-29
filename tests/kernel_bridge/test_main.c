@@ -103,12 +103,29 @@ int main(void)
     *(uint32_t *)(mem + THUNK_VA + 12) = 0x80000000u | 254u;
     *(uint32_t *)(mem + THUNK_VA + 16) = 0x80000000u | 143u;
     *(uint32_t *)(mem + THUNK_VA + 20) = 0x80000000u | 124u;
+    /* Words before the table. A preceding run ends in its own NULL, so the
+     * fork's lookbehind runs only when the word below the base is NULL; it
+     * takes the valid ordinal and must leave the words past it alone. */
+    *(uint32_t *)(mem + THUNK_VA - 4) = 0;
+    *(uint32_t *)(mem + THUNK_VA - 8) = 0x80000000u | 173u;
+    *(uint32_t *)(mem + THUNK_VA - 12) = 0xF2345678u;
+    *(uint32_t *)(mem + THUNK_VA - 16) = 0x80000000u;
+    *(uint32_t *)(mem + THUNK_VA - 20) = 0x80000000u | 379u;
     xbox_kernel_set_thunk_address(THUNK_VA, 6);
     /* The lock on before init: its join makes this thread the guest main. */
     recomp_env_set(RENV_GUEST_LOCK, "1");
     xbox_GuestCpuReloadConfig();
     xbox_kernel_bridge_init();
     check(xbox_GuestCpuHeld(), "bridge init joined the guest CPU (lock on)", NULL);
+
+    check(recomp_lookup_kernel(*(uint32_t *)(mem + THUNK_VA - 8)) != NULL,
+          "a valid lookbehind ordinal still resolves", NULL);
+    check(*(uint32_t *)(mem + THUNK_VA - 12) == 0xF2345678u,
+          "lookbehind preserves unrelated high-bit data", NULL);
+    check(*(uint32_t *)(mem + THUNK_VA - 16) == 0x80000000u,
+          "lookbehind preserves ordinal zero", NULL);
+    check(*(uint32_t *)(mem + THUNK_VA - 20) == (0x80000000u | 379u),
+          "lookbehind preserves an out-of-range ordinal", NULL);
 
     /* bridge_init rewrites the entry in place to a synthetic VA. */
     recomp_func_t fn = recomp_lookup_kernel(*(uint32_t *)(mem + THUNK_VA));

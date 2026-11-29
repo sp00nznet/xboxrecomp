@@ -17,6 +17,10 @@
 #include "kernel.h"
 #include "guest_time.h"
 #include "kernel_guest_unwind.h"
+#include "recomp_env.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ============================================================================
  * Helper: Convert NT 100ns interval to Win32 milliseconds
@@ -304,13 +308,38 @@ static DWORD sync_wait_many(DWORD n, const HANDLE *h, BOOL all, DWORD ms,
     return xbox_GuestUnwindWait(n, h, all, ms, alertable);
 }
 
+/*
+ * RECOMP_TRACE=wait (RECOMP_WAIT_LOG=1): a debug aid, off by default. Logs each single-object wait
+ * that timed out or lasted at least 500 ms, with the thread, handle, timeout and
+ * result. It changes no wait's behaviour; it only adds a stderr line after the
+ * wait. Use it to see what a title is blocked on.
+ */
+static int wait_log_on(void)
+{
+    return recomp_env_on(RENV_WAIT_LOG);
+}
+
+static void wait_log(const char *who, HANDLE h, DWORD ms, DWORD result,
+                     ULONGLONG t0)
+{
+    ULONGLONG waited = GetTickCount64() - t0;
+    if (result != WAIT_TIMEOUT && waited < 500)
+        return;
+    fprintf(stderr, "  [WAIT] %s tid=%lu handle=%p timeout=%lu ms result=%lu waited=%llu ms\n",
+            who, (unsigned long)GetCurrentThreadId(), (void *)h,
+            (unsigned long)ms, (unsigned long)result, (unsigned long long)waited);
+}
+
 NTSTATUS __stdcall xbox_NtWaitForSingleObject(
     HANDLE Handle,
     BOOLEAN Alertable,
     PLARGE_INTEGER Timeout)
 {
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     DWORD result = sync_wait_one(Handle, ms, Alertable, sync_virtual_due(Timeout));
+    if (wait_log_on())
+        wait_log("NtWaitForSingleObject", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -330,7 +359,10 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
      */
     (void)WaitMode;
 
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     result = sync_wait_one(Handle, ms, Alertable, sync_virtual_due(Timeout));
+    if (wait_log_on())
+        wait_log("NtWaitForSingleObjectEx", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 
@@ -368,9 +400,18 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
     (void)WaitReason;
     (void)WaitMode;
 
+    /* Object is the host handle the bridge resolved for the dispatcher object
+     * (ke_guest_event / ke_shadow / a handle token), not the guest KEVENT
+     * address. An unresolved object arrives as a value the shim does not know,
+     * and the wait fails with STATUS_UNSUCCESSFUL -- which is what a title sees
+     * on Win32 for a handle that is not one, and what BlockOnTime-style loops
+     * are written against. It must not be dereferenced to find that out. */
     HANDLE hObject = (HANDLE)Object;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
     DWORD result = sync_wait_one(hObject, ms, Alertable, sync_virtual_due(Timeout));
+    if (wait_log_on())
+        wait_log("KeWaitForSingleObject", hObject, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
 }
 

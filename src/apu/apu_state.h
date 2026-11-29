@@ -455,6 +455,7 @@ typedef struct MCPXAPUVPState {
      * native Windows. So it is an upper bound on the wakes, which is why
      * the ctest only asserts a floor (a wake that works shows up). */
     uint64_t hold_wakes;
+    uint16_t idle_trap_last;   /* the idle voice trapped last; see mcpx_apu_vp_frame */
 
     struct {
         int current_entry;
@@ -559,6 +560,14 @@ struct MCPXAPUState {
     int64_t pace_drain_us;      /* when that queue last fell or sat below high */
     bool pace_stalled;          /* device stopped consuming: host-clock pacing,
                                  * periods dropped (mcpx_apu_pace_step) */
+    bool pace_frames;           /* pace each frame, not each period
+                                 * (RECOMP_APU_PACE_FRAMES, default on) */
+    int pace_span_us;           /* eight frames take this long (pace_frames) */
+    unsigned pace_full_asks;    /* pacing asks refused at a full queue */
+    bool seq_ran;               /* the VP has rendered since the sequencer last
+                                 * stayed off (mcpx_apu_frame_kind) */
+    bool seq_off;               /* the sequencer reads off; since seq_off_us */
+    int64_t seq_off_us;
 
     struct {
         struct {
@@ -626,6 +635,21 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us);
 /* The period pace_step admitted was rendered: spend its credit. A pass that
  * renders nothing (front end trapped) spends none. */
 void mcpx_apu_pace_rendered(MCPXAPUState *d);
+/* With pace_frames, pace_step asks per frame and this charges each one
+ * (frame: its ep_frame_div before rendering). */
+void mcpx_apu_pace_frame_rendered(MCPXAPUState *d, int frame);
+
+/* What the frame thread does with the next 32-sample frame, from SECTL and
+ * FECTL: render it through the VP, nothing while the front end is trapped or
+ * the sequencer is briefly stopped, or a lightweight frame (software mixer and
+ * test tone only). See apu_core.c. */
+enum {
+    APU_FRAME_RENDER,
+    APU_FRAME_TRAPPED,
+    APU_FRAME_HELD,
+    APU_FRAME_LIGHT,
+};
+int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us);
 
 /* The GP and EP clock at about 160 MHz: one APU frame (32 samples at
  * 48 kHz) is about this many DSP cycles. */

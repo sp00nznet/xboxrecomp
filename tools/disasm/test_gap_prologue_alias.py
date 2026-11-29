@@ -1,13 +1,12 @@
 """The past-padding gap sweep leaves alias bodies whole.
 
 A method reached only through a vtable is an alias entry, not a function, when
-the sweep runs, so its bytes looked like a gap. Jet Set Radio Future's
-0x000304F0 sits after a ret and padding and opens with `sub esp, 0x104`, so the
-sweep made it a function start, and the build then cut it at 0x00030570, a weak
-immediate-reference start on one of its own switch arms. Three of its four
-arms fell outside the body; the dispatch was lifted as an indirect tail jump
-that missed at run time and returned with the 0x104-byte frame still on the
-stack.
+the sweep runs, so its bytes looked like a gap. In a title, such a method sat
+after a ret and padding and opened with `sub esp, 0x104`, so the sweep made it
+a function start, and the build then cut it at a weak immediate-reference
+start on one of its own switch arms. Three of its four arms fell outside the
+body; the dispatch was lifted as an indirect tail jump that missed at run time
+and returned with the 0x104-byte frame still on the stack.
 
 The same blind spot split out-of-line tails that only the alias reaches by a
 jcc, turning each branch into a call to a new function.

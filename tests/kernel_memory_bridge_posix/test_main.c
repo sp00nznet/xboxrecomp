@@ -78,12 +78,12 @@ enum { ORD_MMALLOC = 165, ORD_MMALLOCEX = 166, ORD_MMFREE = 171,
        ORD_KEWAIT = 159, ORD_NTDUP = 197, ORD_NTWAIT = 233, ORD_OBREF = 246,
        ORD_OBDEREF = 250, ORD_PSCREATE = 255, ORD_PSTERM = 258,
        ORD_NTWRITE = 236, ORD_NTQUERYINFO = 211, ORD_NTPROTECT = 204,
-       ORD_MMSETPROTECT = 182 };
+       ORD_MMSETPROTECT = 182, ORD_KEQUERYPRIO = 124, ORD_KESETPRIO = 143 };
 static const uint32_t ORDS[] = { ORD_MMALLOC, ORD_MMALLOCEX, ORD_MMFREE,
     ORD_MMQUERYSIZE, ORD_NTALLOC, ORD_NTCLOSE, ORD_NTCREATE, ORD_NTFREE,
     ORD_NTSETINFO, ORD_KEWAIT, ORD_NTDUP, ORD_NTWAIT, ORD_OBREF, ORD_OBDEREF,
     ORD_PSCREATE, ORD_PSTERM, ORD_NTWRITE, ORD_NTQUERYINFO, ORD_NTPROTECT,
-    ORD_MMSETPROTECT };
+    ORD_MMSETPROTECT, ORD_KEQUERYPRIO, ORD_KESETPRIO };
 #define NORDS (sizeof ORDS / sizeof ORDS[0])
 
 static uint32_t g_thunks, g_stack, g_scratch;
@@ -418,7 +418,10 @@ static void test_protect_next_alloc(void)
     sigaction(SIGSEGV, &old_segv, NULL);
     sigaction(SIGBUS, &old_bus, NULL);
     snprintf(d, sizeof d, "status 0x%08X, got 0x%08X", st, b);
-    check(st == 0 && b == a + 0x2000, "the next allocation follows it", d);
+    /* NtAllocateVirtualMemory with no base is 64 KB-aligned since upstream
+     * v0.18.0, so the next region starts on the next 64 KB boundary past a. */
+    check(st == 0 && b == ((a + 0x2000 + 0xFFFFu) & ~0xFFFFu),
+          "the next allocation follows it", d);
     check(!faults(GP(b + 0xFFF), 1), "and is writable", NULL);
     if (hp == 0x1000)
         check(faults(GP(a), 1), "the read-only block still faults on write", NULL);
@@ -656,6 +659,29 @@ static void test_threads(void)
     st = CALL(ORD_NTWAIT, h, 0, zero);
     snprintf(d, sizeof d, "status 0x%08X", st);
     check(st == 0x102, "NtWaitForSingleObject times out while it runs", d);
+
+    /* Thread priority, through the guest thread object the title holds.
+     *
+     * Ke*BasePriorityThread take a PKTHREAD, not a handle. The bridge passed
+     * XBOX_TO_NATIVE(object) -- a native pointer into guest memory -- and the
+     * implementation cast it straight to a HANDLE, so every call landed on a
+     * value that was never a thread handle: the set did nothing and the query
+     * answered 0 whatever had been asked for. Done while the thread still
+     * runs, because a terminated thread has no priority to carry. */
+    {
+        LONG prev = (LONG)CALL(ORD_KESETPRIO, obj, (uint32_t)2);
+        LONG got  = (LONG)CALL(ORD_KEQUERYPRIO, obj);
+        snprintf(d, sizeof d, "set returned %d, query returned %d", prev, got);
+        /* In this fork a title's priorities reach its host threads only
+         * where a time-critical thread really runs alone
+         * (xbox_GuestPriorityOn); on POSIX that is off, and the
+         * bridge answers 0 instead of a value the title would loop on. */
+        if (xbox_GuestPriorityOn())
+            check(got == 2, "KeSetBasePriorityThread reaches the thread", d);
+        else
+            check(prev == 0 && got == 0,
+                  "without guest priority the set and query answer 0", d);
+    }
 
     g_worker_go = 1;
     st = CALL(ORD_NTWAIT, h, 0, 0);

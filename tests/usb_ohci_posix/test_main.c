@@ -8,9 +8,9 @@
  * aperture stayed plain zeroed memory and xbox_OhciHandleMmio returned 0, so
  * a title's USB driver found no controller and no pad.
  *
- * A host without a trapped-MMIO decoder (anything but arm64 or x86-64 Linux
- * here) keeps the model off by design; the test checks that it says so and
- * exits 77.
+ * A host without a trapped-MMIO decoder (anything but POSIX arm64 or Linux
+ * x86-64 here) keeps the model off by design; the test checks that it says
+ * so and exits 77.
  */
 #include "xbox_memory_layout.h"
 #include "ohci.h"

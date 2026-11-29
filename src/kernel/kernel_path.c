@@ -82,6 +82,8 @@ static const path_rule s_rules[] = {
      * game dir. So only the directories a title writes move, one rule each. */
     { "\\Device\\Harddisk0\\Partition1\\CACHE", 2, "\\TitleCache","/TitleCache" },
     { "\\Device\\Harddisk0\\Partition1\\",    0, NULL,         NULL          },
+    /* The bare device, for a title that opens the volume itself. */
+    { "\\Device\\CdRom0",                     0, NULL,         NULL          },
     /* The rest of the disk. Partition 0 is the whole raw device, 2 holds
      * system data, and 3-5 are the per-title caches behind X:, Y: and Z:.
      * Without these the path layer reported "Unrecognized Xbox path" and
@@ -1342,88 +1344,73 @@ static void mkdir_p(const char* path)
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "mkdir %s: %s", tmp, strerror(errno));
 }
 
-/* The Xbox file system is case-insensitive and titles rely on it: a title
- * opens MEDIA\Sound.xwb while the disc holds media/sound.xwb, and on
- * Windows or an APFS default volume that resolves by itself. On a
- * case-sensitive file system (ext4, btrfs: Linux, the Deck) it fails, so
- * when the exact host path is missing each guest-supplied component past
- * `fixed` (the host's own base and sub dir, never rewritten) is matched
- * case-insensitively against its directory. A component with no match
- * ends the walk and the rest stays as the title wrote it, so a create of
- * a new file still lands in the right, existing directory. One warning per
- * path: a title that polls a missing file must not flood the log. */
-#define CASE_WARNED_SLOTS 256
-static uint32_t s_case_warned[CASE_WARNED_SLOTS];
-
-static int case_warn_first(const char* path)
+/* The Xbox's file systems ignore case and titles rely on it: a title asks
+ * for D:\Data\movies\INTRO.bik where the disc has Movies/intro.bik. Each
+ * component of `path` after its first `keep` bytes takes the spelling of the
+ * entry in its directory that matches it ignoring case. A component nothing
+ * matches -- a file about to be created -- and everything after it stays as
+ * asked.
+ *
+ * Every component is read from its directory, including ones lstat already
+ * finds. Returning early when the path exists as spelled is tempting, and was
+ * how this was written: the folding is only needed where the open would
+ * otherwise fail. True of the open, false of the name. On a case-insensitive
+ * host lstat succeeds for any spelling, so macOS handed back whatever the
+ * title asked for while Linux handed back what the disc holds, and two hosts
+ * disagreeing about a translated path is worse than the readdir. */
+static void fold_case(char *path, size_t keep)
 {
-    uint32_t h = 2166136261u;
-    for (const char* p = path; *p; p++)
-        h = (h ^ (unsigned char)*p) * 16777619u;
-    if (!h) h = 1;
-    /* Open addressing; a full table only repeats warnings. Two threads
-     * racing on a slot can at worst warn twice. */
-    for (int i = 0; i < CASE_WARNED_SLOTS; i++) {
-        uint32_t* slot = &s_case_warned[(h + (uint32_t)i) % CASE_WARNED_SLOTS];
-        if (*slot == h) return 0;
-        if (*slot == 0) { *slot = h; return 1; }
-    }
-    return 1;
-}
+    char *comp = path + keep;
 
-static void fix_case(char* path, size_t fixed)
-{
-    struct stat st;
-    char guest[MAX_PATH];
-    size_t pos = fixed;
-    BOOL changed = FALSE;
+    while (*comp == '/')
+        comp++;
 
-    if (lstat(path, &st) == 0 || errno != ENOENT)
-        return;
-    snprintf(guest, sizeof(guest), "%s", path);
+    while (*comp) {
+        char *end = strchr(comp, '/');
+        char save = end ? *end : '\0';
+        char cand[256];
+        int exact = 0, folded = 0;
+        size_t len;
+        DIR *d;
+        struct dirent *e;
+        char parent_end;
 
-    while (path[pos] == '/') pos++;
-    while (path[pos]) {
-        size_t end = pos;
-        char save;
-        DIR* d;
-        struct dirent* e;
-        BOOL found = FALSE;
+        if (end)
+            *end = '\0';
+        len = strlen(comp);
 
-        while (path[end] && path[end] != '/') end++;
-        save = path[end];
-        path[end] = '\0';
-        if (lstat(path, &st) == 0) {
-            path[end] = save;
-        } else {
-            /* Open the parent: path[pos - 1] is the '/' before this one. */
-            path[pos - 1] = '\0';
-            d = opendir(pos > 1 ? path : "/");
-            path[pos - 1] = '/';
-            if (d) {
-                while ((e = readdir(d)) != NULL) {
-                    if (strlen(e->d_name) == end - pos
-                            && strcasecmp(e->d_name, path + pos) == 0) {
-                        memcpy(path + pos, e->d_name, end - pos);
-                        found = changed = TRUE;
-                        break;
-                    }
-                }
-                closedir(d);
-            }
-            path[end] = save;
-            if (!found)
+        parent_end = comp[-1];
+        comp[-1] = '\0';
+        d = opendir(comp == path + 1 ? "/" : path);
+        comp[-1] = parent_end;
+
+        /* `comp` is left alone until the directory has been read. Folding it
+         * in place mid-scan would leave later comparisons matching the
+         * spelling this loop just wrote rather than the one the caller asked
+         * for, so an exact match after a case-insensitive one would never be
+         * seen. */
+        while (d && (e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, comp) == 0) {
+                exact = 1;                        /* as asked: nothing to do */
                 break;
+            }
+            if (!folded && len < sizeof cand && strlen(e->d_name) == len
+                    && strcasecmp(e->d_name, comp) == 0) {
+                memcpy(cand, e->d_name, len);
+                folded = 1;                       /* keep reading for an exact */
+            }
         }
-        pos = end;
-        while (path[pos] == '/') pos++;
-    }
+        if (d)
+            closedir(d);
+        if (!exact && folded)
+            memcpy(comp, cand, len);              /* case differs, length does not */
 
-    /* Warn only when the corrected path is there: a miss further down still
-     * fails the open, and the missing-file report names it instead. */
-    if (changed && lstat(path, &st) == 0 && case_warn_first(guest))
-        xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
-                 "%s: not found; opened %s (case differs)", guest, path);
+        if (end)
+            *end = save;
+        if (!(exact || folded) || !end)
+            return;
+        comp = end + 1;
+    }
 }
 
 static int host_is_dir(const char *p)
@@ -1963,8 +1950,7 @@ translate:
             while (n > 1 && host_path_buf[n - 1] == '/')
                 host_path_buf[--n] = '\0';
         }
-        if (fixed < strlen(host_path_buf))
-            fix_case(host_path_buf, fixed);
+        fold_case(host_path_buf, fixed);
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         /* As the Win32 backend does: the bridge reads back the host path

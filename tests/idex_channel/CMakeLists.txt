@@ -1,10 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 project(idex_channel_regression LANGUAGES C)
-include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)
-if(NOT WIN32)
-    xr_test_refuse("This regression harness currently targets Windows.")
-    return()
-endif()
 # Under tests/CMakeLists.txt the whole suite shares one runtime build.
 if(NOT TARGET xboxrecomp)
     add_subdirectory(../.. xboxrecomp)
