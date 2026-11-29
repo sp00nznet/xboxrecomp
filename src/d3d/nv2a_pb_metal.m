@@ -2663,10 +2663,88 @@ static id<MTLDepthStencilState> depth_state(int depth, int stencil)
  * The low 27 bits of the address compare, so either memory
  * window matches. The target being
  * drawn into is sampled through a copy (s_self), made by a blit between
- * passes. RECOMP_METAL_NO_RTT=1 decodes guest memory instead (A/B). */
+ * passes. RECOMP_METAL_NO_RTT=1 decodes guest memory instead (A/B).
+ *
+ * A texture that starts inside a target, at a whole number of rows down
+ * (nv2a_rt_tex_window), as the D3D11 backend's rt_window_copy: the base
+ * match finds no target, and the decode over it got the write-back's
+ * stock columns, a 4:3 picture of the frame; under hor+ the pass that
+ * samples it was centred as a movie would be, the effect over the 4:3
+ * columns alone. The batch gets a copy of that rectangle of the
+ * target instead (s_win), at host scale, the texture's size, with the
+ * target's pads when the window spans its width (nv2a_rt_window_pad), as
+ * s_self has them, so the pass is a post pass over the padded frame.
+ * Breakdown's post pass reads its 640x480 frame 16 rows down as 640x448. */
 static RenderTarget s_self;   /* tex, w, h: the copy; offset: whose */
+static RenderTarget s_win;    /* tex, w, h, pad: the window copy; offset: the texture's */
+static uint64_t     s_win_copies;
 
 static int aspect_trace(void);
+
+static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, uint32_t x, uint32_t y)
+{
+    uint32_t n = rt->n ? rt->n : 1u;
+    uint32_t pad = nv2a_rt_window_pad(x, t->width, rt->w, rt->pad);
+    uint32_t hw = (t->width + 2u * pad) * n, hh = t->height * n;
+
+    if (!s_win.tex || s_win.w != t->width || s_win.h != t->height || s_win.hw != hw
+            || s_win.hh != hh || [s_win.tex pixelFormat] != [rt->tex pixelFormat]) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:[rt->tex pixelFormat]
+                                         width:hw height:hh mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        [s_win.tex release];
+        s_win.tex = [s_dev newTextureWithDescriptor:td];
+        if (!s_win.tex)
+            return NULL;
+        s_win.w = t->width;
+        s_win.h = t->height;
+        s_win.hw = hw;
+        s_win.hh = hh;
+    }
+    /* The window's columns, with the target's hor+ pads when the copy
+     * keeps them (a frame-wide window) and past them when not. A copy, not
+     * a read, so the target being drawn into serves too, between passes. */
+    {
+        id<MTLBlitCommandEncoder> b;
+        end_encoder();
+        ensure_cmd();
+        b = [s_cmd blitCommandEncoder];
+        [b copyFromTexture:rt->tex
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake((rt->pad + x - pad) * n, y * n, 0)
+                      sourceSize:MTLSizeMake(hw, hh, 1)
+                       toTexture:s_win.tex
+                destinationSlice:0
+                destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+    }
+    s_win.offset = t->offset;
+    s_win.addr = rt->addr + y * rt->pitch;
+    s_win.pad = pad;
+    s_win.n = n;
+    s_win.pitch = rt->pitch;
+    s_win.fmt = rt->fmt;
+    /* A padded copy is a frame copy made this flip, as a blit's is: a
+     * centred 2D batch that reads it where it lies is a lens effect over
+     * the frame and is stretched with it (nv2a_aspect_place_copy).
+     * Breakdown's post pass also reads the frame's own window through a
+     * 16-column strip, which no single triangle of spans. */
+    s_win.copy = pad != 0;
+    s_win.copy_flip = (uint32_t)s_presents;
+    s_win_copies++;
+    {
+        static int said;
+        if (!said++)
+            fprintf(stderr, LOGP "surface 0x%08X sampled %ux%u at +%u,%u (texture 0x%08X):"
+                    " bound as a copy of that window%s\n", rt->offset, t->width, t->height,
+                    x, y, t->offset, pad ? " with its hor+ pads" : "");
+    }
+    return &s_win;
+}
 
 static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
 {
@@ -2701,8 +2779,21 @@ static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
         }
         return rt;
     }
-    if (!self)
+    if (!self) {
+        /* No target starts at the texture: one may hold it as a window. */
+        for (i = 0; i < RT_MAX; i++) {
+            RenderTarget *rt = &s_rt[i];
+            uint32_t x, y;
+            if (!rt->tex || !nv2a_rt_tex_window(t->offset, t->color, t->pitch, t->width,
+                                                t->height, rt->addr, rt->fmt, rt->pitch, rt->w,
+                                                rt->h, &x, &y))
+                continue;
+            if (rt_drop_if_stale(rt, "bind"))
+                continue;
+            return rt_window_copy(rt, t, x, y);
+        }
         return NULL;
+    }
     /* copyFromTexture:toTexture: wants equal sizes: the source's host size. */
     if (!s_self.tex || s_self.w != self->w || s_self.h != self->h
             || s_self.hw != self->hw || s_self.hh != self->hh) {
@@ -5238,7 +5329,8 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                 " %llu decode syncs, %llu pitch-alias binds, %llu stale drops,"
                 " %llu evictions lost, %llu grows, %llu partial clears;"
                 " shaders %llu vs + %llu fs, %llu compile errors;"
-                " %llu z-clears, %llu depth draws, %llu rt binds (%llu self copies);"
+                " %llu z-clears, %llu depth draws, %llu rt binds (%llu self copies,"
+                " %llu window copies);"
                 " %llu window presents (%s); %llu flushes,"
                 " %llu at GET_REPORT\n",
                 (unsigned long long)s_presents, surface_offset,
@@ -5256,6 +5348,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                 (unsigned long long)s_compile_errors,
                 (unsigned long long)s_zclears, (unsigned long long)s_draws_z,
                 (unsigned long long)s_rtt_binds, (unsigned long long)s_self_copies,
+                (unsigned long long)s_win_copies,
                 (unsigned long long)s_window_presents,
                 s_layer ? "CAMetalLayer slots" : "texture readback",
                 (unsigned long long)s_flushes, (unsigned long long)s_report_commits);

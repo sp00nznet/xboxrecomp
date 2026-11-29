@@ -2205,6 +2205,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_draws_z | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_rtt_binds | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_self_copies | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_metal.m | - | s_win_copies | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_stale_drops | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_retired | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_evict_lost | file_static | keep | - | stats counter |
@@ -2284,6 +2285,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_dss | file_static | keep | - | depth-stencil states keyed by state key |
 | src/d3d/nv2a_pb_metal.m | - | s_dss_n | file_static | keep | - | DSS cache fill count |
 | src/d3d/nv2a_pb_metal.m | - | s_self | file_static | reset | renderer.metal | self-sample copy of a guest frame target |
+| src/d3d/nv2a_pb_metal.m | - | s_win | file_static | reset | renderer.metal | window copy of a guest frame target (a texture inside it) |
+| src/d3d/nv2a_pb_metal.m | rt_window_copy | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_metal.m | rt_texture | off | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | rt_texture | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_metal.m | aspect_trace | on | local_static | keep | - | cached env read |

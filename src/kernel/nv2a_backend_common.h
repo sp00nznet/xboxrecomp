@@ -586,6 +586,21 @@ static inline int nv2a_rt_tex_window(uint32_t tex_addr, uint32_t color, uint32_t
     return *y + tex_h <= rt_h && *x + tex_w <= rt_w;
 }
 
+/* Hor+: the pad a window copy (nv2a_rt_tex_window) of a padded target
+ * carries. A window across the target's whole width (x 0, the target's
+ * columns) is the frame's rows, so its copy keeps the frame's pads, as the
+ * self copy does: the pass that samples it then samples a padded target
+ * and is stretched over the wide frame (nv2a_aspect_place), reading the
+ * pads it has. Unpadded, Breakdown's post pass (its 640x448 window of the
+ * 640x480 frame) was a flat target: centred, it painted the effect over
+ * the 4:3 columns alone, a step at the old edges. A narrower
+ * window is a piece of the frame with no pads of its own: unpadded. */
+static inline uint32_t nv2a_rt_window_pad(uint32_t x, uint32_t tex_w, uint32_t rt_w,
+                                          uint32_t rt_pad)
+{
+    return x == 0 && tex_w == rt_w ? rt_pad : 0u;
+}
+
 /* Whether a (target format, target pitch, texture format, texture pitch)
  * key is new to one trace's seen-set, so a trace says each distinct pair
  * once. A small open-addressed set (NV2A_PAIR_SET slots, the caller's);
@@ -2348,7 +2363,17 @@ static inline void nv2a_rt_guest_read(uint32_t w, uint32_t pad, float *scale, fl
 /* Hor+: how a stretched batch reads a padded w x h render target: across
  * its ratio's pad (nv2a_host_pad_ratio), as a stretch draws into it, so the
  * whole target except a square's overscan columns. Returns 0 when that is
- * the whole target (nothing to change). */
+ * the whole target (nothing to change). The read keeps a guest texel
+ * inside the columns the stretch drew: a title's edge u sits at the
+ * region's edge or a little past it (the 0.53 of its pixel-centre quads),
+ * where a linear sample takes up to half the column beyond. On the stock
+ * target that column is the texture's edge, which the clamp folds back;
+ * here it is the overscan, never drawn, and the black it gave was a dark
+ * line down the frame's last column: Breakdown's 256x256 glow square read
+ * stretched onto the frame. Half a texel left a tenth of the
+ * line at 1x and most of it at render scale 2 (the overreach is in guest
+ * texels, so a host texel there is half as much); a whole one cleared
+ * both. It moves an edge sample by a texel and the centre not at all. */
 static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, float *scale,
                                        float *off)
 {
@@ -2357,8 +2382,8 @@ static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, flo
 
     if (!r || r >= pad)
         return 0;
-    *scale = (float)(w + 2u * r) / pw;
-    *off = (float)(pad - r) / pw;
+    *scale = (float)(w + 2u * r - 2u) / pw;
+    *off = (float)(pad - r + 1u) / pw;
     return 1;
 }
 

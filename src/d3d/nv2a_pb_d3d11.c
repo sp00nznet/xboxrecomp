@@ -3007,7 +3007,10 @@ static uint64_t         s_self_copies;
  * guest bytes under the window are empty too, so the batch gets a copy of
  * that rectangle of the target, at host scale, the texture's size. Made
  * from the target being drawn into as well (a copy, not a read, of a
- * bound target). Breakdown's post pass reads its frame 16 rows down. */
+ * bound target). Breakdown's post pass reads its frame 16 rows down. A
+ * window across the target's width keeps the target's hor+ pads
+ * (nv2a_rt_window_pad), as s_self does, so the pass is stretched over the
+ * wide frame instead of centred over its 4:3 columns. */
 static RenderTarget     s_win;          /* tex/srv/w/h of the window copy */
 static uint64_t         s_win_copies;
 
@@ -3059,9 +3062,11 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
 {
     D3D11_BOX box;
     UINT n = rt->n ? rt->n : 1u;
+    UINT pad = nv2a_rt_window_pad(x, t->width, rt->w, rt->pad);
+    UINT hw = (t->width + 2u * pad) * n, hh = t->height * n;
 
     if (s_win.tex && (s_win.w != t->width || s_win.h != t->height
-                      || s_win.hw != t->width * n || s_win.hh != t->height * n)) {
+                      || s_win.hw != hw || s_win.hh != hh)) {
         if (s_win.srv) ID3D11ShaderResourceView_Release(s_win.srv);
         ID3D11Texture2D_Release(s_win.tex);
         s_win.tex = NULL;
@@ -3070,8 +3075,8 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
     if (!s_win.tex) {
         D3D11_TEXTURE2D_DESC td;
         ID3D11Texture2D_GetDesc(rt->tex, &td);
-        td.Width = t->width * n;
-        td.Height = t->height * n;
+        td.Width = hw;
+        td.Height = hh;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         td.MiscFlags = 0;
         if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_win.tex)))
@@ -3084,25 +3089,33 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
         }
         s_win.w = t->width;
         s_win.h = t->height;
-        s_win.hw = t->width * n;
-        s_win.hh = t->height * n;
+        s_win.hw = hw;
+        s_win.hh = hh;
     }
-    /* The window's stock columns: past the hor+ pad, which the copy has
-     * none of (an unpadded target to the placement, as a square is). */
-    box.left = (rt->pad + x) * n;
+    /* The window's columns, with the target's hor+ pads when the copy
+     * keeps them (a frame-wide window) and past them when not (a narrower
+     * window: an unpadded target to the placement, as a square is). */
+    box.left = (rt->pad + x - pad) * n;
     box.top = y * n;
     box.front = 0;
-    box.right = box.left + t->width * n;
-    box.bottom = box.top + t->height * n;
+    box.right = box.left + hw;
+    box.bottom = box.top + hh;
     box.back = 1;
     ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)s_win.tex, 0, 0, 0, 0,
                                               (ID3D11Resource *)rt->tex, 0, &box);
     s_win.offset = t->offset;
     s_win.addr = rt->addr + y * rt->pitch;
-    s_win.pad = 0;
+    s_win.pad = pad;
     s_win.n = n;
     s_win.pitch = rt->pitch;
     s_win.fmt = rt->fmt;
+    /* A padded copy is a frame copy made this flip, as a blit's is: a
+     * centred 2D batch that reads it where it lies is a lens effect over
+     * the frame and is stretched with it (nv2a_aspect_place_copy).
+     * Breakdown's post pass also reads the frame's own window through a
+     * 16-column strip, which no single triangle of spans. */
+    s_win.copy = pad != 0;
+    s_win.copy_flip = (uint32_t)s_presents;
     s_win.last_draw = rt->last_draw;
     s_win.last_clear = rt->last_clear;
     s_win_copies++;
@@ -3110,8 +3123,8 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
         static int said;
         if (!said++)
             fprintf(stderr, LOGP "surface 0x%08X sampled %ux%u at +%u,%u (texture 0x%08X):"
-                    " bound as a copy of that window\n", rt->offset, t->width, t->height,
-                    x, y, t->offset);
+                    " bound as a copy of that window%s\n", rt->offset, t->width, t->height,
+                    x, y, t->offset, pad ? " with its hor+ pads" : "");
     }
     return &s_win;
 }
