@@ -1012,11 +1012,11 @@ static void ssl_empty_list_passes_on(void)
     ssl_frame(&d); ssl_frame(&d);
     ssl_set(&d, 0, 0, 0);
     ssl_set(&d, 1, 2, 1);
-    {
-        float f1 = ssl_frame(&d), f2 = ssl_frame(&d);
-        CHECK(f1 == 300.0f || f2 == 300.0f,
-              "default: the dry switch did not play the re-armed list");
-    }
+    /* The switch happens in the frame that finds list A empty, so the late
+     * packet plays at once and only once. */
+    CHECK(ssl_frame(&d) == 300.0f,
+          "default: the dry switch did not play the re-armed list at once");
+    CHECK(ssl_frame(&d) == 0.0f, "default: the late packet was replayed");
 }
 
 int main(void)

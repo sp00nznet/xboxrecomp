@@ -1,10 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 project(kernel_irql_abi_test C)
-include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)
-if(NOT WIN32)
-    xr_test_refuse("This synthetic-memory regression uses Windows VirtualAlloc")
-    return()
-endif()
 set(CMAKE_C_STANDARD 11)
 # Under tests/CMakeLists.txt the whole suite shares one runtime build.
 if(NOT TARGET xboxrecomp)
@@ -15,3 +10,9 @@ target_include_directories(kernel_irql_abi_test PRIVATE ../../src/kernel)
 target_link_libraries(kernel_irql_abi_test PRIVATE xboxrecomp)
 enable_testing()
 add_test(NAME kernel_irql_abi_test COMMAND kernel_irql_abi_test)
+# lower_raises_case checks the gated rule: a KfLowerIrql that raises is left
+# uncounted only while the one-CPU DISPATCH gate is on (xbox_KfLowerIrql).
+# With the gate off, the default on every host, the raise is counted by
+# design, so the test turns the gate on rather than assume a title's config.
+set_tests_properties(kernel_irql_abi_test PROPERTIES
+                     ENVIRONMENT "RECOMP_DISPATCH_GATE=1")

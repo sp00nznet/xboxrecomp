@@ -2,7 +2,12 @@ cmake_minimum_required(VERSION 3.20)
 project(kernel_io_apc_test C)
 include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)
 if(NOT WIN32)
-    xr_test_refuse("kernel_io_apc drives the Win32 file API: Windows only")
+    # The deferred case fails on the POSIX kernel: the shim's wait_single takes
+    # a K_FILE handle as always signalled, so the alertable wait on the file
+    # returns STATUS_SUCCESS and the signalled-object-wins rule
+    # (bridge_user_apc_finish) never runs the queued APC. Follow-up in the
+    # upstream-sync-v0-18-0 spec, tasks 4.
+    xr_test_refuse("kernel_io_apc: POSIX file handles wait as signalled, so the deferred APC never runs")
     return()
 endif()
 set(CMAKE_C_STANDARD 11)
