@@ -188,6 +188,7 @@ extern "C" {
     X(RASTER_THREADS,    CONFIG, "RECOMP_RASTER_THREADS",    NULL, "CPU raster threads, 1..16 (default: cores - 4)") \
     /* ── trace: RECOMP_TRACE=key[=value],... ─────────────────────────── */ \
     X(FLIP_LOG,          TRACE, "flip",            "RECOMP_FLIP_LOG",          "one line per flip, machine-readable") \
+    X(SKIP_TRACE,        TRACE, "skip",            NULL,                       "Metal and D3D11: one line per draw the backend skipped (the flip line's \"skipped\"): the flip it belongs to, why, prim, index count, program hash, guest batches") \
     X(PRESENT_TRACE,     TRACE, "present",         "RECOMP_PRESENT_TRACE",     "present-surface choices") \
     X(PRESENT_STATS,     TRACE, "present_stats",   "RECOMP_PRESENT_STATS",     "SDL host present statistics") \
     X(AO_TRACE,          TRACE, "ao",              NULL,                       "render.ao every 300 flips: frames occluded, missed and refused, the depth fit (A, B, inlier share, W mode, scene depth), GPU passes") \

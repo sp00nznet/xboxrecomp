@@ -404,6 +404,30 @@ _Static_assert(sizeof(PsConsts) == sizeof(NV2APSConstants),
 
 /* PS_CB_DECL (nv2a_basic_hlsl.h) is that layout in HLSL. */
 static uint64_t s_presents, s_clears, s_draws, s_draws_skipped;
+
+/* RECOMP_TRACE=skip: a draw the walker dispatched (indices and all) that this
+ * backend did not issue, and why; the flip line's "skipped" counts them. Tells
+ * a title's own empty-clip or no-op draws from one lost here. The flip named
+ * is the one that presents the draw (the count is bumped at the flip). */
+static void skip_note(const char *why, const struct nv2a_pb_draw *d)
+{
+    static int on = -1;
+    if (on < 0)
+        on = recomp_env(RENV_SKIP_TRACE) != NULL;
+    if (on) {
+        int a;
+        fprintf(stderr, LOGP "flip %llu: draw skipped (%s): prim %u idx %u prog %08X"
+                " batches %u inline %u", (unsigned long long)s_presents + 1, why, d->prim,
+                d->idx_count,
+                d->program ? nv2a_vsh_program_hash(nv2a_pb_vsh_state(), NULL) : 0u,
+                d->batches, d->inline_data ? d->inline_bytes : 0u);
+        for (a = 0; a < NV_VERTEX_ATTRS; a++)
+            if (d->attr[a].size)
+                fprintf(stderr, " a%d:t%us%u@%u/%u", a, d->attr[a].type, d->attr[a].size,
+                        d->attr[a].offset, d->attr[a].stride);
+        fputc('\n', stderr);
+    }
+}
 /* Draws dropped because CULL_FACE was FRONT_AND_BACK (D3D11 has no such
  * mode); counted apart from s_draws_skipped, which means "could not draw". */
 static uint64_t s_draws_culled;
@@ -4861,6 +4885,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     vs = vertex_shader(d->program);
     if (!rt || !vs || !d->idx_count) {
         s_draws_skipped++;
+        skip_note(!rt ? "no render target" : !vs ? "no vertex shader" : "no indices", d);
         return;
     }
     /* render.ao: before this batch binds anything (a pass rebinds it all),
@@ -4883,6 +4908,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
         if (!grown) {
             s_draws_skipped++;
+            skip_note("index buffer", d);
             return;
         }
         idx = grown;
@@ -4895,6 +4921,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     rasterizer_state(d, w_on, &cull_all);
     if (!nidx) {
         s_draws_skipped++;
+        skip_note("no indices after conversion", d);
         return;
     }
     if (cull_all && (topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
@@ -4968,6 +4995,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
                 if (!dst) {
                     vb_end();
                     s_draws_skipped++;
+                    skip_note("vertex buffer full", d);
                     return;
                 }
                 memcpy(dst, base + lo_off + (size_t)lo * a->stride, bytes);
@@ -4990,6 +5018,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         if (!f) {
             vb_end();
             s_draws_skipped++;
+            skip_note("vertex buffer full", d);
             return;
         }
         offs[i] = at;
@@ -5023,6 +5052,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         p = ring_map(s_ib, s_ib_size, &s_ib_pos, nidx * 4u, 4);
         if (!p) {
             s_draws_skipped++;
+            skip_note("index ring", d);
             return;
         }
         memcpy(p, idx, nidx * 4u);
@@ -5161,6 +5191,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         /* The surface clip, as the hardware scissors (nv2a_draw_box). */
         if (!nv2a_draw_box(g, rt->w, rt->h, cb)) {
             s_draws_skipped++;
+            skip_note("empty clip box", d);
             return;
         }
         cbs[0] = NULL;

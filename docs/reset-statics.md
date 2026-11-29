@@ -1980,6 +1980,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | dump_frame | warned | local_static | keep | - | warn-once guard |
 | src/d3d/nv2a_pb_d3d11.c | - | s_occ | file_static | reset | renderer.d3d11 | pending occlusion reports at guest VAs; return queries |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_d3d11.c | skip_note | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | cc_on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | p_cc | local_static | keep | - | d3d11_calls previous totals |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | p_draws | local_static | keep | - | flip log previous totals |
@@ -2308,6 +2309,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_occ_cv | file_static | keep | - | settle wake condvar, broadcast by completed handlers |
 | src/d3d/nv2a_pb_metal.m | - | s_report_commits | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | flip_log | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_metal.m | skip_note | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | flip_log | p_draws | local_static | keep | - | flip log previous totals |
 | src/d3d/nv2a_pb_metal.m | flip_log | p_prog | local_static | keep | - | flip log previous totals |
 | src/d3d/nv2a_pb_metal.m | flip_log | p_skip | local_static | keep | - | flip log previous totals |
