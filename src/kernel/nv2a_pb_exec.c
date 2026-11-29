@@ -3184,14 +3184,17 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
  * plane, see above), scaled like the vertices. Set by xf_set_viewport(). */
 static float s_xf_o[3];
 
-static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float t,
-                    Nv2aVshOutput *out)
+/* a * s + b * t, each weight computed on its own: with a vertex at 1e26 and
+ * t a hair under 1, a + (b - a) * t rounds t to 1 and cancels to 0, which put
+ * a clipped corner at the screen's origin. */
+static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
+                    float t, Nv2aVshOutput *out)
 {
     const float *pa = (const float *)a, *pb = (const float *)b;
     float *po = (float *)out;
     size_t i, n = sizeof(Nv2aVshOutput) / sizeof(float);
     for (i = 0; i < n; i++)
-        po[i] = pa[i] + (pb[i] - pa[i]) * t;
+        po[i] = pa[i] * s + pb[i] * t;
 }
 
 /* Signed distance of a vertex in (x*w, y*w, z*w, w) to clip plane `pl`:
@@ -3213,7 +3216,7 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
             out[m++] = *p;
         if ((dp >= 0.0f) != (dq >= 0.0f)) {
             Nv2aVshOutput *v = &out[m++];
-            xf_lerp(p, q, dp / (dp - dq), v);
+            xf_lerp(p, q, dq / (dq - dp), dp / (dp - dq), v);
             /* Exactly on the plane: at w in the 1e4s the lerp's rounding is
              * bigger than NV_CLIP_W, and a w <= 0 divides to inf/NaN. */
             if (pl == 0)
