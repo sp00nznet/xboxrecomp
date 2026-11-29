@@ -134,6 +134,41 @@ int main(void)
         CHECK_U64("movl (r9) -> r10d", r10, 0xDEADBEEFu);
     }
 
+    /* MOVSX (0F BE/BF), a LOCK'd RMW (F0 83 /0), and the SSE moves that
+     * reach the XMM file through uc_mcontext.fpregs, where the kernel reloads
+     * it: MOVD both ways (66 0F 6E/7E) and MOVUPS both ways (0F 10/11). */
+    {
+        uint64_t s8 = 0, s16 = 0;
+        model[0xD0] = 0x80;
+        *(uint16_t *)(model + 0xD2) = 0x8001;
+        __asm__ volatile("movsbl (%1), %k0" : "=r"(s8) : "r"(win + 0xD0) : "memory");
+        __asm__ volatile("movswl (%1), %k0" : "=r"(s16) : "r"(win + 0xD2) : "memory");
+        CHECK_U64("movsbl", s8, 0xFFFFFF80u);
+        CHECK_U64("movswl", s16, 0xFFFF8001u);
+        *(uint32_t *)(model + 0xD4) = 41;
+        __asm__ volatile("lock addl $1, (%0)" : : "r"(win + 0xD4) : "memory", "cc");
+        CHECK_U64("lock addl", *(uint32_t *)(model + 0xD4), 42);
+    }
+    {
+        uint32_t lanes[4] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
+        uint32_t back[4] = { 0 };
+        uint32_t d = 0;
+        *(uint32_t *)(model + 0xE0) = 0xCAFEF00Du;
+        __asm__ volatile("movd (%1), %%xmm1\n\tmovd %%xmm1, %0"
+                         : "=r"(d) : "r"(win + 0xE0) : "xmm1", "memory");
+        CHECK_U64("movd xmm load", d, 0xCAFEF00Du);
+        __asm__ volatile("movd %1, %%xmm2\n\tmovd %%xmm2, (%0)"
+                         : : "r"(win + 0xE4), "r"(0x5A5A5A5Au) : "xmm2", "memory");
+        CHECK_U64("movd xmm store", *(uint32_t *)(model + 0xE4), 0x5A5A5A5Au);
+        __asm__ volatile("movups (%0), %%xmm3\n\tmovups %%xmm3, (%1)"
+                         : : "r"(lanes), "r"(win + 0x100) : "xmm3", "memory");
+        CHECK_U64("movups store lane 3", *(uint32_t *)(model + 0x10C), 0x44444444u);
+        __asm__ volatile("movups (%0), %%xmm4\n\tmovups %%xmm4, (%1)"
+                         : : "r"(win + 0x100), "r"(back) : "xmm4", "memory");
+        CHECK_U64("movups load lane 0", back[0], 0x11111111u);
+        CHECK_U64("movups load lane 3", back[3], 0x44444444u);
+    }
+
     /* Refused: a string load (AD) must not be reported as handled. */
     {
         int before = unknown;
