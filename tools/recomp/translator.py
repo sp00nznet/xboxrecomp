@@ -2199,7 +2199,9 @@ class FunctionTranslator:
         from .lifter import FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED
 
         def sets(insn):
-            m = insn.mnemonic
+            # Capstone keeps the prefix in the mnemonic: "lock add" sets the
+            # flags as "add" does, so match on the bare name.
+            m = insn.mnemonic.removeprefix("lock ")
             if m in ("inc", "dec"):
                 return _OTHER_FLAGS
             if m in ("stc", "clc", "cmc"):

@@ -2459,9 +2459,10 @@ class Lifter:
         alone: AL = AX / r/m8 with the remainder in AH, and EDX is left as it
         was. The word forms use DX:AX and keep the upper halves of both
         registers. Upstream reverted its narrow div (1ce3d64b) and took the
-        mul half (_lift_product). Lifting these as the 32-bit form wrote over
-        EDX, so code that loads DL before an "imul bl" and reads it after
-        lost the value. Auto Modellista's menu
+        mul half (_lift_product), so this lifts DIV and IDIV only. Lifting
+        the narrow forms as the 32-bit one wrote over EDX. The case that found
+        it is a multiply, now _lift_product's: code that loads DL before an
+        "imul bl" and reads it after lost the value. Auto Modellista's menu
         auto-repeat (sub_00109670) computes "dl = delay - al * bl" that way;
         the threshold came out as zero, and every unheld button fired a repeat
         on every frame, so the menu scrolled and selected by itself.
@@ -4829,6 +4830,14 @@ def lift_basic_block(lifter, bb, flag_state=None):
             last_flag_setter, last_flag_ops = normalise_zero_test(
                 curr.mnemonic, list(curr.operands))
         elif curr.is_call:
+            # After a call the flags are what the callee left in g_eflags
+            # (upstream fdebc22b): _flag_boundaries makes every ret whose
+            # flags a caller reads publish them, so a jcc here reads
+            # g_eflags rather than the state from before the call. The
+            # exception is a call that is not a call: `call $+5; pop reg`
+            # (a get-EIP idiom) runs no callee, so a jcc after it on the
+            # flags from before the call would read a stale g_eflags. No
+            # title seen does that; the flags are dead across the idiom.
             last_flag_setter, last_flag_ops = "eflags", []
             if lifter.needs_cf and curr.address in lifter.flag_live_returns:
                 stmts.append("_cf = g_eflags & 1u; /* callee carry */")
