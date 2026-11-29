@@ -347,6 +347,16 @@ typedef struct NV2ACombinerState {
      * decode takes the byte as signed already. 0 for every stage of a stock
      * draw, so the stock shader text is unchanged; in the cache key. */
     int tex_signed[NV2A_MAX_TEXTURES];
+
+    /* A stage over a depth texture (nv2a_tex_depth_bits: 16 or 24, else
+     * 0), sampled as 2D: a shadow-map read. The generators declare it a
+     * depth texture with a comparison sampler and read 1 or 0 from the
+     * compare of the stored depth with the stage's projected z (tc.z /
+     * tc.w for PROJECT3D, 0 for 2D) over the format's range, as xemu's
+     * psh_append_shadowmap. The compare function is the sampler's
+     * (SET_SHADOW_DEPTH_FUNC through nv2a_shadow_func_host). 0 for every
+     * stage of a stock draw, so the stock text is unchanged; in the key. */
+    int tex_depth[NV2A_MAX_TEXTURES];
 } NV2ACombinerState;
 
 #define NV2A_TEX_SIGNED_BIASED 0x10
@@ -368,6 +378,14 @@ static inline float nv2a_signed_remap(float u)
 static inline int nv2a_signed_on(const NV2ACombinerState *s, int i)
 {
     return (s->tex_signed[i] & 0xF) && nv2a_texmode_samples((int)s->tex_mode[i]);
+}
+
+/* Stage i is a shadow-map read: a depth texture (tex_depth) sampled as a
+ * plain 2D stage. Any other mode over a depth texture (a cube, bump or dot
+ * read) samples it as the colour its decode gives, as the CPU path does. */
+static inline int nv2a_depth_stage(const NV2ACombinerState *s, int i)
+{
+    return s->tex_depth[i] && s->tex_mode[i] == NV2A_TEXMODE_2D;
 }
 
 /* The swizzle of a tex_signed mask's channels, in rgba order: "rb", "a". */

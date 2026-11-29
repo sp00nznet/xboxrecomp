@@ -60,6 +60,10 @@ static inline uint32_t nv2a_tex_linear_twin(uint32_t fmt)
     case 0x28: return 0x17;             /* G8B8      -> LIN_G8B8      */
     case 0x29: return 0x16;             /* R8B8      -> LIN_R8B8      */
     case 0x32: return 0x35;             /* Y16       -> LIN_Y16       */
+    case 0x2A: return 0x2E;             /* D24S8     -> LIN_D24S8     */
+    case 0x2B: return 0x2F;             /* F24S8     -> LIN_F24S8     */
+    case 0x2C: return 0x30;             /* D16       -> LIN_D16       */
+    case 0x2D: return 0x31;             /* F16       -> LIN_F16       */
     case 0x38: return 0x3D;             /* R5G5B5A1  -> LIN_R5G5B5A1  */
     case 0x39: return 0x3E;             /* R4G4B4A4  -> LIN_R4G4B4A4  */
     case 0x3A: return 0x3F;             /* A8B8G8R8  -> LIN_A8B8G8R8  */
@@ -74,10 +78,11 @@ static inline uint32_t nv2a_tex_linear_twin(uint32_t fmt)
 static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
 {
     switch (lin) {
-    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41: return 4;
+    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41:
+    case 0x2E: case 0x2F: return 4;
     case 0x10: case 0x1C: case 0x11: case 0x1D: case 0x24: case 0x25:
     case 0x20: case 0x37: case 0x35: case 0x3D: case 0x3E:
-    case 0x17: case 0x16: return 2;
+    case 0x17: case 0x16: case 0x30: case 0x31: return 2;
     case 0x13: case 0x1F: case 0x1B: case 0x0B: return 1;
     default: return 0;
     }
@@ -88,6 +93,43 @@ static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
 static inline int nv2a_tex_size_from_format(uint32_t fmt)
 {
     return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+}
+
+/* The depth textures: the bits of depth a texel holds, 16 (D16 0x2C, F16
+ * 0x2D, LIN_D16 0x30, LIN_F16 0x31) or 24 (D24S8 0x2A, F24S8 0x2B,
+ * LIN_D24S8 0x2E, LIN_F24S8 0x2F), 0 for any other format. The NV2A's
+ * texture unit reads such a stage as a shadow map (xemu psh.c
+ * psh_append_shadowmap): the texel, scaled to the format's depth range, is
+ * compared with the stage's projected z (PROJECT3D: tc.z / tc.w, in depth
+ * units; 0 for a 2D stage) under SET_SHADOW_DEPTH_FUNC, and the stage
+ * reads 1 where the compare passes, 0 elsewhere, in every channel. The GPU
+ * backends bind the zeta surface's own depth buffer, which holds z / zmax,
+ * and compare against the reference over the same range. The float forms
+ * are read as the fixed ones (xemu does the same for its fixed path). */
+static inline uint32_t nv2a_tex_depth_bits(uint32_t fmt)
+{
+    switch (fmt) {
+    case 0x2C: case 0x2D: case 0x30: case 0x31: return 16;
+    case 0x2A: case 0x2B: case 0x2E: case 0x2F: return 24;
+    default: return 0;
+    }
+}
+
+/* SET_SHADOW_DEPTH_FUNC (0 NEVER, 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER, 5
+ * NOTEQUAL, 6 GEQUAL, 7 ALWAYS) passes where `texel func ref`. A host
+ * comparison sampler (D3D11 SampleCmp, Metal sample_compare) passes where
+ * `ref func texel`, so the ordered functions swap sides; the host's code
+ * is then this value in the same numbering (D3D11_COMPARISON_NEVER + it,
+ * MTLCompareFunctionNever + it). */
+static inline uint32_t nv2a_shadow_func_host(uint32_t func)
+{
+    switch (func & 7u) {
+    case 1: return 4;   /* LESS    -> GREATER */
+    case 3: return 6;   /* LEQUAL  -> GEQUAL */
+    case 4: return 1;   /* GREATER -> LESS */
+    case 6: return 3;   /* GEQUAL  -> LEQUAL */
+    default: return func & 7u;
+    }
 }
 
 /* Level l's size: halved per level, never below 1. */
@@ -544,6 +586,21 @@ static inline int nv2a_rt_tex_window(uint32_t tex_addr, uint32_t color, uint32_t
     return *y + tex_h <= rt_h && *x + tex_w <= rt_w;
 }
 
+/* Hor+: the pad a window copy (nv2a_rt_tex_window) of a padded target
+ * carries. A window across the target's whole width (x 0, the target's
+ * columns) is the frame's rows, so its copy keeps the frame's pads, as the
+ * self copy does: the pass that samples it then samples a padded target
+ * and is stretched over the wide frame (nv2a_aspect_place), reading the
+ * pads it has. Unpadded, Breakdown's post pass (its 640x448 window of the
+ * 640x480 frame) was a flat target: centred, it painted the effect over
+ * the 4:3 columns alone, a step at the old edges. A narrower
+ * window is a piece of the frame with no pads of its own: unpadded. */
+static inline uint32_t nv2a_rt_window_pad(uint32_t x, uint32_t tex_w, uint32_t rt_w,
+                                          uint32_t rt_pad)
+{
+    return x == 0 && tex_w == rt_w ? rt_pad : 0u;
+}
+
 /* Whether a (target format, target pitch, texture format, texture pitch)
  * key is new to one trace's seen-set, so a trace says each distinct pair
  * once. A small open-addressed set (NV2A_PAIR_SET slots, the caller's);
@@ -822,7 +879,13 @@ static inline int nv2a_tex_decode_texel(uint32_t fmt, const uint8_t *p,
               | (t & 0xFFu);
         return 1;
     case 0x35:                                      /* LIN_Y16: top byte */
+    case 0x30: case 0x31:                           /* LIN_D16, LIN_F16: as Y16 */
         t = ((const uint16_t *)p)[u] >> 8;
+        *argb = 0xFF000000u | t * 0x010101u;
+        return 1;
+    case 0x2E: case 0x2F:                           /* LIN_D24S8, LIN_F24S8: the
+                                                     * depth's top byte, as Y16 */
+        t = ((const uint32_t *)p)[u] >> 24;
         *argb = 0xFF000000u | t * 0x010101u;
         return 1;
     case 0x37:                                      /* LIN_R6G5B5 */
@@ -961,6 +1024,24 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
 /* ------------------------------------------------------------------------ */
 
 /* SET_VERTEX_DATA_ARRAY_FORMAT type codes: NV2A_VTX_* (d3d8_vsh_parse.h). */
+
+/* One element of `size` components of `type`: its byte size, and in *comp
+ * the component size, which is also what an INLINE_ARRAY payload aligns the
+ * element to (xemu's VertexAttribute size: 1 for bytes and a D3DCOLOR, 2 for
+ * shorts, 4 for floats and the packed CMP dword). A type with no decoder is
+ * sized as floats, as it always was. */
+static inline uint32_t nv2a_vtx_bytes(uint32_t type, uint32_t size,
+                                      uint32_t *comp)
+{
+    switch (type) {
+    case NV2A_VTX_D3DCOLOR: *comp = 1; return 4;
+    case NV2A_VTX_UBYTE:    *comp = 1; return size;
+    case NV2A_VTX_S1:
+    case NV2A_VTX_S32K:     *comp = 2; return 2 * size;
+    case NV2A_VTX_CMP:      *comp = 4; return 4;
+    default:                *comp = 4; return 4 * size;
+    }
+}
 
 /* One attribute of `size` components of `type` at p as float4, missing
  * components (0,0,0,1). Returns 0 for a type with no decoder (out is then
@@ -1490,6 +1571,25 @@ static inline uint32_t nv2a_stage_ps_mode(const struct nv2a_stage *t, int n)
     if (m == 3 && nv2a_stage_cube_bind(t, m))
         return 3;
     return m && m != 4 ? 1u : m;
+}
+
+/* The shadow-map half of a GPU backend's pixel-shader key: for each stage
+ * that reads a depth texture (nv2a_tex_depth_bits) as 2D, the bits / 8 (2
+ * for 16, 3 for 24) in two bits from bit 2 n; 0 for a stock draw. The
+ * backends bind such a stage to the zeta's depth buffer with a comparison
+ * sampler (SET_SHADOW_DEPTH_FUNC) and the combiner generators emit the
+ * compare (NV2ACombinerState.tex_depth). */
+static inline uint32_t nv2a_ps_depth_key(const struct nv2a_stage st[4])
+{
+    uint32_t key = 0;
+    int n;
+    for (n = 0; n < 4; n++) {
+        const struct nv2a_stage *t = &st[n];
+        if (t->mode && t->mode != 4 && nv2a_stage_ps_mode(t, n) == 1u
+                && nv2a_tex_depth_bits(t->color))
+            key |= (nv2a_tex_depth_bits(t->color) / 8u) << (2 * n);
+    }
+    return key;
 }
 
 /* The texture-shader half of a GPU backend's pixel-shader key: *modes
@@ -2263,7 +2363,17 @@ static inline void nv2a_rt_guest_read(uint32_t w, uint32_t pad, float *scale, fl
 /* Hor+: how a stretched batch reads a padded w x h render target: across
  * its ratio's pad (nv2a_host_pad_ratio), as a stretch draws into it, so the
  * whole target except a square's overscan columns. Returns 0 when that is
- * the whole target (nothing to change). */
+ * the whole target (nothing to change). The read keeps a guest texel
+ * inside the columns the stretch drew: a title's edge u sits at the
+ * region's edge or a little past it (the 0.53 of its pixel-centre quads),
+ * where a linear sample takes up to half the column beyond. On the stock
+ * target that column is the texture's edge, which the clamp folds back;
+ * here it is the overscan, never drawn, and the black it gave was a dark
+ * line down the frame's last column: Breakdown's 256x256 glow square read
+ * stretched onto the frame. Half a texel left a tenth of the
+ * line at 1x and most of it at render scale 2 (the overreach is in guest
+ * texels, so a host texel there is half as much); a whole one cleared
+ * both. It moves an edge sample by a texel and the centre not at all. */
 static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, float *scale,
                                        float *off)
 {
@@ -2272,8 +2382,8 @@ static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, flo
 
     if (!r || r >= pad)
         return 0;
-    *scale = (float)(w + 2u * r) / pw;
-    *off = (float)(pad - r) / pw;
+    *scale = (float)(w + 2u * r - 2u) / pw;
+    *off = (float)(pad - r + 1u) / pw;
     return 1;
 }
 

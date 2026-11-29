@@ -466,8 +466,13 @@ int main(void)
             /* The frame's left pad edge, read the guest way, is that column. */
             nv2a_rt_guest_read(512, 149, &sc, &off);
             CHECK(fabsf((-107.0f / 640.0f * sc + off) * 810.0f - 64.0f) <= 1.0f);
+            /* The read spans [65, 745): one guest texel inside the 682
+             * columns the stretch drew (64..745), so u 0 starts at column 65
+             * and u 1 ends on the 744/745 boundary, never in the overscan
+             * beyond. */
             CHECK(nv2a_rt_stretch_read(512, 512, 149, &sc, &off)
-                  && fabsf(sc - 682.0f / 810.0f) < 1e-6f && fabsf(off - 64.0f / 810.0f) < 1e-6f);
+                  && fabsf(sc - 680.0f / 810.0f) < 1e-6f && fabsf(off - 65.0f / 810.0f) < 1e-6f);
+            CHECK(fabsf((off + sc) * 810.0f - 745.0f) < 1e-4f);
             CHECK(!nv2a_rt_stretch_read(640, 480, 107, &sc, &off));   /* the frame: whole */
             /* The frame itself still stretches over all of its pads. */
             c = c0;
@@ -573,6 +578,14 @@ int main(void)
             /* The base is the whole-target bind, not a window. */
             CHECK(!nv2a_rt_tex_window(0x00718000, 0x12, 2560, 640, 448,
                                       0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            /* Hor+: the copy of a window across the target's width keeps
+             * the target's pads (Breakdown's post pass, 107 a side at
+             * 16:9); a narrower window, or one along a row, is unpadded,
+             * and so is any window of an unpadded target. */
+            CHECK(nv2a_rt_window_pad(0, 640, 640, 107) == 107);
+            CHECK(nv2a_rt_window_pad(0, 640, 640, 0) == 0);
+            CHECK(nv2a_rt_window_pad(32, 256, 640, 107) == 0);
+            CHECK(nv2a_rt_window_pad(0, 256, 640, 107) == 0);
             /* Before the target, past its rows, past its columns, a
              * texel split across bytes, another pitch, a swizzled read or
              * target, a 16-bit read of a 32-bit target: none. */

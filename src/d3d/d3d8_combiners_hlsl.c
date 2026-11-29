@@ -194,6 +194,13 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                 || m == NV2A_TEXMODE_CLIPPLANE
                 || (NV2A_TEXMODE_DOT_ON(state, i) && !nv2a_texmode_samples(m)))
             continue;
+        if (nv2a_depth_stage(state, i)) {
+            /* A shadow map: the depth buffer's float view, read through a
+             * comparison sampler (the backend's, SET_SHADOW_DEPTH_FUNC). */
+            EMIT("Texture2D<float> tex%d : register(t%d);\n", i, i);
+            EMIT("SamplerComparisonState samp%d : register(s%d);\n", i, i);
+            continue;
+        }
         EMIT("%s tex%d : register(t%d);\n",
              m == NV2A_TEXMODE_3D ? "Texture3D" :
              nv2a_texmode_cube_decl(m, state->bump_on && state->tex_cube[i])
@@ -340,6 +347,32 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                  * texel, alpha too, as xemu's t = t * lum */
                 EMIT("        x%d *= %s%d.r * bumpls[%d].x + bumpls[%d].y;\n",
                      8 + i, IN_REG(state, in), 8 + in, i, i);
+            EMIT("    }\n");
+        } else if (nv2a_depth_stage(state, i)) {
+            /* A shadow-map read, as xemu's psh_append_shadowmap: PROJECT3D
+             * clamps the stage's z / w to [0, max_depth] (0xFFFF or
+             * 0xFFFFFF, the map's depth units) and tests the texel scaled
+             * by max_depth against it; a 2D stage tests the texel against
+             * 0. The buffer holds z / zmax, so the same test is made over
+             * [0, 1] with the reference divided by the range; the
+             * sampler's function already has the sides swapped
+             * (nv2a_shadow_func_host). 1 where the compare passes, 0
+             * elsewhere, in every channel. */
+            EMIT("    {\n");
+            EMIT("        float4 tc = i.tc%d;\n", i);
+            EMIT("        float2 uv = tc.xy;\n");
+            EMIT("        float ref = 0.0;\n");
+            EMIT("        if (tex_mode[%d] == 2u) { if (tc.w != 0.0) { uv /= tc.w;"
+                 " ref = tc.z / tc.w; } }\n", i);
+            EMIT("        else if (tc.w != 0.0 && tc.w != 1.0) uv /= tc.w;\n");
+            EMIT("        ref = saturate(ref * (1.0 / %s));\n",
+                 state->tex_depth[i] == 24 ? "16777215.0" : "65535.0");
+            if (state->rt_offset)
+                EMIT("        uv = uv * tex_scale[%d].xy + float2(tex_scale[%d].w, 0.0);\n",
+                     i, i);
+            else
+                EMIT("        uv *= tex_scale[%d].xy;\n", i);
+            EMIT("        x%d = tex%d.SampleCmpLevelZero(samp%d, uv, ref).xxxx;\n", 8 + i, i, i);
             EMIT("    }\n");
         } else {
             /* textures.detile: only a stage declared Texture2D. */

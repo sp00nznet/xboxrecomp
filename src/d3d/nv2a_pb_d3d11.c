@@ -404,6 +404,30 @@ _Static_assert(sizeof(PsConsts) == sizeof(NV2APSConstants),
 
 /* PS_CB_DECL (nv2a_basic_hlsl.h) is that layout in HLSL. */
 static uint64_t s_presents, s_clears, s_draws, s_draws_skipped;
+
+/* RECOMP_TRACE=skip: a draw the walker dispatched (indices and all) that this
+ * backend did not issue, and why; the flip line's "skipped" counts them. Tells
+ * a title's own empty-clip or no-op draws from one lost here. The flip named
+ * is the one that presents the draw (the count is bumped at the flip). */
+static void skip_note(const char *why, const struct nv2a_pb_draw *d)
+{
+    static int on = -1;
+    if (on < 0)
+        on = recomp_env(RENV_SKIP_TRACE) != NULL;
+    if (on) {
+        int a;
+        fprintf(stderr, LOGP "flip %llu: draw skipped (%s): prim %u idx %u prog %08X"
+                " batches %u inline %u", (unsigned long long)s_presents + 1, why, d->prim,
+                d->idx_count,
+                d->program ? nv2a_vsh_program_hash(nv2a_pb_vsh_state(), NULL) : 0u,
+                d->batches, d->inline_data ? d->inline_bytes : 0u);
+        for (a = 0; a < NV_VERTEX_ATTRS; a++)
+            if (d->attr[a].size)
+                fprintf(stderr, " a%d:t%us%u@%u/%u", a, d->attr[a].type, d->attr[a].size,
+                        d->attr[a].offset, d->attr[a].stride);
+        fputc('\n', stderr);
+    }
+}
 /* Draws dropped because CULL_FACE was FRONT_AND_BACK (D3D11 has no such
  * mode); counted apart from s_draws_skipped, which means "could not draw". */
 static uint64_t s_draws_culled;
@@ -894,6 +918,77 @@ static int rt_grow(RenderTarget *rt, UINT w, UINT h)
     return 1;
 }
 
+/* The colour side of a depth-only pass: a draw with no colour surface
+ * (SET_SURFACE_COLOR_OFFSET 0; Breakdown's shadow-map passes, into
+ * swizzled Z16 zeta surfaces with colour writes masked) still runs under a
+ * target, so its depth lands in the zeta's buffer and a depth texture over
+ * it can read it (depth_texture). Never in s_rt: not presented, sampled or
+ * matched to guest memory; its colour writes are masked whatever the mask
+ * says (blend_state). Two, at their clips' sizes: Breakdown's maps are
+ * 512x512 and 256x256 in one frame. */
+#define ZONLY_MAX 2
+static RenderTarget s_zonly[ZONLY_MAX];
+
+static int is_zonly(const RenderTarget *rt)
+{
+    return rt >= s_zonly && rt < s_zonly + ZONLY_MAX;
+}
+
+static RenderTarget *zonly_surface(UINT w, UINT h)
+{
+    const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    unsigned n = nv2a_host_render_scale();
+    RenderTarget *z = NULL;
+    int i;
+
+    if (!v->zeta_offset || !w || !h)
+        return NULL;
+    s_tick++;
+    for (i = 0; i < ZONLY_MAX; i++) {
+        RenderTarget *c = &s_zonly[i];
+        if (c->tex && c->w == w && c->h == h && c->n == n) {
+            z = c;
+            break;
+        }
+        if (!z || !c->tex || (z->tex && c->last_use < z->last_use))
+            z = c;
+    }
+    if (z->tex && (z->w != w || z->h != h || z->n != n))
+        rt_release(z);
+    if (!z->tex) {
+        D3D11_TEXTURE2D_DESC td;
+        static int said;
+        z->pad = nv2a_host_pad(w, h);
+        z->n = nv2a_host_size(w + 2u * z->pad, h, n, D3D11_MAX_DIM, &z->hw, &z->hh);
+        memset(&td, 0, sizeof td);
+        td.Width = z->hw;
+        td.Height = z->hh;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &z->tex)))
+            return NULL;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)z->tex, NULL,
+                                                       &z->rtv))) {
+            ID3D11Texture2D_Release(z->tex);
+            z->tex = NULL;
+            return NULL;
+        }
+        z->w = w;
+        z->h = h;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth-only pass: zeta 0x%08X drawn %ux%u with no colour"
+                    " surface\n", v->zeta_offset, w, h);
+    }
+    z->fmt = g->format;
+    z->last_use = s_tick;
+    return z;
+}
+
 static RenderTarget *surface(void)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
@@ -901,7 +996,9 @@ static RenderTarget *surface(void)
     RenderTarget *free_rt = NULL, *lru = &s_rt[0];
     int i;
 
-    if (!g->color_offset || !w || !h)
+    if (!g->color_offset)
+        return zonly_surface(w, h);
+    if (!w || !h)
         return NULL;
     s_tick++;
     for (i = 0; i < RT_MAX; i++) {
@@ -1037,6 +1134,7 @@ typedef struct {
     uint32_t                zeta;
     UINT                    w, h;       /* guest size, as its colour target's */
     UINT                    hw, hh;     /* host size (render.scale, hor+ pads) */
+    UINT                    pad;        /* hor+ padding, guest pixels a side (nv2a_host_pad) */
     ID3D11Texture2D        *tex;
     ID3D11DepthStencilView *dsv;
     ID3D11ShaderResourceView *srv;      /* render.ao: the depth, readable */
@@ -1051,34 +1149,22 @@ static struct { uint64_t key; ID3D11DepthStencilState *dss; } s_dss[DSS_MAX];
 static int s_dss_count;
 static uint64_t s_zclears, s_draws_z;
 
-static DepthTarget *depth_target(UINT w, UINT h)
-{
-    uint32_t zeta = nv2a_pb_vsh_state()->zeta_offset;
-    DepthTarget *e = NULL, *lru = &s_dt[0];
-    D3D11_TEXTURE2D_DESC td;
-    /* render.ao reads it in a pass of its own: typeless, with a float view
-     * of the depth half. Off, the stock format and no view. */
-    int readable = s_ao_on, i;
+/* A depth texture was bound (depth_texture): from then on every buffer is
+ * made readable, so the next frame's shadow map is sampled from the buffer
+ * that drew it. Stock titles never set it and keep the stock format. */
+static int s_depth_tex_seen;
 
-    for (i = 0; i < DT_MAX; i++) {
-        DepthTarget *d = &s_dt[i];
-        if (d->tex && d->zeta == zeta && d->w == w && d->h == h) {
-            d->last_use = s_tick;
-            if (!readable || d->readable)
-                return d;
-            /* render.ao turned on at the last flip: made again, readable,
-             * and cleared below like a new buffer. The flip comes before
-             * the next frame's draws, so no depth of this frame is lost. */
-            e = d;
-            break;
-        }
-        if (!d->tex && !e)
-            e = d;
-        if (d->last_use < lru->last_use)
-            lru = d;
-    }
-    if (!e)
-        e = lru;
+/* e made (again) as zeta's buffer of w x h: typeless with a float view of
+ * the depth half when readable (render.ao, a depth texture), the stock
+ * format and no view otherwise. `old` (a reference the caller holds) is
+ * the same buffer made readable: its depth is copied in, so a shadow map
+ * read in the frame that drew it keeps its picture; else the buffer starts
+ * at the far plane, stencil 0, where the CPU path starts its own. */
+static int depth_alloc(DepthTarget *e, uint32_t zeta, UINT w, UINT h, int readable,
+                       ID3D11Texture2D *old)
+{
+    D3D11_TEXTURE2D_DESC td;
+
     if (e->tex) {
         if (e->srv)
             ID3D11ShaderResourceView_Release(e->srv);
@@ -1086,8 +1172,8 @@ static DepthTarget *depth_target(UINT w, UINT h)
         ID3D11Texture2D_Release(e->tex);
         memset(e, 0, sizeof *e);
     }
-    nv2a_host_size(w + 2u * nv2a_host_pad(w, h), h, nv2a_host_render_scale(), D3D11_MAX_DIM,
-                   &e->hw, &e->hh);
+    e->pad = nv2a_host_pad(w, h);
+    nv2a_host_size(w + 2u * e->pad, h, nv2a_host_render_scale(), D3D11_MAX_DIM, &e->hw, &e->hh);
     memset(&td, 0, sizeof td);
     td.Width = e->hw;
     td.Height = e->hh;
@@ -1098,7 +1184,7 @@ static DepthTarget *depth_target(UINT w, UINT h)
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL | (readable ? D3D11_BIND_SHADER_RESOURCE : 0);
     if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &e->tex)))
-        return NULL;
+        return 0;
     {
         D3D11_DEPTH_STENCIL_VIEW_DESC dd;
         memset(&dd, 0, sizeof dd);
@@ -1108,7 +1194,7 @@ static DepthTarget *depth_target(UINT w, UINT h)
                                                        readable ? &dd : NULL, &e->dsv))) {
             ID3D11Texture2D_Release(e->tex);
             e->tex = NULL;
-            return NULL;
+            return 0;
         }
     }
     if (readable) {
@@ -1119,17 +1205,62 @@ static DepthTarget *depth_target(UINT w, UINT h)
         sd.Texture2D.MipLevels = 1;
         if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)e->tex, &sd,
                                                          &e->srv)))
-            e->srv = NULL;      /* drawn as usual; render.ao skips it */
+            e->srv = NULL;      /* drawn as usual; render.ao and a depth texture skip it */
     }
     e->readable = readable;
-    /* The CPU path starts its buffer at the far plane, stencil 0. */
-    ID3D11DeviceContext_ClearDepthStencilView(s_ctx, e->dsv,
-                                              D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
-                                              1.0f, 0);
+    if (old)
+        /* The typed and the typeless forms of one format copy. */
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)e->tex, (ID3D11Resource *)old);
+    else
+        ID3D11DeviceContext_ClearDepthStencilView(s_ctx, e->dsv,
+                                                  D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
+                                                  1.0f, 0);
     e->zeta = zeta;
     e->w = w;
     e->h = h;
     e->last_use = s_tick;
+    return 1;
+}
+
+static DepthTarget *depth_target(UINT w, UINT h)
+{
+    uint32_t zeta = nv2a_pb_vsh_state()->zeta_offset;
+    DepthTarget *e = NULL, *lru = &s_dt[0];
+    ID3D11Texture2D *old = NULL;
+    /* render.ao reads it in a pass of its own, a depth texture in the
+     * title's; off, the stock format and no view. */
+    int readable = s_ao_on || s_depth_tex_seen, i;
+
+    for (i = 0; i < DT_MAX; i++) {
+        DepthTarget *d = &s_dt[i];
+        if (d->tex && d->zeta == zeta && d->w == w && d->h == h) {
+            d->last_use = s_tick;
+            if (!readable || d->readable)
+                return d;
+            /* render.ao turned on at the last flip, or a depth texture
+             * was first seen this frame: made again, readable, with its
+             * depth kept. */
+            e = d;
+            old = d->tex;
+            ID3D11Texture2D_AddRef(old);
+            break;
+        }
+        if (!d->tex && !e)
+            e = d;
+        if (d->last_use < lru->last_use)
+            lru = d;
+    }
+    if (!e)
+        e = lru;
+    if (!depth_alloc(e, zeta, w, h, readable, old)) {
+        if (old)
+            ID3D11Texture2D_Release(old);
+        return NULL;
+    }
+    if (old) {
+        ID3D11Texture2D_Release(old);
+        return e;
+    }
     fprintf(stderr, LOGP "zeta 0x%08X: %ux%u depth buffer\n", zeta, w, h);
     return e;
 }
@@ -1286,7 +1417,8 @@ static int fetch(const struct nv2a_pb_draw *d, const VertexAttr *a,
     out[3] = 1.0f;
     if (d->inline_data) {
         size_t at = (size_t)a->offset + (size_t)index * a->stride;
-        if (at + 4 > d->inline_bytes)
+        uint32_t comp;
+        if (at + nv2a_vtx_bytes(a->type, a->size, &comp) > d->inline_bytes)
             return 0;
         p = (const uint8_t *)d->inline_buf + at;
     } else {
@@ -1664,7 +1796,8 @@ static D3D11_BLEND blend_factor(uint32_t gl, int alpha)
     return map[alpha ? nv2a_blend_for_alpha(bf) : bf];
 }
 
-static ID3D11BlendState *blend_state(void)
+/* `masked`: every colour write off (the depth-only target, s_zonly). */
+static ID3D11BlendState *blend_state(int masked)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     uint32_t key[5];
@@ -1675,7 +1808,7 @@ static ID3D11BlendState *blend_state(void)
     key[0] = g->blend_enable ? 1 : 0;
     key[1] = key[0] ? g->blend_sfactor : 0;
     key[2] = key[0] ? g->blend_dfactor : 0;
-    key[3] = g->color_keep;             /* SET_COLOR_MASK, inverted */
+    key[3] = masked ? 0xFFFFFFFFu : g->color_keep;   /* SET_COLOR_MASK, inverted */
     key[4] = key[0] ? (uint32_t)blend_op(g->blend_equation) : 0;
     for (i = 0; i < s_blend_n; i++)
         if (!memcmp(s_blend[i].key, key, sizeof key))
@@ -1771,6 +1904,16 @@ static Stage s_stage[4];
 /* What each stage's SRV came from, for the batch trace. */
 static const char   *s_stage_src[4];
 static RenderTarget *s_stage_rt[4];
+/* Per stage: 1 + the host compare function (nv2a_shadow_func_host) of a
+ * shadow-map stage bound this draw (depth_texture), 0 for a plain stage:
+ * the sampler's comparison function and its key, and the loop memo's
+ * refusal (such a draw is never remembered). */
+static int s_stage_cmp[4];
+/* A shadow-map stage of this draw has nothing to bind (depth_far could not
+ * make its texture): the draw is skipped, since a colour view in a depth
+ * slot is no answer. Set by depth_texture, cleared by setup_pixel. */
+static int s_stage_fail;
+
 
 #define TEX_MAX_TEXELS (2048u * 2048u)
 #define TEX_CACHE 512   /* array bound; entries in use: tex_cache_n() */
@@ -2482,6 +2625,9 @@ static ID3D11SamplerState *sampler(const Stage *t, int bump_source, const TexEnt
     uint32_t border;
     ID3D11SamplerState *st = NULL;
     struct nv2a_stage_lod lod;
+    /* A shadow-map stage compares (SampleCmp) with this function: the
+     * comparison filter, linear taps blending the compare results. */
+    int cmp = s_stage_cmp[t - s_stage];
 
     if (point < 0)
         point = recomp_env(RENV_D3D11_POINT) != NULL;
@@ -2498,7 +2644,7 @@ static ID3D11SamplerState *sampler(const Stage *t, int bump_source, const TexEnt
      * is a bump source in one draw and plain in the next gets its own. */
     an = nv2a_stage_aniso(t, guest_mip, mn, bump_source);
     key = u | v << 4 | (uint64_t)mn << 8 | (uint64_t)mg << 9
-        | (uint64_t)mip << 10 | (uint64_t)an << 35 | lod.key;
+        | (uint64_t)mip << 10 | (uint64_t)an << 35 | lod.key | (uint64_t)cmp << 52;
     if (guest_mip)
         key |= (uint64_t)(t->filter & 0x1FFFu) << 12
              | (uint64_t)t->lod_min << 25 | (uint64_t)t->lod_max << 29;
@@ -2525,6 +2671,11 @@ static ID3D11SamplerState *sampler(const Stage *t, int bump_source, const TexEnt
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     nv2a_argb_to_float4(border, sd.BorderColor);
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    if (cmp) {
+        sd.Filter = (D3D11_FILTER)((mn ? 0x10 : 0) | (mg ? 0x4 : 0) | 0x80);
+        sd.MaxAnisotropy = 0;
+        sd.ComparisonFunc = (D3D11_COMPARISON_FUNC)(D3D11_COMPARISON_NEVER + (cmp - 1));
+    }
     sd.MipLODBias = guest_mip ? lod_bias(t->filter) : lod.bias;
     if (sd.MipLODBias > 15.99f) sd.MipLODBias = 15.99f;
     if (sd.MipLODBias < -16.0f) sd.MipLODBias = -16.0f;
@@ -2552,6 +2703,125 @@ static ID3D11SamplerState *sampler(const Stage *t, int bump_source, const TexEnt
     if (!fallback)
         fallback = st;
     return st;
+}
+
+/* ---- depth textures -----------------------------------------------------
+ *
+ * A stage over a depth texture (nv2a_tex_depth_bits: D16, D24S8 and their
+ * linear forms) is the NV2A's shadow-map read: the texel compared with the
+ * stage's projected z under SET_SHADOW_DEPTH_FUNC, 1 or 0 out (the
+ * combiner generators emit it). The guest bytes under such a texture are a
+ * zeta surface this backend never writes back, so the zeta's own buffer
+ * is bound (depth_alloc's float view) with a comparison sampler. Breakdown
+ * draws three swizzled Z16 shadow maps a frame (two 512x512, one 256x256),
+ * colour writes off, and reads them as D16 over the character and the
+ * room. A depth texture with no buffer behind it (never drawn, or the
+ * buffer of the pass being drawn, which D3D11 cannot bind both ways) reads
+ * the far plane; with no far plane to read either (its 1x1 could not be
+ * made) the draw is skipped (s_stage_fail), never given a colour view. */
+static ID3D11ShaderResourceView *s_depth_far_srv;   /* 1x1 depth 1.0 */
+
+static ID3D11ShaderResourceView *depth_far(void)
+{
+    static const float far_plane = 1.0f;
+    static int said;
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_SUBRESOURCE_DATA sd;
+    ID3D11Texture2D *t = NULL;
+    if (s_depth_far_srv)
+        return s_depth_far_srv;
+    memset(&td, 0, sizeof td);
+    td.Width = td.Height = 1;
+    td.MipLevels = td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    memset(&sd, 0, sizeof sd);
+    sd.pSysMem = &far_plane;
+    sd.SysMemPitch = 4;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &t))) {
+        if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)t, NULL,
+                                                         &s_depth_far_srv)))
+            s_depth_far_srv = NULL;
+        ID3D11Texture2D_Release(t);
+    }
+    if (!s_depth_far_srv && !said++)
+        fprintf(stderr, LOGP "far-plane depth texture could not be made: the draws reading it"
+                " are skipped\n");
+    return s_depth_far_srv;
+}
+
+/* The view a shadow-map stage t samples (NULL: nothing to bind, the draw
+ * is skipped), the buffer's guest size for nv2a_ps_consts_rt (the texture's
+ * own when it reads the far plane) and the buffer's hor+ pad (0 for the
+ * far plane), so the stage reads its guest columns (nv2a_rt_guest_read). */
+static ID3D11ShaderResourceView *depth_texture(const Stage *t, uint32_t *w, uint32_t *h,
+                                               uint32_t *pad)
+{
+    const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    DepthTarget *d = NULL;
+    int i;
+
+    *w = t->width;
+    *h = t->height;
+    *pad = 0;
+    s_depth_tex_seen = 1;
+    /* The zeta's latest buffer: an older one at another size may still sit
+     * in s_dt. */
+    for (i = 0; i < DT_MAX; i++) {
+        DepthTarget *c = &s_dt[i];
+        if (c->tex && !((c->zeta ^ t->offset) & 0x07FFFFFFu) && (!d || c->last_use > d->last_use))
+            d = c;
+    }
+    if (!d) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth texture 0x%08X (%ux%u, %u-bit) has no depth buffer:"
+                    " read as the far plane\n", t->offset, t->width, t->height,
+                    nv2a_tex_depth_bits(t->color));
+        return depth_far();
+    }
+    if (!((d->zeta ^ v->zeta_offset) & 0x07FFFFFFu)
+            && (v->depth_enable || (v->stencil_enable && ((g->format >> 4) & 0xF) == 2))) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth texture 0x%08X is the buffer of the pass drawing it:"
+                    " read as the far plane\n", t->offset);
+        return depth_far();
+    }
+    if (!d->srv) {
+        /* Made before any depth texture was seen: made again readable,
+         * its depth kept (depth_alloc), on the spot. */
+        ID3D11Texture2D *old = d->tex;
+        uint32_t zeta = d->zeta;
+        UINT dw = d->w, dh = d->h;
+        ID3D11Texture2D_AddRef(old);
+        if (!depth_alloc(d, zeta, dw, dh, 1, old) || !d->srv) {
+            ID3D11Texture2D_Release(old);
+            return depth_far();
+        }
+        ID3D11Texture2D_Release(old);
+    }
+    {
+        /* Once per texture: the maps a title reads. */
+        static uint32_t said[8];
+        static int n_said;
+        for (i = 0; i < n_said && said[i] != t->offset; i++)
+            ;
+        if (i == n_said && n_said < 8) {
+            said[n_said++] = t->offset;
+            fprintf(stderr, LOGP "depth texture 0x%08X (%ux%u, %u-bit): zeta 0x%08X's %ux%u"
+                    " depth buffer bound, shadow compare %u\n", t->offset, t->width,
+                    t->height, nv2a_tex_depth_bits(t->color), d->zeta, d->w, d->h,
+                    v->shadow_func);
+        }
+    }
+    *w = d->w;
+    *h = d->h;
+    *pad = d->pad;
+    return d->srv;
 }
 
 static ID3D11ShaderResourceView *solid_texture(uint32_t argb)
@@ -2737,7 +3007,10 @@ static uint64_t         s_self_copies;
  * guest bytes under the window are empty too, so the batch gets a copy of
  * that rectangle of the target, at host scale, the texture's size. Made
  * from the target being drawn into as well (a copy, not a read, of a
- * bound target). Breakdown's post pass reads its frame 16 rows down. */
+ * bound target). Breakdown's post pass reads its frame 16 rows down. A
+ * window across the target's width keeps the target's hor+ pads
+ * (nv2a_rt_window_pad), as s_self does, so the pass is stretched over the
+ * wide frame instead of centred over its 4:3 columns. */
 static RenderTarget     s_win;          /* tex/srv/w/h of the window copy */
 static uint64_t         s_win_copies;
 
@@ -2789,9 +3062,11 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
 {
     D3D11_BOX box;
     UINT n = rt->n ? rt->n : 1u;
+    UINT pad = nv2a_rt_window_pad(x, t->width, rt->w, rt->pad);
+    UINT hw = (t->width + 2u * pad) * n, hh = t->height * n;
 
     if (s_win.tex && (s_win.w != t->width || s_win.h != t->height
-                      || s_win.hw != t->width * n || s_win.hh != t->height * n)) {
+                      || s_win.hw != hw || s_win.hh != hh)) {
         if (s_win.srv) ID3D11ShaderResourceView_Release(s_win.srv);
         ID3D11Texture2D_Release(s_win.tex);
         s_win.tex = NULL;
@@ -2800,8 +3075,8 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
     if (!s_win.tex) {
         D3D11_TEXTURE2D_DESC td;
         ID3D11Texture2D_GetDesc(rt->tex, &td);
-        td.Width = t->width * n;
-        td.Height = t->height * n;
+        td.Width = hw;
+        td.Height = hh;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         td.MiscFlags = 0;
         if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_win.tex)))
@@ -2814,25 +3089,33 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
         }
         s_win.w = t->width;
         s_win.h = t->height;
-        s_win.hw = t->width * n;
-        s_win.hh = t->height * n;
+        s_win.hw = hw;
+        s_win.hh = hh;
     }
-    /* The window's stock columns: past the hor+ pad, which the copy has
-     * none of (an unpadded target to the placement, as a square is). */
-    box.left = (rt->pad + x) * n;
+    /* The window's columns, with the target's hor+ pads when the copy
+     * keeps them (a frame-wide window) and past them when not (a narrower
+     * window: an unpadded target to the placement, as a square is). */
+    box.left = (rt->pad + x - pad) * n;
     box.top = y * n;
     box.front = 0;
-    box.right = box.left + t->width * n;
-    box.bottom = box.top + t->height * n;
+    box.right = box.left + hw;
+    box.bottom = box.top + hh;
     box.back = 1;
     ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)s_win.tex, 0, 0, 0, 0,
                                               (ID3D11Resource *)rt->tex, 0, &box);
     s_win.offset = t->offset;
     s_win.addr = rt->addr + y * rt->pitch;
-    s_win.pad = 0;
+    s_win.pad = pad;
     s_win.n = n;
     s_win.pitch = rt->pitch;
     s_win.fmt = rt->fmt;
+    /* A padded copy is a frame copy made this flip, as a blit's is: a
+     * centred 2D batch that reads it where it lies is a lens effect over
+     * the frame and is stretched with it (nv2a_aspect_place_copy).
+     * Breakdown's post pass also reads the frame's own window through a
+     * 16-column strip, which no single triangle of spans. */
+    s_win.copy = pad != 0;
+    s_win.copy_flip = (uint32_t)s_presents;
     s_win.last_draw = rt->last_draw;
     s_win.last_clear = rt->last_clear;
     s_win_copies++;
@@ -2840,8 +3123,8 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, UINT x, UI
         static int said;
         if (!said++)
             fprintf(stderr, LOGP "surface 0x%08X sampled %ux%u at +%u,%u (texture 0x%08X):"
-                    " bound as a copy of that window\n", rt->offset, t->width, t->height,
-                    x, y, t->offset);
+                    " bound as a copy of that window%s\n", rt->offset, t->width, t->height,
+                    x, y, t->offset, pad ? " with its hor+ pads" : "");
     }
     return &s_win;
 }
@@ -3197,10 +3480,12 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
               && lm.stage_gen == s_stage_gen && lm.rt_gen == s_rt_gen
               && lm.tc_gen == s_tc_gen && lm.pack_gen == nv2a_tex_pack_gen()
               && lm.flip == nv2a_pb_gpu_state()->flips;
+    s_stage_fail = 0;
     if (lhit) {
         for (n = 0; n < 4; n++) {
             srv[n] = lm.srv[n];
             s_stage_rt[n] = NULL;
+            s_stage_cmp[n] = 0;   /* a remembered draw has no shadow-map stage */
             s_stage_src[n] = lm.src[n];
             if (lm.e[n])
                 lm.e[n]->used = ++s_tc_clock;   /* the LRU sees the use */
@@ -3221,13 +3506,37 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         uint32_t ps_mode = nv2a_stage_ps_mode(t, n);
         int zero = combiner && t->mode && t->mode != 4 && !nv2a_texmode_samples((int)ps_mode);
         int cube = combiner && nv2a_stage_cube_bind(t, ps_mode);
-        RenderTarget *src = (t->mode && t->mode != 4 && !cube && !zero) ? rt_texture(t) : NULL;
+        /* A shadow-map stage: only the combiners' shader does the compare
+         * (fs_basic samples the guest bytes, as the CPU path does). */
+        int depth = combiner && t->mode && t->mode != 4 && !cube && !zero && ps_mode == 1u
+                    && nv2a_tex_depth_bits(t->color) != 0;
+        RenderTarget *src = (t->mode && t->mode != 4 && !cube && !zero && !depth)
+                            ? rt_texture(t) : NULL;
         lm.e[n] = NULL;
         lm.hash[n] = 0;
         lm.scale[n] = 1u;
         s_stage_rt[n] = src;
+        s_stage_cmp[n] = 0;
         s_stage_src[n] = !t->mode ? "none" : t->mode == 4 ? "passthru" : "cache";
-        if (src) {
+        if (depth) {
+            uint32_t dw, dh, dpad;
+            srv[n] = depth_texture(t, &dw, &dh, &dpad);
+            if (!srv[n])
+                s_stage_fail = 1;
+            s_stage_src[n] = "depth-target";
+            s_stage_cmp[n] = 1 + (int)nv2a_shadow_func_host(v->shadow_func);
+            nv2a_ps_consts_rt(&pc, n, t, dw, dh);
+            if (dpad) {
+                /* Hor+: the map was drawn into a padded buffer, its guest
+                 * columns between the pads, as a padded render target's
+                 * (the loop below; tex_scale.w, rt_offset). */
+                float sc, off;
+                nv2a_rt_guest_read(dw, dpad, &sc, &off);
+                pc.tex_scale[n][0] *= sc;
+                pc.tex_scale[n][3] = off;
+            }
+            textured = 1;
+        } else if (src) {
             s_stage_src[n] = src == &s_self ? "render-target(self copy)"
                              : src == &s_win ? "render-target(window copy)"
                                              : "render-target";
@@ -3276,7 +3585,8 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         }
     if (!lhit) {
         /* Taken after the loop: tex_bind's own uploads moved the counters. */
-        lm.ok = !s_stage_rt[0] && !s_stage_rt[1] && !s_stage_rt[2] && !s_stage_rt[3];
+        lm.ok = !s_stage_rt[0] && !s_stage_rt[1] && !s_stage_rt[2] && !s_stage_rt[3]
+                && !s_stage_cmp[0] && !s_stage_cmp[1] && !s_stage_cmp[2] && !s_stage_cmp[3];
         /* Nor one that got a fallback view: tex_bind gives black for a
          * failed re-upload only once, then the entry's old view for the
          * rest of the flip, which a remembered black would hide. */
@@ -3414,13 +3724,13 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         /* The registers and modes that make the state: the same as the last
          * batch's give the same state and so the same shader. */
         static struct {
-            uint32_t r[38];
+            uint32_t r[39];
             int      key_ok, ps_ok;   /* s_last_rc is r's state; ps is its shader */
             ID3D11PixelShader *ps;
             RcEntry *e;
             uint64_t compiles;
         } memo;
-        uint32_t key[38];
+        uint32_t key[39];
         int hit;
         unsigned hexmask = detile_mask(lm.e, s_stage_rt, flat_mask, &pc);
         if (hexmask && !detile_bind(hexmask))
@@ -3442,6 +3752,9 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
                 | nv2a_ps_signed_key(s_stage) << 8    /* SET_TEXTURE_FILTER signed */
                 | sraw << 24;   /* ... read from the stock bytes */
         key[37] = inputs;
+        /* The shadow-map stages (depth_texture): the depth bits / 8, two
+         * bits a stage. */
+        key[38] = nv2a_ps_depth_key(s_stage);
         hit = memo_on() && memo.key_ok && !memcmp(memo.r, key, sizeof key);
         if (!hit) {
             d3d8_combiners_from_regs(v->rc_cicw, v->rc_aicw, v->rc_cocw,
@@ -3463,6 +3776,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
                 st.tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
                 st.dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
                 st.tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
+                st.tex_depth[n] = (int)((key[38] >> (2 * n)) & 3u) * 8;   /* shadow maps */
             }
             st.bump_on = 1;
             s_last_rc = st;
@@ -4039,7 +4353,7 @@ static void px_probe(const struct nv2a_pb_draw *d, VsEntry *vs, RenderTarget *rt
          * pgraph state is unchanged since the draw, so these are the same. */
         float bf[4];
         blend_color(bf);
-        ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(), bf, 0xFFFFFFFF);
+        ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(is_zonly(rt)), bf, 0xFFFFFFFF);
     }
     ID3D11DeviceContext_PSSetShader(s_ctx, s_sc.ps, NULL, 0);
     s_state_gen++;              /* and the next draw rebinds everything */
@@ -4860,6 +5174,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     vs = vertex_shader(d->program);
     if (!rt || !vs || !d->idx_count) {
         s_draws_skipped++;
+        skip_note(!rt ? "no render target" : !vs ? "no vertex shader" : "no indices", d);
         return;
     }
     /* render.ao: before this batch binds anything (a pass rebinds it all),
@@ -4867,8 +5182,9 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
      * it. A batch that writes nothing (a visibility test's bounding box) is
      * no step, as Metal drops it first: the two backends count the same
      * events for one frame. */
-    if (s_ao_on && (g->color_keep != 0xFFFFFFFFu || (v->depth_enable && v->depth_mask)
-                    || (v->stencil_enable && ((g->format >> 4) & 0xF) == 2)))
+    if (s_ao_on && !is_zonly(rt)
+            && (g->color_keep != 0xFFFFFFFFu || (v->depth_enable && v->depth_mask)
+                || (v->stencil_enable && ((g->format >> 4) & 0xF) == 2)))
         ao_on_draw(rt, rt->has_zeta || v->depth_enable, v->depth_enable && v->depth_mask,
                    g->color_keep != 0xFFFFFFFFu,
                    nv2a_ao_flat_draw(v->depth_enable, v->depth_func, (int)g->blend_enable,
@@ -4882,6 +5198,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
         if (!grown) {
             s_draws_skipped++;
+            skip_note("index buffer", d);
             return;
         }
         idx = grown;
@@ -4894,6 +5211,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     rasterizer_state(d, w_on, &cull_all);
     if (!nidx) {
         s_draws_skipped++;
+        skip_note("no indices after conversion", d);
         return;
     }
     if (cull_all && (topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
@@ -4967,6 +5285,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
                 if (!dst) {
                     vb_end();
                     s_draws_skipped++;
+                    skip_note("vertex buffer full", d);
                     return;
                 }
                 memcpy(dst, base + lo_off + (size_t)lo * a->stride, bytes);
@@ -4989,6 +5308,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         if (!f) {
             vb_end();
             s_draws_skipped++;
+            skip_note("vertex buffer full", d);
             return;
         }
         offs[i] = at;
@@ -5022,6 +5342,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         p = ring_map(s_ib, s_ib_size, &s_ib_pos, nidx * 4u, 4);
         if (!p) {
             s_draws_skipped++;
+            skip_note("index ring", d);
             return;
         }
         memcpy(p, idx, nidx * 4u);
@@ -5160,6 +5481,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         /* The surface clip, as the hardware scissors (nv2a_draw_box). */
         if (!nv2a_draw_box(g, rt->w, rt->h, cb)) {
             s_draws_skipped++;
+            skip_note("empty clip box", d);
             return;
         }
         cbs[0] = NULL;
@@ -5197,7 +5519,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             }
         }
         {
-            ID3D11BlendState *bs = blend_state();
+            ID3D11BlendState *bs = blend_state(is_zonly(rt));
             ID3D11InputLayout *il = input_layout(vs, fmts);
             int sc = sc_on();
             float bf[4];
@@ -5246,6 +5568,10 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
                 skip_post = recomp_env(RENV_D3D11_DEBUG_PS_SKIP_POST) != NULL;
             s_dbg_post = skip_post && !v->depth_enable && d->idx_count <= 8;
             ps = setup_pixel(&hp, d, w_on, &ct);
+            if (s_stage_fail) {
+                s_draws_skipped++;
+                return;
+            }
             nv2a_pb_cost_mark(&ct, NV2A_COST_PX_SHADER);
             /* setup_pixel may have compiled (and evicted) a shader */
             if (!sc_on() || s_sc.ps != ps) {
@@ -5344,12 +5670,16 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
  * in RECOMP_FB_DUMP_AT are written too, as <prefix>flip_NNNNN.png named by
  * present number (= flip number), so a golden run can pick its frames by an
  * event's flip rather than every 60th present. */
-/* w x h 32-bit pixels (B8G8R8A8, `pitch` bytes a row) as a debug image
- * (img_dump.h; the alpha kept, as the 32-bit BMP of old kept it), with the
- * dump's one line either way. */
+/* w x h 32-bit pixels (B8G8R8A8, `pitch` bytes a row) as an RGB debug image
+ * (img_dump.h), with the dump's one line either way. The alpha is dropped,
+ * as Metal's dumps drop it and as the display does (an HWND swap chain and
+ * DXVK's opaque composite ignore it): the target's alpha is whatever the
+ * game left there, not part of the picture. Breakdown's post pass writes its
+ * glow luminance to it, near 0 in the dark, and an RGBA PNG of that frame
+ * shows near-white over a viewer's white background. */
 static int write_bmp32(const char *path, const uint8_t *px, size_t pitch, UINT w, UINT h)
 {
-    int ok = img_dump_write(path, px, pitch, w, h, 4, IMG_DUMP_ALPHA);
+    int ok = img_dump_write(path, px, pitch, w, h, 4, 0);
 
     /* A PNG is still being deflated here; its bytes are reserved, so the
      * file lands (img_dump.h). */
@@ -7354,6 +7684,9 @@ static void scale_drop(void)
     for (i = 0; i < RT_MAX; i++)
         if (s_rt[i].tex)
             rt_release(&s_rt[i]);
+    for (i = 0; i < ZONLY_MAX; i++)
+        if (s_zonly[i].tex)
+            rt_release(&s_zonly[i]);
     for (i = 0; i < DT_MAX; i++) {
         DepthTarget *d = &s_dt[i];
         if (!d->tex)
