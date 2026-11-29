@@ -3378,6 +3378,23 @@ static void ao_run(const void *fire)
         nv2a_ao_dropped(&s_ao);
 }
 
+/* Whether an enabled stage samples a live render target (nv2a_ao_layer_draw's
+ * reads_rt): rt_texture's match without its copies and drops, as the step
+ * runs before the stages bind. The same scan on D3D11. */
+static int ao_reads_rt(void)
+{
+    for (int k = 0; k < 4; k++) {
+        const Stage *t = &s_stage[k];
+        if (!t->mode || t->mode == 4 || !t->offset)
+            continue;
+        for (int i = 0; i < RT_MAX; i++)
+            if (s_rt[i].tex && !((s_rt[i].addr ^ t->offset) & 0x07FFFFFFu)
+                    && nv2a_rt_tex_reads(t->color, t->pitch, s_rt[i].fmt, s_rt[i].pitch))
+                return 1;
+    }
+    return 0;
+}
+
 /* Before a draw on rt: the trigger's step, and the passes if it fires. */
 static void ao_on_draw(RenderTarget *rt, int has_depth, int zwrite, int colour, int flat)
 {
@@ -3616,11 +3633,17 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         /* render.ao: before this batch's rings (a pass can wait, under
          * ao_dump, and a wait resets them). A batch that writes nothing
          * reaches here only under a visibility test, and is no step of the
-         * trigger on either backend. */
+         * trigger on either backend. A translucent layer's
+         * depth write is none to it (nv2a_ao_layer_draw). */
         if (s_ao_on && !is_zonly(rt)
                 && (g->color_keep != 0xFFFFFFFFu || (v->depth_enable && v->depth_mask)
                     || use_s))
-            ao_on_draw(rt, rt->dt != NULL || use_z, v->depth_enable && v->depth_mask,
+            ao_on_draw(rt, rt->dt != NULL || use_z,
+                       v->depth_enable && v->depth_mask
+                           && !nv2a_ao_layer_draw((int)g->blend_enable, g->blend_equation,
+                                                  g->blend_sfactor, g->blend_dfactor,
+                                                  v->atest_enable, v->atest_func, v->atest_ref,
+                                                  ao_reads_rt()),
                        g->color_keep != 0xFFFFFFFFu,
                        nv2a_ao_flat_draw(v->depth_enable, v->depth_func,
                                          (int)g->blend_enable, g->blend_sfactor,

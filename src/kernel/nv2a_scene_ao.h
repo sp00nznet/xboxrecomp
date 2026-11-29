@@ -238,6 +238,34 @@ void nv2a_ao_drew(struct nv2a_ao_trig *t, const void *rt, int flat);
 int nv2a_ao_flat_draw(int ztest, uint32_t zfunc, int blend, uint32_t sfactor,
                       uint32_t dfactor);
 
+/* Whether a depth-writing draw is a translucent layer the trigger must not
+ * take as scene geometry: blend on under ADD (or ADD_SIGNED) with an over
+ * or additive destination factor (ONE_MINUS_SRC_ALPHA, ONE), sampling a
+ * render target on some enabled stage (reads_rt: a copy of the frame, as a
+ * refraction or heat haze does). It shows what is under it, which the pass
+ * must occlude before it, not after: counted as a depth write it arms the
+ * trigger and lands in the depth a later pass reads, so the scene under it
+ * is occluded twice and its shells crease (Breakdown's materialisation
+ * ripple). The backends pass zwrite 0 for it.
+ * Not layers: ZERO x ONE (colour untouched, a depth-only pass by blend);
+ * an alpha-tested cutout (test on, func not ALWAYS, ref above
+ * NV2A_AO_CUTOUT_REF: a fence, foliage), whose texels that pass are solid,
+ * while the XDK's GREATER 4 on any blended draw still counts as a layer;
+ * a blended draw of ordinary textures only. BLiNX 2's Stage 1 draws about
+ * 250 depth-writing over or additive batches a frame as world geometry,
+ * which blend state alone took for layers (H1 of the ripple fix's review).
+ * The factor list is deliberately the two common forms; a game that needs
+ * another (CONSTANT_ALPHA, premultiplied) extends it on purpose.
+ * Known gap: a layer followed by rearm_draws opaque depth draws on the same
+ * target re-arms the trigger, and the top-up after them occludes the
+ * layer's pixels (their depth changed since the pass) a second time, flat
+ * window or not. Breakdown's ripple is the frame's last 3D, so it is not
+ * hit; a game with mid-frame layers would need the trigger to skip their
+ * pixels in that top-up. Depth funcs and factors are the guest's GL codes. */
+#define NV2A_AO_CUTOUT_REF 0x10u
+int nv2a_ao_layer_draw(int blend, uint32_t equation, uint32_t sfactor, uint32_t dfactor,
+                       int atest, uint32_t afunc, uint32_t aref, int reads_rt);
+
 /* The backend did not run the pass nv2a_ao_draw or nv2a_ao_flip just
  * returned (no readable depth of the target's size, a top-up whose record
  * no longer fits): it is not counted as run, so the next pass knows what

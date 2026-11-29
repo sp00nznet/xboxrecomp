@@ -450,6 +450,21 @@ int nv2a_ao_flat_draw(int ztest, uint32_t zfunc, int blend, uint32_t sfactor,
     return blend && (sfactor == 0x0306u || dfactor == 0x0300u);
 }
 
+int nv2a_ao_layer_draw(int blend, uint32_t equation, uint32_t sfactor, uint32_t dfactor,
+                       int atest, uint32_t afunc, uint32_t aref, int reads_rt)
+{
+    if (!reads_rt)
+        return 0;
+    /* FUNC_ADD (0 is the reset state), ADD_SIGNED. */
+    if (!blend || (equation && equation != 0x8006u && equation != 0xF006u))
+        return 0;
+    /* GL_ONE_MINUS_SRC_ALPHA, GL_ONE; GL_ZERO x GL_ONE writes only depth. */
+    if (dfactor != 0x0303u && (dfactor != 0x0001u || sfactor == 0x0000u))
+        return 0;
+    /* GL_ALWAYS. */
+    return !(atest && afunc != 0x0207u && aref > NV2A_AO_CUTOUT_REF);
+}
+
 int nv2a_ao_sample_slot(struct nv2a_ao_trig *t, int wmode)
 {
     if (!t->cur_disp)

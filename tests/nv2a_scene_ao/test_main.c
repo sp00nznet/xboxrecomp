@@ -1154,6 +1154,110 @@ static void test_flat_draw(void)
           "flat: not a depth-tested additive (a sparkle: local)");
 }
 
+/* Which depth-writing draws are translucent layers to the trigger. */
+static void test_layer_draw(void)
+{
+    check(nv2a_ao_layer_draw(1, 0, 0x0302u, 0x0303u, 0, 0, 0, 1),
+          "layer: over blend (SRC_ALPHA, ONE_MINUS_SRC_ALPHA)");
+    check(nv2a_ao_layer_draw(1, 0x8006u, 0x0302u, 0x0001u, 0, 0, 0, 1), "layer: additive");
+    check(nv2a_ao_layer_draw(1, 0, 0x0302u, 0x0303u, 1, 0x0207u, 0, 1),
+          "layer: alpha test ALWAYS (Breakdown's ripple)");
+    check(nv2a_ao_layer_draw(1, 0, 0x0302u, 0x0303u, 1, 0x0204u, 4, 1),
+          "layer: the XDK's GREATER 4 on a blended draw");
+    check(!nv2a_ao_layer_draw(1, 0, 0x0302u, 0x0303u, 1, 0x0204u, 0x80, 1),
+          "layer: not an alpha-tested cutout (fence, foliage)");
+    check(!nv2a_ao_layer_draw(0, 0, 0x0302u, 0x0303u, 0, 0, 0, 1),
+          "layer: not with blend off, whatever its factors");
+    check(!nv2a_ao_layer_draw(1, 0, 0x0001u, 0x0000u, 0, 0, 0, 1),
+          "layer: not a blend that replaces the colour");
+    check(!nv2a_ao_layer_draw(1, 0, 0x0000u, 0x0001u, 0, 0, 0, 1),
+          "layer: not ZERO x ONE (depth only)");
+    check(!nv2a_ao_layer_draw(1, 0, 0x0000u, 0x0300u, 0, 0, 0, 1),
+          "layer: not a modulate (nv2a_ao_flat_draw's)");
+    check(!nv2a_ao_layer_draw(1, 0x8008u, 0x0302u, 0x0303u, 0, 0, 0, 1),
+          "layer: not under MAX (the factors do not apply)");
+    check(!nv2a_ao_layer_draw(1, 0x800Bu, 0x0302u, 0x0001u, 0, 0, 0, 1),
+          "layer: not under REVERSE_SUBTRACT");
+    check(!nv2a_ao_layer_draw(1, 0, 0x0302u, 0x0303u, 0, 0, 0, 0),
+          "layer: not an over blend of ordinary textures (BLiNX 2's world)");
+}
+
+/* One frame as the backends step it: per draw 'o' opaque depth-writing,
+ * 'l' a translucent shell writing depth (Breakdown's ripple),
+ * '2' a 2D draw without depth. as_layer applies the backends' rule
+ * (zwrite 0 for a layer); without it the shell counts as a depth write,
+ * as before the fix. Returns the frame's events, flip included; *passes
+ * the passes run, *sampled the shell vertices the depth fit took. */
+static unsigned frame_seq(struct nv2a_ao_trig *t, const char *seq, int as_layer, int *passes,
+                          unsigned *sampled)
+{
+    unsigned i, ord;
+    for (i = 0; seq[i]; i++) {
+        int layer = seq[i] == 'l' && nv2a_ao_layer_draw(1, 0, 0x0302u, 0x0303u, 1, 0x0207u, 0, 1);
+        int zw = seq[i] != '2' && !(as_layer && layer);
+        nv2a_ao_draw(t, RT_3D, 640, 480, 1, zw, 0);
+        /* The backends sample every depth-tested, masked draw; the
+         * trigger takes only what it counted as a depth write. */
+        if (seq[i] == 'l' && t->cur_disp)
+            (*sampled)++;
+        if (seq[i] != '2')
+            put_proj(t, 2.0f + (float)(i * 53 % 900), 0.5f, 2000.0f, 0);
+    }
+    nv2a_ao_flip(t, RT_3D);
+    ord = t->ord;
+    frame_done(t);
+    *passes = g_passes;
+    return ord;
+}
+
+/* Fills buf with n copies of c and a terminator. */
+static char *run_of(char *buf, char c, unsigned n)
+{
+    memset(buf, c, n);
+    buf[n] = 0;
+    return buf + n;
+}
+
+static void test_layer_frame(void)
+{
+    char seq[160], calm[80], *p;
+    struct nv2a_ao_trig t, u;
+    unsigned s = 0, su = 0, ev = 0, evu = 0;
+    int f, passes = 0, passes_u = 0;
+    /* The scene and a 2D draw the memo learns to fire at, then a frame
+     * with the shells after it (the ripple shows only while a model
+     * materialises). */
+    run_of(run_of(calm, 'o', 60), '2', 1);
+    run_of(run_of(seq, 'o', 60), '2', 1);
+    run_of(seq + 61, 'l', 26);
+    nv2a_ao_reset(&t);
+    nv2a_ao_reset(&u);
+    for (f = 0; f < 4; f++) {
+        frame_seq(&t, calm, 1, &passes, &s);
+        frame_seq(&u, calm, 0, &passes_u, &su);
+    }
+    s = su = 0;
+    frame_seq(&t, seq, 1, &passes, &s);
+    frame_seq(&u, seq, 0, &passes_u, &su);
+    check(passes == 1 && s == 0, "layer: one pass, before the shell; none of its vertices fit");
+    check(passes_u == 2 && su > 0,
+          "layer: counted as depth writes, the shell re-arms and the flip tops it up");
+    /* Opaque and shells interleaved: each shell is one event, a fixed count
+     * a change to the class shows as a different number. */
+    p = run_of(seq, 'o', 20);
+    for (f = 0; f < 3; f++) {
+        p = run_of(p, 'l', 1);
+        p = run_of(p, 'o', 20);
+    }
+    nv2a_ao_reset(&t);
+    nv2a_ao_reset(&u);
+    for (f = 0; f < 4; f++) {
+        ev = frame_seq(&t, seq, 1, &passes, &s);
+        evu = frame_seq(&u, seq, 0, &passes_u, &su);
+    }
+    check(ev == 4 && evu == 1, "layer: interleaved, 3 shell events and the flip (1 unfixed)");
+}
+
 /* A HUD in the middle of the frame, then the 3D again on some frames: the
  * memo fires at the HUD and the flip tops up the 3D drawn after it, so the
  * frame's last depth-writing draw always has a pass after it. */
@@ -2012,6 +2116,8 @@ int main(void)
     test_comp_translucent();
     test_comp_hud_in_topup();
     test_flat_draw();
+    test_layer_draw();
+    test_layer_frame();
     test_hud_then_3d();
     test_flat_window();
     test_dump_parse();
