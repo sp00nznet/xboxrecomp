@@ -216,8 +216,9 @@ struct nv2a_pb_vsh {
     float    clip_min, clip_max;
     int      clip_set;
     uint32_t zminmax_ctl;
-    /* SET_CONTROL0: bit 16 Z_PERSPECTIVE_ENABLE (w-buffered depth), bit 12
-     * Z_FORMAT float, bit 0 STENCIL_WRITE_ENABLE. */
+    /* SET_CONTROL0: bits 31:28 COLOR_SPACE_CONVERT (nv2a_csc_mode), bit 16
+     * Z_PERSPECTIVE_ENABLE (w-buffered depth), bit 12 Z_FORMAT float, bit 0
+     * STENCIL_WRITE_ENABLE. */
     uint32_t control0;
     /* Fog and specular, as xemu's vsh.c turns them into vtxFog and vtxD1.
      * fog_mode and fog_gen are the raw SET_FOG_MODE / SET_FOG_GEN_MODE

@@ -357,6 +357,13 @@ typedef struct NV2ACombinerState {
      * (SET_SHADOW_DEPTH_FUNC through nv2a_shadow_func_host). 0 for every
      * stage of a stock draw, so the stock text is unchanged; in the key. */
     int tex_depth[NV2A_MAX_TEXTURES];
+
+    /* 1: SET_CONTROL0 CRYCB_TO_RGB (nv2a_csc_mode) on a draw that binds a
+     * YUV stage raw (nv2a_ps_yuv_key): the final combiner's colour goes
+     * through nv2a_csc (D3D8_HLSL_CSC) before the alpha test, as the NV2A
+     * converts the combiners' output. 0 for every other draw, so the stock
+     * shader text is unchanged; in the cache key. */
+    int csc;
 } NV2ACombinerState;
 
 #define NV2A_TEX_SIGNED_BIASED 0x10

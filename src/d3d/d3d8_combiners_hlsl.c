@@ -238,6 +238,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     if (state->w_depth)
         EMIT("%s", D3D8_HLSL_WDEPTH);
     EMIT("%s", s_rc_helpers);
+    if (state->csc)
+        EMIT("%s", D3D8_HLSL_CSC);
     if (state->tex_mag)
         EMIT("cbuffer TexMag : register(b3) { uint mag_draw; };\n"
              "RWBuffer<uint> mag_buf : register(u7);\n"
@@ -558,6 +560,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
              ((int)state->final_input[6].mapping & 1) ? "1.0 - " : "", src);
     }
     EMIT("        res = float4(saturate(A * B + (1.0 - A) * C + D), G);\n");
+    if (state->csc)
+        EMIT("        res.rgb = nv2a_csc(res.rgb);\n");
     EMIT("    }\n");
 
     /* ---- CLIPPLANE stages: the coordinate's four plane distances ---- */

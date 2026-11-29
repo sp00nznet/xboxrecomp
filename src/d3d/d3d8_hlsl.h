@@ -51,6 +51,19 @@ int d3d8_vsh_generate_hlsl_ex(const NV2AVshProgram *program, unsigned flags,
                                char *buf, int bufsize);
 
 /**
+ * SET_CONTROL0 CRYCB_TO_RGB (nv2a_csc_mode, NV2ACombinerState.csc): the
+ * final combiner's colour is Y, Cb, Cr in r, g, b (nv2a_tex_decode_yuv_raw)
+ * and goes to RGB, BT.601 studio range, as nv2a_csc_crycb on the CPU.
+ */
+#define D3D8_HLSL_CSC \
+    "float3 nv2a_csc(float3 c) {\n" \
+    "    float y = 1.164383 * (c.r - 16.0 / 255.0);\n" \
+    "    float cb = c.g - 128.0 / 255.0, cr = c.b - 128.0 / 255.0;\n" \
+    "    return saturate(float3(y + 1.596027 * cr, y - 0.391762 * cb - 0.812968 * cr,\n" \
+    "                           y + 2.017232 * cb));\n" \
+    "}\n"
+
+/**
  * Guest-rate sampling of a unity rect-texture stage at render scale N > 1
  * (tex_scale[n].z = N, nv2a_uv_snap). uv is the stage's coordinate in
  * texels, pos the host pixel centre (SV_POSITION.xy). When the mapping is

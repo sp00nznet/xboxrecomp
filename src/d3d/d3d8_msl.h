@@ -99,6 +99,15 @@ extern "C" {
     "    return (cm & 16u) != 0u && any(select(t < 0.0, t >= 0.0, ge));\n" \
     "}\n"
 
+/** D3D8_HLSL_CSC (d3d8_hlsl.h) in MSL: the same text. */
+#define D3D8_MSL_CSC \
+    "float3 nv2a_csc(float3 c) {\n" \
+    "    float y = 1.164383 * (c.r - 16.0 / 255.0);\n" \
+    "    float cb = c.g - 128.0 / 255.0, cr = c.b - 128.0 / 255.0;\n" \
+    "    return saturate(float3(y + 1.596027 * cr, y - 0.391762 * cb - 0.812968 * cr,\n" \
+    "                           y + 2.017232 * cb));\n" \
+    "}\n"
+
 /** D3D8_HLSL_SNAP_UV (d3d8_hlsl.h) in MSL; pos is [[position]].xy. */
 #define D3D8_MSL_SNAP_UV \
     "float2 nv2a_snap_uv(float2 uv, float2 pos, float4 ts) {\n" \

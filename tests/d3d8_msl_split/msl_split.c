@@ -441,6 +441,21 @@ static int wdepth_check(void)
         printf("FAIL: the vertex epilogue's zw and W mode\n");
         bad = 1;
     }
+    /* CRYCB_TO_RGB: the final colour through nv2a_csc. */
+    memset(&st, 0, sizeof st);
+    d3d8_combiners_from_regs(zero, zero, zero, zero, 1u, 0u, 0u, 1u, &st);
+    st.fog_input = 1;
+    st.csc = 1;
+    if ((n = d3d8_combiners_generate_msl(&st, text, (int)sizeof text)) <= 0
+            || !strstr(text, "res.rgb = nv2a_csc(res.rgb);")) {
+        printf("FAIL: the csc variant's text\n");
+        bad = 1;
+    } else {
+        int before = s_compile_bad;
+        compile_case("rc-csc", 0, text, n, "fs_main");
+        if (s_compile_bad != before)
+            bad = 1;
+    }
     return bad;
 }
 

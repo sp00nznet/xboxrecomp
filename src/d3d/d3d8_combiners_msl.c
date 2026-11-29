@@ -198,6 +198,8 @@ int d3d8_combiners_generate_msl(const NV2ACombinerState *state,
     else
         EMIT("%s", D3D8_MSL_VOUT);
     EMIT("%s", s_rc_helpers);
+    if (state->csc)
+        EMIT("%s", D3D8_MSL_CSC);
     if (state->rect_snap)
         EMIT("%s", D3D8_MSL_SNAP_UV);
     if (state->rect_snap && state->snap_2d)
@@ -515,6 +517,8 @@ int d3d8_combiners_generate_msl(const NV2ACombinerState *state,
              ((int)state->final_input[6].mapping & 1) ? "1.0 - " : "", src);
     }
     EMIT("        res = float4(saturate(A * B + (1.0 - A) * C + D), G);\n");
+    if (state->csc)
+        EMIT("        res.rgb = nv2a_csc(res.rgb);\n");
     EMIT("    }\n");
 
     /* ---- CLIPPLANE stages: the coordinate's four plane distances ---- */

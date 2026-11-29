@@ -153,6 +153,10 @@ static void check_emitters(void)
     st.w_depth = 1;
     if (d3d8_combiners_generate_hlsl(&st, buf, (int)sizeof buf) > 0)
         compile_text("rc-wdepth", buf, "ps_5_0");
+    st.w_depth = 0;
+    st.csc = 1;     /* CRYCB_TO_RGB: nv2a_csc on the final colour */
+    if (d3d8_combiners_generate_hlsl(&st, buf, (int)sizeof buf) > 0)
+        compile_text("rc-csc", buf, "ps_5_0");
 
     for (i = 0; i < NPROG; i++) {
         int len = 1 + (int)(rnd() % 40), fin = (int)(rnd() % (uint32_t)len);

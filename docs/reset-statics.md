@@ -1055,6 +1055,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_backend_common.h | nv2a_rt_reject_new | set | local_static | keep | - | trace dedupe set per translation unit |
+| src/kernel/nv2a_backend_common.h | nv2a_csc_note | noted | local_static | keep | - | log-once guard per translation unit |
 
 ### src/kernel/nv2a_dbg_draw.c
 
@@ -2403,6 +2404,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_up_biased | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_tex_sgn | file_static | keep | - | signed channels for the next tex_bind, set and cleared by the stage loop |
 | src/d3d/nv2a_pb_metal.m | - | s_fs_sraw | file_static | keep | - | signed stages bound unbiased, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_fs_ycvt | file_static | keep | - | raw YUV stages bound converted, set again on each draw |
 | src/d3d/nv2a_pb_metal.m | - | s_up_blend | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_up_levels | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_tex_last | file_static | keep | - | the entry tex_bind just bound, set again on each bind |

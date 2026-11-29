@@ -1610,7 +1610,8 @@ static int      s_up_blend, s_up_detile, s_up_biased;
 /* The signed channels (nv2a_tex_filter_signed) the next tex_bind uploads
  * biased: the stage's, set by the draw's stage loop for a combiner shader,
  * whose key says how to read them back; 0 for fs_basic and everything
- * else. */
+ * else. With NV2A_TEX_YUV_RAW the stage's YUV texels go up raw for a
+ * CRYCB_TO_RGB combiner shader (nv2a_ps_yuv_key). */
 static int      s_tex_sgn;
 
 static id<MTLTexture> tex_upload(const Stage *t, uint64_t hash, int cube)
@@ -1640,6 +1641,11 @@ static int tex_decode_guest(const Stage *t, uint32_t faces)
     }
     if (t->color == NV2A_TEX_P8)
         pal = (const uint32_t *)(mem + t->palette);
+    if (s_tex_sgn & NV2A_TEX_YUV_RAW) {   /* YUV is linear 2D: one face */
+        nv2a_tex_decode_yuv_raw(mem + t->offset, t->color, t->width, t->height, t->pitch,
+                                s_texels);
+        return 1;
+    }
     for (f = 0; f < faces; f++)
         nv2a_tex_decode(mem + t->offset + f * stride, t->color, t->width, t->height, t->pitch,
                         t->levels, pal, pal ? t->pal_len : 0, s_texels + n * f);
@@ -1664,15 +1670,17 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
         if (nv2a_tex_dump_on())
             nv2a_tex_dump_upload(t, hash, s_texels);
         nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(t->width, t->height, t->levels) * 6,
-                             s_tex_sgn);
+                             s_tex_sgn & 0xF);
         if (!(tex = tex_make_cube(t->width, t->levels, s_texels)))
             return nil;
-        s_up_biased = s_tex_sgn != 0;
+        s_up_biased = (s_tex_sgn & 0xF) != 0;
         s_tex_uploads++;
         nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
         return tex;
     }
-    if (nv2a_tex_pack_count()) {
+    /* A pack entry holds RGB: a stage bound raw YUV goes up from the
+     * guest. */
+    if (nv2a_tex_pack_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
         /* The exact entry, else a P8 plane's recolour entry under the
          * palette bound now. */
         struct nv2a_tex_pack_entry *pe = nv2a_stage_pack_find(mem, t, hash);
@@ -1710,14 +1718,15 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
     if (!tex) {
         if (!tex_decode_guest(t, 1))
             return nil;
-        if (nv2a_tex_dump_on())
+        /* tex_dump writes RGB texels: never a raw YUV upload's. */
+        if (nv2a_tex_dump_on() && !(s_tex_sgn & NV2A_TEX_YUV_RAW))
             nv2a_stage_dump_upload(mem, t, hash, s_texels);
         nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(t->width, t->height, t->levels),
-                             s_tex_sgn);
+                             s_tex_sgn & 0xF);
         tex = tex_make(t->width, t->height, t->levels, s_texels, 0);
         if (!tex)
             return nil;
-        s_up_biased = s_tex_sgn != 0;
+        s_up_biased = (s_tex_sgn & 0xF) != 0;
     }
     s_tex_uploads++;
     nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
@@ -2481,6 +2490,11 @@ static unsigned s_fs_hex;
  * point-sampled one. 0 at the first pick, which assumes every signed stage
  * biased; the stage loop sets it and the pick is made again. */
 static unsigned s_fs_sraw;
+/* The CRYCB_TO_RGB stages (nv2a_ps_yuv_key) not bound raw: a render target
+ * or a cube map holds RGB, so the draw takes no nv2a_csc for them. 0 at the
+ * first pick, as s_fs_sraw; the stage loop sets it and the pick is made
+ * again (D3D11 builds its yraw from the bound entries). */
+static unsigned s_fs_ycvt;
 
 static unsigned detile_mask(const RenderTarget *const srcs[4], const struct nv2a_ps_consts *pc)
 {
@@ -2539,6 +2553,7 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
             | (w ? 8u : 0u)    /* W-buffered: the w_depth variant */
             | (s_fs_mag ? 16u : 0u)    /* the trace's variant */
             | (s_fs_hex ? 32u : 0u)   /* textures.detile: nv2a_hex */
+            | (nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt ? 64u : 0u)   /* CRYCB_TO_RGB */
             | nv2a_ps_signed_key(s_stage) << 8    /* SET_TEXTURE_FILTER signed */
             | s_fs_sraw << 24;   /* ... read from the stock bytes */
     key[37] = inputs;
@@ -2556,6 +2571,7 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
     st.w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
     st.tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
     st.hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
+    st.csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
     for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
         st.tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
         if (st.tex_signed[n] && !(key[36] >> (24 + n) & 1u))
@@ -2583,6 +2599,9 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
         e->hash = hash;
         e->st = st;
         e->bad = 1;
+        if (st.csc)
+            nv2a_csc_note("metal", v->control0, nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt,
+                          v->rc_fcw0, v->rc_fcw1);
         snprintf(what, sizeof what, "combiners %08X", hash);
         if (d3d8_combiners_generate_msl(&st, msl, (int)sizeof msl) <= 0) {
             s_compile_errors++;
@@ -3628,6 +3647,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         s_fs_mag = nv2a_tex_mag_on() && d->program && mag_init();
         s_fs_hex = 0;   /* known once the stages are bound, below */
         s_fs_sraw = 0;  /* likewise */
+        s_fs_ycvt = 0;  /* likewise */
         fs_wd = nv2a_w_depth_on(v, d->program != 0, v->rc_set && (v->rc_ctl & 0xFF));
         ffn = fs_select(v, fs_wd);
         for (i = 0; i < d->idx_count; i++) {
@@ -3769,6 +3789,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             /* Signed channels go up biased only for the combiners' shader,
              * whose key reads them back (fs_basic ignores them). */
             uint32_t sgk = s_fs_comb ? nv2a_ps_signed_key(s_stage) : 0;
+            /* YUV stages go up raw only for its CRYCB_TO_RGB variant (csc),
+             * and are bound again converted if the draw falls back to
+             * fs_basic (comb_only). */
+            uint32_t yuk = s_fs_comb ? nv2a_ps_yuv_key(s_stage, v->control0) : 0;
             for (k = 0; k < 4; k++) {
                 const Stage *t = &s_stage[k];
                 RenderTarget *src;
@@ -3795,6 +3819,8 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     stex[k] = tex_bind(t, 1);
                     stage_from_cache(k);
                     comb_only |= 1u << k;
+                    if (yuk >> k & 1u)
+                        s_fs_ycvt |= 1u << k;
                     if (sg && !(s_tex_last && s_tex_last->biased))
                         s_fs_sraw |= 1u << k;
                 } else if (s_fs_comb && nv2a_stage_ps_mode(t, k) == 1u
@@ -3823,6 +3849,8 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 } else if ((src = rt_texture(t, rt)) != NULL) {
                     if (sg)
                         s_fs_sraw |= 1u << k;
+                    if (yuk >> k & 1u)
+                        s_fs_ycvt |= 1u << k;
                     stex[k] = src->tex;
                     nv2a_ps_consts_rt(&mpc.b, k, t, src->w, src->h);
                     if (nv2a_rt_no_alpha(nv2a_tex_linear_twin(t->color)))
@@ -3835,13 +3863,20 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     s_rtt_binds++;
                     nv2a_tex_dump_rt(t);
                 } else {
-                    s_tex_sgn = sg;
+                    s_tex_sgn = sg | (yuk >> k & 1u ? NV2A_TEX_YUV_RAW : 0);
                     stex[k] = tex_bind(t, 0);
                     stage_from_cache(k);
                     if (sg && !(s_tex_last && s_tex_last->biased))
                         s_fs_sraw |= 1u << k;
                     else if (sg)
                         comb_only |= 1u << k;
+                    if (yuk >> k & 1u)
+                        comb_only |= 1u << k;
+                    /* A failed bind (s_black, s_magenta) is no raw texel:
+                     * black through nv2a_csc would be green. */
+                    if (yuk >> k & 1u
+                            && !(s_tex_last && s_tex_last->sgn & NV2A_TEX_YUV_RAW))
+                        s_fs_ycvt |= 1u << k;
                     if (nv2a_aspect_picture(t->width, rt->w, bump_src >> k & 1))
                         guest_tex = 1;
                 }
@@ -4027,8 +4062,9 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
          * it has one. The first pick assumed every signed stage biased, so
          * when no variant reads the stock bytes the draw takes fs_basic
          * with comb_only bound again as fs_basic reads them, as D3D11's
-         * stages_flat. */
-        if ((s_fs_hex = detile_mask(srcs, &mpc.b)) != 0 || s_fs_sraw) {
+         * stages_flat. A YUV stage bound as RGB (s_fs_ycvt) drops nv2a_csc
+         * the same way. */
+        if ((s_fs_hex = detile_mask(srcs, &mpc.b)) != 0 || s_fs_sraw || s_fs_ycvt) {
             int comb = s_fs_comb, fw = s_fs_w;
             id<MTLFunction> hfn = fs_select(v, fs_wd);
             if (!s_fs_comb && s_fs_hex && s_fs_sraw) {
@@ -4037,10 +4073,11 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             }
             if (s_fs_comb) {
                 ffn = hfn;
-            } else if (s_fs_sraw) {
+            } else if (s_fs_sraw || s_fs_ycvt) {
                 ffn = hfn;   /* fs_basic */
                 s_fs_hex = 0;
                 s_fs_sraw = 0;
+                s_fs_ycvt = 0;
                 for (k = 0; k < 4; k++)
                     if (comb_only >> k & 1) {
                         stex[k] = tex_bind(&s_stage[k], 0);   /* s_tex_sgn 0 */

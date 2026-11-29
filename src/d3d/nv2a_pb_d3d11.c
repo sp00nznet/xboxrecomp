@@ -2073,6 +2073,13 @@ static uint32_t tex_extent(const Stage *t, int cube)
     return nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels);
 }
 
+/* The signed channels (nv2a_tex_filter_signed) the next tex_bind uploads
+ * biased: the stage's, set by setup_pixel's stage loop for a combiner
+ * draw, whose shader key says how to read them back; 0 for everything
+ * else. With NV2A_TEX_YUV_RAW the stage's YUV texels go up raw for a
+ * CRYCB_TO_RGB combiner draw (nv2a_ps_yuv_key). As Metal's. */
+static int s_tex_sgn;
+
 /* The whole texture into s_texels (A8R8G8B8): level 0 (width x height),
  * then each further level packed after it; `faces` of them (6 for a cube
  * map), each nv2a_stage_face_stride on from the last, one after another. */
@@ -2093,6 +2100,10 @@ static int decode_texture(const Stage *t, uint32_t faces)
     if (t->color == NV2A_TEX_P8)
         pal = (const uint32_t *)((const uint8_t *)xbox_GetMemoryOffset()
                                  + t->palette);
+    if (s_tex_sgn & NV2A_TEX_YUV_RAW) {   /* YUV is linear 2D: one face */
+        nv2a_tex_decode_yuv_raw(mem, t->color, t->width, t->height, t->pitch, s_texels);
+        return 1;
+    }
     for (f = 0; f < faces; f++)
         nv2a_tex_decode(mem + f * stride, t->color, t->width, t->height, t->pitch, t->levels,
                         pal, pal ? t->pal_len : 0, s_texels + n * f);
@@ -2156,12 +2167,6 @@ static uint32_t s_tc_gen;
 /* The entry tex_bind's last view came from (NULL for magenta or black). */
 static TexEntry *s_tex_last;
 
-/* The signed channels (nv2a_tex_filter_signed) the next tex_bind uploads
- * biased: the stage's, set by setup_pixel's stage loop for a combiner
- * draw, whose shader key says how to read them back; 0 for everything
- * else. As Metal's. */
-static int s_tex_sgn;
-
 static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
 {
     s_tc_gen++;
@@ -2179,8 +2184,9 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
             return 0;
         if (nv2a_tex_dump_on())
             nv2a_tex_dump_upload(t, hash, s_texels);
-        nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(width, height, levels) * 6, s_tex_sgn);
-        e->biased = s_tex_sgn != 0;
+        nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(width, height, levels) * 6,
+                             s_tex_sgn & 0xF);
+        e->biased = (s_tex_sgn & 0xF) != 0;
         p = (const uint8_t *)s_texels;
         for (f = 0; f < 6; f++)
             for (l = 0; l < levels; l++) {
@@ -2200,7 +2206,9 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
             s_tex_mip_uploads++;
         return 1;
     }
-    if (nv2a_tex_pack_count()) {
+    /* A pack entry holds RGB: a stage bound raw YUV goes up from the
+     * guest. */
+    if (nv2a_tex_pack_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
         /* The exact entry, else a P8 plane's recolour entry under the
          * palette bound now (into the pack's buffer, never s_texels). */
         pe = nv2a_stage_pack_find(mem, t, hash);
@@ -2236,9 +2244,10 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
         if (!decode_texture(t, 1) || !tex_alloc(e, width, height, levels, 0, 0))
             return 0;
         src = s_texels;
-        if (nv2a_tex_dump_on())
+        /* tex_dump writes RGB texels: never a raw YUV upload's. */
+        if (nv2a_tex_dump_on() && !(s_tex_sgn & NV2A_TEX_YUV_RAW))
             nv2a_stage_dump_upload(mem, t, hash, s_texels);
-        nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(width, height, levels), s_tex_sgn);
+        nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(width, height, levels), s_tex_sgn & 0xF);
     }
     /* Block levels go up as they are, one row of 4x4 blocks per pitch. */
     p = (const uint8_t *)src;
@@ -2255,7 +2264,7 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
     e->pack_levels = levels;
     e->pack_blend = pe && src != s_texels && (pe->flags & XRTP_FLAG_MIP_BLEND);
     e->pack_detile = pe && src != s_texels && (pe->flags & XRTP_FLAG_DETILE_HEX);
-    e->biased = src == s_texels && s_tex_sgn != 0;
+    e->biased = src == s_texels && (s_tex_sgn & 0xF) != 0;
     if (pe && src != s_texels)
         nv2a_tex_pack_release(pe);
     s_tex_uploads++;
@@ -3556,6 +3565,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         uint64_t flip;
         int ok, textured, combiner;
         unsigned flat_mask, zero_mask;
+        uint32_t yuk;   /* nv2a_ps_yuv_key: SET_CONTROL0 is no stage register */
         ID3D11ShaderResourceView *srv[4];
         TexEntry *e[4];
         /* By value: stages_flat's 2D re-binds run after the loop and can
@@ -3575,9 +3585,14 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
      * reads them back; sraw: the signed stages bound as the stock bytes
      * (a render target, a pack entry, a fallback). */
     uint32_t sgk = combiner ? nv2a_ps_signed_key(s_stage) : 0;
+    /* YUV stages go up raw only for a CRYCB_TO_RGB combiner draw, whose
+     * shader converts its output (csc); a fallback shader re-binds them
+     * converted, as it does the biased ones. */
+    uint32_t yuk = combiner ? nv2a_ps_yuv_key(s_stage, v->control0) : 0;
+    unsigned yraw = 0;
     unsigned sraw = 0;
     unsigned sbias = 0;   /* bound biased: a fallback shader re-binds them */
-    int lhit = memo_on() && lm.ok && lm.combiner == combiner
+    int lhit = memo_on() && lm.ok && lm.combiner == combiner && lm.yuk == yuk
               && lm.stage_gen == s_stage_gen && lm.rt_gen == s_rt_gen
               && lm.tc_gen == s_tc_gen && lm.pack_gen == nv2a_tex_pack_gen()
               && lm.flip == nv2a_pb_gpu_state()->flips;
@@ -3654,7 +3669,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
             flat_mask |= 1u << n;
             zero_mask |= 1u << n;
         } else if (t->mode && t->mode != 4) {
-            s_tex_sgn = (int)(sgk >> (4 * n) & 0xFu);
+            s_tex_sgn = (int)(sgk >> (4 * n) & 0xFu) | (yuk >> n & 1u ? NV2A_TEX_YUV_RAW : 0);
             srv[n] = tex_bind(t, cube);
             s_tex_sgn = 0;
             flat_mask |= (unsigned)cube << n;
@@ -3672,13 +3687,17 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         }
         smp[n] = sampler(t, bump_src >> n & 1, lm.e[n]);
     }
-    for (n = 0; n < 4; n++)
+    for (n = 0; n < 4; n++) {
         if (sgk >> (4 * n) & 0xFu) {
             if (lm.e[n] && lm.e[n]->biased && !s_stage_rt[n])
                 sbias |= 1u << n;
             else
                 sraw |= 1u << n;
         }
+        if (lm.e[n] && (lm.e[n]->sgn & NV2A_TEX_YUV_RAW) && !s_stage_rt[n])
+            yraw |= 1u << n;
+    }
+    sbias |= yraw;
     if (nv2a_tex_mag_on() || nv2a_tex_dump_on())
         for (n = 0; n < 4; n++) {
             s_mag_hash[n] = lm.hash[n];
@@ -3708,6 +3727,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         lm.flip = nv2a_pb_gpu_state()->flips;
         lm.textured = textured;
         lm.combiner = combiner;
+        lm.yuk = yuk;
         lm.flat_mask = flat_mask;
         lm.zero_mask = zero_mask;
         memcpy(lm.srv, srv, sizeof srv);
@@ -3861,6 +3881,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
                 | (w ? 8u : 0u)    /* W-buffered: the w_depth variant */
                 | (mag_shader(d) ? 16u : 0u)    /* the trace's variant */
                 | (hexmask ? 32u : 0u)         /* textures.detile: nv2a_hex */
+                | (yraw ? 64u : 0u)            /* raw YUV stages: CRYCB_TO_RGB */
                 | nv2a_ps_signed_key(s_stage) << 8    /* SET_TEXTURE_FILTER signed */
                 | sraw << 24;   /* ... read from the stock bytes */
         key[37] = inputs;
@@ -3879,6 +3900,9 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
             st.w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
             st.tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
             st.hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
+            st.csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
+            if (st.csc)
+                nv2a_csc_note("d3d11", v->control0, yraw, v->rc_fcw0, v->rc_fcw1);
             for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
                 st.tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
                 if (st.tex_signed[n] && !(key[36] >> (24 + n) & 1u))

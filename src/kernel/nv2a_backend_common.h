@@ -17,6 +17,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -951,6 +952,47 @@ void nv2a_tex_decode(const uint8_t *mem, uint32_t fmt, uint32_t w, uint32_t h,
                      uint32_t pitch, uint32_t levels, const uint32_t *pal,
                      uint32_t pal_len, uint32_t *out);
 
+/* A YUV texture (0x24 YUY2, 0x25 UYVY, linear, one level) as the NV2A
+ * samples it under CRYCB_TO_RGB (nv2a_ps_yuv_key): the raw bytes, Y in red,
+ * Cb in green and Cr in blue, alpha 1, each texel with its pair's chroma.
+ * The order is empirical, from one title: Breakdown's movie combiners
+ * scale red from zero and green and blue about 0.5, which only fits Y in
+ * red, and converting their output that way matches the console capture,
+ * black and the text cards included, where Cb and Cr swapped does not
+ * (Breakdown's intro movie). No document found states it (xemu, envytools and the pgraph
+ * tests do not). nv2a_csc_crycb and the shaders' nv2a_csc take that order
+ * back to RGB. */
+static inline void nv2a_tex_decode_yuv_raw(const uint8_t *mem, uint32_t fmt, uint32_t w,
+                                           uint32_t h, uint32_t pitch, uint32_t *out)
+{
+    uint32_t yoff = (fmt == 0x24) ? 0u : 1u, x, y;
+    for (y = 0; y < h; y++) {
+        const uint8_t *row = mem + (size_t)y * pitch;
+        for (x = 0; x < w; x++) {
+            const uint8_t *g = row + (size_t)(x & ~1u) * 2;
+            uint32_t l = g[(x & 1u) ? 2 + yoff : yoff];
+            *out++ = 0xFF000000u | l << 16 | (uint32_t)g[1 - yoff] << 8 | g[3 - yoff];
+        }
+    }
+}
+
+/* The CSC's CrYCb-to-RGB step on one A8R8G8B8 pixel in nv2a_tex_decode_yuv_raw's
+ * order: BT.601 studio range, nv2a_tex_decode_texel's conversion in float,
+ * as the generators' nv2a_csc (D3D8_HLSL_CSC) does it. For the tests. */
+static inline uint32_t nv2a_csc_crycb(uint32_t argb)
+{
+    float yl = 1.164383f * ((float)(argb >> 16 & 0xFF) - 16.0f);
+    float cb = (float)(argb >> 8 & 0xFF) - 128.0f, cr = (float)(argb & 0xFF) - 128.0f;
+    float c[3] = { yl + 1.596027f * cr, yl - 0.391762f * cb - 0.812968f * cr,
+                   yl + 2.017232f * cb };
+    uint32_t out = argb & 0xFF000000u;
+    int k;
+    for (k = 0; k < 3; k++)
+        out |= (uint32_t)(c[k] <= 0.0f ? 0 : c[k] >= 255.0f ? 255 : (int)(c[k] + 0.5f))
+               << (16 - 8 * k);
+    return out;
+}
+
 /* ------------------------------------------------------------------------ */
 /* Texture stages                                                            */
 /* ------------------------------------------------------------------------ */
@@ -1633,6 +1675,63 @@ static inline uint32_t nv2a_ps_signed_key(const struct nv2a_stage st[4])
         if (nv2a_texmode_samples((int)nv2a_stage_ps_mode(&st[n], n)))
             k |= (uint32_t)nv2a_tex_filter_signed(st[n].filter) << (4 * n);
     return k;
+}
+
+/* SET_CONTROL0 COLOR_SPACE_CONVERT (bits 31:28, the XDK's D3DRS_YUVENABLE):
+ * 0 PASS, 1 CRYCB_TO_RGB, 2 SCRYSCB_TO_RGB. The NV2A samples a YUV texture
+ * (CR8YB8CB8YA8 0x24, YB8CR8YA8CB8 0x25) as its raw bytes and converts the
+ * combiners' output to RGB, so a title can do its own maths on Y and on the
+ * chroma first: Breakdown's movie scales Y from zero and the chroma about
+ * its midpoint. Converting at the texture instead, as before (and
+ * as xemu still does), ran those gains on R, G and B and tinted the movie. */
+#define NV2A_CSC_CRYCB 1u
+static inline uint32_t nv2a_csc_mode(uint32_t control0)
+{
+    return control0 >> 28 & 0xFu;
+}
+
+/* In a stage's s_tex_sgn (the backends' upload mask, beside the signed
+ * channels' bits 0-3): the YUV texels go up raw (nv2a_tex_decode_yuv_raw)
+ * for a CRYCB_TO_RGB combiner draw. In the texture cache's key with them. */
+#define NV2A_TEX_YUV_RAW 0x100
+
+/* The stages a combiner draw binds as raw YUV: those over a YUV format
+ * whose mode fetches a 2D texel (a cube bind keeps the conversion at the
+ * texture on both backends; YUV is linear 2D on the console anyway), while
+ * SET_CONTROL0 asks for CRYCB_TO_RGB; 0 otherwise, so every other draw is
+ * unchanged. The shader converts only draws with such a stage bound raw:
+ * the console converts whatever CONTROL0 says, so a title that leaves
+ * YUVENABLE on over an RGB-only draw gets stock output here (the
+ * conservative choice). SCRYSCB_TO_RGB (signed chroma) is not done: those
+ * draws keep the conversion at the texture. */
+static inline uint32_t nv2a_ps_yuv_key(const struct nv2a_stage st[4], uint32_t control0)
+{
+    uint32_t k = 0;
+    int n;
+    if (nv2a_csc_mode(control0) != NV2A_CSC_CRYCB)
+        return 0;
+    for (n = 0; n < 4; n++)
+        if ((st[n].color == 0x24 || st[n].color == 0x25)
+                && nv2a_texmode_samples((int)nv2a_stage_ps_mode(&st[n], n))
+                && !nv2a_stage_cube_bind(&st[n], nv2a_stage_ps_mode(&st[n], n)))
+            k |= 1u << n;
+    return k;
+}
+
+/* One stderr line per backend per run, the first time a combiner variant
+ * with nv2a_csc is built: which titles take the CRYCB_TO_RGB path, and with
+ * what final combiner (a fade through it scales the chroma, which is only
+ * right if the channel order above holds). */
+static inline void nv2a_csc_note(const char *backend, uint32_t control0, uint32_t yuv_stages,
+                                 uint32_t fcw0, uint32_t fcw1)
+{
+    static int noted;
+    if (noted)
+        return;
+    noted = 1;
+    fprintf(stderr, "[nv2a.csc] %s: first CRYCB_TO_RGB combiner variant (control0 %08X,"
+                    " raw YUV stages %X, final combiner %08X %08X)\n",
+            backend, (unsigned)control0, (unsigned)yuv_stages, (unsigned)fcw0, (unsigned)fcw1);
 }
 
 /* RECOMP_TRACE=bump: one line on stderr the first time a batch shows a
