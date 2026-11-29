@@ -202,14 +202,16 @@ static int emit_mac_op(StrBuf *sb, const NV2AVshInstruction *inst)
         emit_source(sb, A, 0);
         break;
     case NV2A_VSH_MAC_MUL:
-        emit_source(sb, A, 0); sb_append(sb, " * "); emit_source(sb, B, 0);
+        sb_append(sb, "nv_mul("); emit_source(sb, A, 0); sb_append(sb, ", ");
+        emit_source(sb, B, 0); sb_append(sb, ")");
         break;
     case NV2A_VSH_MAC_ADD:
         emit_source(sb, A, 0); sb_append(sb, " + "); emit_source(sb, C, 0);
         break;
     case NV2A_VSH_MAC_MAD:
-        emit_source(sb, A, 0); sb_append(sb, " * "); emit_source(sb, B, 0);
-        sb_append(sb, " + "); emit_source(sb, C, 0);
+        sb_append(sb, "nv_mad("); emit_source(sb, A, 0); sb_append(sb, ", ");
+        emit_source(sb, B, 0); sb_append(sb, ", "); emit_source(sb, C, 0);
+        sb_append(sb, ")");
         break;
     case NV2A_VSH_MAC_DP3:
         sb_append(sb, "dot(("); emit_source(sb, A, 0);
@@ -356,6 +358,26 @@ int d3d8_vsh_generate_hlsl_ex(const NV2AVshProgram *program, unsigned flags,
             "    uint4  spec_ctl;    /* x: specular on, y: alpha from material */\n"
             "};\n"
             "\n");
+
+    /* NV2A's MUL gives 0 when either operand is 0, even against inf
+     * (xemu's _MUL), where IEEE gives NaN: lighting programs RCP a zero
+     * attenuation sum for unused lights, then multiply by a zero colour.
+     * Colours are NaN -> 1 before the clamp, as xemu; the NaN test is on the
+     * bits, since FXC may fold isnan away. nv_mad's zero case is 0 + c
+     * (+0 for c = -0), as xemu and the CPU interpreter. As the MSL
+     * translator. */
+    sb_append(&sb,
+        "float4 nv_mul(float4 a, float4 b) {\n"
+        "    return a == 0.0 ? 0.0 : (b == 0.0 ? 0.0 : a * b);\n"
+        "}\n"
+        "float4 nv_mad(float4 a, float4 b, float4 c) {\n"
+        "    float4 z = 0.0 + c;\n"
+        "    return a == 0.0 ? z : (b == 0.0 ? z : a * b + c);\n"
+        "}\n"
+        "float4 nv_col(float4 x) {\n"
+        "    return saturate((asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : x);\n"
+        "}\n"
+        "\n");
 
     /* Input structure - only declare used inputs */
     sb_append(&sb, "struct VS_IN {\n");
@@ -517,16 +539,16 @@ int d3d8_vsh_generate_hlsl_ex(const NV2AVshProgram *program, unsigned flags,
     }
     sb_append(&sb,
 
-        "    o.oD0  = saturate(oD0);\n"  /* Colors clamped to [0,1] */
-        "    o.oD1  = saturate(oD1);\n"
+        "    o.oD0  = nv_col(oD0);\n"  /* Colors clamped to [0,1] */
+        "    o.oD1  = nv_col(oD1);\n"
         "    o.oT0  = oT0;\n"
         "    o.oT1  = oT1;\n"
         "    o.oT2  = oT2;\n"
         "    o.oT3  = oT3;\n"
         "    o.oFog = oFog.x;\n"
         "    o.oPts = oPts.x;\n"
-        "    o.oB0  = saturate(oB0);\n"
-        "    o.oB1  = saturate(oB1);\n"
+        "    o.oB0  = nv_col(oB0);\n"
+        "    o.oB1  = nv_col(oB1);\n"
         "    return o;\n"
         "}\n");
 

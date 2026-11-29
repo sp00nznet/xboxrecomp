@@ -3321,8 +3321,11 @@ static void vsh_transform(uint32_t index, XfVert *xv)
     for (k = 0; k < 4; k++) {
         float c = o.o[NV2A_VSH_O_D0][k], s = o.o[NV2A_VSH_O_D1][k];
         int t;
-        xv->d0[k] = c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
-        xv->d1[k] = s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
+        /* NaN -> 1 before the clamp (xemu's NaNToOne), as the GPU
+         * epilogues' nv_col do: a NaN would otherwise reach the colour
+         * pack's float -> uint cast, which is undefined. */
+        xv->d0[k] = c != c ? 1.0f : c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
+        xv->d1[k] = s != s ? 1.0f : s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
         for (t = 0; t < 4; t++)
             xv->t[t][k] = o.o[NV2A_VSH_O_T0 + t][k];
     }

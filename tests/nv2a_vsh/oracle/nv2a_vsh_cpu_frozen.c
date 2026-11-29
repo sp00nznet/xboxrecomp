@@ -178,9 +178,10 @@ void nv2a_vsh_run(const uint32_t prog[NV2A_VSH_SLOTS][4], uint32_t start,
         switch (mac) {
         case MAC_NOP: break;
         case MAC_MOV: memcpy(mr, a, sizeof mr); mac_wr = 1; break;
-        case MAC_MUL: for (i = 0; i < 4; i++) mr[i] = a[i] * b[i]; mac_wr = 1; break;
+        /* MUL/MAD: x * 0 is 0 even for inf, in step with nv2a_vsh_cpu.c. */
+        case MAC_MUL: for (i = 0; i < 4; i++) mr[i] = a[i] == 0.0f || b[i] == 0.0f ? 0.0f : a[i] * b[i]; mac_wr = 1; break;
         case MAC_ADD: for (i = 0; i < 4; i++) mr[i] = a[i] + cc[i]; mac_wr = 1; break;
-        case MAC_MAD: for (i = 0; i < 4; i++) mr[i] = a[i] * b[i] + cc[i]; mac_wr = 1; break;
+        case MAC_MAD: for (i = 0; i < 4; i++) mr[i] = a[i] == 0.0f || b[i] == 0.0f ? 0.0f + cc[i] : a[i] * b[i] + cc[i]; mac_wr = 1; break;
         case MAC_DP3: splat(mr, a[0]*b[0] + a[1]*b[1] + a[2]*b[2]); mac_wr = 1; break;
         case MAC_DPH: splat(mr, a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + b[3]); mac_wr = 1; break;
         case MAC_DP4: splat(mr, a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]); mac_wr = 1; break;

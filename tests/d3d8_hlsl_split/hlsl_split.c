@@ -26,8 +26,8 @@
 #define NPROG 400
 #define NCOMB 400
 #define NCASE (2 * NPROG + NCOMB)
-#define EXPECTED_HASH 0xb59b03d6u      /* all cases, one FNV-1a */
-#define EXPECTED_CHARS 7537312u        /* re-recorded: +inf w in the epilogue (b43e8dbf) */
+#define EXPECTED_HASH 0x4c638bacu      /* all cases, one FNV-1a */
+#define EXPECTED_CHARS 7792984u        /* re-recorded: NV2A MUL/MAD zero rule, colour NaN -> 1 */
 
 #include "expected.h"   /* s_expect[NCASE], or HLSL_NO_EXPECT */
 #include "dot_cases.h"  /* k_dot_cases, also compiled by d3dcompile_smoke */

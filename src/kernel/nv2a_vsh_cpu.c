@@ -96,9 +96,18 @@ static inline vec4 run_mac(uint32_t op, const vec4 *a, const vec4 *b,
     *wr = 1;
     switch (op) {
     case MAC_MOV: break;
-    case MAC_MUL: for (i = 0; i < 4; i++) r.v[i] = a->v[i] * b->v[i]; break;
+    /* NV2A's MUL gives 0 when either operand is 0, even against inf (xemu's
+     * _MUL); IEEE gives NaN. Lighting programs RCP a zero attenuation sum
+     * for unused lights and multiply it by a zero colour or N.L. */
+    case MAC_MUL: for (i = 0; i < 4; i++)
+                      r.v[i] = a->v[i] == 0.0f || b->v[i] == 0.0f
+                               ? 0.0f : a->v[i] * b->v[i];
+                  break;
     case MAC_ADD: for (i = 0; i < 4; i++) r.v[i] = a->v[i] + c->v[i]; break;
-    case MAC_MAD: for (i = 0; i < 4; i++) r.v[i] = a->v[i] * b->v[i] + c->v[i]; break;
+    case MAC_MAD: for (i = 0; i < 4; i++)
+                      r.v[i] = a->v[i] == 0.0f || b->v[i] == 0.0f
+                               ? 0.0f + c->v[i] : a->v[i] * b->v[i] + c->v[i];
+                  break;
     case MAC_DP3: r = splat(a->v[0]*b->v[0] + a->v[1]*b->v[1] + a->v[2]*b->v[2]); break;
     case MAC_DPH: r = splat(a->v[0]*b->v[0] + a->v[1]*b->v[1] + a->v[2]*b->v[2]
                             + b->v[3]); break;

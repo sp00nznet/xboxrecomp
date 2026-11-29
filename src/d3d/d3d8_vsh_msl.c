@@ -159,7 +159,8 @@ static int emit_mac_op(StrBuf *sb, const NV2AVshInstruction *inst)
         emit_source(sb, A, 0);
         break;
     case NV2A_VSH_MAC_MUL:
-        emit_source(sb, A, 0); sb_append(sb, " * "); emit_source(sb, B, 0);
+        sb_append(sb, "nv_mul("); emit_source(sb, A, 0); sb_append(sb, ", ");
+        emit_source(sb, B, 0); sb_append(sb, ")");
         break;
     case NV2A_VSH_MAC_ADD:
         emit_source(sb, A, 0); sb_append(sb, " + "); emit_source(sb, C, 0);
@@ -169,8 +170,9 @@ static int emit_mac_op(StrBuf *sb, const NV2AVshInstruction *inst)
          * statement to fma even with fast math off, as FXC turns it into a
          * mad, so this matches the D3D11 backend (and the hardware's MAD);
          * the CPU's a * b + c may round once more. */
-        emit_source(sb, A, 0); sb_append(sb, " * "); emit_source(sb, B, 0);
-        sb_append(sb, " + "); emit_source(sb, C, 0);
+        sb_append(sb, "nv_mad("); emit_source(sb, A, 0); sb_append(sb, ", ");
+        emit_source(sb, B, 0); sb_append(sb, ", "); emit_source(sb, C, 0);
+        sb_append(sb, ")");
         break;
     case NV2A_VSH_MAC_DP3:
         sb_append(sb, "float4(dot(("); emit_source(sb, A, 0);
@@ -299,6 +301,23 @@ int d3d8_vsh_generate_msl(const NV2AVshProgram *program, unsigned flags,
         "    uint4  spec_ctl;    /* x: specular on, y: alpha from material */\n"
         "};\n"
         D3D8_MSL_VOUT_W
+        /* NV2A's MUL gives 0 when either operand is 0, even against inf
+         * (xemu's _MUL), where IEEE gives NaN: lighting programs RCP a zero
+         * attenuation sum for unused lights, then multiply by a zero colour.
+         * nv_mad keeps a * b + c in one expression so it still contracts to
+         * fma. Its zero case is 0 + c, as xemu's _MUL + c and the CPU
+         * interpreter: c = -0 gives +0, which a later RCP turns into +inf,
+         * not -inf. Colours are NaN -> 1 before the clamp, as xemu. */
+        "static inline float4 nv_mul(float4 a, float4 b) {\n"
+        "    return select(select(a * b, float4(0.0), a == 0.0), float4(0.0), b == 0.0);\n"
+        "}\n"
+        "static inline float4 nv_mad(float4 a, float4 b, float4 c) {\n"
+        "    float4 z = float4(0.0) + c;\n"
+        "    return select(select(a * b + c, z, a == 0.0), z, b == 0.0);\n"
+        "}\n"
+        "static inline float4 nv_col(float4 x) {\n"
+        "    return saturate(select(x, float4(1.0), isnan(x)));\n"
+        "}\n"
         "vertex VOut vs_main(uint vid [[vertex_id]],\n"
         "                    const device float4 *vb [[buffer(0)]],\n"
         "                    constant float4 *c [[buffer(1)]],\n"
@@ -390,8 +409,8 @@ int d3d8_vsh_generate_msl(const NV2AVshProgram *program, unsigned flags,
         sb_append(&sb, "    (void)vp;\n    o.pos = oPos;\n    o.zw = oPos.w;\n");
     }
     sb_append(&sb,
-        "    o.d0 = saturate(oD0);\n"
-        "    o.d1 = saturate(oD1);\n"
+        "    o.d0 = nv_col(oD0);\n"
+        "    o.d1 = nv_col(oD1);\n"
         "    o.t0 = oT0; o.t1 = oT1; o.t2 = oT2; o.t3 = oT3;\n"
         "    o.fog = oFog.x;\n"
         "    o.psize = oPts.x;\n"
