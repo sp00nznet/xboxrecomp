@@ -863,6 +863,71 @@ int main(void)
                 vf[i][3] = 1.5f;    /* neither a whole layer nor a reciprocal */
             CHECK(BATCH_2D(4, 0) == 0);
             CHECK(BATCH_2D(4, 1) == 0);
+            /* w 0 and +inf draw at w 1 (nv2a_aspect_draw_w): CRI Sofdec's
+             * movie quad (Shadow the Hedgehog's Op.sfd, w 0 over
+             * 0.53..640.53) is a screen layer, so display.movie places it.
+             * -inf and NaN draw as they are and stay off every layer. */
+            CHECK(nv2a_aspect_draw_w(0.0f) == 1.0f && nv2a_aspect_draw_w(-0.0f) == 1.0f
+                  && nv2a_aspect_draw_w(INFINITY) == 1.0f && nv2a_aspect_draw_w(2.0f) == 2.0f
+                  && nv2a_aspect_draw_w(-INFINITY) == -INFINITY);
+            CHECK(isnan(nv2a_aspect_draw_w(NAN)));
+            {
+                float mv[4][4] = { { 0.53125f, 0.53125f, 0, 0 }, { 640.53125f, 0.53125f, 0, 0 },
+                                   { 0.53125f, 480.53125f, 0, 0 },
+                                   { 640.53125f, 480.53125f, 0, 0 } };
+                float l = 0.0f, h = 0.0f;
+                struct nv2a_aspect_gate fresh = { -1, 0, 0 };
+                unsigned j;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 1);
+                CHECK(nv2a_aspect_scan(&fresh, (const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1,
+                                       slot, 4, NULL, &l, &h) == 1);
+                CHECK(fresh.two_d == 1 && !fresh.vary_z && l == 0.53125f && h == 640.53125f);
+                /* full width, so with the movie's guest picture it is placed
+                 * by display.movie, not centred */
+                CHECK(nv2a_aspect_full_width(l, h, 640));
+                CHECK(nv2a_aspect_place(fresh.two_d, 1, 1, 0, NV2A_MOVIE_FIT)
+                      == NV2A_PLACE_STRETCH);
+                CHECK(nv2a_aspect_place(fresh.two_d, 1, 1, 0, NV2A_MOVIE_FILL)
+                      == NV2A_PLACE_COVER);
+                CHECK(nv2a_aspect_place(fresh.two_d, 1, 1, 0, NV2A_MOVIE_BLACK)
+                      == NV2A_PLACE_CENTRE);
+                /* w 0 is no near layer: nv2a_aspect_flat still says no */
+                CHECK(nv2a_aspect_flat((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot, 4,
+                                       NULL) == 0);
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = INFINITY;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 1) == 1);
+                {
+                    struct nv2a_aspect_gate inf = { -1, 0, 0 };
+                    CHECK(nv2a_aspect_scan(&inf, (const uint32_t (*)[4])prog, 0, cst, &mv[0][0],
+                                           1, slot, 4, NULL, &l, &h) == 1 && inf.two_d == 1);
+                }
+                /* 0 and +inf mixed: both draw at w 1, one layer */
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = (j & 1) ? 0.0f : INFINITY;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 1);
+                {
+                    struct nv2a_aspect_gate mix = { -1, 0, 0 };
+                    CHECK(nv2a_aspect_scan(&mix, (const uint32_t (*)[4])prog, 0, cst, &mv[0][0],
+                                           1, slot, 4, NULL, &l, &h) == 1 && mix.two_d == 1);
+                }
+                /* one vertex at 0, the rest at a real depth: not one layer */
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = j ? 3.0f : 0.0f;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 0);
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = -INFINITY;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 0);
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = NAN;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 0);
+            }
             for (i = 0; i < 4; i++)
                 vf[i][3] = 1.0f;
             /* No answer: it must not settle a hash as 3D. */
@@ -1241,15 +1306,25 @@ int main(void)
             vf[i][3] = -1.0f;
         CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
                                       4, xy, &lo, &hi) == 0);
-        /* A w of NaN or infinity: not a screen quad. */
+        /* A w of NaN or -inf: not a screen quad. */
         for (i = 0; i < 4; i++)
             vf[i][3] = NAN;
         CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
                                       4, xy, &lo, &hi) == 0);
         for (i = 0; i < 4; i++)
-            vf[i][3] = INFINITY;
+            vf[i][3] = -INFINITY;
         CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
                                       4, xy, &lo, &hi) == 0);
+        /* +inf and 0 draw at w 1 (nv2a_aspect_draw_w): a screen quad, as
+         * the same quad at w 1 is, even with the two mixed. */
+        for (i = 0; i < 4; i++)
+            vf[i][3] = INFINITY;
+        CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
+                                      4, xy, &lo, &hi) == 1);
+        for (i = 0; i < 4; i++)
+            vf[i][3] = (i & 1) ? 0.0f : INFINITY;
+        CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
+                                      4, xy, &lo, &hi) == 1);
     }
 
     /* ---- present rectangle ---- */

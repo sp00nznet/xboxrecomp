@@ -37,6 +37,7 @@ int nv2a_aspect_scan(struct nv2a_aspect_gate *gate,
                      (const float (*)[4])in, &out);
         if (!out.ok)
             return 0;
+        out.o[NV2A_VSH_O_POS][3] = nv2a_aspect_draw_w(out.o[NV2A_VSH_O_POS][3]);
         x = out.o[NV2A_VSH_O_POS][0];
         if (xy) {
             xy[j][0] = x;
@@ -88,6 +89,7 @@ int nv2a_aspect_batch_2d(const uint32_t prog[][4], uint32_t start, float c[][4],
          * a false here would settle the hash as 3D for good. */
         if (!out.ok)
             return -1;
+        out.o[NV2A_VSH_O_POS][3] = nv2a_aspect_draw_w(out.o[NV2A_VSH_O_POS][3]);
         if (j == 0) {
             if (!nv2a_aspect_layer_w(p[3]) && (depth_test || !nv2a_aspect_flat_w(p[3])))
                 return 0;
@@ -122,6 +124,7 @@ int nv2a_aspect_screen_quad(const uint32_t prog[][4], uint32_t start, float c[][
                      (const float (*)[4])in, &out);
         if (!out.ok)
             return 0;
+        out.o[NV2A_VSH_O_POS][3] = nv2a_aspect_draw_w(out.o[NV2A_VSH_O_POS][3]);
         p = out.o[NV2A_VSH_O_POS];
         if (j == 0 ? !(p[3] > 0.0f && isfinite(p[3])) : p[3] != w0)
             return 0;
@@ -259,7 +262,7 @@ int nv2a_aspect_flat(const uint32_t prog[][4], uint32_t start, float c[][4], con
                      (const float (*)[4])in, &out);
         if (!out.ok)
             return 0;
-        wj = out.o[NV2A_VSH_O_POS][3];
+        wj = nv2a_aspect_draw_w(out.o[NV2A_VSH_O_POS][3]);
         /* The first vertex rules out the world's batches at once. */
         if (j == 0 ? !nv2a_aspect_flat_w(wj) : wj != w0)
             return 0;

@@ -2326,6 +2326,22 @@ static inline int nv2a_aspect_picture(uint32_t tex_w, uint32_t w, int bump_src)
     return !bump_src && tex_w * 4u > w;
 }
 
+/* The w a program vertex is drawn at. A w of 0 (a program that never
+ * divided) or +inf draws at w 1 on every path: both screen-space vertex
+ * shaders (d3d8_vsh_msl.c, d3d8_vsh_hlsl.c) and the CPU rasteriser
+ * (nv2a_pb_exec.c). The 2D tests read oPos.w through this so they classify
+ * what is drawn. CRI Sofdec's movie quads leave w at 0: Shadow the
+ * Hedgehog's Op.sfd frame is one 1024x512 texture at 0.53..640.53, every
+ * w 0. Read raw, the quad was no screen layer, so it was placed as 3D and
+ * centred whatever display.movie said. nv2a_aspect_screen_quad reads w
+ * this way too: once a program is settled 3D the scan runs only on its
+ * gate-due batches, so a frame quad at w 0 from it reaches the screen
+ * quad test, and must be taken as the same quad at w 1 is. */
+static inline float nv2a_aspect_draw_w(float w)
+{
+    return w == 0.0f || w == INFINITY ? 1.0f : w;
+}
+
 /* Whether a program vertex's oPos.w puts it on a screen layer. oPos.xy
  * are surface pixels whatever w is (w only steers perspective-correct
  * interpolation and the depth), so a batch is 2D when its vertices share
