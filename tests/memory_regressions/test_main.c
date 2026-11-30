@@ -69,6 +69,11 @@
  *  10. (default too) NtAllocateVirtualMemory with no base returns a 64 KB-
  *      aligned address, as on the console. It returned page-aligned ones.
  *
+ *   nt-va-page    RECOMP_NT_VA_ALIGN=4096: kernel-chosen virtual memory is
+ *                 page-aligned again, so small requests pack (check 10 the
+ *                 other way round). Without it JSRF's page-sized requests each
+ *                 took a 64 KB stride and its 3 MB stage buffer found no room.
+ *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
  *                 the memory, is told the truth when it asks, and is refused
@@ -249,6 +254,7 @@ int main(int argc, char **argv)
     int avoid = !strcmp(mode, "contig-avoid-image");
     int fill_image = !strcmp(mode, "contig-fill-image");
     int split_off = !strcmp(mode, "heap-split-off");
+    int va_page = !strcmp(mode, "nt-va-page");
     size_t xbe_len = 0;
     unsigned char *xbe;
     char d[160];
@@ -256,7 +262,7 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!reclaim && !zero && !ext && !quar && !avoid && !fill_image && !split_off
-            && strcmp(mode, "default")) {
+            && !va_page && strcmp(mode, "default")) {
         printf("unknown mode '%s'\n", mode);
         return 2;
     }
@@ -276,6 +282,8 @@ int main(int argc, char **argv)
         set_env("RECOMP_CONTIG_AVOID_IMAGE", "0");
     if (split_off)
         set_env("RECOMP_HEAP_SPLIT", "0");
+    if (va_page)
+        set_env("RECOMP_NT_VA_ALIGN", "4096");
     if (ext128)
         xbox_SetTotalRam(XBOX_DEVKIT_RAM);
 
@@ -766,7 +774,7 @@ int main(int argc, char **argv)
 
     /* 8. Kernel-chosen virtual memory is 64 KB-aligned. A page-sized block
      * first, so the next request would land on a page boundary. */
-    if (!ext) {
+    if (!ext && !va_page) {
         uint32_t b1 = 0, b2 = 0, b3 = 0;
 
         nt_alloc(0x1000, &b1);
@@ -775,6 +783,18 @@ int main(int argc, char **argv)
         snprintf(d, sizeof d, "got 0x%08X, 0x%08X, 0x%08X", b1, b2, b3);
         check(b1 && b2 && b3 && !(b1 & 0xFFFF) && !(b2 & 0xFFFF) && !(b3 & 0xFFFF),
               "NtAllocateVirtualMemory addresses are 64 KB-aligned", d);
+    }
+    /* The same under RECOMP_NT_VA_ALIGN=4096: page-sized requests pack, the
+     * second one page after the first. */
+    if (va_page) {
+        uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+        nt_alloc(0x1000, &b1);
+        nt_alloc(0x1000, &b2);
+        nt_alloc(0x3000, &b3);
+        snprintf(d, sizeof d, "got 0x%08X, 0x%08X, 0x%08X", b1, b2, b3);
+        check(b1 && b2 && b3 && !(b1 & 0xFFF) && b2 == b1 + 0x1000 && b3 == b2 + 0x1000,
+              "RECOMP_NT_VA_ALIGN=4096: NtAllocateVirtualMemory packs pages", d);
     }
 
     /* 4. Above the RAM mirrors: [0x74000000, 0x7FFE0000) at 64 MB. */

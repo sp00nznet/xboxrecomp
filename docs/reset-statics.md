@@ -123,6 +123,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | - | g_is_spawned_thread | tls | reset | kernel | thread is spawned; its guest stack top |
 | src/kernel/kernel_bridge.c | - | g_thread_stack_top | tls | reset | kernel | thread is spawned; its guest stack top |
 | src/kernel/kernel_bridge.c | - | g_defer_io_apc | file_static | keep | - | deferred I/O APC config |
+| src/kernel/kernel_bridge.c | nt_va_align | align | local_static | keep | - | env cache (RECOMP_NT_VA_ALIGN) |
 | src/kernel/kernel_bridge.c | thread_set_os_name | set_desc | local_static | constant | - | host SetThreadDescription pointer lookup |
 | src/kernel/kernel_bridge.c | thread_set_os_name | resolved | local_static | constant | - | host SetThreadDescription pointer lookup |
 | src/kernel/kernel_bridge.c | xbox_log_thread_role | main_tid | local_static | keep | - | host main thread id for role logs |

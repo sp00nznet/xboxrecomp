@@ -1592,6 +1592,30 @@ static void bridge_MmFreeContiguousMemory(void)
  * NTSTATUS NtAllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits,
  *     PULONG AllocationSize, ULONG AllocationType, ULONG Protect)
  */
+/* RECOMP_NT_VA_ALIGN: the alignment of a kernel-chosen NtAllocateVirtualMemory
+ * address, a power of two from 4096 to 65536 (the default, the console's).
+ * JSRF needs 4096: it makes about 190 page-sized requests while loading a
+ * stage, each one cost a 64 KB stride of the heap, and the gaps left no free
+ * run for Dogenzaka's 3 MB CarObj01.dat buffer (17.9 MB free, the largest run
+ * 3008 KB), so the game stopped on "Now Loading". Read once. */
+static uint32_t nt_va_align(void)
+{
+    static uint32_t align;
+    if (!align) {
+        const char *v = recomp_env(RENV_NT_VA_ALIGN);
+        unsigned long a = v && *v ? strtoul(v, NULL, 0) : 0;
+        if (a >= 4096 && a <= 0x10000 && !(a & (a - 1))) {
+            align = (uint32_t)a;
+        } else {
+            if (v && *v)
+                fprintf(stderr, "  [KERNEL] RECOMP_NT_VA_ALIGN=%s ignored: a power"
+                                " of two from 4096 to 65536\n", v);
+            align = 0x10000u;
+        }
+    }
+    return align;
+}
+
 static void bridge_NtAllocateVirtualMemory(void)
 {
     uint32_t base_ptr = STACK_ARG(0);  /* PVOID* in Xbox VA */
@@ -1726,8 +1750,12 @@ static void bridge_NtAllocateVirtualMemory(void)
      * at startup if one does not. */
     /* A kernel-chosen address is 64 KB-aligned, as on the console. Unreal
      * Engine 2's FMallocXbox indexes its pools by address bits 16-23; a pool
-     * on a 4 KB boundary straddles two slots and frees hit the wrong pool. */
-    uint32_t va_align = base_hint ? 4096u : 0x10000u;
+     * on a 4 KB boundary straddles two slots and frees hit the wrong pool.
+     * The console aligns only the address space and backs each page on its
+     * own; here the address is the heap, so a small request also costs the
+     * gap in front of it. RECOMP_NT_VA_ALIGN lets a title that makes many
+     * small requests ask for page alignment (see nt_va_align). */
+    uint32_t va_align = base_hint ? 4096u : nt_va_align();
     uint32_t xbox_va = xbox_HeapAlloc(size, va_align);
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         /* A pure reservation too big for the heap. Take it from the mapped

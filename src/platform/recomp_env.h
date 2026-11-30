@@ -189,6 +189,7 @@ extern "C" {
     X(APU_PACE_FRAMES,   CONFIG, "RECOMP_APU_PACE_FRAMES",   NULL, "0: pace the APU a period (8 voice frames) at a time, as before; default on: each 32-sample voice-processor frame is paced on its own, about 0.67 ms apart (upstream v0.18)") \
     X(APU_SSL_ADVANCE,   CONFIG, "RECOMP_APU_SSL_ADVANCE",   NULL, "1: a stream voice goes on through an empty segment list to the other list and never replays a list it has played (default off; one title so far)") \
     X(HEAP_SPLIT,        CONFIG, "RECOMP_HEAP_SPLIT",        NULL, "0: heap reuse hands a freed block over whole; default on: a block with 64 KB or more to spare is split") \
+    X(NT_VA_ALIGN,       CONFIG, "RECOMP_NT_VA_ALIGN",       NULL, "alignment of a kernel-chosen NtAllocateVirtualMemory address, a power of two 4096..65536 (default 65536, the console's; 4096: page-aligned, for a title whose small requests fragment the heap)") \
     X(PHYS_RAM_ALIAS,    CONFIG, "RECOMP_PHYS_RAM_ALIAS",    NULL, "0: MmGetPhysicalAddress names a heap page by its identity; default on: by its alias in the first RAM mirror") \
     X(VIDEO_WIDESCREEN,  CONFIG, "RECOMP_VIDEO_WIDESCREEN",  NULL, "1: XGetVideoFlags reports widescreen") \
     X(VIDEO_480P,        CONFIG, "RECOMP_VIDEO_480P",        NULL, "1: XGetVideoFlags reports HDTV 480p") \
