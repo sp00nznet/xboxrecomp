@@ -1551,8 +1551,34 @@ int main(void)
         nv2a_ps_consts_rt(&pc, 0, &st[0], 640, 480);
         CHECK(pc.tex_scale[0][0] == 1.0f / 640.0f && pc.tex_scale[0][1] == 1.0f / 480.0f);
         CHECK(pc.tex_scale[0][2] == 0.0f);
-        nv2a_ps_consts_rt(&pc, 1, &st[1], 640, 480);   /* swizzled: normalised, kept */
-        CHECK(pc.tex_scale[1][0] == 1.0f && pc.tex_scale[1][2] == 0.0f);
+        /* Swizzled: normalised over the texture's size, of which the
+         * target holds the top-left corner. Shadow the Hedgehog: a 512x512
+         * surface under a 512x384 clip, read back with v 0..0.75. */
+#define NEAR(a, b) (fabsf((a) - (b)) < 1e-6f)
+        st[1].width = st[1].height = 512;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 512, 384);
+        CHECK(NEAR(pc.tex_scale[1][0], 1.0f) && NEAR(pc.tex_scale[1][1], 512.0f / 384.0f));
+        CHECK(NEAR(0.75f * pc.tex_scale[1][1], 1.0f));      /* v 0.75: the clip's last row */
+        CHECK(pc.tex_scale[1][2] == 0.0f);
+        /* A texture smaller than the target (or a target grown by a larger
+         * clip): its corner of the target, not the whole target. */
+        st[1].width = 128;
+        st[1].height = 64;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 256, 256);
+        CHECK(NEAR(pc.tex_scale[1][0], 0.5f) && NEAR(pc.tex_scale[1][1], 0.25f));
+        /* Both axes off unity, the texture wider than the target. */
+        st[1].width = 1024;
+        st[1].height = 256;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 640, 512);
+        CHECK(NEAR(pc.tex_scale[1][0], 1.6f) && NEAR(pc.tex_scale[1][1], 0.5f));
+        /* No size (a stage the title never sized): what the fill set stays. */
+        st[1].width = 0;
+        pc.tex_scale[1][0] = pc.tex_scale[1][1] = 1.0f;
+        pc.tex_scale[1][2] = 2.0f;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 256, 256);
+        CHECK(pc.tex_scale[1][0] == 1.0f && pc.tex_scale[1][1] == 1.0f);
+        CHECK(pc.tex_scale[1][2] == 0.0f);
+#undef NEAR
         o.render_scale = 0;
         nv2a_host_opts_set(&o);
         CHECK(nv2a_host_render_scale() == 1);

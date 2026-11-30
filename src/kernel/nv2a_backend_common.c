@@ -508,6 +508,22 @@ void nv2a_ps_consts_rt(struct nv2a_ps_consts *pc, int n,
     if (!nv2a_tex_size_from_format(t->color)) {
         pc->tex_scale[n][0] = 1.0f / (float)w;
         pc->tex_scale[n][1] = 1.0f / (float)h;
+    } else if (t->width && t->height) {
+        /* Normalised coordinates span the texture's own size, of which the
+         * target holds the top-left w x h. A swizzled surface is a power of
+         * two drawn under a smaller clip: Shadow the Hedgehog draws its
+         * 512x512 scene surface under a 512x384 clip and reads it back as a
+         * 512x512 texture, v 0..0.75 for the frame. Spread over the target,
+         * v 0.75 read row 288 and its heat haze showed a shifted, stretched
+         * copy of the scene in a hard-edged box.
+         * The same rule reads a target grown by a larger clip of its
+         * surface (surface()) at its top-left, where the texture's texels
+         * are. A texture larger than the target reads past its edge from
+         * w/tw on; the host sampler's WRAP or MIRROR then repeats at the
+         * target's edge, not at 1.0, but both readings land on memory the
+         * clip never drew. */
+        pc->tex_scale[n][0] = (float)t->width / (float)w;
+        pc->tex_scale[n][1] = (float)t->height / (float)h;
     }
     pc->tex_scale[n][2] = 0.0f;
 }

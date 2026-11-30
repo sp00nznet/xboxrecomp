@@ -1742,7 +1742,8 @@ void nv2a_bump_trace(const struct nv2a_pb_vsh *v, const struct nv2a_stage st[4],
                      uint32_t flip);
 
 /* Stage n samples a w x h render target instead of guest memory: linear
- * coordinates are texels of the surface as drawn (1/size), and no snap,
+ * coordinates are texels of the surface as drawn (1/size), normalised ones
+ * span the texture's size, not the target's (texture size / w x h), and no snap,
  * since a scaled target holds host-rate detail the 1x rule would discard. */
 void nv2a_ps_consts_rt(struct nv2a_ps_consts *pc, int n,
                        const struct nv2a_stage *t, uint32_t w, uint32_t h);
