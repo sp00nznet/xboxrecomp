@@ -2981,6 +2981,36 @@ static void aspect_log_flat(uint32_t hash, uint32_t count, float w, const Render
             rt->addr);
 }
 
+/* RECOMP_ASPECT_TRACE: each program, the first 4 times a clear quad of it
+ * matches for nv2a_aspect_fill_map (nv2a_aspect_quad_fills on a padded
+ * target, nv2a_aspect_fill_quad on an unpadded scaled one): its snapped
+ * box, the target and whether the placement took the map (D3D11's
+ * aspect_log_fill, same line). Up to 64 programs. */
+static void aspect_log_fill(uint32_t hash, uint32_t count, const float box[4],
+                            const RenderTarget *rt, int place)
+{
+    enum { SET = 64, PER = 4 };
+    static uint32_t key[SET];
+    static uint8_t seen[SET];
+    static unsigned used;
+    unsigned i;
+
+    for (i = 0; i < used && key[i] != hash; i++)
+        ;
+    if (i == used) {
+        if (used >= SET)
+            return;
+        key[used++] = hash;
+    }
+    if (seen[i] >= PER)
+        return;
+    seen[i]++;
+    fprintf(stderr, "[aspect.fill] %08X flip %llu: %u vertices box %g,%g..%g,%g on %ux%u"
+            " host %ux%u pad %u at 0x%08X: %s\n", hash, (unsigned long long)s_presents, count,
+            box[0], box[1], box[2], box[3], rt->w, rt->h, rt->hw, rt->hh, rt->pad, rt->addr,
+            nv2a_aspect_fill_applies(rt->pad, place) ? "mapped" : "kept");
+}
+
 /* RECOMP_ASPECT_TRACE: each program and target size the first time
  * nv2a_aspect_place_tex drops a guest picture: a full-width 2D pass that
  * samples a padded target and a picture, placed as a post pass, not a
@@ -3567,6 +3597,8 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
     int cull = 0, cull_all = 0;
     unsigned bump_src;
     int full_w = 0, guest_tex = 0, flat_rt = 0, two_d = 0, have_x = 0, tris = 0, flat = 0;
+    int fill = 0;          /* an untextured clear quad, its box fbox (nv2a_aspect_fill_map) */
+    float fbox[4];
     int padded_rt = 0;
     float squeeze = 0.0f;
     int lift = 0, wide = 0;
@@ -3993,8 +4025,9 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                                            qxy, &lo_x, &hi_x)) {
                 if (quad && nv2a_aspect_quad_span(lo_x, hi_x, rt->w)
                     && nv2a_aspect_full_tris((const float (*)[2])qxy, idx, nidx / 3u, rt->w)
-                    && (any_rt || nv2a_aspect_quad_fills((const float (*)[2])qxy, count, rt->w,
-                                                         rt->h))) {
+                    && (any_rt
+                        || (fill = nv2a_aspect_quad_fills((const float (*)[2])qxy, count, rt->w,
+                                                          rt->h, fbox)))) {
                     two_d = full_w = 1;
                     nv2a_aspect_bar_mark(rt->bar_flip,
                                          nv2a_aspect_third((const float (*)[2])qxy, count, rt->h),
@@ -4004,6 +4037,21 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     two_d = full_w = 1;
                 }
             }
+        }
+        /* render.scale: a perspective clear quad over an unpadded target
+         * drawn at another size is mapped edge to edge as well
+         * (nv2a_aspect_fill_quad, nv2a_aspect_fill_map). */
+        if (nv2a_aspect_fill_scaled(rt->pad, rt->w, rt->h, rt->hw, rt->hh) && d->program && ve
+            && topo == NV2A_TOPO_TRIANGLES && !two_d && !srcs[0] && !srcs[1] && !srcs[2]
+            && !srcs[3]) {
+            int untex = 1;
+            for (k = 0; k < 4; k++)
+                if (s_stage[k].mode && s_stage[k].mode != 4)
+                    untex = 0;
+            fill = untex
+                   && nv2a_aspect_fill_quad((const uint32_t (*)[4])v->prog, v->start,
+                                            (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
+                                            idx, nidx / 3u, rt->w, rt->h, fbox);
         }
         /* Hor+: a flat near layer drawn without depth keeps its place but
          * is clipped to the guest columns like the 2D (nv2a_aspect_flat). */
@@ -4122,6 +4170,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         nv2a_vp_consts_fill(v, g->format, rt->w, rt->h, rt->pad, &vc);
         nv2a_aspect_map(&vc, rt->w, rt->h, rt->pad, place);
         nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
+        if (fill && aspect_trace())
+            aspect_log_fill(ve ? ve->hash : 0, count, fbox, rt, place);
+        if (fill && nv2a_aspect_fill_applies(rt->pad, place))
+            nv2a_aspect_fill_map(&vc, fbox, rt->w, rt->h);
         vc.u[7] = s_fs_w ? 1u : 0u;   /* spec_ctl.w: the epilogue's W mode */
 
         if (!s_enc || s_enc_rt != rt)

@@ -2650,8 +2650,38 @@ static inline int nv2a_aspect_quad_ok(int padded_rt, int flat_rt, int guest_tex,
  * frame and no more on both axes (2 pixels of slack each edge), as an
  * untextured screen quad's must (nv2a_aspect_quad_ok): a flat untextured
  * face in the world (a shadow volume's cap, a haze plane) has a box that
- * overhangs or falls short of the frame. */
-int nv2a_aspect_quad_fills(const float (*xy)[2], uint32_t n, uint32_t w, uint32_t h);
+ * overhangs or falls short of the frame. When it does and box is not NULL,
+ * box gets lo_x, lo_y, hi_x, hi_y (for nv2a_aspect_fill_map). */
+int nv2a_aspect_quad_fills(const float (*xy)[2], uint32_t n, uint32_t w, uint32_t h,
+                           float box[4]);
+
+/* The vertex constants of an untextured screen quad that fills the frame
+ * (nv2a_aspect_quad_fills, its box lo_x, lo_y, hi_x, hi_y), already placed
+ * and tie-filled (nv2a_aspect_map, nv2a_vp_tie_fill), remapped so the
+ * quad's snapped box lands on the frame's placed edges: the quad covers the
+ * target edge to edge. Such a clear draws through a perspective program, so
+ * its w is not 1 and the tie shift leaves it: Shadow the Hedgehog's lies at
+ * 0.53..512.53 (the XDK bias), snapped to 0.5..512.5. The NV2A's top-left
+ * rule keeps column and row 0 for that tie, but at render.scale 2 (host
+ * edge 1.0) or under the 16:10 stretch (0.6) the host's first column and
+ * row of pixel centres fall outside it and kept stale white colour and
+ * depth: a 1-2 px line on the left and top. The quad samples nothing, so
+ * the map moves no content; it widens it by at most 2 guest pixels a side
+ * (the slack). Its depth and colour are those of the vertices. The
+ * backends map a quad placed NV2A_PLACE_STRETCH on a padded target, and one
+ * on an unpadded target drawn at another size (nv2a_aspect_fill_quad): at
+ * render.scale 2 the line shows with hor+ off too. */
+void nv2a_aspect_fill_map(struct nv2a_vp_consts *o, const float box[4], uint32_t w, uint32_t h);
+
+/* Whether a matched fill quad (nv2a_aspect_quad_fills on a padded target,
+ * nv2a_aspect_fill_quad on an unpadded scaled one) takes nv2a_aspect_fill_map
+ * as placed: stretched over a padded target, or on an unpadded one. A
+ * padded quad kept CENTRE (a flat render target) covers only the guest
+ * columns, and widening it there would paint the pad. */
+static inline int nv2a_aspect_fill_applies(uint32_t pad, int place)
+{
+    return place == NV2A_PLACE_STRETCH || !pad;
+}
 
 /* Whether a screen quad's x range lo..hi covers the w-wide frame and no
  * more (2 pixels of slack each side). A pass laid over the frame is
@@ -2665,6 +2695,35 @@ static inline int nv2a_aspect_quad_span(float lo_x, float hi_x, uint32_t w)
 int nv2a_aspect_screen_quad(const uint32_t prog[][4], uint32_t start, float c[][4],
                             const float *vf, unsigned nf4, const int *slot, uint32_t count,
                             float (*xy)[2], float *lo, float *hi);
+
+/* Whether the host draws an unpadded w x h target at another size (hw x
+ * hh, render.scale): there a guest edge on the 0.5 tie no longer reaches
+ * the first host column and row (nv2a_aspect_fill_quad). At 1:1 the
+ * host's own top-left rule keeps them, and nothing changes. */
+static inline int nv2a_aspect_fill_scaled(uint32_t pad, uint32_t w, uint32_t h, uint32_t hw,
+                                          uint32_t hh)
+{
+    return !pad && (hw != w || hh != h);
+}
+
+/* Whether a small untextured triangle batch into an unpadded scaled target
+ * (nv2a_aspect_fill_scaled) is a clear by drawing for nv2a_aspect_fill_map:
+ * one screen quad (nv2a_aspect_screen_quad) with no vertex at a raw oPos.w
+ * of exactly 1 (the shaders' tie shift, nv2a_vp_tie_fill, moves those, so
+ * that quad is left as it was; a raw w of 0 or +inf draws as 1 but is not
+ * shifted, and takes the map), that spans
+ * the frame (nv2a_aspect_quad_span, nv2a_aspect_full_tris over ntri
+ * triangles of idx) and fills it (nv2a_aspect_quad_fills, its box into
+ * box). Shadow the Hedgehog clears its scene this way every frame, and at
+ * render.scale 2 with hor+ off the first host column and row kept stale
+ * white too. Measured on Metal at render.scale 2 into gameplay
+ * (RECOMP_TRACE=aspect, [aspect.fill]): BLiNX 2 (golden stage1) and
+ * BLiNX 1 (stage 1 replay) match no batch, hor+ off or 16:10, so their
+ * output is unchanged. */
+int nv2a_aspect_fill_quad(const uint32_t prog[][4], uint32_t start, float c[][4],
+                          const float *vf, unsigned nf4, const int *slot, uint32_t count,
+                          const uint32_t *idx, uint32_t ntri, uint32_t w, uint32_t h,
+                          float box[4]);
 
 /* Up to max of a batch's count vertices, spread evenly: their screen xy
  * and stage's texcoord (s, t) into uv, for nv2a_aspect_uv_tracks. prog

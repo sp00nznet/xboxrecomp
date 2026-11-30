@@ -1070,19 +1070,19 @@ int main(void)
                                  { -40.0f, 384.0f }, { 560.0f, 384.0f } };
             float nan_q[4][2] = { { 0.0f, 0.0f }, { 512.0f, 0.0f },
                                   { 0.0f, NAN }, { 512.0f, 384.0f } };
-            CHECK(nv2a_aspect_quad_fills((const float (*)[2])full, 4, 512, 384));
-            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])top, 4, 512, 384));
-            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])haze, 4, 512, 384));
-            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])nan_q, 4, 512, 384));
-            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])full, 0, 512, 384));
+            CHECK(nv2a_aspect_quad_fills((const float (*)[2])full, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])top, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])haze, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])nan_q, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])full, 0, 512, 384, NULL));
             {
                 /* Overhanging in y alone, or inset past the slack. */
                 float tall[4][2] = { { 0.53f, -20.0f }, { 512.53f, -20.0f },
                                      { 0.53f, 404.0f }, { 512.53f, 404.0f } };
                 float inset[4][2] = { { 4.0f, 0.53f }, { 508.0f, 0.53f },
                                       { 4.0f, 384.53f }, { 508.0f, 384.53f } };
-                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])tall, 4, 512, 384));
-                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])inset, 4, 512, 384));
+                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])tall, 4, 512, 384, NULL));
+                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])inset, 4, 512, 384, NULL));
             }
             /* It samples no guest picture, so display.movie never moves it. */
             CHECK(nv2a_aspect_place(1, 1, nv2a_aspect_place_tex(0, 0), 0, NV2A_MOVIE_FIT)
@@ -1094,6 +1094,160 @@ int main(void)
                 uint32_t box[4] = { 0, 0, 512, 384 }, hb[4];
                 nv2a_aspect_box(box, 512, 384, 51, 1, NV2A_PLACE_STRETCH, 1, 0, hb);
                 CHECK(hb[0] == 0 && hb[2] == 614);
+            }
+            /* Its edges, 0.53 and 512.53 (the XDK bias), snap to 0.5 and
+             * 512.5: a tie the NV2A keeps, but its w is not 1, so the tie
+             * shift leaves it. Stretched over 16:10 at render.scale 2 the
+             * left edge lands at host 1.2 and the top at 1.0, past the
+             * first pixel centres (0.5): a white line on the left and top
+             * held stale colour and depth there. Mapped edge to edge
+             * (nv2a_aspect_fill_map) it covers host 0..1228 x 0..768. */
+            {
+                static struct nv2a_pb_vsh fv;
+                struct nv2a_host_opts fo;
+                struct nv2a_vp_consts fc;
+                float fb[4], hx0, hx1, hy0, hy1;
+                const float hw = 1228.0f, hh = 768.0f;
+                memset(&fo, 0, sizeof fo);
+                fo.aspect_w = 16;
+                fo.aspect_h = 10;
+                nv2a_host_opts_set(&fo);
+                CHECK(nv2a_aspect_quad_fills((const float (*)[2])full, 4, 512, 384, fb));
+                CHECK(fb[0] == 0.53f && fb[1] == 0.53f && fb[2] == 512.53f && fb[3] == 384.53f);
+                nv2a_vp_consts_fill(&fv, 0x128, 512, 384, 51, &fc);
+                nv2a_aspect_map(&fc, 512, 384, 51, NV2A_PLACE_STRETCH);
+                nv2a_vp_tie_fill(&fc, (uint32_t)hw, (uint32_t)hh);
+                /* As drawn before: host x of the snapped left edge (w != 1,
+                 * no tie shift) misses host column 0's centre. */
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * hw;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * hh;
+                CHECK(hx0 > 0.5f && hy0 > 0.5f);
+                nv2a_aspect_fill_map(&fc, fb, 512, 384);
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * hw;
+                hx1 = (512.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * hw;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * hh;
+                hy1 = (1.0f - (384.5f * fc.c[1] + fc.c[5])) * 0.5f * hh;
+                CHECK(fabsf(hx0) < 1e-3f && fabsf(hx1 - hw) < 1e-3f);
+                CHECK(fabsf(hy0) < 1e-3f && fabsf(hy1 - hh) < 1e-3f);
+                CHECK(fc.c[6] == 0.0f && fc.c[7] == 0.0f);
+                /* At 1x the stretch alone (614 / 512) moves 0.5 to 0.6. */
+                nv2a_vp_consts_fill(&fv, 0x128, 512, 384, 51, &fc);
+                nv2a_aspect_map(&fc, 512, 384, 51, NV2A_PLACE_STRETCH);
+                nv2a_vp_tie_fill(&fc, 614, 384);
+                CHECK((0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 614.0f > 0.5f);
+                nv2a_aspect_fill_map(&fc, fb, 512, 384);
+                CHECK(fabsf((0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 614.0f) < 1e-3f);
+                CHECK(fabsf((512.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 614.0f - 614.0f) < 1e-3f);
+                /* A degenerate box leaves the constants alone. */
+                {
+                    float thin[4] = { 0.5f, 0.5f, 0.9f, 384.5f };
+                    struct nv2a_vp_consts keep = fc;
+                    nv2a_aspect_fill_map(&fc, thin, 512, 384);
+                    CHECK(!memcmp(&keep, &fc, sizeof fc));
+                }
+                /* Hor+ off at render.scale 2 (unpadded 512x384 drawn at
+                 * 1024x768): the snapped 0.5 lands at host 1.0 on both
+                 * axes, the same line. Only a scaled unpadded target
+                 * takes the path (nv2a_aspect_fill_scaled), and only a
+                 * frame-filling quad with no vertex at a raw w of 1
+                 * (nv2a_aspect_fill_quad). */
+                CHECK(nv2a_aspect_fill_scaled(0, 512, 384, 1024, 768));
+                CHECK(!nv2a_aspect_fill_scaled(0, 512, 384, 512, 384));
+                CHECK(!nv2a_aspect_fill_scaled(51, 512, 384, 1228, 768));
+                {
+                    float sq[4][4] = { { 0.53f, 0.53f, 0.9f, 0.83617f },
+                                       { 512.53f, 0.53f, 0.9f, 0.83617f },
+                                       { 0.53f, 384.53f, 0.9f, 0.83617f },
+                                       { 512.53f, 384.53f, 0.9f, 0.83617f } };
+                    float b2[4];
+                    CHECK(nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0], 1,
+                                                slot, 4, idx, 2, 512, 384, b2));
+                    CHECK(b2[0] == 0.53f && b2[1] == 0.53f && b2[2] == 512.53f
+                          && b2[3] == 384.53f);
+                    /* w 1: the tie shift's own, left as it was. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 1.0f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    /* A quad short of the frame (a half-height pass) or
+                     * wider than it is no clear. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.83617f;
+                    sq[2][1] = sq[3][1] = 192.53f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    sq[2][1] = sq[3][1] = 384.53f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 640, 480, b2));
+                    /* A raw w of 0 or +inf draws as w 1 (nv2a_aspect_draw_w)
+                     * but the shader's tie shift tests the raw 1 only, so
+                     * those quads take the map. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.0f;
+                    CHECK(nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                1, slot, 4, idx, 2, 512, 384, b2));
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = INFINITY;
+                    CHECK(nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                1, slot, 4, idx, 2, 512, 384, b2));
+                    /* A raw 1 beside a raw 0 is one w after the
+                     * normalisation, but the shader shifts that vertex. */
+                    sq[1][3] = 1.0f;
+                    sq[0][3] = sq[2][3] = sq[3][3] = 0.0f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    /* Mixed w (a quad not parallel to the screen) and w at
+                     * or behind the eye are no screen quad. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.83617f;
+                    sq[3][3] = 0.9f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = -0.5f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    /* The vertices span the frame but no one triangle does
+                     * (two slivers down the edges). */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.83617f;
+                    {
+                        static const uint32_t sliver[6] = { 0, 2, 0, 1, 3, 1 };
+                        CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst,
+                                                     &sq[0][0], 1, slot, 4, sliver, 2, 512, 384,
+                                                     b2));
+                    }
+                    /* More vertices than a quad's two triangles is a mesh. */
+                    {
+                        float sq7[7][4];
+                        static const uint32_t idx7[9] = { 0, 1, 2, 1, 3, 2, 4, 5, 6 };
+                        for (i = 0; i < 7; i++)
+                            memcpy(sq7[i], sq[i & 3u], sizeof sq7[i]);
+                        CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst,
+                                                     &sq7[0][0], 1, slot, 7, idx7, 3, 512, 384,
+                                                     b2));
+                    }
+                }
+                /* The map applies stretched over a padded target or on an
+                 * unpadded one, never to a padded quad kept CENTRE. */
+                CHECK(nv2a_aspect_fill_applies(51, NV2A_PLACE_STRETCH));
+                CHECK(nv2a_aspect_fill_applies(0, NV2A_PLACE_CENTRE));
+                CHECK(!nv2a_aspect_fill_applies(51, NV2A_PLACE_CENTRE));
+                nv2a_vp_consts_fill(&fv, 0x128, 512, 384, 0, &fc);
+                nv2a_aspect_map(&fc, 512, 384, 0, NV2A_PLACE_CENTRE);
+                nv2a_vp_tie_fill(&fc, 1024, 768);
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 1024.0f;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * 768.0f;
+                CHECK(hx0 > 0.5f && hy0 > 0.5f);
+                nv2a_aspect_fill_map(&fc, fb, 512, 384);
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 1024.0f;
+                hx1 = (512.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 1024.0f;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * 768.0f;
+                hy1 = (1.0f - (384.5f * fc.c[1] + fc.c[5])) * 0.5f * 768.0f;
+                CHECK(fabsf(hx0) < 1e-3f && fabsf(hx1 - 1024.0f) < 1e-3f);
+                CHECK(fabsf(hy0) < 1e-3f && fabsf(hy1 - 768.0f) < 1e-3f);
+                memset(&fo, 0, sizeof fo);
+                nv2a_host_opts_set(&fo);
             }
         }
         /* A camera-facing world quad overhanging both edges (a haze plane)

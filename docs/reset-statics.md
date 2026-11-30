@@ -1996,6 +1996,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_post | used | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_flat | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_flat | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_fill | key | local_static | keep | - | log-first-N program hashes |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_fill | seen | local_static | keep | - | log-first-N count per program |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_fill | used | local_static | keep | - | log-first-N program count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_flat | vf | local_static | keep | - | scratch vertex sample buffer |
 | src/d3d/nv2a_pb_d3d11.c | set_vp | vp_shadow | local_static | keep | - | bytes held by kept viewport buffer, memcmp-checked |
 | src/d3d/nv2a_pb_d3d11.c | set_vp | vp_ok | local_static | keep | - | shadow valid; buffer kept |
@@ -2324,6 +2327,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_metal.m | aspect_log_flat | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log_flat | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_metal.m | aspect_log_fill | key | local_static | keep | - | log-first-N program hashes |
+| src/d3d/nv2a_pb_metal.m | aspect_log_fill | seen | local_static | keep | - | log-first-N count per program |
+| src/d3d/nv2a_pb_metal.m | aspect_log_fill | used | local_static | keep | - | log-first-N program count |
 | src/d3d/nv2a_pb_metal.m | aspect_log_post | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log_post | used | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_metal.m | metal_on_draw | idx | local_static | keep | - | scratch index buffer |

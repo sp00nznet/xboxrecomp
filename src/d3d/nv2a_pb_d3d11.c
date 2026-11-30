@@ -3275,14 +3275,19 @@ struct aspect_batch {
     int two_d, full_w;
     int place;          /* nv2a_aspect_place */
     int guest_tex;      /* a stage samples a guest picture (nv2a_aspect_picture) */
-    /* A small 3D program triangle batch on a padded target, which
+    /* A small 3D program triangle batch on a padded target, or on an
+     * unpadded one drawn at another size (nv2a_aspect_fill_scaled), which
      * setup_pixel checks for a screen quad (nv2a_aspect_screen_quad) once
-     * it knows the stages sample padded targets; NULL d for any other. */
+     * it knows the stages; NULL d for any other. */
     const struct nv2a_pb_draw *d;
     const VsEntry *vs;
     const uint32_t *idx;
     uint32_t lo, count, nidx;
     float lo_x, hi_x;
+    /* An untextured clear quad (aspect_quad), its box for
+     * nv2a_aspect_fill_map. */
+    int fill;
+    float fill_box[4];
     int vary_z;         /* a program's 2D batch off one oPos.z (nv2a_aspect_gate) */
     unsigned bump_src;  /* setup_pixel's nv2a_bump_sources, for the dump's facts */
     int post_tex;       /* a full-width 2D pass whose picture nv2a_aspect_place_tex dropped */
@@ -3374,13 +3379,44 @@ static int aspect_quad(struct aspect_batch *hp, const struct nv2a_pb_vsh *v, Ren
     if (quad && nv2a_aspect_quad_span(hp->lo_x, hp->hi_x, rt->w)
         && nv2a_aspect_full_tris((const float (*)[2])xy, hp->idx, hp->nidx / 3u, rt->w)
         && (padded_rt
-            || nv2a_aspect_quad_fills((const float (*)[2])xy, hp->count, rt->w, rt->h))) {
+            || (hp->fill = nv2a_aspect_quad_fills((const float (*)[2])xy, hp->count, rt->w,
+                                                  rt->h, hp->fill_box)))) {
         nv2a_aspect_bar_mark(rt->bar_flip,
                              nv2a_aspect_third((const float (*)[2])xy, hp->count, rt->h),
                              nv2a_pb_gpu_state()->flips);
         return 1;
     }
     return bars && nv2a_aspect_band((const float (*)[2])xy, hp->count, rt->w, rt->h, bars);
+}
+
+/* hp's batch as a clear quad over the unpadded scaled rt, its box in
+ * hp->fill_box (nv2a_aspect_fill_quad). The target, the batch's size and
+ * its stages (untextured, no render-target source) are tested before any
+ * vertex is fetched, so a padded target or a textured batch costs nothing. */
+static int aspect_fill_quad(struct aspect_batch *hp, const struct nv2a_pb_vsh *v,
+                            const RenderTarget *rt)
+{
+    float vf[NV2A_ASPECT_QUAD_MAX * NV2A_VS_MAX_INPUTS * 4];
+    int slot[NV2A_VS_MAX_INPUTS];
+    unsigned nf4 = 0, i;
+    uint32_t k;
+    int n;
+
+    if (!hp->d || hp->two_d || hp->nidx < 3u || !hp->count || hp->count > NV2A_ASPECT_QUAD_MAX
+            || !nv2a_aspect_fill_scaled(rt->pad, rt->w, rt->h, rt->hw, rt->hh))
+        return 0;
+    for (n = 0; n < 4; n++)
+        if ((s_stage[n].mode && s_stage[n].mode != 4) || s_stage_rt[n])
+            return 0;
+    for (i = 0; i < NV2A_VS_MAX_INPUTS; i++)
+        if (hp->vs->inputs & (1u << i))
+            slot[nf4++] = (int)i;
+    for (k = 0; k < hp->count; k++)
+        for (i = 0; i < nf4; i++)
+            vtx_input(hp->d, v, (unsigned)slot[i], hp->lo + k, vf + ((size_t)k * nf4 + i) * 4u);
+    return nv2a_aspect_fill_quad((const uint32_t (*)[4])v->prog, v->start,
+                                 (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, hp->count,
+                                 hp->idx, hp->nidx / 3u, rt->w, rt->h, hp->fill_box);
 }
 
 /* Hor+: the share a side of the wide frame that hp's batch squeezes into
@@ -3781,6 +3817,11 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         hp->post_tex = hp->two_d && hp->full_w && guest_tex && padded_rt;
     } else if (s_cur) {
         squeeze = aspect_squeeze(hp, v, s_cur, bump_src);
+        /* render.scale: a perspective clear quad over an unpadded target
+         * drawn at another size is mapped edge to edge as well
+         * (nv2a_aspect_fill_quad, nv2a_aspect_fill_map), as in
+         * metal_on_draw. */
+        hp->fill = aspect_fill_quad(hp, v, s_cur);
     }
     if (s_cur && nv2a_snap_2d_on(s_cur->n)) {
         /* render.snap_2d: a centred 2D batch samples guest textures at its
@@ -4606,6 +4647,36 @@ static void aspect_log_post(uint32_t hash, const RenderTarget *rt, int place)
             rt->pad, rt->addr, names[place]);
 }
 
+/* RECOMP_ASPECT_TRACE: each program, the first 4 times a clear quad of it
+ * matches for nv2a_aspect_fill_map (nv2a_aspect_quad_fills on a padded
+ * target, nv2a_aspect_fill_quad on an unpadded scaled one): its snapped
+ * box, the target and whether the placement took the map (Metal's
+ * aspect_log_fill, same line). Up to 64 programs. */
+static void aspect_log_fill(uint32_t hash, uint32_t count, const float box[4],
+                            const RenderTarget *rt, int place)
+{
+    enum { SET = 64, PER = 4 };
+    static uint32_t key[SET];
+    static uint8_t seen[SET];
+    static unsigned used;
+    unsigned i;
+
+    for (i = 0; i < used && key[i] != hash; i++)
+        ;
+    if (i == used) {
+        if (used >= SET)
+            return;
+        key[used++] = hash;
+    }
+    if (seen[i] >= PER)
+        return;
+    seen[i]++;
+    fprintf(stderr, "[aspect.fill] %08X flip %llu: %u vertices box %g,%g..%g,%g on %ux%u"
+            " host %ux%u pad %u at 0x%08X: %s\n", hash, (unsigned long long)s_presents, count,
+            box[0], box[1], box[2], box[3], rt->w, rt->h, rt->hw, rt->hh, rt->pad, rt->addr,
+            nv2a_aspect_fill_applies(rt->pad, place) ? "mapped" : "kept");
+}
+
 /* RECOMP_ASPECT_TRACE: each program and w the first time a flat near
  * layer of it is clipped to the guest columns (Metal's aspect_log_flat,
  * same line). */
@@ -4667,10 +4738,12 @@ static int aspect_flat(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v
 
 /* The pixels->NDC mapping at b2 and the scissor for one placement
  * (nv2a_aspect_map, nv2a_aspect_box; with pad 0 both are stock). cb is
- * the surface clip (nv2a_draw_box). */
+ * the surface clip (nv2a_draw_box). fill_box, when not NULL, is the box of
+ * an untextured clear quad (aspect_quad), mapped edge to edge
+ * (nv2a_aspect_fill_map) as metal_on_draw does. */
 static void set_vp(const struct nv2a_pb_vsh *v, const struct nv2a_pb_gpu *g,
                    const RenderTarget *rt, int place, int two_d, int lift,
-                   const uint32_t cb[4])
+                   const uint32_t cb[4], const float *fill_box)
 {
     static uint8_t vp_shadow[80];
     static int vp_ok;
@@ -4683,6 +4756,8 @@ static void set_vp(const struct nv2a_pb_vsh *v, const struct nv2a_pb_gpu *g,
     nv2a_vp_consts_fill(v, g->format, rt->w, rt->h, rt->pad, &vc);
     nv2a_aspect_map(&vc, rt->w, rt->h, rt->pad, place);
     nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
+    if (fill_box && nv2a_aspect_fill_applies(rt->pad, place))
+        nv2a_aspect_fill_map(&vc, fill_box, rt->w, rt->h);
     vc.u[7] = s_ps_w ? 1u : 0u;   /* spec_ctl.w: the epilogue's W mode */
     memcpy(vp, vc.c, sizeof vc.c);
     memcpy(vp + sizeof vc.c, vc.u, sizeof vc.u);
@@ -5612,7 +5687,8 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     if (have_x)
         hp.full_w = nv2a_aspect_full(lo_x, hi_x, tris ? (const float (*)[2])hxy : NULL,
                                      tris ? idx : NULL, nidx / 3u, rt->w, rt->h, &wide);
-    else if (rt->pad && d->program && topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+    else if ((rt->pad || nv2a_aspect_fill_scaled(rt->pad, rt->w, rt->h, rt->hw, rt->hh))
+             && d->program && topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
              && count <= NV2A_ASPECT_QUAD_MAX) {
         hp.d = d;
         hp.vs = vs;
@@ -5791,7 +5867,9 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             aspect_log(vs->hash, count, nidx / 3u, lo_x, hi_x, rt, hp.place, lift, wide);
         if (hp.post_tex && aspect_trace())
             aspect_log_post(vs->hash, rt, hp.place);
-        set_vp(v, g, rt, hp.place, hp.two_d || flat, lift, cb);
+        if (hp.fill && aspect_trace())
+            aspect_log_fill(vs->hash, count, hp.fill_box, rt, hp.place);
+        set_vp(v, g, rt, hp.place, hp.two_d || flat, lift, cb, hp.fill ? hp.fill_box : NULL);
         if (nv2a_tex_dump_on()) {
             /* Its own buffer use comes after the Hor+ scan's, which it never
              * feeds: the dump must not move a frame. */

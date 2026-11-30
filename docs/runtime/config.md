@@ -279,7 +279,14 @@ and its title movie at 100:
     (`nv2a_aspect_quad_fills`): a clear by drawing. Shadow the Hedgehog
     clears its scene target that way each frame, depth on; centred, the
     pads kept stale depth and the world stopped at the 4:3 edges between
-    white bars;
+    white bars. Such a clear is also mapped edge to edge
+    (`nv2a_aspect_fill_map`): its edges sit on the 0.5 tie and its `w` is
+    not 1, so the tie shift leaves it, and stretched or at `render.scale`
+    2 the host's first column and row stayed white. The same map applies,
+    with `display.aspect` off, to a quad with no vertex at a raw `w` of 1
+    (a raw 0 or +inf counts: the tie shift tests the raw 1) that samples
+    nothing and fills an unpadded target drawn above `render.scale` 1
+    (`nv2a_aspect_fill_quad`). BLiNX 1 and 2 draw no such quad;
   - it is drawn with the depth test off, over no guest picture, within the
     frame's width and height, reaching its left or right edge, and wholly
     in a third that holds a bar (`nv2a_aspect_band`): a piece of a
@@ -306,7 +313,9 @@ and its title movie at 100:
 `RECOMP_TRACE=aspect` prints one `[aspect.program]` line per program,
 texture and placement, and the target size per flip, and one
 `[aspect.flat]` line per program and `w` the first time a flat near layer
-is clipped.
+is clipped, and an `[aspect.fill]` line for the first four clear quads of
+each program mapped edge to edge (or kept, when placed centred on a padded
+target), with the snapped box and the target.
 
 ### Display overscan (display.overscan)
 
