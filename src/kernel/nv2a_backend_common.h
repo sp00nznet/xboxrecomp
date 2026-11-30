@@ -2631,11 +2631,27 @@ int nv2a_aspect_batch_2d(const uint32_t prog[][4], uint32_t start, float c[][4],
 
 /* Whether a batch's stages let it be a screen quad: it samples a padded
  * render target (padded_rt) and nothing nv2a_aspect_place would centre for
- * (flat_rt, guest_tex). */
-static inline int nv2a_aspect_quad_ok(int padded_rt, int flat_rt, int guest_tex)
+ * (flat_rt, guest_tex), or it samples nothing (untextured). An untextured
+ * one is a clear by drawing, and must also cover the frame's height
+ * (nv2a_aspect_quad_fills): Shadow the Hedgehog clears its 512x384 scene
+ * target each frame with one untextured quad through the world's
+ * perspective program, depth on, in place of a hardware clear. Centred,
+ * it cleared the guest columns alone: the pads kept stale depth and
+ * colour, the world failed the depth test there and gameplay showed a 4:3
+ * picture between white bars. Stretched, as a flat 2D fade is, it clears
+ * the whole padded target. */
+static inline int nv2a_aspect_quad_ok(int padded_rt, int flat_rt, int guest_tex,
+                                      int untextured)
 {
-    return padded_rt && !flat_rt && !guest_tex;
+    return (padded_rt || untextured) && !flat_rt && !guest_tex;
 }
+
+/* Whether the bounding box of a screen quad's n positions spans the w x h
+ * frame and no more on both axes (2 pixels of slack each edge), as an
+ * untextured screen quad's must (nv2a_aspect_quad_ok): a flat untextured
+ * face in the world (a shadow volume's cap, a haze plane) has a box that
+ * overhangs or falls short of the frame. */
+int nv2a_aspect_quad_fills(const float (*xy)[2], uint32_t n, uint32_t w, uint32_t h);
 
 /* Whether a screen quad's x range lo..hi covers the w-wide frame and no
  * more (2 pixels of slack each side). A pass laid over the frame is

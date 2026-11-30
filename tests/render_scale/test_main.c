@@ -1049,12 +1049,53 @@ int main(void)
         CHECK(nv2a_aspect_quad_span(lo, hi, 640)
               && nv2a_aspect_full_tris((const float (*)[2])xy, idx, 2, 640));
         /* so, sampling only padded targets, it is stretched */
-        CHECK(nv2a_aspect_quad_ok(1, 0, 0));
+        CHECK(nv2a_aspect_quad_ok(1, 0, 0, 0));
         CHECK(nv2a_aspect_place(1, 1, 0, 0, NV2A_MOVIE_BLACK) == NV2A_PLACE_STRETCH);
         /* Stages that rule it out: nothing padded sampled, an unpadded
          * target, a guest picture. */
-        CHECK(!nv2a_aspect_quad_ok(0, 0, 0) && !nv2a_aspect_quad_ok(1, 1, 0)
-              && !nv2a_aspect_quad_ok(1, 0, 1));
+        CHECK(!nv2a_aspect_quad_ok(0, 0, 0, 0) && !nv2a_aspect_quad_ok(1, 1, 0, 0)
+              && !nv2a_aspect_quad_ok(1, 0, 1, 0));
+        /* Untextured, it is a clear by drawing: Shadow the Hedgehog's
+         * per-frame quad over its 512x384 scene target, depth on. It is
+         * a screen quad when it covers the whole frame, and stretched,
+         * so the pads' depth is cleared with the columns'. */
+        CHECK(nv2a_aspect_quad_ok(0, 0, 0, 1) && !nv2a_aspect_quad_ok(0, 1, 0, 1)
+              && !nv2a_aspect_quad_ok(0, 0, 1, 1));
+        {
+            float full[4][2] = { { 0.53f, 0.53f }, { 512.53f, 0.53f },
+                                 { 0.53f, 384.53f }, { 512.53f, 384.53f } };
+            float top[4][2] = { { 0.53f, 0.53f }, { 512.53f, 0.53f },
+                                { 0.53f, 96.53f }, { 512.53f, 96.53f } };
+            float haze[4][2] = { { -40.0f, 0.0f }, { 560.0f, 0.0f },
+                                 { -40.0f, 384.0f }, { 560.0f, 384.0f } };
+            float nan_q[4][2] = { { 0.0f, 0.0f }, { 512.0f, 0.0f },
+                                  { 0.0f, NAN }, { 512.0f, 384.0f } };
+            CHECK(nv2a_aspect_quad_fills((const float (*)[2])full, 4, 512, 384));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])top, 4, 512, 384));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])haze, 4, 512, 384));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])nan_q, 4, 512, 384));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])full, 0, 512, 384));
+            {
+                /* Overhanging in y alone, or inset past the slack. */
+                float tall[4][2] = { { 0.53f, -20.0f }, { 512.53f, -20.0f },
+                                     { 0.53f, 404.0f }, { 512.53f, 404.0f } };
+                float inset[4][2] = { { 4.0f, 0.53f }, { 508.0f, 0.53f },
+                                      { 4.0f, 384.53f }, { 508.0f, 384.53f } };
+                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])tall, 4, 512, 384));
+                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])inset, 4, 512, 384));
+            }
+            /* It samples no guest picture, so display.movie never moves it. */
+            CHECK(nv2a_aspect_place(1, 1, nv2a_aspect_place_tex(0, 0), 0, NV2A_MOVIE_FIT)
+                  == NV2A_PLACE_STRETCH);
+            CHECK(nv2a_aspect_place(1, 1, nv2a_aspect_place_tex(0, 0), 0, NV2A_MOVIE_FILL)
+                  == NV2A_PLACE_STRETCH);
+            /* Stretched, its box spans the padded target (pad 51 at 16:10). */
+            {
+                uint32_t box[4] = { 0, 0, 512, 384 }, hb[4];
+                nv2a_aspect_box(box, 512, 384, 51, 1, NV2A_PLACE_STRETCH, 1, 0, hb);
+                CHECK(hb[0] == 0 && hb[2] == 614);
+            }
+        }
         /* A camera-facing world quad overhanging both edges (a haze plane)
          * spans the width but is no frame-sized pass. */
         CHECK(nv2a_aspect_full_width(-40.0f, 700.0f, 640) && !nv2a_aspect_quad_span(-40.0f, 700.0f, 640));

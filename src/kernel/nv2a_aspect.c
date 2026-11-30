@@ -214,6 +214,15 @@ static int quad_box(const float (*xy)[2], uint32_t n, float *lo_x, float *hi_x, 
     return 1;
 }
 
+int nv2a_aspect_quad_fills(const float (*xy)[2], uint32_t n, uint32_t w, uint32_t h)
+{
+    float lo_x, hi_x, lo_y, hi_y;
+
+    return quad_box(xy, n, &lo_x, &hi_x, &lo_y, &hi_y) && lo_x >= -2.0f && lo_x <= 2.0f
+           && hi_x >= (float)w - 2.0f && hi_x <= (float)w + 2.0f && lo_y >= -2.0f
+           && lo_y <= 2.0f && hi_y >= (float)h - 2.0f && hi_y <= (float)h + 2.0f;
+}
+
 unsigned nv2a_aspect_third(const float (*xy)[2], uint32_t n, uint32_t h)
 {
     float lo_x, hi_x, lo_y, hi_y;

@@ -3348,12 +3348,13 @@ static int aspect_copy_tracks(const struct aspect_batch *hp, const struct nv2a_p
 }
 
 /* Whether hp's batch is a full-width screen quad (nv2a_aspect_screen_quad;
- * quad: the stages allow one), which marks its third on rt as holding a
- * bar, or a piece of a letterbox band (nv2a_aspect_band; band: the stages
- * and depth allow one, in the thirds bars), its x range then in hp->lo_x,
- * hi_x. */
+ * quad: the stages allow one; padded_rt: they sample a padded render
+ * target, else the quad must cover the whole frame, nv2a_aspect_quad_fills,
+ * as in metal_on_draw), which marks its third on rt as holding a bar, or a
+ * piece of a letterbox band (nv2a_aspect_band; band: the stages and depth
+ * allow one, in the thirds bars), its x range then in hp->lo_x, hi_x. */
 static int aspect_quad(struct aspect_batch *hp, const struct nv2a_pb_vsh *v, RenderTarget *rt,
-                       int quad, unsigned bars)
+                       int quad, int padded_rt, unsigned bars)
 {
     float vf[NV2A_ASPECT_QUAD_MAX * NV2A_VS_MAX_INPUTS * 4], xy[NV2A_ASPECT_QUAD_MAX][2];
     int slot[NV2A_VS_MAX_INPUTS];
@@ -3371,7 +3372,9 @@ static int aspect_quad(struct aspect_batch *hp, const struct nv2a_pb_vsh *v, Ren
                                  &hp->lo_x, &hp->hi_x))
         return 0;
     if (quad && nv2a_aspect_quad_span(hp->lo_x, hp->hi_x, rt->w)
-        && nv2a_aspect_full_tris((const float (*)[2])xy, hp->idx, hp->nidx / 3u, rt->w)) {
+        && nv2a_aspect_full_tris((const float (*)[2])xy, hp->idx, hp->nidx / 3u, rt->w)
+        && (padded_rt
+            || nv2a_aspect_quad_fills((const float (*)[2])xy, hp->count, rt->w, rt->h))) {
         nv2a_aspect_bar_mark(rt->bar_flip,
                              nv2a_aspect_third((const float (*)[2])xy, hp->count, rt->h),
                              nv2a_pb_gpu_state()->flips);
@@ -3737,8 +3740,10 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
     hp->place = NV2A_PLACE_CENTRE;
     hp->post_tex = 0;
     if (s_cur && s_cur->pad) {
-        int guest_tex = 0, flat_rt = 0, padded_rt = 0, copy_rt = 0;
+        int guest_tex = 0, flat_rt = 0, padded_rt = 0, copy_rt = 0, untex = 1;
         for (n = 0; n < 4; n++) {
+            if (s_stage[n].mode && s_stage[n].mode != 4)
+                untex = 0;
             if (s_stage[n].mode && s_stage[n].mode != 4 && !s_stage_rt[n]
                 && nv2a_aspect_picture(s_stage[n].width, s_cur->w, bump_src >> n & 1))
                 guest_tex = 1;
@@ -3748,17 +3753,18 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
                 padded_rt = 1;
         }
         hp->guest_tex = guest_tex;
-        /* A perspective screen quad over padded targets is a full-width
-         * pass too (nv2a_aspect_screen_quad) and marks its third as
-         * holding a bar; one drawn without depth in such a third is
+        /* A perspective screen quad over padded targets, or over nothing
+         * and the whole frame (a clear by drawing), is a full-width pass
+         * too (nv2a_aspect_screen_quad, nv2a_aspect_quad_ok) and marks its
+         * third as holding a bar; one drawn without depth in such a third is
          * stretched as a piece of a letterbox band (nv2a_aspect_band), as
          * in metal_on_draw. */
         if (hp->d && !hp->two_d) {
-            int quad = nv2a_aspect_quad_ok(padded_rt, flat_rt, guest_tex);
+            int quad = nv2a_aspect_quad_ok(padded_rt, flat_rt, guest_tex, untex);
             unsigned bars = v->depth_enable || flat_rt || guest_tex
                                 ? 0u
                                 : nv2a_aspect_bars(s_cur->bar_flip, nv2a_pb_gpu_state()->flips);
-            if ((quad || bars) && aspect_quad(hp, v, s_cur, quad, bars))
+            if ((quad || bars) && aspect_quad(hp, v, s_cur, quad, padded_rt, bars))
                 hp->two_d = hp->full_w = 1;
         }
         /* A square target is a reflection, glow or shadow map, never a

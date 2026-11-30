@@ -274,7 +274,12 @@ and its title movie at 100:
   - it samples only padded render targets and spans exactly the frame's
     width: a pass laid over the frame (JSRF's Can boost). Such a quad
     wholly in the top or bottom third also marks that third as holding a
-    bar, for this flip and the next;
+    bar, for this flip and the next. A quad that samples nothing counts
+    too when it spans exactly the frame's width and height
+    (`nv2a_aspect_quad_fills`): a clear by drawing. Shadow the Hedgehog
+    clears its scene target that way each frame, depth on; centred, the
+    pads kept stale depth and the world stopped at the 4:3 edges between
+    white bars;
   - it is drawn with the depth test off, over no guest picture, within the
     frame's width and height, reaching its left or right edge, and wholly
     in a third that holds a bar (`nv2a_aspect_band`): a piece of a

@@ -3971,24 +3971,30 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                                               g->blend_dfactor, g->blend_equation));
         }
         nv2a_pb_cost_mark(&ct, NV2A_COST_PX_STAGES);
-        /* Hor+: a perspective screen quad over padded targets is a
-         * full-width pass too (nv2a_aspect_screen_quad) and marks the third
-         * it lies in as holding a bar; one drawn without depth in such a
-         * third is stretched as a piece of a letterbox band
-         * (nv2a_aspect_band). */
+        /* Hor+: a perspective screen quad over padded targets, or over
+         * nothing and the whole frame (a clear by drawing), is a
+         * full-width pass too (nv2a_aspect_screen_quad, nv2a_aspect_quad_ok)
+         * and marks the third it lies in as holding a bar; one drawn
+         * without depth in such a third is stretched as a piece of a
+         * letterbox band (nv2a_aspect_band). */
         if (rt->pad && d->program && ve && topo == NV2A_TOPO_TRIANGLES && !two_d) {
             uint32_t flips = nv2a_pb_gpu_state()->flips;
             unsigned bars = nv2a_aspect_bars(rt->bar_flip, flips);
-            int quad = nv2a_aspect_quad_ok(srcs[0] || srcs[1] || srcs[2] || srcs[3], flat_rt,
-                                           guest_tex);
-            int band = bars && !v->depth_enable && !flat_rt && !guest_tex;
+            int any_rt = srcs[0] || srcs[1] || srcs[2] || srcs[3], untex = 1;
+            int quad, band = bars && !v->depth_enable && !flat_rt && !guest_tex;
             float qxy[NV2A_ASPECT_QUAD_MAX][2];
+            for (k = 0; k < 4; k++)
+                if (s_stage[k].mode && s_stage[k].mode != 4)
+                    untex = 0;
+            quad = nv2a_aspect_quad_ok(any_rt, flat_rt, guest_tex, untex);
             if ((quad || band)
                 && nv2a_aspect_screen_quad((const uint32_t (*)[4])v->prog, v->start,
                                            (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
                                            qxy, &lo_x, &hi_x)) {
                 if (quad && nv2a_aspect_quad_span(lo_x, hi_x, rt->w)
-                    && nv2a_aspect_full_tris((const float (*)[2])qxy, idx, nidx / 3u, rt->w)) {
+                    && nv2a_aspect_full_tris((const float (*)[2])qxy, idx, nidx / 3u, rt->w)
+                    && (any_rt || nv2a_aspect_quad_fills((const float (*)[2])qxy, count, rt->w,
+                                                         rt->h))) {
                     two_d = full_w = 1;
                     nv2a_aspect_bar_mark(rt->bar_flip,
                                          nv2a_aspect_third((const float (*)[2])qxy, count, rt->h),
