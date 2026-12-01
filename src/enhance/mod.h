@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 10u
+#define XBOX_MOD_API_VERSION 11u
 
 struct xbox_mod_api;
 
@@ -348,7 +348,7 @@ struct xbox_mod_api {
      * BUTTON: raw[0] 0..255, the most of its bindings (a digital button,
      * a host key or a mouse button reads 255). STICK: raw[0..1] the stick's x and y, src
      * which stick (the caller picks the dead zone by it). connected is 0
-     * while no capture holds port 0, before its first poll, and with no
+     * while no capture (nor, version 11, a watch) holds port 0, before its first poll, and with no
      * pad (a host key still reads). Returns 1 when it read a source: a
      * connected pad, or a host key or mouse button binding. */
     int (*control_value)(const struct xbox_mod_desc *desc, uint32_t idx,
@@ -531,6 +531,20 @@ struct xbox_mod_api {
     /* 0, or -1 for an unknown id, a refused action or another mod's
      * action. During the mod's init only (its own actions). */
     int (*action_pad_fireable)(int id);
+
+    /* ---- version 11 (check size before using these) --------------------
+     * Watch port 0 without taking it: the title keeps its pad. */
+
+    /* m's watch on (1) or off (0). While any mod watches and no capture
+     * holds port 0, control_value answers BUTTON and STICK controls from
+     * the title's own read of port 0 (after [input.pad], [input.bindings]
+     * and the consumed-chord mask), connected as the pad is, so a mod can
+     * follow a button the title also gets: a "skip" bound to the game's
+     * Start by default. A capture wins while it holds port 0, and reads as
+     * before. A watch never changes what the title gets. It is dropped
+     * when m is turned off or fails. 0, or -1 when m is not in the table
+     * (or not on, for on = 1). Any thread. */
+    int (*input_watch)(const struct xbox_mod *m, int on);
 };
 
 /* glyph_name's flags: one of the two. */

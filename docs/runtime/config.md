@@ -2076,7 +2076,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 10, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 11, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2093,7 +2093,7 @@ The title's glue calls two entries:
 | `setting(desc, idx)` | v3. A descriptor setting's value now (any thread; a relaxed atomic load). A bool is 0/1, an enum the choice's index. |
 | `on_setting(desc, fn, user)` | v3. `fn(idx, value, user)` after the menu changes a setting, from the next `xbox_mod_frame` on the guest's thread, as `on_enable`. A `restart` setting only records the value and never calls back. Init only. |
 | `control_action(desc, idx)` | v3. The action id of an ACTION control, for `action_pressed` and `action_down`; -1 for another kind. |
-| `control_value(desc, idx, out)` | v3. A captured control's value while the mod captures port 0: a STICK's axes from the pad's record (the first binding's stick, `src` which one, so the mod picks its dead zone), a BUTTON's largest binding (0..255; a host key reads 255 while down, even with no pad). Returns 1 when it read a source. Without a capture, or with the pad pulled, the pad part reads 0 and `connected` 0. |
+| `control_value(desc, idx, out)` | v3. A captured control's value while the mod captures port 0 (or, v11, watches it): a STICK's axes from the pad's record (the first binding's stick, `src` which one, so the mod picks its dead zone), a BUTTON's largest binding (0..255; a host key reads 255 while down, even with no pad). Returns 1 when it read a source. Without a capture, or with the pad pulled, the pad part reads 0 and `connected` 0. |
 | `hook(va, pre, post, flags, user)` | v4. Callbacks around each call of the guest function at `va` ([Hooks](#hooks-v4)). Init only. |
 | `active(mod, on)` | v4. The mod's own "doing something now" state, for the `mods=` line. Any thread. |
 | `hud_table(toml, len)` | v5. Registers the game's HUD table ([HUD table](#hud-table-v5)). Init only; one mod per run. |
@@ -2108,6 +2108,7 @@ The title's glue calls two entries:
 | `input_capture_try(on)` | v9. `input_capture` with an answer: 0 when done, -1 when refused. A pad recording playing back holds port 0 ([Pad recordings](#pad-recordings)), so a capture is refused then (off never is), and `input_capture(1)` is ignored: a v8 mod keeps working, its capture simply does not take. Any thread. |
 | `on_capture_lost(fn, user)` | v9. `fn(user)` once when a playback starts while the mod holds port 0: the toolkit drops the capture, and `xbox_enhance_pad_seen` returns 0 while the recording plays. Called from the next `xbox_mod_frame`, on the guest's thread; a free camera lands there and says so with a toast. Init only; up to `XBOX_MOD_MAX_FRAME` across mods. |
 | `action_pad_fireable(id)` | v10. Lets a pad recording fire the action with a `!<name>` step, and a record write its fires ([Pad recordings](#pad-recordings)). 0, or -1 for an unknown id or a refused action: the menu's, screenshots', the recorder's, saves', files' and overlay toggles never are. Any thread. |
+| `input_watch(mod, on)` | v11. Watches port 0 without taking it: while any mod watches and no capture holds port 0, `control_value` answers BUTTON and STICK controls from the title's own read of port 0 (after `[input.pad]`, the bindings and the consumed-chord mask), and the title keeps its pad. A mod can then follow a button the game also gets, such as a "Skip" control bound to the game's Start by default (an ACTION cannot be: the pad map gives that source to the game). A capture wins while it holds port 0. A record from before the watch started never reads. Dropped when the mod is turned off or fails. 0, or -1 when the mod is not in the table or (for on) not on. Any thread. |
 
 `struct xbox_mod` gained two fields in v4, after `desc`:
 

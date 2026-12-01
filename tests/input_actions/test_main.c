@@ -1241,7 +1241,7 @@ static void test_mod_api(void)
     const char *out;
     int id;
 
-    CHECK(XBOX_MOD_API_VERSION == 10u);
+    CHECK(XBOX_MOD_API_VERSION == 11u);
     out = start_with("[camera]\nfree = true\n", &k_fake, mods);
     CHECK(strstr(out, "[ENHANCE] actions hook=on (camera.free)\n") != NULL);
     CHECK(s_cam_armed == 1);
@@ -2362,6 +2362,66 @@ static void test_record(void)
     poll0();
 }
 
+/* Version 11: a watch reads port 0 while the title keeps its pad (the
+ * same packet stream, no neutral state); a capture still wins; a record
+ * from before the watch never reads; off drops the watch. */
+static void test_record_watch(void)
+{
+    struct xbox_ctl_value v;
+    XBOX_INPUT_STATE st;
+    DWORD pk;
+
+    start_with(NULL, &k_fake, k_recs);
+    CHECK(s_rec->version >= 11 && s_rec->input_watch);
+    poll0();
+    hold_y(1);
+    poll0();
+    /* Neither captured nor watched: nothing reads. */
+    CHECK(rec_value(1, &v) == 0 && v.raw[0] == 0 && !v.connected);
+    CHECK(s_rec->input_watch(&k_rec, 1) == 0);
+    /* The poll before the watch is stale until the next one. */
+    CHECK(rec_value(1, &v) == 0 && v.raw[0] == 0);
+    st = poll0();
+    pk = st.dwPacketNumber;
+    /* The title keeps Y; the mod reads it too. */
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 255);
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255 && v.connected);
+    f_pad[0].Gamepad.sThumbLX = 12000;
+    st = poll0();
+    CHECK(st.Gamepad.sThumbLX == 12000);
+    CHECK(rec_value(3, &v) == 1 && v.raw[0] == 12000);
+    hold_y(0);
+    poll0();
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 0 && v.connected);
+    hold_y(1);
+    /* A capture over the watch: the neutral pad, the capture's record. */
+    s_rec->input_capture(1);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 0 && st.dwPacketNumber != pk);
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255);
+    s_rec->input_capture(0);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 255);
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255);
+    /* Off: nothing reads, the title untouched. */
+    CHECK(s_rec->input_watch(&k_rec, 0) == 0);
+    CHECK(rec_value(1, &v) == 0 && v.raw[0] == 0);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 255);
+    /* A new watch never reads the old record. */
+    CHECK(s_rec->input_watch(&k_rec, 1) == 0);
+    CHECK(rec_value(1, &v) == 0);
+    poll0();
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255);
+    /* Switched off from the menu: the watch goes with it. */
+    xbox_mod_set_enabled(0, 0);
+    CHECK(rec_value(1, &v) == 0);
+    CHECK(s_rec->input_watch(&k_rec, 1) == -1);
+    f_pad[0].Gamepad.sThumbLX = 0;
+    pad_clear();
+    poll0();
+}
+
 /* Guide+Y toggles flight without sinking: the chord's Y is masked before
  * the record, until Y is let go; Y alone sinks. */
 static void test_record_chord(void)
@@ -2751,6 +2811,7 @@ int main(void)
     test_padrec_defaults();
     test_default_sources();
     test_record();
+    test_record_watch();
     test_record_chord();
     test_record_mouse();
     test_record_from_host();

@@ -3694,6 +3694,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/mod.c | - | s_rec | file_static | reset | mods | port 0 pad record for a capturing mod |
 | src/enhance/mod.c | - | s_rec_busy | file_static | keep | - | record writer busy flag, host poll thread |
 | src/enhance/mod.c | - | s_cap_epoch | file_static | keep | - | monotonic capture epoch; bump invalidates s_rec |
+| src/enhance/mod.c | - | s_watch | file_static | reset | mods | mods watching port 0 (mod API 11) |
+| src/enhance/mod.c | - | s_watch_epoch | file_static | keep | - | monotonic watch epoch; bump invalidates s_rec |
 | src/enhance/mod.c | - | s_code_lock | file_static | keep | - | host spin lock over controls' parsed sources |
 | src/enhance/mod.c | - | s_cap_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
 | src/enhance/mod.c | - | s_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |

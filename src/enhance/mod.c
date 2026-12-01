@@ -569,6 +569,7 @@ static int table_of(const struct xbox_mod *m)
  * lock; the serial tells the panel to look again. */
 
 #define STATUS_MAX (XBOX_MOD_STATUS_LINES * (XBOX_MOD_STATUS_LINE + 1))
+static void watch_drop(int i);     /* version 11, with the record below */
 static char s_status[MOD_MAX][STATUS_MAX];
 static int s_status_lock;
 static uint32_t s_status_serial;
@@ -654,6 +655,8 @@ static void state_store(int i, enum xbox_mod_state st)
     /* Off or failed, a mod's 3D drawing goes with its panel. */
     if (st != XBOX_MOD_ON && __atomic_load_n(&s_dbg_last, __ATOMIC_SEQ_CST) == i)
         nv2a_dbg_hide();
+    if (st != XBOX_MOD_ON)
+        watch_drop(i);
 }
 
 static int api_status(const struct xbox_mod *m, const char *text)
@@ -847,6 +850,7 @@ static void drop_owner(int owner)
     if (owner >= 0 && owner < MOD_MAX)
         recomp_hook_drop_owner(&s_mod[owner]);
     status_drop(owner);
+    watch_drop(owner);
 }
 
 static void exit_hook(const char *why)
@@ -1593,6 +1597,7 @@ static int api_control_action(const struct xbox_mod_desc *desc, uint32_t idx)
 static struct {
     unsigned seq;
     unsigned epoch;             /* s_cap_epoch when written */
+    unsigned wepoch;            /* s_watch_epoch when written */
     uint32_t connected;
     uint32_t w[REC_WORDS];
 } s_rec;
@@ -1602,6 +1607,10 @@ static int s_rec_busy;
 /* Bumped as a capture starts: a record from before it (an earlier flight)
  * reads as nothing until the first poll of this one. */
 static unsigned s_cap_epoch;
+/* Version 11: the mods watching port 0, a bit per table index, and the
+ * same epoch for a watch, bumped as the first one starts. */
+static uint64_t s_watch;
+static unsigned s_watch_epoch;
 /* A playback took a capture away (version 9): told on the next frame. */
 static int s_cap_lost;
 static struct {
@@ -1615,20 +1624,25 @@ int xbox_enhance_pad_seen(DWORD port, const XBOX_GAMEPAD *g, int connected)
     uint32_t w[REC_WORDS];
     unsigned s;
 
-    /* The stock run's whole cost: one load. Only port 0 is the mod's: a
+    int cap;
+
+    /* The stock run's whole cost: two loads. Only port 0 is the mod's: a
      * glue that calls this for every port leaves the others to the game. */
-    if (port != 0 || !enhance_input_captured())
+    if (port != 0)
+        return 0;
+    cap = enhance_input_captured();
+    if (!cap && !__atomic_load_n(&s_watch, __ATOMIC_RELAXED))
         return 0;
     /* A playback owns port 0 (R3): the capture is let go here, at the
      * first poll the playback drives, and the mods hear of it on their
-     * next frame. */
-    if (padrec_playing()) {
+     * next frame. A watch only reads, so it follows the replay. */
+    if (cap && padrec_playing()) {
         enhance_input_capture(0);
         __atomic_store_n(&s_cap_lost, 1, __ATOMIC_RELEASE);
         return 0;
     }
     if (__atomic_exchange_n(&s_rec_busy, 1, __ATOMIC_ACQUIRE))
-        return 1;
+        return cap;
     memset(w, 0, sizeof w);
     if (connected && g)
         memcpy(w, g, sizeof *g);
@@ -1640,9 +1654,12 @@ int xbox_enhance_pad_seen(DWORD port, const XBOX_GAMEPAD *g, int connected)
     __atomic_store_n(&s_rec.connected, connected && g ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&s_rec.epoch, __atomic_load_n(&s_cap_epoch, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELAXED);
+    __atomic_store_n(&s_rec.wepoch, __atomic_load_n(&s_watch_epoch, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELAXED);
     __atomic_store_n(&s_rec.seq, s + 2, __ATOMIC_RELEASE);
     __atomic_store_n(&s_rec_busy, 0, __ATOMIC_RELEASE);
-    return 1;
+    /* Only a capture gives the title the neutral pad. */
+    return cap;
 }
 
 /* The record into *g: 1 when it holds a connected pad of this capture,
@@ -1650,7 +1667,7 @@ int xbox_enhance_pad_seen(DWORD port, const XBOX_GAMEPAD *g, int connected)
 static int rec_read(XBOX_GAMEPAD *g)
 {
     uint32_t w[REC_WORDS];
-    unsigned s0, s1, epoch, conn;
+    unsigned s0, s1, epoch, wepoch, conn;
 
     for (;;) {
         s0 = __atomic_load_n(&s_rec.seq, __ATOMIC_ACQUIRE);
@@ -1662,17 +1679,56 @@ static int rec_read(XBOX_GAMEPAD *g)
             w[i] = __atomic_load_n(&s_rec.w[i], __ATOMIC_RELAXED);
         conn = __atomic_load_n(&s_rec.connected, __ATOMIC_RELAXED);
         epoch = __atomic_load_n(&s_rec.epoch, __ATOMIC_RELAXED);
+        wepoch = __atomic_load_n(&s_rec.wepoch, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         s1 = __atomic_load_n(&s_rec.seq, __ATOMIC_RELAXED);
         if (s0 == s1)
             break;
     }
     memset(g, 0, sizeof *g);
-    if (!conn || epoch != __atomic_load_n(&s_cap_epoch, __ATOMIC_ACQUIRE)
-        || !enhance_input_captured())
+    if (!conn)
         return 0;
+    /* A capture's record must be of this capture; with none, a watch's
+     * of this watch (a record from before it started is stale). */
+    if (enhance_input_captured()) {
+        if (epoch != __atomic_load_n(&s_cap_epoch, __ATOMIC_ACQUIRE))
+            return 0;
+    } else if (!__atomic_load_n(&s_watch, __ATOMIC_ACQUIRE)
+               || wepoch != __atomic_load_n(&s_watch_epoch, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
     memcpy(g, w, sizeof *g);
     return 1;
+}
+
+/* Version 11. A mod that is not on may only stop its watch; the switch
+ * drops it (watch_drop) so an off mod never keeps the record running. */
+static void watch_drop(int i)
+{
+    if (i >= 0 && i < MOD_MAX)
+        __atomic_and_fetch(&s_watch, ~(1ull << i), __ATOMIC_ACQ_REL);
+}
+
+static int api_input_watch(const struct xbox_mod *m, int on)
+{
+    int i = table_of(m);
+    uint64_t bit;
+
+    if (i < 0 || i >= MOD_MAX)
+        return -1;
+    bit = 1ull << i;
+    if (!on) {
+        watch_drop(i);
+        return 0;
+    }
+    if (s_init_owner != i && __atomic_load_n(&s_state[i], __ATOMIC_RELAXED) != XBOX_MOD_ON)
+        return -1;
+    /* The epoch moves before the first watcher shows, so the poll that
+     * sees the bit writes a record of this watch. */
+    if (!(__atomic_load_n(&s_watch, __ATOMIC_ACQUIRE)))
+        __atomic_add_fetch(&s_watch_epoch, 1u, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(&s_watch, bit, __ATOMIC_ACQ_REL);
+    return 0;
 }
 
 /* api->input_capture: a new capture starts a new record. None while a
@@ -1949,6 +2005,7 @@ static int mod_init(int describe)
     memset(&s_api, 0, sizeof s_api);
     s_nlost = 0;
     __atomic_store_n(&s_cap_lost, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_watch, 0, __ATOMIC_RELEASE);
     for (i = 0; i < MOD_MAX; i++) {
         s_active[i] = -1;
         s_follows_on[i] = 0;
@@ -2015,6 +2072,7 @@ static int mod_init(int describe)
     s_api.input_capture_try = api_input_capture_try;
     s_api.on_capture_lost = api_on_capture_lost;
     s_api.action_pad_fireable = api_action_pad_fireable;
+    s_api.input_watch = api_input_watch;
     /* The record and the neutral pad: input_core.c calls this on every
      * port-0 poll, and it is one load while no mod captures. */
     xbox_InputSetPadSeen(xbox_enhance_pad_seen);
