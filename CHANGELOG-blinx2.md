@@ -9,6 +9,51 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.0] - 2026-12-01
+
+### Added
+- Upstream xboxrecomp v0.18.0, merged. Where both sides fixed the same
+  problem the fork's fix stays; upstream's x86-64 MMIO forms, its `+inf`
+  w rule and its new defaults (heap split, 64 KB VA alignment) come in.
+- Breakdown and Shadow the Hedgehog run on the toolkit: D3D
+  InsertCallback delivery, a paced template vblank, CRYCB_TO_RGB colour
+  conversion for YUV movies, depth textures with a shadow compare, and
+  packed INLINE_ARRAY vertices (Breakdown's captions and HUD).
+- Mod API v11: `input_watch` lets a mod react to a port-0 button without
+  taking it from the game, and `placement_delta` with `file_watch` edits
+  a stage's placements live.
+- `RECOMP_NT_VA_ALIGN` sets the alignment of addresses the kernel picks
+  in NtAllocateVirtualMemory (default 65536, as upstream).
+- Developer tools: `RECOMP_TRACE=skip` names every draw a GPU backend
+  skips, `RECOMP_DEBUG=opts_at=<flip>:ao=0|1` toggles AO for scripted
+  captures, and `prof_buckets.py --top N` lists the hottest guest
+  functions with their x87/MMX/SSE mix.
+
+### Changed
+- Under Hor+, full-screen post passes cover the whole wide frame: window
+  copies keep the pads, and passes into small unpadded targets squeeze
+  the wide frame in (Breakdown's blur and glow).
+- Draw merging keeps fixed-function batches under Hor+ and `snap_2d`.
+- Frame dumps on D3D11 drop the target's alpha, as Metal's do.
+- An opt-in DPC wake of the timer thread without the guest gate; OHCI
+  names a dead endpoint and times control transfers.
+
+### Fixed
+- JSRF's Dogenzaka load no longer stalls on "Now Loading" when the game
+  sets a smaller `RECOMP_NT_VA_ALIGN`: its many page-sized allocations
+  fit the heap again.
+- Quantum Redshift's lens flares stop flickering: a late visibility test
+  settles to its slot's last count.
+- The thunk lookbehind stops at the previous import run's terminator, so
+  BLiNX 1 no longer has two code words overwritten.
+- `MUL`/`MAD` in vertex programs give 0 for x * 0 even when x is inf.
+- Perspective and untextured full-frame clear quads reach the frame's
+  edges under Hor+ (Shadow's white side bars and edge line).
+- Render-target reads span the texture's size, so a stretched glow no
+  longer leaves a dark line at the right edge.
+- Translucent frame-copy layers no longer count as depth events for
+  scene AO, which drew dark rings in Breakdown.
+
 ## [blinx2-v0.16.0] - 2026-11-27
 
 ### Added
