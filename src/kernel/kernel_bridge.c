@@ -221,9 +221,9 @@ static void kernel_data_init(void)
     BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 4) = 5849;
     BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 6) = 0;
 
-    /* KeTickCount (ordinal 156) - initialized to current tick count.
-     * A background thread in main.c updates this every ~1ms. */
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
+    /* KeTickCount (ordinal 156): the tick thread (xbox_memory_layout.c)
+     * keeps it current every millisecond from here on. */
+    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = xbox_TickCountMs();
 
     /* LaunchDataPage (ordinal 164).
      *
@@ -3670,7 +3670,13 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
         fired_va = g_timers[i].timer_va;
         dpc = g_timers[i].dpc_va;
         if (g_timers[i].period_ms > 0) {
-            g_timers[i].due_ms = now + g_timers[i].period_ms;
+            /* On the timer's own grid: from its due time, not from when this
+             * pass ran, or every late pass shifts the period for good. A
+             * timer more than a period behind (a stall) restarts from now
+             * rather than firing the missed ones back to back. */
+            g_timers[i].due_ms += g_timers[i].period_ms;
+            if (g_timers[i].due_ms <= now)
+                g_timers[i].due_ms = now + g_timers[i].period_ms;
             if (*next_due_ms < 0 || g_timers[i].due_ms < *next_due_ms)
                 *next_due_ms = g_timers[i].due_ms;
         } else {

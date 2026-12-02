@@ -598,4 +598,8 @@ void  *xbox_thread_debug_handle(void); /* the game thread, or NULL under inline 
 #define XBOX_THREAD_MODE_SPAWN  1
 void xbox_SetThreadMode(int mode);
 
+/* Milliseconds at 1 ms resolution, the clock KeTickCount is kept on
+ * (written every millisecond by the tick thread). */
+uint32_t xbox_TickCountMs(void);
+
 #endif /* XBOX_MEMORY_LAYOUT_H */
