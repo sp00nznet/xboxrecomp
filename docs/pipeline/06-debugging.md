@@ -373,6 +373,10 @@ them off.
   when a period arrives late the device plays its own silence and the file
   has no gap there. A clean WAV does not show continuous output; the
   counters below do.
+- `RECOMP_MUTE=1` sends silence to the device and changes nothing else: the
+  mix, its pacing and the `RECOMP_AUDIO_WAV` tap run as usual, so a scripted
+  run on a machine someone is using stays quiet and can still be checked
+  for sound from the WAV.
 - `RECOMP_AUDIO_HOST=1` covers the second case: it sets the device's
   consumed-sample count against the wall clock and prints
   `[AUDIO-HOST] starve wav=<sample> ms=<length>` wherever the device ran

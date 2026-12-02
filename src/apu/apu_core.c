@@ -48,6 +48,12 @@ uint64_t g_dbg_muted_voices[4] = { 0 };
 
 /* Global audio mute — disables all AWD/mixer sound playback */
 volatile int g_audio_muted = 0;  /* 0 = audio enabled */
+static volatile int s_device_muted;  /* RECOMP_MUTE: silence at the device only */
+
+void mcpx_apu_set_device_muted(int on)
+{
+    s_device_muted = on != 0;
+}
 
 /* ============================================================
  * Debug frame markers (minimal stubs)
@@ -924,6 +930,13 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     if (!(xa2_is_active() && d->pace_stalled))
         apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
 
+    /* RECOMP_MUTE=1: the device gets silence. Everything up to here runs
+     * as usual -- the mix, its pacing and the WAV tap above -- so a muted
+     * run (a scripted test on a machine someone is using) can still be
+     * checked for sound with RECOMP_AUDIO_WAV. */
+    if (s_device_muted)
+        memset(period, 0, sizeof(period));
+
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
             int q = hs_poll();
@@ -1542,6 +1555,12 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
         warn_reportf_err(local_err, "mcpx_apu_monitor_init failed: ");
     }
 
+    {
+        const char *m = getenv("RECOMP_MUTE");
+        mcpx_apu_set_device_muted(m && *m && *m != '0');
+        if (s_device_muted)
+            fprintf(stderr, "[APU] RECOMP_MUTE: the audio device gets silence\n");
+    }
     {
         const char *pf = getenv("RECOMP_APU_PACE_FRAMES");
         d->pace_frames = !pf || !*pf || *pf != '0';
