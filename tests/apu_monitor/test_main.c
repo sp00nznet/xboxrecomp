@@ -922,6 +922,21 @@ int main(int argc, char **argv)
         apu_mixer_free_voice(slot);
     }
 
+    /* 3b. Muted at the device (RECOMP_MUTE): silence goes out, one period,
+     * and the period after unmuting is the DSP's again. */
+    mcpx_apu_set_device_muted(1);
+    got_calls = got_samples = 0;
+    run_period(d);
+    for (ok = 1, i = 0; i < PERIOD; i++)
+        if (got[i][0] || got[i][1]) ok = 0;
+    CHECK("device-muted period is silent", ok && got_calls == 1 && got_samples == PERIOD);
+    mcpx_apu_set_device_muted(0);
+    got_calls = got_samples = 0;
+    run_period(d);
+    for (ok = 1, i = 0; i < PERIOD; i++)
+        if (got[i][0] != want_l(i) || got[i][1] != want_r(i)) ok = 0;
+    CHECK("unmuted again: the DSP frame reaches the device", ok);
+
     /* 4. Ten periods: 2560 samples, no more, no fewer. */
     got_calls = got_samples = 0;
     for (i = 0; i < 10; i++) run_period(d);
