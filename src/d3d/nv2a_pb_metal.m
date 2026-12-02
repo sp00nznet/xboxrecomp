@@ -3811,7 +3811,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             two_d = have_x = 1;
         } else if (!rt->pad && scan && !d->program) {
             two_d = 1;
-        } else if (scan && d->program && ve && count) {
+        } else if (scan && d->program && ve && count
+                   && !nv2a_aspect_volume(v->depth_enable, v->depth_mask, v->depth_func,
+                                          (int)g->blend_enable, g->blend_dfactor,
+                                          g->color_keep)) {
             two_d = have_x = nv2a_aspect_scan(&ve->hp, (const uint32_t (*)[4])v->prog, v->start,
                                               (float (*)[4])(uintptr_t)v->c, vf, nf4, slot,
                                               count, NULL, &lo_x, &hi_x);
@@ -3822,6 +3825,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 nv2a_aspect_scan(&ve->hp, (const uint32_t (*)[4])v->prog, v->start,
                                  (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count, hxy,
                                  &lo_x, &hi_x);
+        } else if (scan && d->program && ve && count) {
+            /* a shadow volume (nv2a_aspect_volume): counted, not scanned,
+             * so the gate's cadence matches D3D11's */
+            nv2a_aspect_scan(&ve->hp, NULL, 0, NULL, NULL, 0, NULL, 0, NULL, &lo_x, &hi_x);
         }
         if (have_x)
             full_w = nv2a_aspect_full(lo_x, hi_x, tris ? (const float (*)[2])hxy : NULL,

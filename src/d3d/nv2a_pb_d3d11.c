@@ -5647,7 +5647,9 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         hp.two_d = have_x = 1;
     } else if (!rt->pad && scan && !d->program) {
         hp.two_d = 1;
-    } else if (scan && d->program && nv2a_aspect_due(&vs->hp)) {
+    } else if (scan && d->program && nv2a_aspect_due(&vs->hp)
+               && !nv2a_aspect_volume(v->depth_enable, v->depth_mask, v->depth_func,
+                                      (int)g->blend_enable, g->blend_dfactor, g->color_keep)) {
         int slot[NV2A_VS_MAX_INPUTS];
         unsigned nf4 = 0;
         for (i = 0; i < NV2A_VS_MAX_INPUTS; i++)

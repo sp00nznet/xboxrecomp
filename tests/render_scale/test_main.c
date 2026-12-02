@@ -741,6 +741,20 @@ int main(void)
         CHECK(!nv2a_aspect_layer_w(5.64599f) && !nv2a_aspect_layer_w(259.141f)
               && !nv2a_aspect_layer_w(3.0005f));
         CHECK(!nv2a_aspect_layer_w(0.5f) && !nv2a_aspect_layer_w(-1.0f) && !nv2a_aspect_layer_w(2048.0f));
+        /* A dest-alpha shadow volume (depth test on, no depth write,
+         * additive into alpha alone: BLiNX 1's stage shadows) is no
+         * layer. A 2D alpha mask stays one: no depth test, a depth
+         * write, ZFUNC ALWAYS, blend off, a destination factor other than
+         * ONE, a colour write or a fully masked batch. */
+        CHECK(nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(0, 0, 0x0201u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 1, 0x0201u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0207u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0201u, 0, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0201u, 1, 0x0303u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0)
+              && !nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0xFF000000u)
+              && !nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0xFFFFFFFFu));
     }
 
     /* ---- hor+ corner HUD: one batch spanning the frame, not full width ---- */

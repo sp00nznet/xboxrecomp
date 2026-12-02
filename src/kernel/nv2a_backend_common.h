@@ -2358,6 +2358,30 @@ static inline int nv2a_aspect_layer_w(float w)
     return w >= 1.0f && w <= 1024.0f && w == floorf(w);
 }
 
+/* Whether a program batch counts a shadow volume into destination alpha:
+ * the depth test on (not ALWAYS) with depth writes off, blending on and
+ * adding into the target (destination factor ONE), and only alpha written
+ * (color_keep is SET_COLOR_MASK inverted, alpha its top byte). That is no
+ * screen layer whatever its w. BLiNX 1's stage shadows add each volume
+ * face's alpha over the scene, then a full-width pass darkens by it; the
+ * volume's caps at infinity come out of its program at w 1 and z 0, so the
+ * 2D test took those batches for a layer. Centred they were scissored to
+ * the 4:3 columns, stretched they were 1.2x wider than the faces beside
+ * them (16:10), and the face counts stopped cancelling: the shadows broke
+ * up in panes as the camera turned, at a wide aspect only. Drawn as 3D
+ * (x + pad, unscissored) they meet their neighbours as at 4:3. A 2D alpha
+ * mask stays a layer: one that replaces (blend off, or a destination
+ * factor other than ONE), writes depth or passes every depth (ALWAYS).
+ * BLiNX 1's full-frame alpha reset has the depth test off and stays one
+ * too. */
+static inline int nv2a_aspect_volume(int depth_test, int depth_write, uint32_t depth_func,
+                                     int blend, uint32_t dfactor, uint32_t color_keep)
+{
+    return depth_test && !depth_write && depth_func != 0x0207u /* GL ALWAYS */
+           && blend && dfactor == 1u /* GL ONE */
+           && color_keep != 0xFFFFFFFFu && (color_keep & 0x00FFFFFFu) == 0x00FFFFFFu;
+}
+
 /* How a batch is placed. two_d: the batch is 2D (pass-through, or every
  * vertex at one nv2a_aspect_layer_w); full_w: nv2a_aspect_full_width;
  * guest_tex: a stage samples a guest texture (not a render target), and
