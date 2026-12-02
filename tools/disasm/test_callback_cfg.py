@@ -40,6 +40,17 @@ def test_no_return_call_padding_is_the_only_trap_exception():
     assert not engine.probes_as_callback_body(BASE, BASE + len(body))
 
 
+def test_register_restore_after_a_no_return_call_is_still_a_trap():
+    # BLiNX 2 0x5E410: `push esi; call exit; pop esi; int3`.
+    body = b"\x56\xe8\x00\x01\x00\x00\x5e\xcc"
+    engine, _ = _engine(body)
+    assert engine.probes_as_callback_body(BASE, BASE + len(body))
+    # Anything else between the call and the int3 is not that shape.
+    body = b"\x56\xe8\x00\x01\x00\x00\x40\xcc"
+    engine, _ = _engine(body)
+    assert not engine.probes_as_callback_body(BASE, BASE + len(body))
+
+
 def test_all_measured_switch_arms_must_close_inside_gap():
     body, table = _dispatching_body(BASE)
     engine, _ = _engine(body)

@@ -916,8 +916,19 @@ class FunctionDetector:
         first = self.image.read_bytes_at_va(addr, 1)
         return bool(first) and first[0] < 0x0F
 
+    def _is_trap_pad(self, addr: int, starts) -> bool:
+        """`addr` is int3 padding that runs straight into a known start.
+
+        A jump there traps, as the original does: BLiNX 1's 0x5E540 jumps to
+        0x5AB30, the int3 just before the function at 0x5AB31, on a path the
+        game never takes. The jump is an exit, not a body to prove.
+        """
+        data = self.image.read_bytes_at_va(addr, 16) or b""
+        run = len(data) - len(data.lstrip(b"\xcc"))
+        return 0 < run < len(data) and addr + run in starts
+
     def _probes_as_escaping_body(self, target, starts, bounds, sections,
-                                 tails, depth: int = 8) -> bool:
+                                 tails, depth: int = 8, indirect="mem") -> bool:
         """A table word's body that closes only through code outside its gap.
 
         A virtual method compiled as `test eax, eax; je done; ...; jmp [eax+N]`
@@ -931,6 +942,10 @@ class FunctionDetector:
         proven entries, or direct destinations that are themselves proven
         the same way, in their own gaps, to a bounded depth. A destination
         inside a known body is not this shape and refuses.
+
+        indirect: the indirect tails taken, as probes_as_callback_body's
+        allow_indirect_tails ("index" for a handler only a field store
+        names).
         """
         proven = set()
         pending = [target]
@@ -941,6 +956,9 @@ class FunctionDetector:
             if depth <= 0:
                 return False
             depth -= 1
+            if entry != target and self._is_trap_pad(entry, tails):
+                proven.add(entry)
+                continue
             section = next((sec for sec in sections if sec.virtual_addr <= entry
                             < sec.virtual_addr + sec.virtual_size), None)
             if section is None or entry not in self.engine.instructions:
@@ -958,7 +976,7 @@ class FunctionDetector:
             escapes = set()
             if not self.engine.probes_as_callback_body(
                     entry, upper, lower, tail_targets=tails | proven,
-                    allow_indirect_tails="mem", escapes=escapes):
+                    allow_indirect_tails=indirect, escapes=escapes):
                 return False
             proven.add(entry)
             pending.extend(escapes - proven)
@@ -1083,6 +1101,9 @@ class FunctionDetector:
             return ""
 
         targets = set()
+        # Targets some `mov dword ptr [mem], imm` installs: a function pointer
+        # stored in a field, which is how an object gets its handler.
+        field_stores = set()
         for insn in self.engine.instructions.values():
             target = insn.imm_ref
             if target is None or target in self.functions:
@@ -1095,6 +1116,9 @@ class FunctionDetector:
                     and section_name(insn.address) != ".text"):
                 continue
             targets.add(target)
+            if insn.mnemonic == "mov" and insn.op_str.startswith("dword ptr ["):
+                field_stores.add(target)
+        tails = set(self.functions) | set(self._alias_entries)
 
         found = 0
         for target in sorted(targets):
@@ -1130,12 +1154,29 @@ class FunctionDetector:
             upper = section.virtual_addr + section.virtual_size
             if i < len(starts):
                 upper = min(upper, starts[i])
+            # ...or, for a pointer stored into a field, a body that closes
+            # through a dispatch the probe cannot measure. BLiNX 1 installs
+            # two state handlers with `mov [eax+6Ch], imm` (0xB1400,
+            # 0xB8740), each `movzx ecx, byte [eax+60h]; jmp [ecx*4+T]` into
+            # a table in .data. A field store is the evidence a bare
+            # integer constant lacks, so that indirect exit is taken there
+            # and only there, and only as a `jmp [reg*4+T]` dispatch: Quantum
+            # Redshift stores a WMA float table (0x16BDD0) the same way, and
+            # its bytes decode as `aad; leave; ...; jmp ptr [edi]`. Nor
+            # does it start on alignment padding: its D3D code stores the
+            # pushbuffer method header 0x00040294, whose nops slide into a
+            # thunk at 0x402A0.
             if not (self.engine.probes_as_callback_body(target, upper)
                     or self.engine.probes_as_vcall_thunk(target)
                     or (self.engine.get_instruction(target) is not None
                         and self.engine.get_instruction(target).is_jump
                         and self._probes_as_tail_body(target, starts, sections))
-                    or self._tail_calls_known_function(target)):
+                    or self._tail_calls_known_function(target)
+                    or (target in field_stores
+                        and self._skip_padding(target) == target
+                        and self._probes_as_escaping_body(
+                            target, starts, bounds, sections, tails,
+                            indirect="index"))):
                 continue
             if target not in self.engine.instructions:
                 if not self.engine.decode_at(target):
@@ -1144,8 +1185,12 @@ class FunctionDetector:
                                 "imm_ref_target")
             # Later immediates in this same pass must not split this body,
             # including at operand bytes that also decode as a prologue.
+            # Bounded by the body's measured end, not just the gap: descent
+            # walks on past `call <no-return>; int3`, and BLiNX 1's 0xF9820
+            # claimed its two neighbours 0xF9860 and 0xF98D0 that way.
+            claim_end = min(upper, self._find_function_end(target, upper, upper))
             for address in self.engine.recursive_descent(
-                    [target], [(target, upper)]):
+                    [target], [(target, claim_end)]):
                 insn = self.engine.get_instruction(address)
                 claimed.update(range(address, insn.end_address))
             found += 1
@@ -1299,6 +1344,65 @@ class FunctionDetector:
             i = bisect.bisect_right(table_starts, addr) - 1
             return i >= 0 and addr < tables[i][1]
 
+        # The code behind a switch table that no body covers yet is, as a
+        # rule, the next function: _pass_jump_table_followers names it later,
+        # and until then its immediates and displacements read as table
+        # words. Once the end walk stopped at its tables, Breakdown grew
+        # aliases inside real code that way (0x2C91C, an immediate in
+        # 0xD5300). The bytes that code reaches are not a table. Nor are
+        # the functions after it in the same gap, which the end walk used
+        # to swallow with the table's owner: Breakdown's 0xD0AE0 now stops
+        # at its table, and `call` displacements in 0xD0CD0, 0xD0FB0 and on
+        # (0x30ADC at 0xD10C0) became aliases. So each next function
+        # behind padding, on a prologue, is walked too, up to the next start.
+        behind = set()
+        for tbl, end in tables:
+            addr = self._past_switch_data(end, (end - tbl) // 4)
+            if addr is None or inside_a_function(addr):
+                continue
+            i = bisect.bisect_right(starts, addr)
+            limit = starts[i] if i < len(starts) else max(
+                (hi for lo, hi in code_ranges if lo <= addr < hi), default=addr)
+            while addr is not None and addr < limit:
+                # Through its switches too: the descent stops at `jmp
+                # [reg*4+T]`, and 0xD10C0 is in an arm of 0xD0FB0's.
+                roots, reached = {addr}, set()
+                while True:
+                    reached = set(self.engine.recursive_descent(
+                        sorted(roots), [(addr, limit)]))
+                    more = set()
+                    for address in reached:
+                        tbl = self.engine.get_instruction(address).jump_table
+                        if tbl is not None:
+                            more.update(t for t in self.engine.jump_table_entries(tbl)
+                                        if addr <= t < limit)
+                    if more <= roots:
+                        break
+                    roots |= more
+                if not reached:
+                    break
+                hi = addr
+                for address in reached:
+                    insn_end = self.engine.get_instruction(address).end_address
+                    behind.update(range(address, insn_end))
+                    hi = max(hi, insn_end)
+                addr = self._past_switch_data(hi, 0)
+                if (addr is None or addr <= hi - 1
+                        or not self.engine.probes_as_prologue(addr)):
+                    break
+        # Except a table some dispatch names: the measure stops at three
+        # entries, and the bytes after a two-level switch can be the next
+        # function's two-entry table into this one's tail. Every game's D3D
+        # has one (BLiNX 2 0x2E9804, arms 0x2E97A1 and 0x2E97B5).
+        for tbl in self.engine._jt_candidates:
+            n = 0
+            while n < 512 and tbl + 4 * n not in self.engine.byte_tables:
+                word = self.image.read_u32_at_va(tbl + 4 * n)
+                if word is None or not in_code_section(word):
+                    break
+                behind.difference_update(range(tbl + 4 * n, tbl + 4 * n + 4))
+                n += 1
+
         targets = set()
         for sec in self.image.sections:
             data = self.image.get_section_data(sec)
@@ -1308,7 +1412,8 @@ class FunctionDetector:
             for off in range(0, len(data) - 3, 4):
                 va = sec.virtual_addr + off
                 if is_code and (inside_a_function(va) or
-                                inside_a_function(va + 3) or in_jump_table(va)):
+                                inside_a_function(va + 3) or in_jump_table(va)
+                                or va in behind or va + 3 in behind):
                     continue
                 value = int.from_bytes(data[off:off + 4], "little")
                 if in_code_section(value):
@@ -1388,13 +1493,6 @@ class FunctionDetector:
                 # Padding is what the boundary check buys: a run of int3 is not
                 # an instruction the sweep records a start for, and a table does
                 # not point into it anyway.
-                if target not in self.engine.instructions:
-                    continue
-                first = self.engine.instructions[target]
-                if first.mnemonic.lower() in ("int3", "nop"):
-                    continue
-                if self._is_byte_table(target):
-                    continue
                 i = bisect.bisect_right(starts, target)
                 sec = self.image.get_section_at_va(target)
                 end = section_end.get(
@@ -1402,6 +1500,15 @@ class FunctionDetector:
                 if i < len(starts):
                     end = min(end, starts[i])
                 lower = bounds[j][1] if j >= 0 else sec.virtual_addr
+                if (target not in self.engine.instructions
+                        and not self._realigns_gap_entry(
+                            target, end, lower, tails, claimed)):
+                    continue
+                first = self.engine.instructions[target]
+                if first.mnemonic.lower() in ("int3", "nop"):
+                    continue
+                if self._is_byte_table(target):
+                    continue
                 if not (self.engine.probes_as_callback_body(
                             target, end, lower, tail_targets=tails)
                         or self.engine.probes_as_vcall_thunk(target)
@@ -1409,7 +1516,15 @@ class FunctionDetector:
                             target, starts, bounds, sections, tails)):
                     if not self._probes_as_tail_body(target, starts, sections,
                                                      memo=memo):
-                        continue
+                        # A CRT x87 helper that falls into a shared tail:
+                        # `fstp st(0)` then the `fstp; fldz; ret` the other
+                        # helpers jump to, which is already a function. The
+                        # entry shares that function's body.
+                        shared = self._falls_into_next_start(
+                            target, i, starts, bounds, lower, tails)
+                        if shared is None:
+                            continue
+                        end = shared
             if end <= target:
                 continue
             self._alias_entries[target] = end
@@ -1425,6 +1540,53 @@ class FunctionDetector:
         if found:
             print(f"  {found} function address(es) found in data tables")
         return found > 0
+
+    def _realigns_gap_entry(self, target, end, lower, tails, claimed) -> bool:
+        """Decode a table word's target the sweep stepped over, in a gap.
+
+        XDK libraries keep their tables in their own code section, and the
+        sweep walks through them as instructions, so it can come out of a
+        table out of phase with the function behind it: the XPP class-driver
+        methods at BLiNX 2 0x366CBC, Burnout 3 0x362D64 and Shadow 0x423B38
+        were each covered by an instruction starting a byte earlier. A table
+        word alone cannot overrule the sweep, so the target must open with a
+        prologue and close its CFG in the gap, and only unclaimed bytes are
+        replaced.
+        """
+        if target in claimed or self.engine.instruction_covering(target) is None:
+            return False
+        if not (self.engine.probes_as_prologue(target)
+                and self.engine.probes_as_callback_body(
+                    target, end, lower, tail_targets=tails)):
+            return False
+        return bool(self.engine.decode_at(target, replace_overlaps=True))
+
+    def _falls_into_next_start(self, target, i, starts, bounds, lower,
+                               tails) -> Optional[int]:
+        """End of the next function when `target` runs straight into it.
+
+        The gap probe stops at the next start, so a body that falls through
+        into it never closes. When the next function is a ret-closed body
+        and the straight line from `target` reaches its start exactly, the
+        entry is that body with a prefix: qrs 0xFFFA0 and BLiNX 2 0x2DA624,
+        both `fstp st(0)` in front of a shared `fstp; fldz; ret` tail.
+        """
+        if i >= len(starts):
+            return None
+        nxt, nxt_end = bounds[i]
+        addr = target
+        while addr < nxt:
+            insn = self.engine.get_instruction(addr)
+            if (insn is None or insn.is_branch or insn.is_ret or insn.is_call
+                    or insn.mnemonic in ("int3", "nop")):
+                return None
+            addr = insn.end_address
+        if addr != nxt:
+            return None
+        if not self.engine.probes_as_callback_body(
+                target, nxt_end, lower, tail_targets=tails - {nxt}):
+            return None
+        return nxt_end
 
     def _pass_cond_branch_orphans(self, bodies, starts, reachable) -> bool:
         """
@@ -1938,6 +2100,7 @@ class FunctionDetector:
         # across the next start says nothing about that start.
         targets: Set[int] = set()
         suspect = False
+        call_end = None
         self._code_straddle = None
 
         # Upper bound
@@ -1956,6 +2119,13 @@ class FunctionDetector:
             if tbl_end is not None and tbl_end <= upper:
                 if tbl_end > max_addr:
                     max_addr = tbl_end
+                # A table no branch reaches past is the body's last bytes.
+                # What follows is padding and the next function, which the
+                # walk would otherwise swallow up to the next known start:
+                # Breakdown's 0x11CB30 sat after 0x11CA70's switch table and
+                # was taken for the switch's own code.
+                if tbl_end > max_target:
+                    break
                 addr = tbl_end
                 suspect = True
                 continue
@@ -1966,6 +2136,27 @@ class FunctionDetector:
 
             if addr in targets:
                 suspect = False
+            # `call <no-return>; int3`: MSVC pads straight after a call that
+            # never comes back (exit, the CRT's error handlers, a thread's
+            # ExitThread), so nothing past it belongs to this body unless a
+            # branch says so. Walking on swallowed the next function up to
+            # the next known start: BLiNX 1's thread entry 0xF9860, after
+            # 0xF9820's `call ExitThread; int3; nop...`, was refused as an
+            # address inside a function. The probe in
+            # probes_as_callback_body reads the same shape as a no-return
+            # exit.
+            if (addr == call_end and insn.mnemonic == "int3"
+                    and addr > max_target and not suspect):
+                break
+            # `call <no-return>; pop esi; int3` too: the compiler restored a
+            # register after a call it did not know was final (BLiNX 2's
+            # main loop 0x5E410, whose call is exit()).
+            if getattr(insn, "is_call", False):
+                call_end = insn.end_address
+            elif not (addr == call_end and insn.mnemonic == "pop"):
+                call_end = None
+            else:
+                call_end = insn.end_address
             end = insn.end_address
             if end > max_addr:
                 max_addr = end
@@ -2018,6 +2209,10 @@ class FunctionDetector:
                 if skipped is not None:
                     if skipped > max_addr:
                         max_addr = skipped
+                    # Same as a table met on the fall-through path: with no
+                    # branch past it, the table closes the body.
+                    if skipped > max_target:
+                        break
                     addr = skipped
                     suspect = True
                     continue
@@ -2049,11 +2244,18 @@ class FunctionDetector:
         """End of an embedded jump table starting at or just after `addr`.
 
         MSVC usually parks the table directly after the dispatching jump, but
-        it may align first, so allow a few padding bytes.
+        it may align first, so allow a few padding bytes -- and only padding.
+        A table a few bytes further on, past real code, belongs to whatever
+        follows: Breakdown's 0xB7F90 ends `jmp <tail>; pop esi; ret; nop`
+        with an unrelated switch table behind it, and stepping over that
+        table took in the next function, 0xB8000.
         """
         for start in range(addr, addr + 16):
             end = self.engine.jump_tables.get(start)
             if end is not None and end <= upper:
+                if (start > addr and
+                        self._skip_padding(addr, limit=start - addr) < start):
+                    return None
                 return end
         return None
 
