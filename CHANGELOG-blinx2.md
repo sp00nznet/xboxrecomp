@@ -9,6 +9,26 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.1] - 2026-12-02
+
+### Changed
+- The new-game template builds with the enhancements layer on and calls
+  `xbox_mod_frame` each frame, as the existing games do, so mods that
+  need a frame tick run in newly scaffolded games too.
+
+### Fixed
+- Shadow volumes that count into destination alpha draw as 3D under Hor+,
+  so BLiNX 1's Round 4 (Forgotten City) shadows no longer break into
+  panes at wide aspects.
+- Function discovery finds the starts the games' seed lists carried
+  (EH unwind funclets, field-store dispatch, `call; int3` ends, tail
+  jumps, ends past trailing tables), and no longer starts functions on
+  switch tables or alignment padding.
+- The recompiler removes a stale `recomp_stubs_unresolved.c` when nothing
+  is left unresolved. Projects glob `gen/*.c`, so the old stub kept
+  compiling and the link failed on a duplicate symbol once discovery
+  found the function it stood in for.
+
 ## [blinx2-v0.17.0] - 2026-12-01
 
 ### Added
