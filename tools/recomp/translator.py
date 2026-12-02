@@ -4397,8 +4397,17 @@ class BatchTranslator:
                       file=sys.stderr)
 
         # Emit the stub bodies for call targets with no definition.
+        stub_path = os.path.join(output_dir, f"{prefix}_stubs_unresolved.c")
+        if not unresolved and os.path.exists(stub_path):
+            # The same trap as a stale chunk: the projects glob gen/*.c, so a
+            # stubs file from an earlier run keeps compiling, and once
+            # detection finds a function it used to stub, the link fails on a
+            # duplicate symbol. With nothing to stub, no file is written, so
+            # the old one has to go.
+            os.remove(stub_path)
+            if verbose:
+                print(f"  removed stale {os.path.basename(stub_path)}")
         if unresolved:
-            stub_path = os.path.join(output_dir, f"{prefix}_stubs_unresolved.c")
             stub_lines = [
                 "/**",
                 " * Unresolved call target stubs",
