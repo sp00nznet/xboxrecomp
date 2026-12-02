@@ -221,8 +221,32 @@ static void test_enable(void)
     xbox_InputKeysClear();
 }
 
+/* Presses since the last read: a tap between two polls counts, auto-repeat
+ * (another down while held) does not, a read resets the count, and a focus
+ * loss (xbox_InputKeysClear) releases without taking presses away. */
+static void test_presses(void)
+{
+    const int vk = 0x73;                          /* F4 */
+    xbox_InputKeysClear();
+    (void)xbox_FramebufferKeyPresses(vk);
+    CHECK(xbox_FramebufferKeyPresses(vk) == 0, "no presses yet");
+    xbox_InputKeySet(vk, 1);
+    xbox_InputKeySet(vk, 1);                      /* auto-repeat */
+    xbox_InputKeySet(vk, 0);
+    xbox_InputKeySet(vk, 1);                      /* a second tap */
+    xbox_InputKeysClear();                        /* focus lost while held */
+    CHECK(xbox_FramebufferKeyPresses(vk) == 2, "two taps counted once each");
+    CHECK(xbox_FramebufferKeyPresses(vk) == 0, "a read resets the count");
+    xbox_InputKeySet(vk, 1);
+    CHECK(xbox_FramebufferKeyPresses(vk) == 1, "a press after a focus loss counts");
+    xbox_InputKeySet(vk, 0);
+    CHECK(xbox_FramebufferKeyPresses(-1) == 0 && xbox_FramebufferKeyPresses(256) == 0,
+          "out-of-range keys read 0");
+}
+
 int main(void)
 {
+    test_presses();
     test_rows();
     test_unique();
     test_combos();
