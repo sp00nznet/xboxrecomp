@@ -22,6 +22,12 @@
 #include "recomp_env.h"
 #include <stdint.h>
 #include <stddef.h>   /* ptrdiff_t */
+#if defined(RECOMP_ENV_HAVE_ENHANCE_KEYS) && defined(__has_include)
+#  if __has_include("mod.h")   /* the mod frame, game_mod_frame below */
+#    include "mod.h"
+#    define GAME_MOD_FRAME 1
+#  endif
+#endif
 
 /* ── ICALL trace ring buffer ───────────────────────────────── */
 
@@ -98,6 +104,47 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 
     (void)xbox_va;
     return (recomp_func_t)0;
+}
+
+/* ── The mod frame ─────────────────────────────────────────── */
+
+/*
+ * The toolkit's mods (and the menu's Mods page toggles and settings) run
+ * from xbox_mod_frame, which the title's glue must call once per guest
+ * frame on the guest's thread. Without that call no mod ever runs, though
+ * the layer loads and the menu lists them. The toolkit cannot place it: the
+ * frame's end is a game address. Wrap one function the game calls once a
+ * frame and call game_mod_frame() from the wrapper:
+ *
+ *   - D3DDevice_Swap (or Present), after the generated body: every draw of
+ *     the frame comes before it, so the call closes the frame;
+ *   - or the pad poll, after the generated body, so a mod's writes land
+ *     before the update and draws that read them.
+ *
+ * Find the VA from the XDK library matches or a call trace. Declaring
+ * sub_XXXXXXXX_gen below makes the recompiler emit the generated body under
+ * that name, with this file as game.toml's [pipeline] exclude_manual (`xbr
+ * recomp` again after the edit), so the wrapper owns sub_XXXXXXXX:
+ *
+ *   extern void sub_XXXXXXXX_gen(void);
+ *
+ *   void sub_XXXXXXXX(void)
+ *   {
+ *       sub_XXXXXXXX_gen();
+ *       game_mod_frame();
+ *   }
+ *
+ * Built without the layer (-DXBOXRECOMP_ENHANCE=OFF) it does nothing, and
+ * the wrapper is the generated call. Not static: until a wrapper calls it,
+ * an unused static would warn in every new game.
+ */
+void game_mod_frame(void);
+
+void game_mod_frame(void)
+{
+#ifdef GAME_MOD_FRAME
+    xbox_mod_frame();
+#endif
 }
 
 /* ── ICALL failure logging ─────────────────────────────────── */
