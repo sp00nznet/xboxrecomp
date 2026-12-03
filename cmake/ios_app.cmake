@@ -55,7 +55,9 @@ function(xboxrecomp_ios_app target)
         MACOSX_BUNDLE_BUNDLE_VERSION "${ver}"
         RESOURCE "${res}"
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${A_BUNDLE_ID}"
-        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "2"
+        # iPhone and iPad: BLiNX 1 runs on an iPhone 17 Pro as on the iPad
+        # (the 4 GB window held, about 0.9 GB used of 2.5 GB available).
+        XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
         XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
         XCODE_ATTRIBUTE_ENABLE_BITCODE "NO"
         # The fault handler names the generated function from the symbol

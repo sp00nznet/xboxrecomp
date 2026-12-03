@@ -27,6 +27,7 @@
 #if TARGET_OS_IPHONE
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
@@ -225,6 +226,8 @@ static int first_run(int argc, char *argv[])
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask,
                                                           YES) firstObject];
     NSString *xbe = [NSString stringWithUTF8String:s_xbe];
+    /* "iPad" or "iPhone": Files says "On My iPhone" on a phone. */
+    NSString *dev = UIDevice.currentDevice.model;
     NSString *shown = xbe, *msg;
     SDL_Window *win;
     int checks = 0;
@@ -236,11 +239,11 @@ static int first_run(int argc, char *argv[])
     msg = [NSString stringWithFormat:
         @"%@ needs the game files from your own copy of the game.\n\n"
          "Copy the game's files into the game_files folder of this app:\n"
-         "• On the iPad: Files › On My iPad › %@ › game_files\n"
-         "• From a Mac: Finder › this iPad › Files › %@ › game_files\n\n"
+         "• On the %@: Files › On My %@ › %@ › game_files\n"
+         "• From a Mac: Finder › this %@ › Files › %@ › game_files\n\n"
          "It looks for %@.\n\n"
          "Come back to this app when the copy is done, or tap to check again.",
-        name, name, name, shown];
+        name, dev, dev, name, dev, name, shown];
 
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
     win = SDL_CreateWindow([name UTF8String], 0, 0, SDL_WINDOW_BORDERLESS);
