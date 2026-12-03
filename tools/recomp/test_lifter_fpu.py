@@ -87,7 +87,7 @@ class FpuLifterTest(unittest.TestCase):
             b"\0", {start: {"_addr": start, "end": start + 3}})
         translator._read_func_bytes = lambda _start, _end: b"\xd9\xc0\xc3"
         translator.disasm.disassemble_function = (
-            lambda _raw, _start, _end: instructions)
+            lambda _raw, _start, _end, **_kw: instructions)
         translator.disasm.build_basic_blocks = (
             lambda _instructions, _start, _end, extra_leaders=None,
             stop_mnemonics=(): [block])
