@@ -2693,6 +2693,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/input_core.c | - | g_seen | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_glyphs | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_raw | file_static | keep | - | host pad backend; pads stay connected |
+| src/input/input_core.c | - | g_touch | file_static | keep | - | host touch controls source; the screen stays |
 | src/input/input_core.c | - | g_raw_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_cfg | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | xbox_InputInit | atexit_done | local_static | keep | - | host pad backend; pads stay connected |
@@ -2842,6 +2843,45 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/input/text_input_sdl.c | - | s_applied | file_static | keep | - | host text input state |
+
+### src/input/touch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/touch.c | - | s_f | file_static | keep | - | host fingers on the touch controls; a reset releases none the player holds |
+| src/input/touch.c | - | s_cfg | file_static | keep | - | touch.* config, host side |
+| src/input/touch.c | - | s_lay | file_static | keep | - | touch layout from the window safe area |
+| src/input/touch.c | - | s_lay_cfg | file_static | keep | - | config the touch layout was built from |
+| src/input/touch.c | - | s_area | file_static | keep | - | window safe area in points |
+| src/input/touch.c | - | s_density | file_static | keep | - | window pixel density |
+| src/input/touch.c | - | s_lay_ok | file_static | keep | - | touch layout valid flag |
+| src/input/touch.c | - | s_m | file_static | keep | - | touch show/hide state: host pads and keys |
+| src/input/touch.c | - | s_menu_fn | file_static | keep | - | host menu-button callback |
+| src/input/touch.c | - | s_live | file_static | keep | - | touch pad shown as slot 0; follows the host, not the guest |
+| src/input/touch.c | - | s_menu_ptr | file_static | keep | - | host fingers drive the menu pointer while the menu is open |
+| src/input/touch.c | - | s_in | file_static | keep | - | last host inputs of the touch show/hide machine |
+| src/input/touch.c | - | s_in_ms | file_static | keep | - | host clock of that step |
+| src/input/touch.c | - | s_screen_seen | file_static | keep | - | a host touch screen answered |
+| src/input/touch.c | - | s_offered | file_static | keep | - | the menu's Touch rows were offered this session |
+| src/input/touch.c | - | s_raw | file_static | keep | - | touch pad state published from host fingers |
+| src/input/touch.c | - | s_packet | file_static | keep | - | touch pad packet counter, host side |
+| src/input/touch.c | - | s_lock | file_static | keep | - | lock over the published touch pad |
+
+### src/input/touch_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/touch_sdl.c | - | s_hint | file_static | keep | - | SDL touch-to-mouse hint turned off |
+| src/input/touch_sdl.c | - | s_screen | file_static | keep | - | a host touch screen was seen |
+| src/input/touch_sdl.c | - | s_screen_checked | file_static | keep | - | host touch screen list read once |
+| src/input/touch_sdl.c | - | s_offer_checked | file_static | keep | - | host touch screen list read once for the menu's rows |
+| src/input/touch_sdl.c | - | s_finger_down | file_static | keep | - | host finger since the last sync |
+| src/input/touch_sdl.c | - | s_mouse_down | file_static | keep | - | touch_test mouse finger held |
+| src/input/touch_sdl.c | - | s_win_w | file_static | keep | - | window width in points |
+| src/input/touch_sdl.c | - | s_win_h | file_static | keep | - | window height in points |
+| src/input/touch_sdl.c | - | s_dev | file_static | keep | - | last host touch device asked about |
+| src/input/touch_sdl.c | - | s_dev_direct | file_static | keep | - | that device is a screen |
+| src/input/touch_sdl.c | - | s_snap | file_static | keep | - | hash of the touch snapshot last drawn |
 
 ### src/input/xinput_device.c
 
@@ -3310,6 +3350,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present_sdl.c | - | s_swap_depth | file_static | keep | - | ack thread's nesting in the work bracket, host (exit handshake) |
 | src/video/fb_present_sdl.c | - | s_swap_parked | file_static | keep | - | ack thread parked for exit, host |
 | src/video/fb_present_sdl.c | - | s_swap_presents | file_static | keep | - | backend presents counted for the stats line, host |
+| src/video/fb_present_sdl.c | touch_compose | t | local_static | keep | - | touch controls draw set, rebuilt from host fingers |
+| src/video/fb_present_sdl.c | touch_sync | atlas | local_static | keep | - | overlay atlas generation the touch controls were drawn for |
+| src/video/fb_present_sdl.c | touch_sync | place | local_static | keep | - | output placement the touch controls were drawn for |
 
 ### src/video/gpu_present.c
 
@@ -3659,6 +3702,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_text.c | key_namer | s_hkl | local_static | keep | - | host keyboard layout the names were built for |
 | src/enhance/enhance_text.c | key_namer | s_name | local_static | keep | - | host key name cache, keyed by layout |
 | src/enhance/enhance_text.c | key_namer | s_have | local_static | keep | - | host key name cache valid bits |
+
+### src/enhance/enhance_touch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_touch.c | - | s_cfg | file_static | keep | - | touch.* config in force, menu-edited |
+| src/enhance/enhance_touch.c | - | s_have | file_static | keep | - | touch config built flag |
 
 ### src/enhance/hud_anchor.c
 

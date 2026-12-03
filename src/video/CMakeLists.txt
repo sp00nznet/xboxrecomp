@@ -54,6 +54,12 @@ target_include_directories(xbox_video PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
+if(XBOXRECOMP_ENHANCE)
+    # The touch controls name their glyphs (nv2a_overlay_glyph.h, which
+    # includes microui.h for its font handle).
+    target_include_directories(xbox_video PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/microui)
+endif()
 # xbox_input: the windows record keys in its key table (keyboard.c).
 # xbox_nv2a: the window scans out the PVIDEO overlay (nv2a_mmio_hook.c).
 target_link_libraries(xbox_video PUBLIC xbox_input xbox_nv2a)

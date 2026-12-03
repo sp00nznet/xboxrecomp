@@ -25,16 +25,21 @@
  * quad 1.5. */
 static const uint32_t s_cap_vtx[NV2A_OVL_COUNT] = {
     [NV2A_OVL_STATS] = 2048, [NV2A_OVL_STATUS] = 4096, [NV2A_OVL_PADREC] = 2048,
+    /* Seventeen controls, each a fill and a feathered ring of up to 68
+     * points (4.5 indices a vertex, so the index room binds first). */
+    [NV2A_OVL_TOUCH] = 16384,
     [NV2A_OVL_TOAST] = 2048,
     [NV2A_OVL_MENU] = 16384, [NV2A_OVL_CURSOR] = 64,
 };
 static const uint32_t s_cap_cmd[NV2A_OVL_COUNT] = {
     [NV2A_OVL_STATS] = 16, [NV2A_OVL_STATUS] = 32, [NV2A_OVL_PADREC] = 16,
+    [NV2A_OVL_TOUCH] = 4,
     [NV2A_OVL_TOAST] = 16,
     [NV2A_OVL_MENU] = 256, [NV2A_OVL_CURSOR] = 2,
 };
 static const char *const s_layer_name[NV2A_OVL_COUNT] = {
     [NV2A_OVL_STATS] = "stats", [NV2A_OVL_STATUS] = "status", [NV2A_OVL_PADREC] = "padrec",
+    [NV2A_OVL_TOUCH] = "touch",
     [NV2A_OVL_TOAST] = "toast",
     [NV2A_OVL_MENU] = "menu", [NV2A_OVL_CURSOR] = "cursor",
 };
@@ -180,7 +185,9 @@ static void free_layer(struct layer *y)
 
 int nv2a_overlay_arm(uint32_t layers, uint32_t out_h)
 {
-    int l, added = 0, menu = (layers & (1u << NV2A_OVL_MENU)) != 0;
+    /* The menu's prompts and the touch controls' pad glyphs both need the
+     * symbol faces in the atlas. */
+    int l, added = 0, menu = (layers & (1u << NV2A_OVL_MENU | 1u << NV2A_OVL_TOUCH)) != 0;
     if (!__atomic_load_n(&s_armed, __ATOMIC_ACQUIRE)) {
         if (nv2a_ovl_font_bake(out_h, menu) < 0)
             return -1;

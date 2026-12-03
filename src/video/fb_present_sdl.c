@@ -102,16 +102,18 @@
 #if TARGET_OS_IPHONE
 #include "host_lifecycle.h"
 #include "ios_notice.h"
-#include "keyboard.h"         /* src/input: the notice's keyboard switch */
 #endif
+#include "keyboard.h"         /* src/input: the notice's and touch's keyboard switch */
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "mouse_sdl.h"        /* src/input: the mouse and its capture */
 #include "text_input_sdl.h"   /* src/input: typed text for the menu */
 #include "host_open_sdl.h"    /* src/input: the menu's Open exports folder */
+#include "touch_sdl.h"        /* src/input: the on-screen touch controls */
 #include "present_sdl_quit.h"
 #include "fb_present_swap.h"
 #ifdef XBOXRECOMP_ENHANCE
 #include "kernel/nv2a_overlay.h"
+#include "kernel/nv2a_overlay_glyph.h"   /* the touch controls' glyphs */
 #include "kernel/nv2a_stats.h"
 #endif
 
@@ -119,10 +121,8 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_log_thread_role(const char *role, uint32_t routine);
 extern void xbox_InputSetMainPump(int on);   /* src/input/xinput_device.c */
 extern void xbox_InputSdlPadSync(void);      /* src/input/xinput_device.c */
-#if TARGET_OS_IPHONE
 extern uint64_t xbox_InputSdlFirstReadMs(void);
 extern int xbox_InputSdlPadsOpen(void);
-#endif
 
 /* ── Handoff: three slots, one each for writer, reader and the ready frame ── */
 
@@ -846,6 +846,120 @@ static void ovl_close(void)
         free(s_ovl_conv[k].v);
     memset(s_ovl_conv, 0, sizeof s_ovl_conv);
 }
+
+/* ── The touch controls (src/input/touch.h) on the TOUCH layer ───────────
+ *
+ * This loop is the layer's one writer: the model is in points, the layer
+ * in the placement's output pixels, so each control goes through the
+ * window's density and the window-to-output view (present.surface=
+ * internal) here. Composed again when the model, the placement or the
+ * atlas moved. */
+
+/* What each target shows (D8): the Duke's glyphs, a word on Black and
+ * White, the sliders icon on the menu button. */
+static void touch_face(int target, struct nv2a_ovl_touch_item *o)
+{
+    static const struct { int16_t src; uint8_t style; const char *label; } k[XBOX_TOUCH_TARGETS] = {
+        [XBOX_TOUCH_LEFT_STICK] = { NV2A_OVL_SRC_LSTICK, 0, NULL },
+        [XBOX_TOUCH_RIGHT_STICK] = { NV2A_OVL_SRC_RSTICK, 0, NULL },
+        [XBOX_TOUCH_BLACK] = { 0, NV2A_OVL_TOUCH_BLACK, "BLACK" },
+        [XBOX_TOUCH_WHITE] = { 0, NV2A_OVL_TOUCH_WHITE, "WHITE" },
+        [XBOX_TOUCH_LEFT_TRIGGER] = { INPUT_SRC_LEFT_TRIGGER, 0, NULL },
+        [XBOX_TOUCH_RIGHT_TRIGGER] = { INPUT_SRC_RIGHT_TRIGGER, 0, NULL },
+        [XBOX_TOUCH_BACK] = { INPUT_SRC_BACK, 0, NULL },
+        [XBOX_TOUCH_START] = { INPUT_SRC_START, 0, NULL },
+        [XBOX_TOUCH_LEFT_THUMB] = { INPUT_SRC_LEFT_STICK_CLICK, 0, NULL },
+        [XBOX_TOUCH_RIGHT_THUMB] = { INPUT_SRC_RIGHT_STICK_CLICK, 0, NULL },
+        [XBOX_TOUCH_A] = { INPUT_SRC_SOUTH, 0, NULL },
+        [XBOX_TOUCH_B] = { INPUT_SRC_EAST, 0, NULL },
+        [XBOX_TOUCH_X] = { INPUT_SRC_WEST, 0, NULL },
+        [XBOX_TOUCH_Y] = { INPUT_SRC_NORTH, 0, NULL },
+    };
+    if (target < 0 || target >= XBOX_TOUCH_TARGETS)
+        return;
+    o->src = k[target].src;
+    o->style = k[target].style;
+    o->label = k[target].label;
+    if (target == XBOX_TOUCH_MENU)
+        o->icon = NV2A_OVL_ICON_SLIDERS;
+}
+
+/* A point of the window into the placement's output pixels. */
+static void touch_out(float x, float y, float density, int px, int py, float *ox, float *oy)
+{
+    int wx = (int)(x * density + 0.5f), wy = (int)(y * density + 0.5f);
+    nv2a_overlay_to_output(&wx, &wy);
+    *ox = (float)(wx - px);
+    *oy = (float)(wy - py);
+}
+
+static void touch_compose(void)
+{
+    static struct nv2a_ovl_touch t;
+    struct xbox_touch_snapshot s;
+    int px, py, pw, ph;
+
+    xbox_TouchSnapshot(&s);
+    if (!s.shown) {
+        nv2a_overlay_touch_draw(NULL);
+        return;
+    }
+    nv2a_overlay_placement(&px, &py, &pw, &ph);
+    memset(&t, 0, sizeof t);
+    t.opacity = s.opacity;
+    for (int i = 0; i < s.n && t.n < NV2A_OVL_TOUCH_MAX; i++) {
+        const struct xbox_touch_draw_item *d = &s.it[i];
+        struct nv2a_ovl_touch_item *o = &t.it[t.n++];
+        float ex, ey;
+        o->kind = d->kind == XBOX_TOUCH_KIND_PILL ? NV2A_OVL_TOUCH_PILL
+                : d->kind == XBOX_TOUCH_KIND_STICK ? NV2A_OVL_TOUCH_STICK
+                : d->kind == XBOX_TOUCH_KIND_DPAD ? NV2A_OVL_TOUCH_DPAD : NV2A_OVL_TOUCH_BUTTON;
+        o->pressed = (uint16_t)d->pressed;
+        o->kx = d->kx;
+        o->ky = d->ky;
+        touch_face(d->target, o);
+        touch_out(d->x, d->y, s.density, px, py, &o->x, &o->y);
+        /* The radius through the same map, so a scaled output keeps the
+         * controls' size on the screen. */
+        touch_out(d->x + d->r, d->y, s.density, px, py, &ex, &ey);
+        o->r = ex - o->x > 1.0f ? ex - o->x : 1.0f;
+    }
+    nv2a_overlay_touch_draw(&t);
+}
+
+/* One pass: what the window knows into the show/hide machine (D6), then
+ * the layer composed when something moved. Host-neutral, so Linux (the
+ * Deck's screen, touch_test) and later Android run what iOS runs.
+ * Returns the machine's state: OFF leaves the banner its own rule. */
+static int touch_sync(SDL_Window *win, int key_down)
+{
+    static uint64_t atlas;
+    static int place[4];
+    const struct xbox_touch_config *c = xbox_TouchConfig();
+    struct xbox_touch_inputs in;
+    int moved, p[4];
+    uint64_t a;
+
+    if ((!c || !c->enabled) && xbox_TouchState() == XBOX_TOUCH_VIS_OFF)
+        return XBOX_TOUCH_VIS_OFF;
+    memset(&in, 0, sizeof in);
+    in.enabled = c && c->enabled && nv2a_overlay_layer_armed(NV2A_OVL_TOUCH);
+    in.polled_ms = xbox_InputSdlFirstReadMs();
+    in.pads = xbox_InputSdlPadsOpen();
+    /* A keyboard the player turned off (input.keyboard) does not play. */
+    in.kbd = xbox_InputKeyboardOn() && SDL_HasKeyboard();
+    in.key_down = key_down;
+    in.menu_open = (nv2a_overlay_visible() >> NV2A_OVL_MENU) & 1u;
+    moved = xbox_TouchSdlSync(win, &in);
+    nv2a_overlay_placement(&p[0], &p[1], &p[2], &p[3]);
+    a = nv2a_overlay_atlas_gen();
+    if (moved || a != atlas || memcmp(p, place, sizeof p)) {
+        atlas = a;
+        memcpy(place, p, sizeof p);
+        touch_compose();
+    }
+    return xbox_TouchState();
+}
 #endif /* XBOXRECOMP_ENHANCE */
 
 /* The renderer, or the layer's resources; the window goes after. */
@@ -1035,6 +1149,9 @@ static bool lifecycle_watch(void *ud, SDL_Event *ev)
     (void)ud;
     switch (ev->type) {
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        /* A finger held on the stick as the app leaves must not stay
+         * held for the title while it is away. */
+        xbox_TouchSdlSuspend();
         xbox_HostSuspend();
         break;
     case SDL_EVENT_DID_ENTER_FOREGROUND:
@@ -1087,6 +1204,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     int stats = recomp_env_on(RENV_PRESENT_STATS);
     int scale = recomp_env(RENV_WINDOW_SCALE) ? atoi(recomp_env(RENV_WINDOW_SCALE)) : 2;
     int quit = 0, guest_done = 0, dirty = 0, shoot = 0;
+    int touch_state = 0;         /* XBOX_TOUCH_VIS_OFF: the banner's own rule */
 #if TARGET_OS_IPHONE
     int quit_noted = 0, away = 0, notice = -1, key_seen = 0;
     uint64_t notice_checked = 0;
@@ -1293,17 +1411,27 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     while (!quit && !guest_done) {
         SDL_Event ev;
         uint64_t seq;
+        int key_down = 0;
 
         /* One event loop for the window and the controllers: SDL_PumpEvents
          * (inside the wait) also updates the game controllers, which
          * xinput_device.c then only reads. */
         if (SDL_WaitEventTimeout(&ev, 100)) {
             do {
+                int touch_took = 0;
+#ifdef XBOXRECOMP_ENHANCE
+                /* Fingers into the touch controls; under touch_test the
+                 * left mouse button is one, and the mouse does not see it. */
+                touch_took = xbox_TouchSdlEvent(&ev);
+#endif
                 /* Keys and the mouse for port 0, and the window events
                  * that release them; both only read the event. */
                 xbox_InputSdlEvent(&ev);
-                xbox_InputSdlMouseEvent(&ev);
+                if (!touch_took)
+                    xbox_InputSdlMouseEvent(&ev);
                 xbox_InputSdlTextEvent(&ev);
+                if (ev.type == SDL_EVENT_KEY_DOWN)
+                    key_down = 1;
 #if TARGET_OS_IPHONE
                 if (ev.type == SDL_EVENT_KEY_DOWN)
                     key_seen = 1;
@@ -1345,8 +1473,24 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         /* Pads come and go here, on the thread that pumps their events
          * (xinput_device.c says why it cannot be a poll thread). */
         xbox_InputSdlPadSync();
-#if TARGET_OS_IPHONE
-        controller_notice(win, &notice, &notice_checked, key_seen);
+#ifdef XBOXRECOMP_ENHANCE
+        touch_state = touch_sync(win, key_down);
+#else
+        (void)key_down;
+#endif
+#if !TARGET_OS_IPHONE
+        (void)touch_state;   /* no banner away from iOS */
+#else
+        /* The touch controls take the banner's place (D6): it runs only
+         * while they are off, by touch.controls, a build without the
+         * enhancements layer or a layer that failed to arm. */
+        if (touch_state == 0) {
+            controller_notice(win, &notice, &notice_checked, key_seen);
+        } else if (notice > 0) {
+            xbox_IosNotice(win, XBOX_IOS_NOTICE_BANNER, NULL);
+            fprintf(stderr, "[INPUT] notice cleared: the touch controls\n");
+            notice = -1;
+        }
         /* The app switcher's snapshot can leave SDL's window at another
          * size after a trip to the background (ios_notice.h). */
         if (xbox_IosWindowFit(win))

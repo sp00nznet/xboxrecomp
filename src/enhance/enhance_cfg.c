@@ -116,6 +116,9 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("padrec.clock", RENV_PADREC_CLOCK);
     enhance_cfg_bind_env("padrec.start", RENV_PADREC_START);
     enhance_cfg_bind_env("overlay.padrec_hud", RENV_OVERLAY_PADREC_HUD);
+    enhance_cfg_bind_env("touch.controls", RENV_TOUCH_CONTROLS);
+    enhance_cfg_bind_env("touch.opacity", RENV_TOUCH_OPACITY);
+    enhance_cfg_bind_env("touch.scale", RENV_TOUCH_SCALE);
 #endif
 }
 

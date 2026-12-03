@@ -241,6 +241,12 @@ void enhance_actions_set_menu_hook(enhance_menu_hook_fn fn);
  * bindings are never swallowed. NULL: none. */
 void enhance_actions_set_menu_keys(int (*reads)(int vk));
 int enhance_actions_menu_request(void);
+/* What the menu.open action does, for a way in that is no binding (the
+ * touch controls' menu button): a request the menu takes at its next step
+ * when the menu hook is armed, else a toast that says the menu is off.
+ * via, when not NULL, is logged ("[ACTION] menu.open via touch"). Any
+ * thread. */
+void enhance_actions_request_menu(const char *via);
 /* The padrec.* fires since the last call, taken: bit 0 padrec.record, 1
  * padrec.play, 2 padrec.stop (pad-recording-ui R3). Without the hook a
  * fire toasts that the menu is off instead. */

@@ -56,6 +56,7 @@
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
 #include "nv2a_overlay_glyph.h"
+#include "enhance_touch.h"
 #include "nv2a_overlay_int.h"
 #include "nv2a_present_chain.h"
 #include "nv2a_scene_ao.h"
@@ -63,6 +64,7 @@
 #include "nv2a_tex_pack.h"
 #include "pad_map.h"
 #include "pointer.h"
+#include "touch.h"
 #include "shader_param_kinds.h"
 #include "shader_profile_edit.h"
 #include "recomp_cfg.h"
@@ -513,6 +515,20 @@ static void language_item(void)
     s_language.help = s_language_help;
 }
 
+/* The touch controls (enhance_touch.h): live, the config published again
+ * at once; the controls show with it when the menu closes. */
+static const char *const k_touch[] = { "auto", "on", "off", NULL };
+
+static void set_touch(const struct enhance_item *it, const char *v)
+{
+    enhance_touch_set(it->key, v);
+}
+
+static const char *get_touch(const struct enhance_item *it, char *b, size_t n)
+{
+    return enhance_touch_get(it->key, b, n);
+}
+
 /* The padrec.* keys (pad-recording-ui R8), as enhance_padrec.c reads them. */
 static const char *const k_padrec_start[] = { "menu_close", "now", NULL };
 static const char *const k_padrec_clock[] = { "auto", "poll", "flip", NULL };
@@ -634,6 +650,16 @@ static const struct enhance_item k_items[] = {
     { ITEM("input.pad_square_right", "Square right stick", "Controls", ENHANCE_ITEM_TOGGLE),
       .set = set_square, .get = get_square, .def = "false", .user = (void *)(uintptr_t)1,
       .help = "The same for the right stick" },
+    { ITEM("touch.controls", "Touch controls", "Controls", ENHANCE_ITEM_CHOICE),
+      .choices = k_touch, .set = set_touch, .get = get_touch, .def = "auto",
+      .help = "On-screen controls while no pad is connected: auto shows them on a phone or "
+              "tablet; on needs a touch screen" },
+    { ITEM("touch.opacity", "Touch opacity", "Controls", ENHANCE_ITEM_RANGE), .lo = 0.1,
+      .hi = 1.0, .step = 0.1, .set = set_touch, .get = get_touch, .def = "0.5",
+      .help = "How solid the touch controls are while no finger presses them" },
+    { ITEM("touch.scale", "Touch size", "Controls", ENHANCE_ITEM_RANGE), .lo = 0.5, .hi = 2.0,
+      .step = 0.25, .set = set_touch, .get = get_touch, .def = "1",
+      .help = "The touch controls' size: larger for big thumbs, smaller to see more" },
     { ITEM("padrec.start", "Start", "Recordings", ENHANCE_ITEM_CHOICE),
       .choices = k_padrec_start, .set = set_padrec, .def = "menu_close",
       .help = "When a record or playback started here begins: as the menu closes, or now" },
@@ -3221,6 +3247,14 @@ static void build_rows(void)
         header("Sticks");
         slot_row("input.pad_square_left");
         slot_row("input.pad_square_right");
+        /* Only where a finger can play them: a desktop with no touch
+         * screen keeps the page it had. */
+        if (xbox_TouchOffered()) {
+            header("Touch");
+            slot_row("touch.controls");
+            slot_row("touch.opacity");
+            slot_row("touch.scale");
+        }
         header("Mouse");
         slot_row("input.mouse_capture");
         xbox_InputMouseGetOpts(&mo);

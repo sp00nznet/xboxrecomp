@@ -286,6 +286,24 @@ static int s_quiet;
 
 static void mask_locked(unsigned port, uint32_t bits);
 
+void enhance_actions_request_menu(const char *via)
+{
+#ifdef XBOXRECOMP_ENHANCE
+    if (via)
+        fprintf(stderr, "[ACTION] menu.open via %s\n", via);
+    /* Without the menu (menu.enabled off, the hook armed by another key) a
+     * toast says why nothing opens: on the Deck a grip goes through Steam
+     * Input to a key, and a log line alone cannot be checked from the
+     * couch. */
+    if (__atomic_load_n(&s_menu_hook, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&s_menu_req, 1, __ATOMIC_RELEASE);
+    else
+        nv2a_overlay_toast("Menu is off (menu.enabled)");
+#else
+    (void)via;
+#endif
+}
+
 static void toolkit_fire(const struct binding *b)
 {
 #ifdef XBOXRECOMP_ENHANCE
@@ -305,16 +323,8 @@ static void toolkit_fire(const struct binding *b)
     }
     if (action == s_stats_act)
         nv2a_overlay_set_stats(!nv2a_overlay_stats());
-    /* Without the menu (menu.enabled off, the hook armed by another key) a
-     * toast says why nothing opens: on the Deck a grip goes through Steam
-     * Input to a key, and a log line alone cannot be checked from the
-     * couch. */
-    else if (action == s_menu_act) {
-        if (__atomic_load_n(&s_menu_hook, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&s_menu_req, 1, __ATOMIC_RELEASE);
-        else
-            nv2a_overlay_toast("Menu is off (menu.enabled)");
-    }
+    else if (action == s_menu_act)
+        enhance_actions_request_menu(NULL);
 #else
     (void)b;
 #endif

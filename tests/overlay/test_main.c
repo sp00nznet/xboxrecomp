@@ -22,6 +22,9 @@
  *             2048x2048
  *   contrast  every guard of the stock theme (overlay-menu-rework D8)
  *             holds with the panel over a white frame and a black one
+ *   touch     the touch controls' layer (touch-controls D8): a full pad at
+ *             720 and 2160 lines, list and raster checksums, inside the
+ *             output and its room; disarmed draws and allocates nothing
  *
  * A checksum of 0 below means "not pinned yet": the run prints the value.
  * A change to the converter, the font or the theme moves them: look at the
@@ -1618,6 +1621,133 @@ static void test_contrast(void)
     CHECK(nv2a_ovl_theme() == t, "the theme moved between reads");
 }
 
+/* ── The touch controls' layer (touch-controls D8) ── */
+
+/* A full pad at 1280x720 output in the default places, a few pressed, a
+ * stick pushed: positions in output pixels as fb_present_sdl.c gives them
+ * (points x density), scaled with the output. */
+static void touch_frame(struct nv2a_ovl_touch *t, float k)
+{
+    /* The input glyph sources are input_map.h's InputSource numbers. */
+    enum { SOUTH = 1, EAST, WEST, NORTH, BACK, GUIDE, START, LCLICK, RCLICK,
+           LTRIG = 22, RTRIG };
+    static const struct { uint8_t kind, style; uint16_t pressed; int16_t src; uint16_t icon;
+                          const char *label; float x, y, r, kx, ky; } k_it[] = {
+        { NV2A_OVL_TOUCH_PILL, NV2A_OVL_TOUCH_THEME, 0, LTRIG, 0, NULL, 77, 86, 35, 0, 0 },
+        { NV2A_OVL_TOUCH_PILL, NV2A_OVL_TOUCH_WHITE, 0, 0, 0, "WHITE", 230, 86, 28, 0, 0 },
+        { NV2A_OVL_TOUCH_STICK, NV2A_OVL_TOUCH_THEME, 1, NV2A_OVL_SRC_LSTICK, 0, NULL, 154, 418,
+          75, 0.6f, -0.3f },
+        { NV2A_OVL_TOUCH_DPAD, NV2A_OVL_TOUCH_THEME, 1 | 8, 0, 0, NULL, 384, 576, 60, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, LCLICK, 0, NULL, 64, 648, 24, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, BACK, 0, NULL, 538, 58, 24, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, 0, NV2A_OVL_ICON_SLIDERS, NULL, 640,
+          58, 22, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 1, START, 0, NULL, 742, 58, 24, 0, 0 },
+        { NV2A_OVL_TOUCH_PILL, NV2A_OVL_TOUCH_THEME, 1, RTRIG, 0, NULL, 1203, 86, 35, 0, 0 },
+        { NV2A_OVL_TOUCH_PILL, NV2A_OVL_TOUCH_BLACK, 0, 0, 0, "BLACK", 1050, 86, 28, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 1, SOUTH, 0, NULL, 1126, 412, 32, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, EAST, 0, NULL, 1179, 360, 32, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, WEST, 0, NULL, 1073, 360, 32, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, NORTH, 0, NULL, 1126, 307, 32, 0, 0 },
+        { NV2A_OVL_TOUCH_STICK, NV2A_OVL_TOUCH_THEME, 0, NV2A_OVL_SRC_RSTICK, 0, NULL, 896, 576,
+          60, 0, 0 },
+        { NV2A_OVL_TOUCH_BUTTON, NV2A_OVL_TOUCH_THEME, 0, RCLICK, 0, NULL, 1216, 648, 24, 0, 0 },
+    };
+    (void)GUIDE;
+    memset(t, 0, sizeof *t);
+    t->opacity = 0.5f;
+    t->out_w = (uint32_t)(1280 * k);
+    t->out_h = (uint32_t)(720 * k);
+    t->n = (int)(sizeof k_it / sizeof k_it[0]);
+    for (int i = 0; i < t->n; i++) {
+        struct nv2a_ovl_touch_item *o = &t->it[i];
+        o->kind = k_it[i].kind;
+        o->style = k_it[i].style;
+        o->pressed = k_it[i].pressed;
+        o->src = k_it[i].src;
+        o->icon = k_it[i].icon;
+        o->label = k_it[i].label;
+        o->x = k_it[i].x * k;
+        o->y = k_it[i].y * k;
+        o->r = k_it[i].r * k;
+        o->kx = k_it[i].kx;
+        o->ky = k_it[i].ky;
+    }
+}
+
+static void test_touch(void)
+{
+    static const struct { float k; uint32_t list, ras; } k_sum[] = {
+        { 1.0f, 0xDB4CB5C3, 0x2BA497D6 },     /* 720 lines */
+        { 3.0f, 0x3C64B6BB, 0x540C2B49 },     /* 2160 lines */
+    };
+    struct nv2a_ovl_touch t;
+    const struct nv2a_ovl_list *l;
+
+    /* Disarmed: nothing drawn, nothing allocated, no list. */
+    nv2a_overlay_reset_for_test();
+    touch_frame(&t, 1.0f);
+    CHECK(nv2a_overlay_touch_draw(&t) == 0, "drew disarmed");
+    CHECK(!nv2a_overlay_armed() && nv2a_overlay_atlas() == NULL, "the draw armed the overlay");
+    CHECK(nv2a_overlay_acquire(NV2A_OVL_TOUCH) == NULL, "a list disarmed");
+
+    /* Armed alone: the arm bakes the symbol faces the controls need. */
+    CHECK(nv2a_overlay_arm(1u << NV2A_OVL_TOUCH, 1080) == 0, "arm touch");
+    CHECK(nv2a_overlay_layer_armed(NV2A_OVL_TOUCH), "touch not armed");
+    CHECK(nv2a_ovl_glyph_box(nv2a_ovl_glyph_icon(NV2A_OVL_ICON_SLIDERS),
+                             OVL_FONT(OVL_FONT_SMALL, 20, 0)) > 0,
+          "no symbol face with the touch layer");
+    for (unsigned i = 0; i < sizeof k_sum / sizeof k_sum[0]; i++) {
+        char what[64];
+        float b[4];
+        uint32_t sum;
+        touch_frame(&t, k_sum[i].k);
+        nv2a_overlay_set_placement(0, 0, (int)t.out_w, (int)t.out_h);
+        sum = nv2a_overlay_touch_draw(&t);
+        l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+        CHECK(l && l->sum == sum && sum != 0, "touch list at %.0fx", k_sum[i].k);
+        if (!l)
+            continue;
+        CHECK(well_formed(l), "touch list malformed");
+        CHECK(l->ncmd == 1 && l->cmd[0].tex == 0, "touch: %u commands", l->ncmd);
+        bounds(l, b);
+        CHECK(b[0] >= 0 && b[1] >= 0 && b[2] <= (float)t.out_w && b[3] <= (float)t.out_h,
+              "touch outside the output: %.1f %.1f %.1f %.1f", b[0], b[1], b[2], b[3]);
+        /* Every vertex inside the room: a full pad at 2160 lines fits. */
+        CHECK(l->nvtx < 16384, "touch used %u vertices", l->nvtx);
+        snprintf(what, sizeof what, "touch list %u", t.out_h);
+        pin(what, sum, k_sum[i].list);
+        snprintf(what, sizeof what, "touch_%u", t.out_h);
+        {
+            uint32_t r = raster(what, l, (int)t.out_w, (int)t.out_h);
+            snprintf(what, sizeof what, "touch raster %u", t.out_h);
+            pin(what, r, k_sum[i].ras);
+        }
+        CHECK(nv2a_overlay_visible() & 1u << NV2A_OVL_TOUCH, "touch not visible");
+    }
+    /* Opacity reaches the alpha: the idle fill is lighter at 0.2. */
+    {
+        uint32_t s1, s2;
+        touch_frame(&t, 1.0f);
+        nv2a_overlay_set_placement(0, 0, 1280, 720);
+        s1 = nv2a_overlay_touch_draw(&t);
+        t.opacity = 0.2f;
+        s2 = nv2a_overlay_touch_draw(&t);
+        CHECK(s1 != s2, "opacity changed nothing");
+        /* The same input twice: the same list. */
+        CHECK(nv2a_overlay_touch_draw(&t) == s2, "not deterministic");
+    }
+    /* NULL hides; an empty set is an empty list. */
+    nv2a_overlay_touch_draw(NULL);
+    CHECK(!(nv2a_overlay_visible() & 1u << NV2A_OVL_TOUCH), "visible after NULL");
+    touch_frame(&t, 1.0f);
+    t.n = 0;
+    nv2a_overlay_touch_draw(&t);
+    l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+    CHECK(l && l->nidx == 0, "an empty set drew");
+    nv2a_overlay_reset_for_test();
+}
+
 int main(void)
 {
     s_ref_out = getenv("OVERLAY_REF_OUT");
@@ -1642,6 +1772,7 @@ int main(void)
     test_wants_output();
     test_hold_output();
     test_rebake();
+    test_touch();
     nv2a_overlay_reset_for_test();
     if (fails) {
         printf("overlay: %d failure(s)\n", fails);

@@ -131,6 +131,9 @@ extern "C" {
     X(PADREC_CLOCK,      CONFIG, "RECOMP_PADREC_CLOCK",      NULL, "pad recordings: padrec.clock, the clock an in-game record is timed by: auto (default: the game's pad_clock, else poll on the game's own pad poll, flip on the USB model when flips count, else poll), poll or flip") \
     X(PADREC_START,      CONFIG, "RECOMP_PADREC_START",      NULL, "pad recordings: padrec.start, when a record or playback started from the menu begins: menu_close (default: as the menu closes) or now; the shortcuts start at once") \
     X(OVERLAY_PADREC_HUD, CONFIG, "RECOMP_OVERLAY_PADREC_HUD", NULL, "pad recordings: overlay.padrec_hud, the strip that shows a record or playback: auto (default: sessions started in the game) or off") \
+    X(TOUCH_CONTROLS,    CONFIG, "RECOMP_TOUCH_CONTROLS",    NULL, "enhancements: touch.controls, the on-screen touch controls shown while no pad is connected: auto (default: on for iOS and Android, off elsewhere), on, off (iOS: the Connect a game controller banner instead)") \
+    X(TOUCH_OPACITY,     CONFIG, "RECOMP_TOUCH_OPACITY",     NULL, "enhancements: touch.opacity, the idle touch controls' alpha, 0.1 to 1.0 (default 0.5)") \
+    X(TOUCH_SCALE,       CONFIG, "RECOMP_TOUCH_SCALE",       NULL, "enhancements: touch.scale, the touch controls' size over their layout, 0.5 to 2.0 (default 1.0)") \
     X(MODS_DESCRIBE,     CONFIG, "RECOMP_MODS_DESCRIBE",     NULL, "mods: json writes every mod's descriptor and resolved settings and bindings as JSON (schema 1) before the game starts, then exits; no mod init runs. Any other value is logged and ignored") \
     X(MODS_DESCRIBE_OUT, CONFIG, "RECOMP_MODS_DESCRIBE_OUT", NULL, "mods: the file RECOMP_MODS_DESCRIBE=json writes (replaced); unset = stdout. A Windows or Proton launcher needs it: the game has no stdout there")
 #else
@@ -258,6 +261,7 @@ extern "C" {
     X(INPUT_DIAG,        TRACE, "input_diag",      "RECOMP_INPUT_DIAG",        "input chain probe once a second") \
     X(KEY_TRACE,         TRACE, "key",             "RECOMP_KEY_TRACE",         "every key and mouse edge by binding name (first 200, then 1 in 50)") \
     X(MOUSE_TRACE,       TRACE, "mouse",           NULL,                       "mouse model per poll: counts in, stick out (first 200)") \
+    X(TOUCH_TRACE,       TRACE, "touch",           NULL,                       "touch controls: every finger capture and lift, each change of the published pad and of the show/hide state") \
     X(TITLE_STATS,       TRACE, "title",           NULL,                       "window title also shows FPS and draws, once a second") \
     X(CS_TRACE_CRT,      TRACE, "cs_crt",          "RECOMP_CS_TRACE_CRT",      "CRT critical sections; =all every one") \
     X(CS_WATCH,          TRACE, "cs_watch",        "RECOMP_CS_WATCH",          "=va: critical section at that address") \
@@ -392,6 +396,7 @@ extern "C" {
     X(PAD_CLOCK,         DEBUG, "pad_clock",       NULL,                       "=poll: pad_record times its steps by the title's pad polls (g<poll>), with exact stick and analog values; =flip (default) by the walker's flip") \
     X(PAD_QUIT,          DEBUG, "pad_quit",        NULL,                       "once the pad script's last step (its @end, if it has one) has ended, close the window as its close button does (no window: exit hooks, then ExitProcess(0), on a thread of its own)") \
     X(KBM_SCRIPT,        DEBUG, "kbm_script",      NULL,                       "=file: inject key and mouse events on the pad poll (src/input/kbm_script.c); refused with RECOMP_INPUT_SCRIPT") \
+    X(TOUCH_TEST,        DEBUG, "touch_test",      NULL,                       "touch controls (touch.controls on): shown with a pad or keyboard present, and the left mouse button acts as a finger (layout and drawing on a Mac or the Deck)") \
     X(PB_REPORT_MS,      TRACE, "pb_report_ms",    "RECOMP_PB_REPORT_MS",      "=ms: [PB] report / fb_dump interval (10000, min 100)") \
     X(DPC_PROF,          TRACE, "dpc",             NULL,                       "[DPCPROF] time per host-run DPC/ISR routine and its waits, under the 600-vblank line") \
     X(PACING_TRACE,      TRACE, "pacing",          NULL,                       "[PACING] flip intervals, vblank gaps, the flip hold (holds, held ms, timeouts, intervals), CPU and spin-wait sites every 600 flips; =all also every flip") \

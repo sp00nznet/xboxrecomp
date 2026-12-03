@@ -92,6 +92,9 @@ int nv2a_overlay_stats(void) { return 0; }
 void nv2a_overlay_toast(const char *fmt, ...) { (void)fmt; }
 void enhance_menu_start(void);
 void enhance_menu_start(void) {}
+/* The touch controls (enhance_touch.c) are not under test here. */
+void enhance_touch_start(void);
+void enhance_touch_start(void) {}
 struct enhance_item;
 const struct enhance_item *enhance_menu_toolkit_item(const char *key);
 const struct enhance_item *enhance_menu_toolkit_item(const char *key) { (void)key; return 0; }

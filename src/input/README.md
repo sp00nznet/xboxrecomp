@@ -21,6 +21,8 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | `mouse_sdl.c` | The SDL window's mouse events, and the capture as relative mode (POSIX) |
 | `text_input.h`, `text_input.c` | Typed text for the menu's fields: the lock-free ring and the Begin/End request, every host; its `_WIN32` half reads `WM_CHAR` |
 | `text_input_sdl.c` | `SDL_EVENT_TEXT_INPUT` into the ring, and the request as SDL's text input and its area (POSIX) |
+| `touch.h`, `touch.c` | The on-screen touch controls' model: layout, fingers, the Duke state, the show/hide machine and the pad published as slot 0, every host |
+| `touch_sdl.h`, `touch_sdl.c` | SDL3 finger, safe-area and focus events into that model, and the `touch_test` mouse finger (POSIX) |
 
 ## Quick Start
 
@@ -365,6 +367,41 @@ A title's own layout belongs in its settings file (BLiNX 2's is
 the fallback for titles without one. `tests/input_bindings` checks the
 names, the composer, the mouse model, the capture rules, the injector and
 the merge on every host.
+
+## Touch controls
+
+With `touch.controls` on (by default on iOS and Android; the keys are in
+`docs/runtime/config.md`, "Touch controls"), `touch.c` is a pad drawn on
+the screen. The window thread feeds it fingers (`touch_sdl.c`, from SDL3's
+finger events with SDL's touch-to-mouse synthesis off) and steps its
+show/hide machine each pass; the overlay draws it (the TOUCH layer).
+
+- **Slot 0.** While the controls are shown, `touch.c` publishes a Duke
+  state, as an `InputRaw` built by `xbox_PadRawFromGamepad` plus a packet
+  that moves on change, and `input_core.c` reads it as port 0 whenever the
+  backend says port 0 is not connected: `GetState`, `GetPadState`,
+  `HostRaw`, `IsConnected` and `xbox_input_backend_read_host` all see a
+  connected pad, through the same pad map and deadzones. A real pad on
+  port 0 always wins. The seam is a hook
+  (`xbox_InputSetTouchSource`), as for the pad filter, so `input_core.c`
+  does not link `touch.c` and with the controls off the core costs one
+  pointer load per probe.
+- **Hides.** A pad connecting, a key going down or the menu opening hides
+  the controls; every hide releases every finger and publishes the
+  neutral pad before port 0 goes, so no press stays held, and
+  `xbox_InputTouchChanged` makes the next probe see the change at once.
+- **Fingers.** Up to 10. Each finger captures the control whose hit zone
+  (1.25 times the drawn circle, a stick's 1.5) has the nearest centre and
+  keeps it until it lifts. A stick reads the finger's offset from its
+  centre: full travel at 0.85 of its radius, a 0.08 radial deadzone, Y up.
+  The D-pad has eight 45-degree sectors around a dead centre. A face
+  button, Black or White slides to the next one the finger crosses.
+- **The menu.** The `menu` control calls the callback set with
+  `xbox_TouchSetMenuFn` when its finger lifts. While the menu is open the
+  first finger drives the menu's pointer (`pointer.h`): a tap clicks at the
+  lift, a vertical drag gives wheel steps.
+
+Tests: `tests/input_touch`.
 
 ## Connection state and rumble
 

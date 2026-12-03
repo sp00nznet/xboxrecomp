@@ -122,6 +122,7 @@ if(XBOXRECOMP_ENHANCE)
         nv2a_overlay_theme.c
         nv2a_overlay_font.c
         nv2a_overlay_glyph.c
+        nv2a_overlay_touch.c
         nv2a_stats.c
         nv2a_present_chain.c
         nv2a_dbg_draw.c

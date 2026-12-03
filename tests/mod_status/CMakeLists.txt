@@ -70,6 +70,10 @@ add_executable(mod_status_test
     ${XR_SRC}/enhance/enhance_mod_status.c
     ${XR_SRC}/enhance/mod.c
     ${XR_SRC}/enhance/enhance_padrec.c
+    # The touch controls' keys, model and layer (the Controls page rows).
+    ${XR_SRC}/enhance/enhance_touch.c
+    ${XR_SRC}/input/touch.c
+    ${XR_SRC}/kernel/nv2a_overlay_touch.c
     # The pad session's menu side, without a pad (mod.c asks padrec_playing).
     ${XR_ROOT}/tests/pad_session/padrec_stub.c
     # The import's check and a rename's header (pad_file_check).

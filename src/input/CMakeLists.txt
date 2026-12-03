@@ -18,6 +18,9 @@
 #   host_open.c     the menu's "Open exports folder": ShellExecuteW on
 #                   Windows, a request for the window's thread elsewhere
 #   host_open_sdl.c that request through SDL_OpenURL (POSIX)
+#   touch.c         the on-screen touch controls: layout, fingers, the
+#                   show/hide machine and the pad they publish (every host)
+#   touch_sdl.c     SDL's finger events and the safe area into it (POSIX)
 
 add_library(xbox_input STATIC
     pad_map.c
@@ -30,6 +33,7 @@ add_library(xbox_input STATIC
     text_input.c
     pointer.c
     host_open.c
+    touch.c
 )
 
 target_include_directories(xbox_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -53,7 +57,7 @@ if(WIN32)
 else()
     find_package(SDL3 3.2 CONFIG REQUIRED)
     target_sources(xbox_input PRIVATE keyboard_sdl.c mouse_sdl.c text_input_sdl.c
-        host_open_sdl.c)
+        host_open_sdl.c touch_sdl.c)
     target_link_libraries(xbox_input PUBLIC platform SDL3::SDL3 m)
 endif()
 
@@ -95,6 +99,11 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_text
 # seqlock against a writer thread (every host, no SDL, no window).
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_pointer
                  ${CMAKE_CURRENT_BINARY_DIR}/input_pointer)
+# The touch controls: the layout and its overrides, the hit tests, the
+# stick and D-pad math, the show/hide machine, slot 0 through the input
+# core against a fake backend, and the menu by touch (every host, no SDL).
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_touch
+                 ${CMAKE_CURRENT_BINARY_DIR}/input_touch)
 # The XInput DLL a game's exe imports must ship with Windows (Windows builds
 # with an objdump to read the import table).
 if(WIN32 AND CMAKE_OBJDUMP)

@@ -21,6 +21,7 @@
 #include "host_pad.h"
 #include "keyboard.h"
 #include "pad_map.h"
+#include "touch.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,11 @@ static xbox_input_pad_filter_fn g_filter;
 static xbox_input_seen_fn g_seen;
 /* input.glyphs (XBOX_PAD_FAMILY_*); atomic. */
 static int g_glyphs = XBOX_PAD_FAMILY_AUTO;
+/* The on-screen touch controls (touch.h), slot 0's pad while they are
+ * shown and no backend pad answers there; atomic, NULL while they are off
+ * (every host but iOS and Android by default), which is all a stock probe
+ * pays for them. */
+static xbox_input_touch_fn g_touch;
 
 /* Spin locks held for a struct copy. The holder may be preempted, and on a
  * busy host (Proton's threads plus the guest's) a waiter that never yields
@@ -136,6 +142,27 @@ static void map_raw(const struct pad_cfg *c, InputRaw *raw, XBOX_GAMEPAD *out)
 
 static void shutdown_atexit(void) { xbox_InputShutdown(); }
 
+/* The touch pad as slot's raw read (touch.h): 1 with *raw and *packet
+ * filled while the controls are shown and slot is 0. */
+static int touch_read(DWORD slot, InputRaw *raw, DWORD *packet)
+{
+    xbox_input_touch_fn fn = __atomic_load_n(&g_touch, __ATOMIC_RELAXED);
+    return fn && fn(slot, raw, packet);
+}
+
+void xbox_InputSetTouchSource(xbox_input_touch_fn fn)
+{
+    __atomic_store_n(&g_touch, fn, __ATOMIC_RELEASE);
+}
+
+/* The controls came or went: slot 0's cached connection is asked again at
+ * the next read, so xbox_InputIsConnected(0) follows at once instead of
+ * after the probe backoff. */
+void xbox_InputTouchChanged(void)
+{
+    __atomic_store_n(&g_last_probe[0], 0, __ATOMIC_RELAXED);
+}
+
 /* Read port. On success *st is the mapped pad; *raw is always written (zero
  * when no pad answered). */
 static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
@@ -146,12 +173,23 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
     int extras = xbox_InputPadFilterSet() || (c && c->extras);
     DWORD packet = 0;
     DWORD rc;
+    int live = touch_read(port, NULL, NULL);
 
     memset(raw, 0, sizeof *raw);
     rc = g_be->get_raw(port, raw, &packet, extras);
-    g_last_probe[port] = g_be->now_ms();
+    /* A real pad on the slot always wins; the touch controls hide while
+     * one is open anyway. */
+    if (rc == ERROR_DEVICE_NOT_CONNECTED && touch_read(port, raw, &packet))
+        rc = ERROR_SUCCESS;
+    /* Atomic: xbox_InputTouchChanged resets it from the window thread. */
+    __atomic_store_n(&g_last_probe[port], g_be->now_ms(), __ATOMIC_RELAXED);
     g_probed[port] = 1;
     g_connected[port] = (rc == ERROR_SUCCESS);
+    /* The controls came or went during this probe: xbox_InputTouchChanged's
+     * reset may sit under the store above, so the next read asks again
+     * instead of holding the old answer for the backoff. */
+    if (touch_read(port, NULL, NULL) != live)
+        __atomic_store_n(&g_last_probe[port], 0, __ATOMIC_RELAXED);
     if (rc == ERROR_SUCCESS) {
         map_raw(c, raw, &st->Gamepad);
         st->dwPacketNumber = packet;
@@ -165,8 +203,12 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
 /* Whether a probe of a port is due. */
 static int due(DWORD port)
 {
+    /* While the touch controls are live every read asks, or the backoff
+     * would hold back their first press by up to a second. */
     return !g_probed[port] || g_connected[port]
-        || g_be->now_ms() - g_last_probe[port] >= XBOX_INPUT_PROBE_MS;
+        || g_be->now_ms() - __atomic_load_n(&g_last_probe[port], __ATOMIC_RELAXED)
+               >= XBOX_INPUT_PROBE_MS
+        || touch_read(port, NULL, NULL);
 }
 
 void xbox_InputInit(void)
@@ -309,6 +351,10 @@ DWORD xbox_input_backend_read_host(DWORD slot, struct xbox_host_pad *host)
         rc = g_be->read_raw(slot, &raw);
     if (rc == XBOX_INPUT_BUSY)
         return rc;
+    /* The flip tick sees the touch pad too: the menu step and an action
+     * such as back+left_thumb@400 work by touch. */
+    if (rc == ERROR_DEVICE_NOT_CONNECTED && touch_read(slot, &raw, NULL))
+        rc = ERROR_SUCCESS;
     memset(host, 0, sizeof *host);
     host->slot = (int)slot;
     if (rc == ERROR_SUCCESS) {
@@ -543,7 +589,8 @@ BOOL xbox_InputIsConnected(DWORD dwPort)
     xbox_InputInit();
     /* Connected ports are refreshed by the title's own reads; only a port
      * not read for a probe interval is asked here. */
-    if (g_be->now_ms() - g_last_probe[dwPort] >= XBOX_INPUT_PROBE_MS)
+    if (g_be->now_ms() - __atomic_load_n(&g_last_probe[dwPort], __ATOMIC_RELAXED)
+        >= XBOX_INPUT_PROBE_MS)
         probe(dwPort, &st, &raw);
     return g_connected[dwPort];
 }

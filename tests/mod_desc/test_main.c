@@ -88,6 +88,9 @@ int nv2a_overlay_stats(void) { return 0; }
 void nv2a_overlay_toast(const char *fmt, ...) { (void)fmt; }
 void enhance_menu_start(void);
 void enhance_menu_start(void) {}
+/* The touch controls (enhance_touch.c) are not under test here. */
+void enhance_touch_start(void);
+void enhance_touch_start(void) {}
 /* Two toolkit items a link setting can name (enhance_menu.c is not linked
  * here): a toggle and a text choice, each backed by an int. */
 static int s_knob, s_mode, s_knob_sets;

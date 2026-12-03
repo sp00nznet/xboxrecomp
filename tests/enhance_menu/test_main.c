@@ -47,6 +47,8 @@
 #include "enhance_files.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
+#include "enhance_touch.h"
+#include "touch.h"
 #include "enhance_menu_input.h"
 #include "enhance_menu_layout.h"
 #include "enhance_osk.h"
@@ -2087,6 +2089,79 @@ static void test_ctl_swap(void)
 
 /* The Controls page: the toolkit's actions, then each mod's under its
  * title, a dormant mod's group saying so; Mouse last. */
+/* The touch controls' keys and rows (touch-controls D7, D9): silent in a
+ * stock run on a desktop, where the Controls page has no Touch rows (no
+ * screen answered); [touch] read, refused with file and line, the layer
+ * armed; the three Controls rows live once the key is set. */
+static void test_touch(void)
+{
+    const char *out;
+    const struct xbox_touch_config *c;
+    char v[32];
+
+    out = start_with(ARMED, NULL);
+    CHECK(!strstr(out, "[TOUCH]"));
+    c = xbox_TouchConfig();
+    CHECK(c && c->mode == XBOX_TOUCH_MODE_AUTO && !c->enabled);
+    CHECK(!nv2a_overlay_layer_armed(NV2A_OVL_TOUCH));
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    if (xbox_TouchOffered()) {
+        /* A phone or tablet host, or touch_test in the environment. */
+        CHECK(row_value("Touch controls") && !strcmp(s_val, "auto"));
+        CHECK(row_value("Touch opacity") && atof(s_val) == 0.5);
+        CHECK(row_value("Touch size") && atof(s_val) == 1.0);
+    } else {
+        CHECK(row_index("Touch controls") < 0 && row_index("Touch size") < 0);
+    }
+    open_menu();
+
+    out = start_with(ARMED "[touch]\ncontrols = \"on\"\nopacity = 5\nscale = 1.5\n"
+                           "hide = [\"black\", \"turbo\", \"menu\"]\n"
+                           "[touch.layout]\nface = [0.5, 0.25]\nstart = [2, 0.5]\nbogus = [0.1, 0.1]\n",
+                     NULL);
+    c = xbox_TouchConfig();
+    CHECK(c && c->mode == XBOX_TOUCH_MODE_ON && c->enabled);
+    CHECK(c && c->opacity == 1.0f && c->scale == 1.5f);
+    CHECK(strstr(out, "[TOUCH] touch.opacity=5 held to 1"));
+    CHECK(strstr(out, "[TOUCH] touch.controls=on (on): opacity 1.00, scale 1.50, 1 hidden, 1 moved"));
+    /* Refusals name the file and line. */
+    CHECK(strstr(out, "[TOUCH] config error: ") && strstr(out, "config.toml:7: ")
+          && strstr(out, "turbo"));
+    /* The menu button stays: the touch player's way into the menu. */
+    CHECK(strstr(out, "'menu' stays"));
+    CHECK(c && !(c->hidden >> XBOX_TOUCH_MENU & 1u));
+    CHECK(strstr(out, "config.toml:10: ") && strstr(out, "start"));
+    CHECK(strstr(out, "config.toml:11: unknown control 'bogus'"));
+    CHECK(c && c->place[XBOX_TOUCH_FACE].set && !c->place[XBOX_TOUCH_START].set);
+    CHECK(c && (c->hidden >> XBOX_TOUCH_BLACK & 1u));
+    /* No "unknown key" warning for the layout table: it is read. */
+    CHECK(!strstr(out, "touch.layout.face"));
+    CHECK(nv2a_overlay_layer_armed(NV2A_OVL_TOUCH));
+
+    /* The rows, live. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_value("Touch controls") && !strcmp(s_val, "on"));
+    enhance_touch_set("touch.controls", "off");
+    CHECK(!xbox_TouchConfig()->enabled && xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_OFF);
+    CHECK(!strcmp(enhance_touch_get("touch.controls", v, sizeof v), "off"));
+    enhance_touch_set("touch.scale", "0.75");
+    CHECK(xbox_TouchConfig()->scale == 0.75f);
+    enhance_touch_set("touch.opacity", "0.05");
+    CHECK(xbox_TouchConfig()->opacity == 0.1f);
+    enhance_touch_set("touch.controls", "maybe");   /* refused: unchanged */
+    CHECK(xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_OFF);
+    CHECK(enhance_touch_get("touch.other", v, sizeof v) == NULL);
+    /* Back to auto on a desktop: the rows stay under the cursor. */
+    enhance_touch_set("touch.controls", "auto");
+    CHECK(xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_AUTO);
+    CHECK(row_index("Touch controls") >= 0 && row_index("Touch size") >= 0);
+    open_menu();
+    xbox_TouchReset();
+    start_with(ARMED, NULL);
+}
+
 static void test_controls_groups(void)
 {
     char l[96];
@@ -3018,7 +3093,7 @@ static void test_pages(void)
      * row lengthens Render: its scrollbar's thumb is shorter. */
     static const uint32_t k_sum[12] = {
         0xACCF3EE9u, 0x06666EC1u, 0xFDDBD811u, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x195B0D10u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
+        0xA245D296u, 0x6C8FE4B8u, 0xA9323D68u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -9520,6 +9595,7 @@ int main(int argc, char **argv)
     test_profiles_long_error();
     test_header_fit();
     test_pages();
+    test_touch();
     /* After the pinned pages: it moves the host options gen they show. */
     test_code_default_bool();
     test_save_deep();   /* after the pins: its Save moves the Debug page's options gen */

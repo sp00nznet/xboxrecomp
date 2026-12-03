@@ -6,10 +6,13 @@
  * site, and a run that never arms it (every golden: RECOMP_CONFIG=none)
  * allocates nothing, creates no UI context and bakes no atlas.
  *
- * Four layers, drawn in this order. Each has one writer at a time and the
+ * The layers, drawn in this order. Each has one writer at a time and the
  * presenting thread as its reader:
  *
  *   STATS   the presenting thread, at 2 Hz (nv2a_overlay_poll)
+ *   STATUS  the mods' status panels (enhance_mod_status.h)
+ *   PADREC  the pad recording strip (enhance_padrec.h)
+ *   TOUCH   the window's thread (the touch controls, fb_present_sdl.c)
  *   TOAST   the presenting thread, from a ring any thread pushes to
  *   MENU    the poll thread, or the flip tick, under the menu-step lock
  *   CURSOR  the presenting thread (phase 3F)
@@ -43,10 +46,12 @@ extern "C" {
 typedef struct mu_Context mu_Context;   /* third_party/microui/microui.h */
 
 /* In drawing order: the mods' status panels (enhance_mod_status.h) go
- * under the toasts and the menu, and the pointer over everything. */
+ * under the toasts and the menu, and the pointer over everything. The
+ * touch controls go over the strips and under the toasts and the menu. */
 enum nv2a_overlay_layer {
     NV2A_OVL_STATS, NV2A_OVL_STATUS,
     NV2A_OVL_PADREC,    /* the pad recording strip (pad-recording-ui R4) */
+    NV2A_OVL_TOUCH,     /* the on-screen touch controls (touch-controls D8) */
     NV2A_OVL_TOAST, NV2A_OVL_MENU, NV2A_OVL_CURSOR,
     NV2A_OVL_COUNT
 };
@@ -280,6 +285,42 @@ void nv2a_overlay_toast_for(unsigned ms, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)))
 #endif
     ;
+
+/* ── The touch controls (touch-controls D8) ──
+ *
+ * The TOUCH layer's one writer is the window's thread, which fills this
+ * snapshot from src/input's touch model (touch.h) and composes it here:
+ * the kernel never includes the input layer. Positions are output pixels
+ * of the placement out_w x out_h (0, 0: the placement's own size). */
+enum {
+    NV2A_OVL_TOUCH_BUTTON,      /* a round button */
+    NV2A_OVL_TOUCH_PILL,        /* a trigger, Black or White */
+    NV2A_OVL_TOUCH_STICK,       /* a ring and a knob */
+    NV2A_OVL_TOUCH_DPAD,        /* a cross of four arms */
+};
+enum { NV2A_OVL_TOUCH_THEME, NV2A_OVL_TOUCH_BLACK, NV2A_OVL_TOUCH_WHITE };
+#define NV2A_OVL_TOUCH_MAX 20
+struct nv2a_ovl_touch_item {
+    uint8_t kind;               /* NV2A_OVL_TOUCH_* */
+    uint8_t style;              /* NV2A_OVL_TOUCH_THEME, _BLACK, _WHITE */
+    uint16_t pressed;           /* held; the D-pad: its arms as the Duke's
+                                   bits (1 up, 2 down, 4 left, 8 right) */
+    int16_t src;                /* the glyph: an InputSource or NV2A_OVL_SRC_*, 0 none */
+    uint16_t icon;              /* or an icon (NV2A_OVL_ICON_*), 0 none */
+    const char *label;          /* or a word (Black, White), NULL none */
+    float x, y, r;              /* centre and radius (a pill: half its width) */
+    float kx, ky;               /* a stick's knob, -1..1 of its travel, y down */
+};
+struct nv2a_ovl_touch {
+    int n;
+    float opacity;              /* touch.opacity: the idle controls' alpha */
+    uint32_t out_w, out_h;
+    struct nv2a_ovl_touch_item it[NV2A_OVL_TOUCH_MAX];
+};
+/* Compose t into the TOUCH layer and show it; NULL hides the layer. A
+ * no-op while the layer is not armed. Returns the list's checksum (0 when
+ * nothing was published). */
+uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t);
 
 /* ── Low level: the back slot itself (the converter and the ctest) ── */
 

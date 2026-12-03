@@ -57,6 +57,9 @@
 #   enhance_padrec.c pad recordings from the menu and the padrec.* actions,
 #                  and their strip; the session is src/usb/pad_session.c
 #                  (enhance_padrec.h)
+#   enhance_touch.c the [touch] keys into the on-screen touch controls
+#                  (src/input/touch.h), their overlay layer and menu rows
+#                  (enhance_touch.h)
 # docs/runtime/config.md has the file format and the keys.
 #
 # The layer links the runtime (xbox_kernel, for nv2a_host_opts_set; xbox_apu,
@@ -90,6 +93,7 @@ if(XBOXRECOMP_OVERLAY_THEME)
         COMPILE_DEFINITIONS "XBOXRECOMP_OVERLAY_THEME=\"${_xr_theme}\"")
 endif()
 target_sources(xbox_enhance PRIVATE enhance_padrec.c)
+target_sources(xbox_enhance PRIVATE enhance_touch.c)
 # audio.volume sets the APU's master gain (apu_gain.h).
 target_link_libraries(xbox_enhance PUBLIC xbox_apu)
 if(WIN32)

@@ -210,6 +210,11 @@ the stock settings, `present.pacing = "spin"` included.
 | `padrec.clock` | string | the clock an in-game pad record is timed by ([Pad recordings](#pad-recordings)): `"auto"` (the game's `pad_clock`, else `poll` on the game's own pad poll, `flip` on the USB model when flips count, else `poll`), `"poll"` or `"flip"` | `"auto"` | `RECOMP_PADREC_CLOCK` |
 | `padrec.start` | string | when a record or playback started from the menu's Recordings page begins: `"menu_close"` (as the menu closes) or `"now"`; the shortcuts start at once | `"menu_close"` | `RECOMP_PADREC_START` |
 | `overlay.padrec_hud` | string | the strip that shows a record or playback: `"auto"` (sessions started in the game) or `"off"` | `"auto"` | `RECOMP_OVERLAY_PADREC_HUD` |
+| `touch.controls` | string | the on-screen touch controls ([Touch controls](#touch-controls)): `"auto"` (on on iOS and Android, off elsewhere), `"on"` (elsewhere it still needs a touch screen, or `RECOMP_DEBUG=touch_test`) or `"off"` (the iOS "Connect a game controller" banner as before). Menu: Controls | `"auto"` | `RECOMP_TOUCH_CONTROLS` |
+| `touch.opacity` | number | how solid the idle controls are, `0.1` to `1.0` (outside: held to the range, with a line). Menu: Controls | `0.5` | `RECOMP_TOUCH_OPACITY` |
+| `touch.scale` | number | every control's size, `0.5` to `2.0` (held to the range). Menu: Controls ("Touch size") | `1.0` | `RECOMP_TOUCH_SCALE` |
+| `touch.hide` | array of strings | controls left out: the control names of [Touch controls](#touch-controls), or `a`, `b`, `x`, `y` alone; `menu` is refused (the touch player's only way into the menu) | `[]` | none |
+| `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)) | the default layout | none |
 | `storage.ram_cache` | bool | the title's cache partition (`Z:`, `Partition3`-`5`) lives in memory: capped at the stock 750 MB (a full one answers `STATUS_DISK_FULL`, as FATX does), seeded read-only from `<hdd>/Cache` at the first file call, never written back. For a title that rewrites its cache all the time (BLiNX 1: about 7 GB an hour); the console clears these partitions anyway. On by default for every title; `false` puts the files in `<hdd>/Cache` as stock. Read before the guest starts | `true` | `RECOMP_STORAGE_RAM_CACHE` |
 | `system.language` | string | the dashboard language the title is told (`XC_LANGUAGE`, EEPROM index 7, and `+0x30` of the `XC_MAX_OS` block): `en`, `ja`, `de`, `fr`, `es`, `it`, `ko`, `zh` (traditional Chinese) or `pt` (1 to 9), lower case only. A game that names its languages (game.toml `[system] languages`, built in as `XBOXRECOMP_LANGUAGES`) gets a Language item on the menu's Game page with those only, and any other code is logged and gives English. Read before the guest starts; titles read it once at boot, so a change applies at the next start (kernel_language.h) | `"en"` | `RECOMP_SYSTEM_LANGUAGE` |
 | `mods.<name>` | bool | a mod ([Mods](#mods)) runs; `false` leaves its init out at start. The menu's Mods page writes it | `true` | none |
@@ -1966,6 +1971,117 @@ its threads under TSan, the cap), `tests/usb_pad_game` (a session on the
 game's own pad poll), `tests/enhance_menu` (the page, a bug report out and back),
 `tests/saves_zip` (the report's manifest and checks), `tests/input_actions`
 (the defaults), `tests/mod_status` (API v10).
+
+### Touch controls
+
+On a phone or a tablet with no controller, an Xbox pad is drawn over the
+game and played with the fingers (`touch.controls`, on by default on iOS
+and Android only). It is player 1's pad: the game sees a connected Duke
+in port 1, through the same mapping and deadzones as a real pad
+(`src/input/touch.c`, `input_core.c`). The controls take the place of the
+iOS "Connect a game controller" banner; with `touch.controls = "off"` the
+banner works as before. The overlay draws them (the TOUCH layer,
+`nv2a_overlay_touch.c`), so they look the same on Metal and D3D11.
+
+**The controls.** `left_stick`, `right_stick`, `dpad`, `face` (A, B, X and
+Y in a diamond), `black`, `white`, `left_trigger`, `right_trigger`,
+`back`, `start`, `left_thumb` (L3), `right_thumb` (R3) and `menu` (opens
+the in-game menu). Many fingers at once; each finger keeps the control it
+went down on, a stick follows it past its ring, and a finger on a face
+button, Black or White slides to the next one it crosses.
+
+**When they show.** After the game's first pad read and one second more
+(a pad plugged in at launch has time to show up), while no pad is
+connected and no keyboard is in use.
+
+- A pad connecting hides them on the same frame; its going brings them
+  back at once.
+- A key going down hides them (a keyboard counts only once it sends a
+  key); a finger on the screen, or the keyboard put away, brings them back.
+  The finger that brings them back also plays the control it landed on.
+- Every hide lets go of every press first, and so does the app going to
+  the background, a system gesture taking the touches, or a rotation
+  moving the safe area under a held finger.
+- Each change is one log line: `[TOUCH] shown (...)`, `[TOUCH] hidden: a
+  pad connected`, `[TOUCH] hidden: a keyboard key`, `[TOUCH] menu: touches
+  drive the pointer`.
+
+**The menu by touch.** The `menu` button opens the menu when the finger
+lifts (as the `menu.open` action does; with `menu.enabled` off it toasts
+that the menu is off). While the menu is open the controls hide and the
+first finger is the menu's pointer: a tap (a lift within 12 points of
+where the finger went down) clicks where it lifts, and a vertical drag
+scrolls, one wheel step per 40 points. Other fingers are ignored. This
+holds whenever the feature is on, also while a pad or a key hides the
+controls (the menu opened with Guide+A or F10), since SDL's touch-to-mouse
+taps are off then. With the feature off, or when its overlay layer could
+not be set up, those taps reach the menu as before.
+
+**Layout.** A control's centre is `x, y` in the screen's safe area (clear
+of the notch, the Dynamic Island and the home indicator): `0, 0` its top
+left, `1, 1` its bottom right. Its size is a diameter in points (the face
+cluster's: its side), about the same physical size on a phone and a
+tablet. Sizes are multiplied by `touch.scale` and kept to 0.45 of the
+safe area's shorter side; the centre is then held so the whole control
+stays inside. The defaults (landscape):
+
+| Control | x | y | size (pt) |
+|---|---|---|---|
+| `left_trigger` | 0.06 | 0.12 | 70 |
+| `white` | 0.18 | 0.12 | 56 |
+| `left_stick` | 0.12 | 0.58 | 150 |
+| `dpad` | 0.30 | 0.80 | 120 |
+| `left_thumb` | 0.05 | 0.90 | 48 |
+| `back` | 0.42 | 0.08 | 48 |
+| `menu` | 0.50 | 0.08 | 44 |
+| `start` | 0.58 | 0.08 | 48 |
+| `right_trigger` | 0.94 | 0.12 | 70 |
+| `black` | 0.82 | 0.12 | 56 |
+| `face` | 0.88 | 0.50 | 170 |
+| `right_stick` | 0.70 | 0.80 | 120 |
+| `right_thumb` | 0.95 | 0.90 | 48 |
+
+White sits on the left and Black on the right, where the pad map puts
+them (White is the left shoulder, Black the right).
+
+```toml
+[touch]
+controls = "auto"            # auto | on | off
+opacity = 0.5                # 0.1 .. 1.0, the idle controls
+scale = 1.0                  # 0.5 .. 2.0, every size
+hide = ["black", "white"]    # controls (or a, b, x, y) left out
+layout.left_stick = [0.12, 0.58]        # moved: x, y
+layout.face = [0.88, 0.50, 190]         # moved and resized: x, y, size in points
+```
+
+A game hides the controls it never reads, or moves them, in its
+`config.default.toml`; a player's `config.toml` entry for a control
+replaces the game's for that control only. An unknown control, a
+coordinate outside 0 to 1, a size outside 24 to 400 points, or an array
+that is not two or three numbers is refused with a `[TOUCH] config error:`
+line that names the file and line, and the control keeps its place.
+`menu` cannot be hidden; a layout that puts it under another control
+leaves it hit only near its own centre, and with no pad or keyboard the
+one other way into the menu is Back+L3 held for 0.4 s.
+
+**Elsewhere.** On a Mac, Linux or Windows `auto` is off and nothing about
+input changes. `touch.controls = "on"` there needs a touch screen (the
+Deck's); `RECOMP_DEBUG=touch_test` makes the left mouse button a finger
+and keeps pads and keys from hiding the controls, to check the layout,
+the drawing and the menu by touch at a desk. `RECOMP_TRACE=touch` logs
+every capture, lift and change of the published pad. The menu's Touch
+rows show only where they can work: on a phone or a tablet, under
+`touch_test`, once a touch screen answered (listed at start, or touched,
+with the feature on or off), or once `touch.controls` was set by hand;
+once shown they stay for the session. Under `present.surface = "internal"` (gamescope's default)
+controls placed over the black bars are clipped to the game's picture;
+the default layout sits inside the safe area, not the picture, so a wide
+screen there loses their outer parts (a follow-up).
+
+Tests: `tests/input_touch` (the layout at four safe areas, overrides and
+refusals, hit tests, the stick and D-pad, the show/hide rules, slot 0
+through the input core, the menu by touch), `tests/overlay` (the layer),
+`tests/enhance_menu` (the keys and the Controls rows).
 
 ### Naming rule
 
