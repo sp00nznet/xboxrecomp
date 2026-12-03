@@ -107,6 +107,8 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("overlay.stats", RENV_OVERLAY_STATS);
     enhance_cfg_bind_env("overlay.ui_scale", RENV_OVERLAY_UI_SCALE);
     enhance_cfg_bind_env("overlay.ui_fit", RENV_OVERLAY_UI_FIT);
+    enhance_cfg_bind_env("overlay.menu_size", RENV_OVERLAY_MENU_SIZE);
+    enhance_cfg_bind_env("overlay.menu_hints", RENV_OVERLAY_MENU_HINTS);
     enhance_cfg_bind_env("menu.enabled", RENV_MENU);
     enhance_cfg_bind_env("padrec.clock", RENV_PADREC_CLOCK);
     enhance_cfg_bind_env("padrec.start", RENV_PADREC_START);

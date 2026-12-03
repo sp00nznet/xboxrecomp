@@ -77,6 +77,9 @@
 #define PORTS        4
 #define VAL_MAX      96
 #define ROWS_MAX     192
+/* A row's help and a paragraph's text: as long as an About may be. */
+#define PARA_LEN     1024
+#define HELP_LEN     PARA_LEN
 #define REPEAT_FIRST 150u   /* D4: a held direction repeats after 150 ms */
 #define REPEAT_NEXT  60u    /* ... then every 60 ms */
 #define CHORD_MS     400u   /* a captured pad chord is the set held this long */
@@ -84,7 +87,6 @@
 #define CLOSE_MS     1000u  /* the neutral pad after closing, at most */
 #define LIVE_DRAW_MS 250u   /* a page of live numbers redraws this often */
 #define STATUS_MS    3000u  /* a message stays in the footer this long */
-#define PEEK_MS      1500u  /* Q10: LB/RB show the toolbar's labels this long */
 
 enum page {
     PAGE_RENDER, PAGE_SHADERS, PAGE_PACK, PAGE_AUDIO, PAGE_GAME, PAGE_MODS, PAGE_STATS,
@@ -479,7 +481,7 @@ static struct enhance_item s_language = {
     ITEM("system.language", "Language", "Game", ENHANCE_ITEM_CHOICE),
     .live = ENHANCE_LIVE_RESTART, .def = "en"
 };
-static char s_language_help[160];
+static char s_language_help[HELP_LEN];
 
 static void language_item(void)
 {
@@ -1402,7 +1404,7 @@ enum { ST_CLOSED, ST_OPEN, ST_CLOSING };
 enum row_type {
     R_SLOT, R_INFO, R_HEADER, R_BIND, R_MOD, R_RESET,
     R_FILEIO,           /* Files: FIO_* (import, the exports, the folder) */
-    R_TEXT,             /* one wrapped line of a mod's Author, About or State */
+    R_TEXT,             /* a paragraph: a mod's Author, About or State (MENU_ROW_PARA) */
     R_CTL,              /* a mod's captured control (BUTTON, STICK): rebound by capture */
     R_MODRESET,         /* "Reset this mod" */
     R_CTLRESET,         /* "Reset <mod> controls": its actions and captured controls */
@@ -1438,7 +1440,18 @@ struct row {
     int tint;           /* an info or text value's colour: TINT_* */
     const char *note;   /* dim words after the label ("while flying"), or NULL */
     int dim;            /* a row that does nothing now (Add at the limit) */
-    char help[160];     /* the footer's text while it is selected */
+    /* The detail pane's text while it is selected, whole: the pane wraps
+     * it and ends what does not fit in the overflow cue (D5, D11.7). At
+     * 160 bytes a mod's longer help was cut here, before the wrap, so the
+     * pane showed a sentence stopping short with no cue. */
+    char help[HELP_LEN];
+    /* An R_TEXT paragraph: its whole text (value holds its start, for the
+     * ctests) and the lines it wraps to at the rows' width. A paragraph
+     * taller than the viewport goes on in further R_TEXT rows (more set,
+     * no label), para each at its first line, lines each what it draws. */
+    const char *para;
+    int lines;
+    int more;
 };
 
 static int s_state = ST_CLOSED;     /* written under the lock, read relaxed */
@@ -1487,14 +1500,17 @@ static int s_hints;                 /* enum menu_hints (D11), overlay.menu_hints
 static int s_size;                  /* enum menu_size (D2), overlay.menu_size */
 static int s_focus;                 /* enum menu_focus (D3): where the pad and keys act */
 static int s_foot_sel;              /* MENU_FB_* while the footer has the focus */
-static uint64_t s_peek_t;           /* the last section change, 0 for none */
-static int s_peek_drawn;            /* the draw after the peek ran out is done */
 static int s_need_draw;
 static char s_status[320];
 static uint64_t s_status_t, s_now;
 
 static struct row s_row[ROWS_MAX];
 static int s_nrow;
+/* The paragraphs' text (R_TEXT rows): a mod's About is longer than a
+ * row's value holds. Refilled with the rows. */
+#define PARA_MAX 8
+static char s_para[PARA_MAX][PARA_LEN];
+static int s_npara;
 
 /* capture */
 enum { CAP_OFF, CAP_RELEASE, CAP_ARMED };
@@ -1540,13 +1556,9 @@ static unsigned s_ptr_btn;
 static int s_drag_row = -1;
 static int s_free_scroll;
 static int s_hover_row = -1;
-/* D11's tooltip: when the selection or the hover last settled. */
-static uint64_t s_tip_t;
-static int s_tip_sel = -1, s_tip_page = -1;
 /* The layout the last draw used, for the hit test and a text field's rect. */
 static struct menu_layout s_lay;
 static int s_lay_ok;
-static int s_tip_drawn;             /* the last draw showed the card */
 
 /* RECOMP_TRACE=menu_input (C.9). */
 #define MTRACE(...) \
@@ -1718,15 +1730,34 @@ static const char *foot_label(int b)
     return (menu_device() == ENHANCE_DEV_PAD ? k_foot_pad : k_foot_key)[b];
 }
 
+/* The menu's type roles are the overlay's (nv2a_overlay_role.h), in the
+ * same order, so the layout's line boxes are the fonts'. */
+_Static_assert(MENU_ROLE_TITLE == OVL_ROLE_TITLE && MENU_ROLE_HEADER == OVL_ROLE_HEADER
+                   && MENU_ROLE_BODY == OVL_ROLE_BODY && MENU_ROLE_PARA == OVL_ROLE_PARA
+                   && MENU_ROLE_SMALL == OVL_ROLE_SMALL && MENU_ROLE_CAPTION == OVL_ROLE_CAPTION
+                   && MENU_ROLES == OVL_ROLES,
+               "the layout's roles are the overlay's");
+
+static mu_Font role_font(int role, float s)
+{
+    return nv2a_ovl_role_font(role, s, 0);
+}
+
+/* The detail pane's overflow cue (D5): an ellipsis and the stick that
+ * scrolls the help. */
+static const char k_detail_cue[] = "\xE2\x80\xA6 {pad:rs}";
+
+static int tok_w(mu_Font f, const char *s);
+
 /* The layout's inputs that do not hang on the rows: the placement, the
- * size mode, the text measured at this scale, the toolbar's entries (the
- * pages shown, each one's page in pages[]) and the footer's buttons. The
- * draw adds the rows, the summary and the dialog. */
+ * size and hints modes, the roles' line boxes at this scale, the rail's
+ * entries (the pages shown, each one's page in pages[]) and the footer's
+ * buttons. The draw adds the rows, the hints, the summary and the
+ * dialog. */
 static void layout_base(struct menu_layout_in *in, int pages[PAGE_COUNT])
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
     int px, py, w, h;
-    mu_Font ft, fb, fs;
+    mu_Font fb, fs;
     memset(in, 0, sizeof *in);
     nv2a_overlay_placement(&px, &py, &w, &h);
     if (w <= 0 || h <= 0)
@@ -1735,20 +1766,18 @@ static void layout_base(struct menu_layout_in *in, int pages[PAGE_COUNT])
     in->h = h;
     in->s = nv2a_ovl_ui_scale((uint32_t)h);
     in->base = nv2a_ovl_ui_base((uint32_t)h);
-    in->tok.pad = t->pad;
-    in->tok.gap = t->gap;
-    in->tok.row_h = t->row_h;
-    in->tok.font_body = t->font_body;
     in->size = s_size;
-    ft = OVL_FONT(OVL_FONT_TITLE, nv2a_ovl_px(in->s, t->font_title), 0);
-    fb = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(in->s, t->font_body), 0);
-    fs = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(in->s, t->font_small), 0);
-    in->title_h = nv2a_ovl_text_height(ft);
-    in->body_h = nv2a_ovl_text_height(fb);
-    in->small_h = nv2a_ovl_text_height(fs);
-    in->icon_w = nv2a_ovl_px(in->s, t->font_body);
-    in->arrow_w = nv2a_ovl_text_width(fb, "<", -1);
+    in->hints = s_hints;
+    in->rail_focus = s_focus == MENU_FOCUS_TOOLBAR;
+    for (int r = 0; r < MENU_ROLES; r++) {
+        mu_Font f = role_font(r, in->s);
+        in->lh[r] = nv2a_ovl_text_height(f);
+        in->bl[r] = nv2a_ovl_text_baseline(f, 0, in->lh[r]);
+    }
+    fb = role_font(OVL_ROLE_BODY, in->s);
+    fs = role_font(OVL_ROLE_SMALL, in->s);
     in->sec_sel = -1;
+    in->first_sel = -1;
     for (int p = 0; p < PAGE_COUNT; p++) {
         int lw;
         if (!page_shown(p))
@@ -1760,27 +1789,65 @@ static void layout_base(struct menu_layout_in *in, int pages[PAGE_COUNT])
             in->sec_sel = in->nsec;
         pages[in->nsec++] = p;
     }
-    in->intro = enhance_menu_page_intro_text(s_page) != NULL;
     in->cancel_w = enhance_text_width(fs, foot_label(MENU_FB_CANCEL), XBOX_PAD_FAMILY_AUTO,
                                       foot_device());
     in->save_w = enhance_text_width(fs, foot_label(MENU_FB_SAVE), XBOX_PAD_FAMILY_AUTO,
                                     foot_device());
     in->cancel_bare_w = nv2a_ovl_text_width(fs, k_foot_bare[MENU_FB_CANCEL], -1);
     in->save_bare_w = nv2a_ovl_text_width(fs, k_foot_bare[MENU_FB_SAVE], -1);
+    in->cue_w = tok_w(fs, k_detail_cue);
 }
 
-/* An R_TEXT row's text starts here, past its label. */
-static int text_col(float s)
+/* The layout of this scale and mode without rows: the rows are still
+ * being built, and neither their width nor the viewport hangs on them. */
+static const struct menu_layout *base_layout(void)
 {
-    return nv2a_ovl_px(s, 150);
+    static struct menu_layout l;    /* kilobytes: off the stack */
+    struct menu_layout_in in;
+    int pages[PAGE_COUNT];
+    layout_base(&in, pages);
+    menu_layout_compute(&in, &l);
+    return &l;
+}
+
+/* The rows' text width: a row's line, its pads off. */
+static int row_text_w(float *s)
+{
+    const struct menu_layout *l = base_layout();
+    *s = l->s;
+    return l->viewport.w - 2 * l->u - 2 * l->pad;
 }
 
 /* ---- text with tokens (D8) ---- */
 
-/* Whose {ctl:} the text names: the mod's own on its page, else none (the
- * token then draws as its text). */
+/* The mod a row's own text (its help) belongs to, for its {ctl:}: a
+ * Mods list row's mod, a control's or a mod action's, else the mod whose
+ * page this is. */
+static int row_owner(const struct row *r)
+{
+    int m = -1;
+    if (r && r->type == R_MOD)
+        return r->ref;
+    if (r && r->type == R_CTL)
+        return r->ref >> 8;
+    if (r && r->type == R_BIND)
+        m = enhance_action_mod(r->ref);
+    if (m >= 0)
+        return m;
+    return s_page == PAGE_MODS ? s_mod_sub : -1;
+}
+
+/* Set while a row's help is measured or drawn (the pane, an inline hint):
+ * its owner, -2 for none set. */
+static int s_tok_row = -2;
+
+/* Whose {ctl:} the text names: the row's whose help it is, else the mod's
+ * own on its page, else none (the token then draws as its text). A Mods
+ * list row's help named its mod's control and showed the raw token. */
 static int tok_owner(void)
 {
+    if (s_tok_row != -2)
+        return s_tok_row;
     return s_page == PAGE_MODS ? s_mod_sub : -1;
 }
 
@@ -1792,7 +1859,7 @@ static int tok_w(mu_Font f, const char *s)
 /* The width of the first len bytes of s, tokens expanded. */
 static int tok_wn(mu_Font f, const char *s, size_t len)
 {
-    char b[512];
+    char b[PARA_LEN];
     snprintf(b, sizeof b, "%.*s", (int)len, s);
     return tok_w(f, b);
 }
@@ -1800,6 +1867,13 @@ static int tok_wn(mu_Font f, const char *s, size_t len)
 static void tok_draw(mu_Context *ctx, mu_Font f, const char *s, int x, int y, mu_Color c)
 {
     enhance_text_draw_owned(ctx, f, s, x, y, c, XBOX_PAD_FAMILY_AUTO, menu_device(), tok_owner());
+}
+
+/* A line's top for font f whose baseline is to land on base: runs of
+ * other sizes on one row each take the row's baseline this way (D2). */
+static int top_for(mu_Font f, int base)
+{
+    return base - nv2a_ovl_text_baseline(f, 0, nv2a_ovl_text_height(f));
 }
 
 /* The bytes of p that fit in w on one line, up to max: broken after the
@@ -1835,40 +1909,79 @@ static size_t wrap_take(mu_Font f, const char *p, int w, size_t max)
     return best;
 }
 
-/* One R_TEXT row per line of text, wrapped to the panel at the body
- * font's glyph widths (the atlas's), with no cap on the lines: an About
- * cut to one line was the complaint. The label goes on the first. */
+/* The next line of p after one of n bytes: past the spaces and one
+ * newline the break left. */
+static const char *wrap_next(const char *p, size_t n)
+{
+    p += n;
+    while (*p == ' ')
+        p++;
+    if (*p == '\n')
+        p++;
+    return p;
+}
+
+/* How many lines p wraps to in w, up to most. */
+static int wrap_count(mu_Font f, const char *p, int w, int most)
+{
+    int n = 0;
+    while (p && *p && n < most) {
+        size_t k = wrap_take(f, p, w, strlen(p));
+        if (!k && *p != '\n')
+            break;
+        p = wrap_next(p, k);
+        n++;
+    }
+    return n;
+}
+
+/* A paragraph row (D11.2): the label on a caption line, the text in para
+ * lines under it at the rows' full width. The label column it once had
+ * took 150 px from every line and cut an About to a sliver on the Deck.
+ * The scroll is a row index, so a paragraph taller than the viewport
+ * goes on in rows that each fit it: as one row, its lines past the
+ * viewport's foot could never be scrolled to (an About at ui 2 on the
+ * Deck showed two lines of seven). */
 static void text_rows(const char *label, const char *text, int tint)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    static struct menu_layout l;    /* kilobytes: off the stack */
-    struct menu_layout_in in;
-    int pages[PAGE_COUNT];
-    mu_Font fb;
     const char *p = text ? text : "";
-    int w;
-    /* The content's width does not hang on the rows, which are still
-     * being built. */
-    layout_base(&in, pages);
-    menu_layout_compute(&in, &l);
-    fb = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(l.s, t->font_body), 0);
-    /* The row's room (draw_row: a pad each side of the row, the label
-     * column first). */
-    w = l.content.w - 2 * l.pad - text_col(l.s);
-    for (int first = 1;; first = 0) {
-        size_t n = wrap_take(fb, p, w, VAL_MAX - 1);
-        struct row *r = row_add(R_TEXT, -1, 0, first ? label : "");
-        if (r) {
-            snprintf(r->value, sizeof r->value, "%.*s", (int)n, p);
-            r->tint = tint;
-        }
-        p += n;
-        while (*p == ' ')
-            p++;
-        if (*p == '\n')
-            p++;
-        if (!*p || !r)
-            break;
+    const struct menu_layout *l;
+    struct row *r = row_add(R_TEXT, -1, 0, label);
+    mu_Font f;
+    int w, total, fit;
+    if (!r)
+        return;
+    snprintf(r->value, sizeof r->value, "%s", p);
+    r->tint = tint;
+    if (s_npara < PARA_MAX) {
+        snprintf(s_para[s_npara], PARA_LEN, "%s", p);
+        r->para = s_para[s_npara++];
+    } else {
+        r->para = r->value;
+    }
+    l = base_layout();
+    w = l->viewport.w - 2 * l->u - 2 * l->pad;
+    f = role_font(OVL_ROLE_PARA, l->s);
+    total = wrap_count(f, r->para, w, 255);
+    if (total < 1)
+        total = 1;
+    fit = menu_layout_para_fit(l, 0);
+    r->lines = total < fit ? total : fit;
+    p = r->para;
+    for (int done = r->lines; done < total;) {
+        struct row *m;
+        for (int i = 0; i < fit && *p; i++)
+            p = wrap_next(p, wrap_take(f, p, w, strlen(p)));
+        fit = menu_layout_para_fit(l, 1);
+        m = row_add(R_TEXT, -1, 0, "");
+        if (!m)
+            return;
+        m->more = 1;
+        m->tint = tint;
+        m->para = p;
+        snprintf(m->value, sizeof m->value, "%s", p);
+        m->lines = total - done < fit ? total - done : fit;
+        done += m->lines;
     }
 }
 
@@ -2840,10 +2953,51 @@ static void padrec_rows(void);
  * share one browser and one name entry; a page change closes it. */
 static int s_fb_page = PAGE_FILES;
 
+/* The list the rows were last built for: the page and its sub-list. */
+static int s_built_page = -1, s_built_mod = -2, s_built_sh = -2, s_built_fb = -1;
+
+/* Whether the list holds a paragraph's further rows: how many there are
+ * hangs on the viewport (text_rows), so the indices after them do too. */
+static int rows_split(void)
+{
+    for (int i = 0; i < s_nrow; i++)
+        if (s_row[i].more)
+            return 1;
+    return 0;
+}
+
+static int row_is(int i, int type, int ref, const char *label)
+{
+    return i >= 0 && i < s_nrow && s_row[i].type == type && s_row[i].ref == ref
+        && !strcmp(s_row[i].label, label);
+}
+
 static void build_rows(void)
 {
     char buf[VAL_MAX];
+    /* The selection and the scroll are row indices, and a split About's
+     * rows come and go with the size, the hints and the scale: the row
+     * selected keeps its place by what it is (type, ref and label), or a
+     * Size or F1 put the index on another row, and OK or Left/Right then
+     * changed the wrong option. Only within one list: a page or sub-list
+     * change sets its own selection. */
+    int same = s_nrow > 0 && s_built_page == s_page && s_built_mod == s_mod_sub
+            && s_built_sh == s_sh_sub && s_built_fb == s_fb_page;
+    int was = s_sel[s_page], split = same && rows_split(), id_type = 0, id_ref = 0;
+    char id_label[sizeof s_row[0].label] = "";
+    if (same && was >= 0 && was < s_nrow) {
+        id_type = s_row[was].type;
+        id_ref = s_row[was].ref;
+        memcpy(id_label, s_row[was].label, sizeof id_label);
+    } else {
+        same = 0;
+    }
+    s_built_page = s_page;
+    s_built_mod = s_mod_sub;
+    s_built_sh = s_sh_sub;
+    s_built_fb = s_fb_page;
     s_nrow = 0;
+    s_npara = 0;
     switch (s_page) {
     case PAGE_RENDER:
         slot_rows(PAGE_RENDER, -1);
@@ -3053,6 +3207,20 @@ static void build_rows(void)
     }
     default:
         break;
+    }
+    if (same && (split || rows_split()) && !row_is(was, id_type, id_ref, id_label)) {
+        /* The row that was selected, the nearest if more than one is. */
+        int best = -1;
+        for (int i = 0; i < s_nrow; i++)
+            if (row_is(i, id_type, id_ref, id_label)
+                && (best < 0 || abs(i - was) < abs(best - was)))
+                best = i;
+        if (best >= 0) {
+            s_sel[s_page] = best;
+            s_scroll[s_page] += best - was;
+            if (s_scroll[s_page] < 0)
+                s_scroll[s_page] = 0;
+        }
     }
     /* The selection on a selectable row, the first one when it is gone. */
     {
@@ -3494,14 +3662,23 @@ static void size_toggle(void)
     layout_key_write("overlay.menu_size", k_menu_size[s_size], "Size");
 }
 
-/* D11: the header's ?, L3 and F1 flip between the tooltip and inline
- * hints (off comes back on inline: the player asked to see them), written
- * at once and alone, as the size is. */
-static const char *const k_menu_hints[] = {"tooltip", "inline", "off", NULL};
+/* D5: the header's ?, L3 and F1 cycle the detail pane, inline hints and
+ * none, written at once and alone, as the size is. The value read also
+ * takes tooltip, the pane's name before it replaced the card that covered
+ * the rows, so an old config keeps its choice. */
+static const char *const k_menu_hints[] = {"detail", "inline", "off", NULL};
+static const char *const k_menu_hints_read[] = {"detail", "inline", "off", "tooltip", NULL};
+
+static int hints_read(void)
+{
+    int i = enhance_cfg_choice("overlay.menu_hints", k_menu_hints_read, MENU_HINTS_DETAIL);
+    return i == 3 ? MENU_HINTS_DETAIL : i;
+}
 
 static void hints_toggle(void)
 {
-    s_hints = s_hints == MENU_HINTS_INLINE ? MENU_HINTS_TOOLTIP : MENU_HINTS_INLINE;
+    s_hints = s_hints == MENU_HINTS_DETAIL ? MENU_HINTS_INLINE
+            : s_hints == MENU_HINTS_INLINE ? MENU_HINTS_OFF : MENU_HINTS_DETAIL;
     layout_key_write("overlay.menu_hints", k_menu_hints[s_hints], "Hints");
 }
 
@@ -6275,11 +6452,8 @@ int enhance_menu_open(uint64_t now_ms)
         MTRACE("open device %s\n", k_dev_name[menu_device()]);
     }
     xbox_InputMouseCursorHide(1);
-    s_tip_t = now_ms ? now_ms : 1;
-    s_tip_sel = s_tip_page = -1;
     s_confirm = 0;
     s_dlg.on = 0;
-    s_peek_t = 0;
     s_rel_armed = s_rel_taint = 0;
     cap_phase(CAP_OFF);
     name_end();
@@ -6959,6 +7133,12 @@ static void foot_press(int b)
 /* The wheel scrolled the rows away from the selection: the next key or pad
  * press brings it back to the first row in view (D3) before it acts.
  * Returns 1 when the press was spent on that. */
+/* re_anchor moved the selection: no first-row scroll for it, since the
+ * row it lands on is already in view. */
+static int s_anchored;
+/* The next layout scrolls to the top for the first focusable row. */
+static int s_top_once;
+
 static int re_anchor(void)
 {
     int *sel = &s_sel[s_page], sc = s_scroll[s_page], away;
@@ -6977,10 +7157,46 @@ static int re_anchor(void)
      * back to it. Either way the press is spent, since any press (OK, Left)
      * on a row the player cannot see yet would act on it unseen. */
     MTRACE("re-anchor row %d\n", *sel);
+    s_anchored = 1;
     return 1;
 }
 
+static int menu_event(enum enhance_menu_event ev, uint64_t now_ms);
+
+/* The page's first focusable row, -1 for none. */
+static int first_focusable(void)
+{
+    for (int i = 0; i < s_nrow; i++)
+        if (s_row[i].sel)
+            return i;
+    return -1;
+}
+
+/* D3's focusable rows: when a key or pad move lands the selection on the
+ * page's first focusable row (Up to it, a page or a mod's page opened on
+ * it), the next layout scrolls to the top once, so the header and the
+ * About above it show. Once, and only for those moves: as a rule of every
+ * frame it fired when the pointer rested on that row (a hover or a click
+ * after the wheel), and the list moved under the pointer. */
 int enhance_menu_event(enum enhance_menu_event ev, uint64_t now_ms)
+{
+    int page = s_page, sub = s_mod_sub, sh = s_sh_sub, sel, done;
+    if (s_state != ST_OPEN || ev == ENHANCE_EV_NONE || s_dlg.on)
+        return menu_event(ev, now_ms);
+    build_rows();
+    sel = s_sel[s_page];
+    s_anchored = 0;
+    done = menu_event(ev, now_ms);
+    if (s_state == ST_OPEN && !s_anchored && s_focus == MENU_FOCUS_CONTENT) {
+        build_rows();
+        if ((s_page != page || s_mod_sub != sub || s_sh_sub != sh || s_sel[s_page] != sel)
+            && s_sel[s_page] == first_focusable())
+            s_top_once = 1;
+    }
+    return done;
+}
+
+static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
 {
     struct row *r;
     s_now = now_ms;
@@ -7068,10 +7284,8 @@ int enhance_menu_event(enum enhance_menu_event ev, uint64_t now_ms)
         break;
     case ENHANCE_EV_PAGE_PREV:
     case ENHANCE_EV_PAGE_NEXT:
+        /* The header's breadcrumb names where LB/RB went (D1). */
         page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
-        /* Q10: the folded toolbar names where LB/RB went for a moment. */
-        s_peek_t = now_ms ? now_ms : 1;
-        s_peek_drawn = 0;
         break;
     case ENHANCE_EV_SIZE: size_toggle(); break;
     case ENHANCE_EV_SAVE: save(); break;
@@ -7897,38 +8111,6 @@ static int name_step(uint32_t held, uint32_t press, uint64_t now)
     return 1;
 }
 
-/* ---- the tooltip (D11) ------------------------------------------------------ */
-
-/* The selection's settle time: a new row or section starts the wait. */
-static void tip_track(uint64_t now)
-{
-    if (s_sel[s_page] != s_tip_sel || s_page != s_tip_page) {
-        s_tip_sel = s_sel[s_page];
-        s_tip_page = s_page;
-        s_tip_t = now ? now : 1;
-    }
-}
-
-/* The selected row's help shows as a card: hints on tooltip, the content
- * focused with nothing modal over it, and the selection settled. */
-static int tip_shown(uint64_t now)
-{
-    const struct row *r;
-    if (s_state != ST_OPEN || s_hints != MENU_HINTS_TOOLTIP || s_focus != MENU_FOCUS_CONTENT
-        || s_dlg.on || s_name_on || s_cap.phase != CAP_OFF || !s_nrow
-        || s_tip_sel != s_sel[s_page] || s_tip_page != s_page)
-        return 0;
-    r = &s_row[s_sel[s_page]];
-    if (!r->sel || !r->help[0])
-        return 0;
-    /* The mouse's wait counts from the hover; a wheel scroll that moved the
-     * row out of view shows no card for it. */
-    if (s_free_scroll && s_lay_ok
-        && (s_sel[s_page] < s_lay.scroll || s_sel[s_page] >= s_lay.scroll + s_lay.vis))
-        return 0;
-    return menu_tip_due(menu_device(), s_tip_t, now);
-}
-
 /* ---- the pointer (D3) ------------------------------------------------------- */
 
 static const struct enhance_item *row_item(const struct row *rw, const struct slot **sl);
@@ -8020,10 +8202,8 @@ static void click(struct menu_hit h, int x)
     case MENU_HIT_TOOLBAR:
         if (h.index >= 0 && h.index < s_lay.nsec) {
             int p = s_lay_pages[h.index];
-            if (p != s_page) {
+            if (p != s_page)
                 page_to(p);
-                s_peek_t = 0;
-            }
             focus_to(MENU_FOCUS_CONTENT);
         }
         break;
@@ -8215,10 +8395,11 @@ static void pointer_step(int modal)
             }
             s_need_draw = 1;
         } else if (p.wheel && !s_dlg.on && ht.region != MENU_HIT_NONE
-                   && ht.region != MENU_HIT_BACKDROP) {
+                   && ht.region != MENU_HIT_BACKDROP && ht.region != MENU_HIT_DETAIL) {
             /* Away from the player scrolls up; the selection stays where it
-             * is until a key or the pad moves it (re_anchor). */
-            int max = s_lay.scroll_max, *sc = &s_scroll[s_page];
+             * is until a key or the pad moves it (re_anchor). The rows'
+             * heights differ (D3): the layout says how far a scroll goes. */
+            int max = s_lay.max_scroll, *sc = &s_scroll[s_page];
             *sc -= p.wheel;
             if (*sc > max)
                 *sc = max;
@@ -8253,7 +8434,6 @@ static void input_step(uint64_t now)
         s_need_draw = 1;
         s_prev_held = held;
         keys_latch();
-        tip_track(now);
         return;
     }
     pointer_step(0);
@@ -8341,7 +8521,6 @@ static void input_step(uint64_t now)
             EV((enum enhance_menu_event)dir);
     }
 #undef EV
-    tip_track(now);
     if (redraw)
         s_need_draw = 1;
     s_prev_held = held;
@@ -8381,6 +8560,30 @@ static const char *fit(mu_Font f, const char *s, int w, char *out, size_t n)
     return out;
 }
 
+/* fit for a row's label or value: nothing rather than a bare ellipsis,
+ * which reads as a value of its own ("< ...>" on the Deck at ui 2). */
+static const char *fit_some(mu_Font f, const char *s, int w, char *out, size_t n)
+{
+    const char *v = fit(f, s, w, out, n);
+    return v == out && !strcmp(out, "\xE2\x80\xA6") && strcmp(s, out) ? "" : v;
+}
+
+/* The least fit_some shows of s: its first character and an ellipsis, or
+ * all of s when that is narrower (the layout's row_*_min_w). */
+static int cut_min_w(mu_Font f, const char *s)
+{
+    char b[16];
+    size_t k = 1;
+    int w = text_w(f, s), m;
+    if (!*s)
+        return 0;
+    while (s[k] && ((unsigned char)s[k] & 0xC0) == 0x80 && k < 8)
+        k++;
+    snprintf(b, sizeof b, "%.*s\xE2\x80\xA6", (int)k, s);
+    m = text_w(f, b);
+    return m < w ? m : w;
+}
+
 /* fit for text with tokens: cut only outside a token, so a glyph is
  * whole or gone. */
 static const char *tok_fit(mu_Font f, const char *s, int w, char *out, size_t n)
@@ -8406,12 +8609,13 @@ static const char *tok_fit(mu_Font f, const char *s, int w, char *out, size_t n)
     return out;
 }
 
-static void draw_pill(mu_Context *ctx, mu_Rect r, int on, int dim)
+/* The pill (11u x 6u): its knob inset three quarters of a unit. */
+static void draw_pill(mu_Context *ctx, mu_Rect r, int on, int dim, int u)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    int k = r.h - 6, kx = on ? r.x + r.w - k - 3 : r.x + 3;
+    int in = (3 * u + 2) / 4, k = r.h - 2 * in, kx = on ? r.x + r.w - k - in : r.x + in;
     nv2a_ovl_ui_rrect(ctx, r, r.h / 2, 1.0f, on ? (dim ? t->text_dim : t->accent) : t->bg_row);
-    nv2a_ovl_ui_rrect(ctx, mu_rect(kx, r.y + 3, k, k), k / 2, 1.0f, on ? t->text : t->text_dim);
+    nv2a_ovl_ui_rrect(ctx, mu_rect(kx, r.y + in, k, k), k / 2, 1.0f, on ? t->text : t->text_dim);
 }
 
 static mu_Rect mr(struct menu_rect r)
@@ -8444,22 +8648,64 @@ static void row_uv(const struct row *rw, char *uv, size_t n)
         snprintf(uv, n, "%s", rw->value);
 }
 
-/* The row's control for the layout, and the value's width beside it. */
-static int row_kind(const struct row *rw, mu_Font fb, mu_Font fv, int *vw)
+/* Decimals in a value's text: the digits after its point. */
+static int text_decimals(const char *v)
+{
+    const char *d = strchr(v, '.');
+    int n = 0;
+    if (d)
+        for (d++; *d >= '0' && *d <= '9'; d++)
+            n++;
+    return n;
+}
+
+/* The widest value a range row can show: its bounds at the step's
+ * decimals (or the value's, when it shows more), with its unit. The track
+ * narrows against this, not the value shown, so it stays put while the
+ * value changes ("1" to "1.25"), and a drag maps the pointer through the
+ * same rect at every step. Digits are tabular, so the bounds are the
+ * widest. */
+static int range_max_w(const struct row *rw, const struct enhance_item *it, mu_Font fv,
+                       const char *uv)
+{
+    double x = it->step > 0 ? it->step : 1;
+    int d = 0, w = text_w(fv, uv);
+    const char *unit = uv + strlen(rw->value);
+    char b[VAL_MAX + 40];
+    while (d < 6 && fabs(x - floor(x + 0.5)) > 1e-6) {
+        x *= 10;
+        d++;
+    }
+    if (text_decimals(rw->value) > d)
+        d = text_decimals(rw->value);
+    for (int k = 0; k < 2; k++) {
+        int bw;
+        snprintf(b, sizeof b, "%.*f%s", d, k ? it->hi : it->lo, unit);
+        bw = text_w(fv, b);
+        w = bw > w ? bw : w;
+    }
+    return w;
+}
+
+/* The row's control for the layout, the value's width beside it and, for
+ * a range, the widest value it can show. */
+static int row_kind(const struct row *rw, mu_Font fv, int *vw, int *vmax)
 {
     const struct slot *sl;
     const struct enhance_item *it = row_item(rw, &sl);
     char uv[VAL_MAX + 32];
-    *vw = 0;
+    *vw = *vmax = 0;
     if (rw->type == R_HEADER)
         return MENU_ROW_HEADER;
-    if (rw->type == R_TEXT)   /* text_rows labels only a text's first line */
-        return rw->label[0] ? MENU_ROW_TEXT : MENU_ROW_TEXT_MORE;
+    if (rw->type == R_TEXT)
+        return rw->more ? MENU_ROW_PARA_MORE : MENU_ROW_PARA;
     if (rw->type == R_MOD || (it && it->kind == ENHANCE_ITEM_TOGGLE))
         return MENU_ROW_TOGGLE;
     if (it && (it->kind == ENHANCE_ITEM_RANGE || it->kind == ENHANCE_ITEM_CHOICE)) {
         row_uv(rw, uv, sizeof uv);
-        *vw = text_w(it->kind == ENHANCE_ITEM_RANGE ? fv : fb, uv);
+        *vw = *vmax = text_w(fv, uv);
+        if (it->kind == ENHANCE_ITEM_RANGE && it->hi > it->lo)
+            *vmax = range_max_w(rw, it, fv, uv);
         return it->kind == ENHANCE_ITEM_RANGE ? MENU_ROW_RANGE : MENU_ROW_CHOICE;
     }
     return MENU_ROW_PLAIN;
@@ -8497,36 +8743,110 @@ static void row_lead(const struct row *rw, const char **cls, const char **note, 
 
 /* The label and the words after it, with their gaps (draw_row's x before
  * the value): a choice's arrows stop there. */
-static int row_lead_w(const struct row *rw, mu_Font fb, mu_Font fs, float s)
+static int row_lead_w(const struct row *rw, mu_Font fb, mu_Font fs, int u)
 {
     char forced[96];
     const char *cls, *note;
-    int w = text_w(fb, rw->label) + nv2a_ovl_px(s, 8);
+    int w = text_w(fb, rw->label) + 2 * u;
     row_lead(rw, &cls, &note, forced, sizeof forced);
     if (cls)
-        w += text_w(fs, cls) + nv2a_ovl_px(s, 8);
+        w += text_w(fs, cls) + 2 * u;
     if (note)
-        w += text_w(fs, note) + nv2a_ovl_px(s, 8);
+        w += text_w(fs, note) + 2 * u;
     return w;
 }
 
+/* f's text with its baseline on base (D2: every run of a row sits on the
+ * row's). */
+static void text_on(mu_Context *ctx, mu_Font f, const char *str, int x, int base, mu_Color c)
+{
+    mu_draw_text(ctx, f, str, -1, mu_vec2(x, top_for(f, base)), c);
+}
+
+/* An outline of w pixels inside r, rounded by rad: the focus ring. */
+static void draw_ring(mu_Context *ctx, mu_Rect r, int w, int rad, mu_Color c, mu_Color fill)
+{
+    nv2a_ovl_ui_rrect(ctx, r, rad, 1.0f, c);
+    nv2a_ovl_ui_rrect(ctx, mu_rect(r.x + w, r.y + w, r.w - 2 * w, r.h - 2 * w),
+                      rad > w ? rad - w : 0, 1.0f, fill);
+}
+
+/* p wrapped to w in f, at most n lines, into out: the lines joined by
+ * newlines. With cut, text left after the last line ends it in an
+ * ellipsis (D11.7: never cut silently); a paragraph's rows hold all of
+ * theirs. cut 2 leaves that last line and the rest joined but not fitted,
+ * for the ctest: the fit cuts back inside a line a hard break filled, so
+ * a join's mistake only shows there. Returns the lines. */
+static int wrap_lines(mu_Font f, const char *p, int w, int n, int cut, char *out, size_t on)
+{
+    size_t o = 0;
+    int i;
+    out[0] = 0;
+    for (i = 0; i < n && p && *p; i++) {
+        char line[PARA_LEN], rest[PARA_LEN * 2 + 2];
+        const char *v = line;
+        size_t k = wrap_take(f, p, w, sizeof line - 1);
+        int mid;
+        if (!k && *p != '\n')
+            break;
+        /* A break inside a word (one wider than the line, cut at a
+         * character) has no space to put back when the line is joined. */
+        mid = k && p[k] && p[k] != ' ' && p[k] != '\n';
+        snprintf(line, sizeof line, "%.*s", (int)k, p);
+        p = wrap_next(p, k);
+        if (cut && i == n - 1 && *p) {
+            /* This line and the rest on one, cut to fit with an ellipsis. */
+            snprintf(rest, sizeof rest, "%s%s%s", line, mid ? "" : " ", p);
+            for (char *q = rest; *q; q++)
+                if (*q == '\n')
+                    *q = ' ';
+            v = cut == 2 ? rest : tok_fit(f, rest, w, line, sizeof line);
+        }
+        o += (size_t)snprintf(out + o, o < on ? on - o : 0, "%s%s", i ? "\n" : "", v);
+        if (o >= on)
+            break;
+    }
+    return i;
+}
+
+/* A paragraph's or a hint's lines: wrap_lines's, from top, lh apart. */
+static void draw_lines(mu_Context *ctx, mu_Font f, const char *p, int x, int top, int w, int lh,
+                       int n, int cut, mu_Color c)
+{
+    char buf[PARA_LEN * 2];
+    char *q = buf;
+    n = wrap_lines(f, p, w, n, cut, buf, sizeof buf);
+    for (int i = 0; i < n; i++) {
+        char *e = strchr(q, '\n');
+        if (e)
+            *e = 0;
+        tok_draw(ctx, f, q, x, top + i * lh, c);
+        q = e ? e + 1 : q + strlen(q);
+    }
+}
+
 static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_layout_row *vr,
-                     int selected, float s)
+                     int selected, const struct menu_layout *l)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    mu_Font fb = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
-    mu_Font fs = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 0);
-    mu_Font fv = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 1);
+    float s = l->s;
+    int u = l->u;
+    mu_Font fb = role_font(OVL_ROLE_BODY, s);
+    mu_Font fs = role_font(OVL_ROLE_SMALL, s);
+    /* Every value (a slider's, a choice's, a text one's) in tabular
+     * digits, whose zero is plain (D2): the face's own is slashed, and a
+     * choice drawn in the body font showed it (Anisotropic filtering 0). */
+    mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, s, 1);
     mu_Rect r = mr(vr->r);
-    int pad = nv2a_ovl_px(s, t->pad), th = nv2a_ovl_text_height(fb);
-    int ty = r.y + (r.h - th) / 2, x = r.x + pad, right = r.x + r.w - pad;
+    int base = vr->base, x = vr->line.x, right = vr->line.x + vr->line.w;
     const struct slot *sl;
     const struct enhance_item *it = row_item(rw, &sl);
     const char *envname = sl ? sl->envname : rw->type == R_PROFILE ? shader_edit_forced() : NULL;
     int ro = (sl && sl->env) || (rw->type == R_PROFILE && envname);
     mu_Color tint = rw->tint == TINT_BAD ? t->bad : rw->tint == TINT_WARN ? t->warn : t->text_dim;
-    char cut[VAL_MAX * 2], forced[96], uv[VAL_MAX + 32];
-    const char *v, *cls, *note;
+    char cut[VAL_MAX * 2], forced[96], uv[VAL_MAX + 32], lab_cut[sizeof rw->label + 4];
+    const char *v, *cls, *note, *lab;
+    int room;
     /* D10: a dot before the label while unsaved, and the value bright only
      * where it differs from stock, so a page shows what was changed. */
     int marked = rw->type == R_SLOT || rw->type == R_MOD || rw->type == R_BIND
@@ -8536,88 +8856,121 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
                                                                                 : t->text_dim;
 
     if (rw->type == R_HEADER) {
-        int hs = nv2a_ovl_text_height(fs), hy = r.y + r.h - hs - nv2a_ovl_px(s, 4);
-        mu_draw_text(ctx, fs, rw->label, -1, mu_vec2(x, hy), t->accent);
+        /* D11.11: 4u of air, the header line, 1u. */
+        mu_Font fh = role_font(OVL_ROLE_HEADER, s);
+        text_on(ctx, fh, rw->label, x, base, t->accent);
         /* Cut to the room the label leaves: the Chain header's error holds
          * a path, and drawn whole it ran over the label and out of the
          * panel. */
         if (rw->value[0]) {
-            v = fit(fs, rw->value, right - x - text_w(fs, rw->label) - nv2a_ovl_px(s, 12), cut,
-                    sizeof cut);
-            mu_draw_text(ctx, fs, v, -1, mu_vec2(right - text_w(fs, v), hy), tint);
+            v = fit_some(fh, rw->value, right - x - text_w(fh, rw->label) - 3 * u, cut,
+                         sizeof cut);
+            text_on(ctx, fh, v, right - text_w(fh, v), base, tint);
         }
         return;
     }
     if (rw->type == R_TEXT) {
-        /* The label column, then the wrapped line text_rows cut to fit,
-         * on the line the layout gives it: a wrapped text's lines sit at
-         * the text's leading, not a row apart. */
-        ty = vr->line.y + (vr->line.h - th) / 2;
-        mu_draw_text(ctx, fb, rw->label, -1, mu_vec2(x, ty), t->text);
-        tok_draw(ctx, fb, rw->value, x + text_col(s), ty, rw->tint ? tint : t->text);
+        /* D11.2: the label on a caption line, the text under it at the
+         * row's full width in para lines. */
+        mu_Font fc = role_font(OVL_ROLE_CAPTION, s), fp = role_font(OVL_ROLE_PARA, s);
+        if (!rw->more)
+            text_on(ctx, fc, rw->label, x, base, t->text_dim);
+        draw_lines(ctx, fp, rw->para ? rw->para : rw->value, vr->text.x, vr->text.y, vr->text.w,
+                   l->lh[MENU_ROLE_PARA], rw->lines > 0 ? rw->lines : 1, 0,
+                   rw->tint ? tint : t->text);
         return;
     }
     if (selected) {
-        /* The inline hint is the row's too. */
-        mu_Rect hl = r;
-        if (vr->hint.h > 0)
-            hl.h = vr->hint.y + vr->hint.h - r.y;
-        nv2a_ovl_ui_rrect(ctx, hl, nv2a_ovl_px(s, t->radius) / 2, 1.0f, t->bg_hover);
-        mu_draw_rect(ctx, mu_rect(hl.x, hl.y + nv2a_ovl_px(s, 6), nv2a_ovl_px(s, 3),
-                                  hl.h - 2 * nv2a_ovl_px(s, 6)), t->accent);
+        /* D6: the selection's fill; while the rows have the focus, a 1u
+         * accent bar at its left and the max(2, 1u) ring on its edge too.
+         * With the focus on the rail or the footer the row is only
+         * remembered: an accent on it read as a second focus. Its inline
+         * hint is the row's too. */
+        if (s_focus == MENU_FOCUS_CONTENT) {
+            draw_ring(ctx, r, l->ring, u, t->accent, t->bg_hover);
+            mu_draw_rect(ctx, mu_rect(r.x, r.y + u, u, r.h - 2 * u), t->accent);
+        } else {
+            nv2a_ovl_ui_rrect(ctx, r, u, 1.0f, t->bg_hover);
+        }
     }
     if (vr->hint.h > 0 && rw->help[0]) {
-        char hc[300];
-        tok_draw(ctx, fs, tok_fit(fs, rw->help, vr->hint.w, hc, sizeof hc), vr->hint.x,
-                 vr->hint.y, t->text_dim);
+        s_tok_row = row_owner(rw);
+        draw_lines(ctx, fs, rw->help, vr->hint.x, vr->hint.y, vr->hint.w, l->lh[MENU_ROLE_SMALL],
+                   vr->hint.h / l->lh[MENU_ROLE_SMALL], 1, t->text_dim);
+        s_tok_row = -2;
     }
     if (st & ENHANCE_ROW_UNSAVED) {
-        /* In the row's left pad, between the selection bar and the label. */
-        int d = nv2a_ovl_px(s, 6);
-        nv2a_ovl_ui_rrect(ctx, mu_rect(x - d - nv2a_ovl_px(s, 4), r.y + (r.h - d) / 2, d, d), d / 2,
+        /* A 2u dot in the 4u gutter left of the label. */
+        int d = 2 * u;
+        nv2a_ovl_ui_rrect(ctx, mu_rect(x - 3 * u, vr->line.y + (vr->line.h - d) / 2, d, d), d / 2,
                           1.0f, t->accent);
     }
     /* The label, then its class: nothing for a change that shows now (the
-     * common case), words for one that waits. */
-    mu_draw_text(ctx, fb, rw->label, -1, mu_vec2(x, ty), ro || rw->dim ? t->text_dim : t->text);
-    x += text_w(fb, rw->label) + nv2a_ovl_px(s, 8);
+     * common case), words for one that waits. Small runs take the row's
+     * baseline (D11.8), so the words after a label sit on its line. */
+    /* All of it inside the label's room, which ends before the value
+     * controls (a Mods row's ">" too): the note goes first, then the
+     * class, then the label is cut. */
     row_lead(rw, &cls, &note, forced, sizeof forced);
-    {
-        int fsh = nv2a_ovl_text_height(fs), fy = r.y + (r.h - fsh) / 2;
-        if (cls) {
-            mu_draw_text(ctx, fs, cls, -1, mu_vec2(x, fy),
-                         !ro && it && it->live == ENHANCE_LIVE_RESTART ? t->warn : t->text_dim);
-            x += text_w(fs, cls) + nv2a_ovl_px(s, 8);
-        }
-        if (note) {
-            mu_draw_text(ctx, fs, note, -1, mu_vec2(x, fy), t->text_dim);
-            x += text_w(fs, note) + nv2a_ovl_px(s, 8);
-        }
+    room = vr->label.w - (rw->type == R_MOD ? text_w(fb, ">") + 2 * u : 0);
+    /* A text value (a binding's names, an info line) has no rect of its
+     * own: it takes what the lead leaves. It keeps its width, up to a
+     * third of the line, so the note and then the label give way first
+     * (ui 2 on the Deck at 4:3 drew "Toggle HUD while flying" and a bare
+     * ellipsis for its keys). A third, not a choice's half: a binding's
+     * names run long, and at half "Toggle flight" was cut for them. */
+    if (rw->value[0] && vr->pill.w == 0 && vr->track.w == 0 && vr->next.w == 0) {
+        int keep = text_w(fv, rw->value), lo = cut_min_w(fv, rw->value);
+        if (rw->glyph[0] && tok_w(fb, rw->glyph) < keep)
+            keep = tok_w(fb, rw->glyph);
+        /* Its first character and an ellipsis before the third. */
+        lo = lo > room / 3 ? lo : room / 3;
+        keep = keep < lo ? keep : lo;
+        room -= keep + 2 * u;
+    }
+    /* No room for a letter of it: no label, not a bare "…" (fit_some). */
+    lab = text_w(fb, rw->label) <= room ? rw->label
+        : fit_some(fb, rw->label, room, lab_cut, sizeof lab_cut);
+    if (*lab)
+        text_on(ctx, fb, lab, x, base, ro || rw->dim ? t->text_dim : t->text);
+    room -= text_w(fb, lab) + 2 * u;
+    x += text_w(fb, lab) + 2 * u;
+    if (cls && text_w(fs, cls) > room)
+        cls = note = NULL;
+    if (cls) {
+        text_on(ctx, fs, cls, x, base,
+                !ro && it && it->live == ENHANCE_LIVE_RESTART ? t->warn : t->text_dim);
+        room -= text_w(fs, cls) + 2 * u;
+        x += text_w(fs, cls) + 2 * u;
+    }
+    if (note && text_w(fs, note) > room)
+        note = NULL;
+    if (note) {
+        text_on(ctx, fs, note, x, base, t->text_dim);
+        room -= text_w(fs, note) + 2 * u;
+        x += text_w(fs, note) + 2 * u;
     }
     row_uv(rw, uv, sizeof uv);
 
     if (rw->type == R_MOD || (it && it->kind == ENHANCE_ITEM_TOGGLE)) {
         int on = rw->type == R_MOD ? xbox_mod_enabled(rw->ref) : on_text(rw->value);
-        int pw = vr->pill.w;
-        draw_pill(ctx, mr(vr->pill), on, ro);
+        draw_pill(ctx, mr(vr->pill), on, ro, u);
         if (rw->type == R_MOD) {
             enum xbox_mod_state st = xbox_mod_state(rw->ref);
             const char *w = st == XBOX_MOD_FAILED ? "failed"
                           : st == XBOX_MOD_RESTART || !xbox_mod_has_on_enable(rw->ref)
                               ? "applies at restart" : NULL;
-            int fsh = nv2a_ovl_text_height(fs), fy = r.y + (r.h - fsh) / 2;
-            if (w)
-                mu_draw_text(ctx, fs, w, -1, mu_vec2(x, fy),
-                             st == XBOX_MOD_FAILED ? t->bad : t->warn);
+            if (w && text_w(fs, w) <= room)
+                text_on(ctx, fs, w, x, base, st == XBOX_MOD_FAILED ? t->bad : t->warn);
             /* Every mod has a page (D5). */
-            mu_draw_text(ctx, fb, ">", -1, mu_vec2(right - pw - nv2a_ovl_px(s, 20), ty),
-                         t->text_dim);
+            text_on(ctx, fb, ">", vr->pill.x - 3 * u - text_w(fb, ">"), base, t->text_dim);
         }
         return;
     }
     if (it && it->kind == ENHANCE_ITEM_RANGE) {
         struct menu_rect tr = vr->track;
-        int kn = nv2a_ovl_px(s, 14), cy = tr.y + tr.h / 2;
+        /* D3's knob: 3.5u rounded to a whole unit. */
+        int kn = 4 * u, cy = tr.y + tr.h / 2;
         double f = it->hi > it->lo ? (atof(rw->value) - it->lo) / (it->hi - it->lo) : 0;
         int fx;
         f = f < 0 ? 0 : f > 1 ? 1 : f;
@@ -8626,19 +8979,20 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         nv2a_ovl_ui_rrect(ctx, mu_rect(tr.x, tr.y, fx - tr.x, tr.h), tr.h / 2, 1.0f,
                           ro ? t->text_dim : t->accent);
         nv2a_ovl_ui_rrect(ctx, mu_rect(fx - kn / 2, cy - kn / 2, kn, kn), kn / 2, 1.0f, t->text);
-        v = fit(fv, uv, vr->value.w, cut, sizeof cut);
-        mu_draw_text(ctx, fv, v, -1, mu_vec2(vr->value.x + vr->value.w - text_w(fv, v), ty), vcol);
+        v = fit_some(fv, uv, vr->value.w, cut, sizeof cut);
+        text_on(ctx, fv, v, vr->value.x + vr->value.w - text_w(fv, v), base, vcol);
         return;
     }
     if (it && it->kind == ENHANCE_ITEM_CHOICE) {
-        /* The layout stops the arrows after the label (row_lead_w), so a
-         * value wider than the room it left (a pack's path) is cut there
-         * and a tap lands on the arrow drawn. */
-        v = fit(fb, uv, vr->value.w, cut, sizeof cut);
-        mu_draw_text(ctx, fb, ">", -1, mu_vec2(vr->next.x, ty), t->text_dim);
-        mu_draw_text(ctx, fb, v, -1, mu_vec2(vr->value.x, ty),
-                     ro ? t->text_dim : rw->tint ? tint : vcol);
-        mu_draw_text(ctx, fb, "<", -1, mu_vec2(vr->prev.x, ty), t->text_dim);
+        /* The layout puts the arrows after the label (row_lead_w) while
+         * the row holds both, else gives the value its own room first and
+         * cuts the label; a value wider than its rect (a pack's path) is
+         * cut there, and a tap lands on the arrow drawn. The
+         * arrows sit in the middle of their 6u hit areas. */
+        v = fit_some(fv, uv, vr->value.w, cut, sizeof cut);
+        text_on(ctx, fb, ">", vr->next.x + (vr->next.w - text_w(fb, ">")) / 2, base, t->text_dim);
+        text_on(ctx, fv, v, vr->value.x, base, ro ? t->text_dim : rw->tint ? tint : vcol);
+        text_on(ctx, fb, "<", vr->prev.x + (vr->prev.w - text_w(fb, "<")) / 2, base, t->text_dim);
         return;
     }
     /* Text values (info, bindings, Save's path): right-aligned, cut to the
@@ -8648,26 +9002,26 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         v = fit(fb, s_cap.what == CAP_CTL_STICK ? "push a stick\xE2\x80\xA6"
                                                : "press a key, a click or a button\xE2\x80\xA6",
                 right - x, cut, sizeof cut);
-        mu_draw_text(ctx, fb, v, -1, mu_vec2(right - text_w(fb, v), ty), t->warn);
+        text_on(ctx, fb, v, right - text_w(fb, v), base, t->warn);
         return;
     }
     if (rw->type == R_BIND && s_cap.phase != CAP_OFF && s_cap.what == CAP_ACTION
         && s_cap.id == rw->ref) {
         v = fit(fb, "press a key or a chord\xE2\x80\xA6", right - x, cut, sizeof cut);
-        mu_draw_text(ctx, fb, v, -1, mu_vec2(right - text_w(fb, v), ty), t->warn);
+        text_on(ctx, fb, v, right - text_w(fb, v), base, t->warn);
         return;
     }
     if (!rw->value[0])
         return;
-    /* A binding row: its glyphs while they fit, else the names. */
+    /* A binding row: its glyphs while they fit, else the names. The glyphs
+     * are boxes inside the body line (D2), on the row's line too. */
     if (rw->glyph[0] && tok_w(fb, rw->glyph) <= right - x) {
-        tok_draw(ctx, fb, rw->glyph, right - tok_w(fb, rw->glyph), ty,
+        tok_draw(ctx, fb, rw->glyph, right - tok_w(fb, rw->glyph), top_for(fb, base),
                  marked && !rw->tint ? vcol : tint);
         return;
     }
-    v = fit(fb, rw->value, right - x, cut, sizeof cut);
-    mu_draw_text(ctx, fb, v, -1, mu_vec2(right - text_w(fb, v), ty),
-                 marked && !rw->tint ? vcol : tint);
+    v = fit_some(fv, rw->value, right - x, cut, sizeof cut);
+    text_on(ctx, fv, v, right - text_w(fv, v), base, marked && !rw->tint ? vcol : tint);
 }
 
 /* D9a: the unsaved-changes dialog over a dimmed panel. Go Back has the
@@ -8676,17 +9030,18 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
     float s = l->s;
-    mu_Font ft = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 1);
-    mu_Font fs = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 0);
-    int pad = l->pad, lh = nv2a_ovl_text_height(fs), ly = l->dlg_line_y;
+    int u = l->u;
+    mu_Font ft = role_font(OVL_ROLE_BODY, s);
+    mu_Font fs = role_font(OVL_ROLE_SMALL, s);
+    int pad = l->pad, ly = l->dlg_line_y, ul = u / 4 > 0 ? u / 4 : 1;
     struct menu_rect d = l->dlg;
     static const char k_access[DLG_BUTTONS] = {'N', 'S', 'G'};
     const char *c = s_dlg.body;
-    nv2a_ovl_ui_rrect(ctx, mr(l->panel), nv2a_ovl_px(s, t->radius), 1.0f, with_alpha(t->bg, 170));
-    nv2a_ovl_ui_shadow(ctx, mr(d), nv2a_ovl_px(s, t->radius), nv2a_ovl_px(s, t->shadow),
-                       t->shadow_alpha);
-    nv2a_ovl_ui_rrect(ctx, mr(d), nv2a_ovl_px(s, t->radius), 1.0f, t->bg_row);
-    mu_draw_text(ctx, ft, "Unsaved changes", -1, mu_vec2(l->dlg_title.x, l->dlg_title.y), t->text);
+    nv2a_ovl_ui_rrect(ctx, mr(l->panel), 2 * u, 1.0f, with_alpha(t->bg, 170));
+    nv2a_ovl_ui_shadow(ctx, mr(d), 2 * u, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
+    nv2a_ovl_ui_rrect(ctx, mr(d), 2 * u, 1.0f, t->bg_row);
+    text_on(ctx, ft, "Unsaved changes", l->dlg_title.x, l->dlg_title.y + l->base[MENU_ROLE_BODY],
+            t->text);
     while (*c) {
         const char *e = strchr(c, '\n');
         char line[256], cut[300];
@@ -8695,6 +9050,7 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
             n = sizeof line - 1;
         memcpy(line, c, n);
         line[n] = 0;
+        /* One small line box for the dialog, the pane and the hints (D11.4). */
         mu_draw_text(ctx, fs, fit(fs, line, d.w - 2 * pad, cut, sizeof cut), -1,
                      mu_vec2(d.x + pad, ly),
                      s_dlg.err[0] && !strcmp(line, s_dlg.err) ? t->bad : t->text_dim);
@@ -8706,33 +9062,31 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
         int off = b == DLG_SAVE && dlg_save_dead(), foc = b == s_dlg.focus;
         const char *lab = k_dlg_button[b], *a = strchr(lab, k_access[b]);
         mu_Color tc = off ? t->text_dim : t->text;
-        int tx = br.x + l->dlg_btn_pad, ty = br.y + (br.h - lh) / 2;
-        nv2a_ovl_ui_rrect(ctx, mr(br), nv2a_ovl_px(s, 6), 1.0f,
+        int tx = br.x + l->dlg_btn_pad;
+        int base = br.y + (br.h - l->lh[MENU_ROLE_SMALL]) / 2 + l->base[MENU_ROLE_SMALL];
+        nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f,
                           foc ? with_alpha(t->accent, off ? 60 : 110) : t->bg_hover);
         if (foc)
-            mu_draw_rect(ctx, mu_rect(br.x, br.y + br.h - nv2a_ovl_px(s, 3), br.w, nv2a_ovl_px(s, 3)),
-                         t->accent);
-        mu_draw_text(ctx, fs, lab, -1, mu_vec2(tx, ty), tc);
+            mu_draw_rect(ctx, mu_rect(br.x, br.y + br.h - u, br.w, u), t->accent);
+        text_on(ctx, fs, lab, tx, base, tc);
         if (a) {
             /* Underline the access key: the width of the text before it. */
             char pre[64], one[2] = {*a, 0};
             size_t n = (size_t)(a - lab) < sizeof pre ? (size_t)(a - lab) : sizeof pre - 1;
             memcpy(pre, lab, n);
             pre[n] = 0;
-            mu_draw_rect(ctx, mu_rect(tx + text_w(fs, pre), ty + lh - nv2a_ovl_px(s, 2),
-                                      text_w(fs, one), nv2a_ovl_px(s, 1)),
-                         tc);
+            mu_draw_rect(ctx, mu_rect(tx + text_w(fs, pre), base + ul, text_w(fs, one), ul), tc);
         }
     }
 }
 
-static void draw_graph(mu_Context *ctx, mu_Rect g, float s)
+static void draw_graph(mu_Context *ctx, mu_Rect g, int u)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
     float ms[120], top = 33.4f;
     unsigned n = nv2a_stats_frames(ms, 120);
     int bw;
-    nv2a_ovl_ui_rrect(ctx, g, nv2a_ovl_px(s, t->radius) / 2, 1.0f, t->bg_row);
+    nv2a_ovl_ui_rrect(ctx, g, u, 1.0f, t->bg_row);
     if (!n)
         return;
     for (unsigned i = 0; i < n; i++)
@@ -8748,89 +9102,88 @@ static void draw_graph(mu_Context *ctx, mu_Rect g, float s)
     }
 }
 
-/* Q10: the section toolbar, folded to icons or open with its labels over
- * the content's left edge. A dot marks a section Save has not written
- * (D10). */
-static void draw_toolbar(mu_Context *ctx, const struct menu_layout *l, const int *pages)
+/* The section rail (D1, D6): icons, and their labels in the expanded mode,
+ * at a width the focus never changes. The shown page has a 1u accent bar
+ * at its left and an accent icon; with the rail focused the ring marks it
+ * too. A dot marks a section Save has not written (D10). */
+static void draw_rail(mu_Context *ctx, const struct menu_layout *l, const int *pages)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    float s = l->s;
-    mu_Font fb = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
-    int th = nv2a_ovl_text_height(fb), d = nv2a_ovl_px(s, 6), rad = nv2a_ovl_px(s, t->radius);
-    if (l->open) {
-        nv2a_ovl_ui_shadow(ctx, mr(l->bar), rad, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
-        /* Opaque: it lies over the rows, whose text must not show through
-         * the panel's translucent fill. */
-        nv2a_ovl_ui_rrect(ctx, mr(l->bar), rad, 1.0f, with_alpha(t->bg, 255));
-    }
-    /* The rule between the icons and the section. */
+    int u = l->u, d = 2 * u;
+    mu_Font fb = role_font(OVL_ROLE_BODY, l->s);
+    /* The rule between the rail and the section, inside the rail's edge. */
     mu_draw_rect(ctx, mu_rect(l->bar.x + l->bar.w - 1, l->bar.y, 1, l->bar.h), t->bg_row);
     for (int i = 0; i < l->nsec; i++) {
         int p = pages[i], on = p == s_page;
         struct menu_rect e = l->sec[i], ic = l->sec_icon[i];
         if (e.h <= 0)
-            continue; /* scrolled out of a short bar */
+            continue; /* scrolled out of a short rail */
         if (on) {
-            /* The pad's focus on the toolbar (Q12) lights the entry. */
-            nv2a_ovl_ui_rrect(ctx, mr(e), rad / 2, 1.0f,
-                              s_focus == MENU_FOCUS_TOOLBAR ? with_alpha(t->accent, 110)
-                                                            : t->bg_hover);
-            mu_draw_rect(ctx, mu_rect(e.x, e.y + nv2a_ovl_px(s, 6), nv2a_ovl_px(s, 3),
-                                      e.h - 2 * nv2a_ovl_px(s, 6)), t->accent);
+            if (s_focus == MENU_FOCUS_TOOLBAR)
+                draw_ring(ctx, mr(e), l->ring, u, t->accent, t->bg_hover);
+            else
+                nv2a_ovl_ui_rrect(ctx, mr(e), u, 1.0f, t->bg_hover);
+            mu_draw_rect(ctx, mu_rect(e.x, e.y + u, u, e.h - 2 * u), t->accent);
         }
         nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(k_page_icon[p]), mr(ic),
-                          on ? t->text : t->text_dim);
+                          on ? t->accent : t->text_dim);
         if (page_unsaved(p))
             nv2a_ovl_ui_rrect(ctx, mu_rect(ic.x + ic.w - d / 2, ic.y - d / 2, d, d), d / 2, 1.0f,
                               t->accent);
         if (l->sec_label[i].w > 0) {
             char cut[64];
             struct menu_rect lr = l->sec_label[i];
-            mu_draw_text(ctx, fb, fit(fb, s_page_name[p], lr.w, cut, sizeof cut), -1,
-                         mu_vec2(lr.x, lr.y + (lr.h - th) / 2), on ? t->text : t->text_dim);
-        }
-    }
-    /* No room for labels: the shown section's name beside its icon. */
-    if (l->tooltip.w > 0) {
-        struct menu_rect tr = l->tooltip;
-        int sec = -1;
-        for (int i = 0; i < l->nsec; i++)
-            if (pages[i] == s_page)
-                sec = i;
-        if (sec >= 0) {
-            if (tr.x + tr.w > l->panel.x + l->panel.w)
-                tr.w = l->panel.x + l->panel.w - tr.x;
-            nv2a_ovl_ui_shadow(ctx, mr(tr), rad / 2, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
-            nv2a_ovl_ui_rrect(ctx, mr(tr), rad / 2, 1.0f, with_alpha(t->bg_row, 255));
-            mu_draw_text(ctx, fb, s_page_name[s_page], -1,
-                         mu_vec2(tr.x + l->pad, tr.y + (tr.h - th) / 2), t->text);
+            text_on(ctx, fb, fit(fb, s_page_name[p], lr.w, cut, sizeof cut), lr.x,
+                    lr.y + (lr.h - l->lh[MENU_ROLE_BODY]) / 2 + l->base[MENU_ROLE_BODY],
+                    on ? t->text : t->text_dim);
         }
     }
 }
 
-/* The header (D1): the title and the game, then ? (hints), the size and
- * close as icons. */
+/* The header (D1): the breadcrumb "Enhancements · <game> › <section>",
+ * the section in the title role and the rest small and dim, always the
+ * page the rows show (the section's name moved here from the tooltip
+ * that covered the rows); narrow, the section alone. Then ?
+ * (hints), the size and close as icons in control_h squares. */
 static void draw_header(mu_Context *ctx, const struct menu_layout *l)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    mu_Font ft = OVL_FONT(OVL_FONT_TITLE, nv2a_ovl_px(l->s, t->font_title), 0);
-    char title[200], cut[260];
+    mu_Font ft = role_font(OVL_ROLE_TITLE, l->s), fs = role_font(OVL_ROLE_SMALL, l->s);
+    struct menu_rect c = l->crumb;
+    int u = l->u, base = c.y + (c.h - l->lh[MENU_ROLE_TITLE]) / 2 + l->base[MENU_ROLE_TITLE];
+    char pre[200], cut[260];
+    const char *sec = s_page_name[s_page], *game = nv2a_overlay_game();
     static const uint32_t k_hb[MENU_HB_COUNT] = {
         NV2A_OVL_ICON_HELP, NV2A_OVL_ICON_MAXIMIZE, NV2A_OVL_ICON_CLOSE
     };
-    const char *game = nv2a_overlay_game();
-    if (game[0])
-        snprintf(title, sizeof title, "Enhancements \xC2\xB7 %s", game);
-    else
-        snprintf(title, sizeof title, "Enhancements");
-    mu_draw_text(ctx, ft, fit(ft, title, l->title.w, cut, sizeof cut), -1,
-                 mu_vec2(l->title.x, l->title.y), t->text);
+    static const char sep[] = " \xE2\x80\xBA ";
+    int sw = text_w(ft, sec), pw = text_w(fs, sep);
+    if (!l->narrow && sw + pw < c.w) {
+        const char *p;
+        if (game[0])
+            snprintf(pre, sizeof pre, "Enhancements \xC2\xB7 %s", game);
+        else
+            snprintf(pre, sizeof pre, "Enhancements");
+        /* The section stays whole and the separator before it; the trail
+         * gives way first. */
+        p = fit(fs, pre, c.w - sw - pw, cut, sizeof cut);
+        text_on(ctx, fs, p, c.x, base, t->text_dim);
+        text_on(ctx, fs, sep, c.x + text_w(fs, p), base, t->text_dim);
+        text_on(ctx, ft, sec, c.x + text_w(fs, p) + pw, base, t->text);
+    } else {
+        text_on(ctx, ft, fit(ft, sec, c.w, cut, sizeof cut), c.x, base, t->text);
+    }
     for (int b = 0; b < MENU_HB_COUNT; b++) {
+        struct menu_rect br = l->hbtn[b];
         uint32_t cp = b == MENU_HB_SIZE && s_size == MENU_SIZE_EXPANDED ? NV2A_OVL_ICON_MINIMIZE
                                                                          : k_hb[b];
         /* The hints button is lit while they show inline. */
-        mu_Color c = b == MENU_HB_HINTS && s_hints == MENU_HINTS_INLINE ? t->accent : t->text_dim;
-        nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(cp), mr(l->hbtn[b]), c);
+        mu_Color col = b == MENU_HB_HINTS && s_hints == MENU_HINTS_INLINE ? t->accent : t->text_dim;
+        if (br.w <= 0)
+            continue;
+        nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(cp),
+                          mu_rect(br.x + (br.w - 6 * u) / 2, br.y + (br.h - 6 * u) / 2, 6 * u, 6 * u),
+                          col);
     }
 }
 
@@ -8859,54 +9212,145 @@ static int steam_present(void)
     return (id && *id) || (deck && !strcmp(deck, "1"));
 }
 
-/* D11's card: the selected row's help, under the row (above it when the
- * viewport's foot is near), up to three lines. */
-static void draw_tooltip(mu_Context *ctx, const struct menu_layout *l, const struct row *rw)
+/* What the detail pane says (D5): the focused thing's text, in the text
+ * colour, and its meta line, dim; *page names a section whose name heads
+ * it (the rail's focus), else -1. */
+static void detail_of(char *txt, size_t tn, char *meta, size_t mn, int *page)
+{
+    const struct row *r = s_nrow ? &s_row[s_sel[s_page]] : NULL;
+    const char *intro = enhance_menu_page_intro_text(s_page);
+    int n = enhance_menu_unsaved();
+    txt[0] = meta[0] = 0;
+    *page = -1;
+    if (s_focus == MENU_FOCUS_TOOLBAR) {
+        *page = s_page;
+        snprintf(txt, tn, "%s", intro ? intro : "");
+        return;
+    }
+    if (s_focus == MENU_FOCUS_FOOTER) {
+        const char *path = enhance_cfg_user_path();
+        if (s_foot_sel == MENU_FB_SAVE && n)
+            snprintf(txt, tn, "Writes %d change%s to %s", n, n == 1 ? "" : "s",
+                     path ? path : "the settings file");
+        else if (s_foot_sel == MENU_FB_SAVE)
+            snprintf(txt, tn, "Nothing to save: every setting is as it was written");
+        else if (n)
+            snprintf(txt, tn, "Leaves the menu; %d change%s %s dropped", n, n == 1 ? "" : "s",
+                     n == 1 ? "is" : "are");
+        else
+            snprintf(txt, tn, "Leaves the menu");
+        return;
+    }
+    if (r && r->sel && r->help[0]) {
+        const struct slot *sl;
+        const struct enhance_item *it = row_item(r, &sl);
+        char forced[96], stock[VAL_MAX];
+        const char *cls, *note;
+        size_t at = 0;
+        snprintf(txt, tn, "%s", r->help);
+        /* Default · when it applies · who forced it: the parts that apply. */
+        if (sl && it && it->kind != ENHANCE_ITEM_INFO && it->kind != ENHANCE_ITEM_ACTION
+            && slot_stock(sl, stock, sizeof stock))
+            at += (size_t)snprintf(meta, mn, "Default: %s",
+                                   it->kind == ENHANCE_ITEM_TOGGLE ? (on_text(stock) ? "on" : "off")
+                                                                   : stock);
+        row_lead(r, &cls, &note, forced, sizeof forced);
+        if (cls && at < mn)
+            at += (size_t)snprintf(meta + at, mn - at, "%s%c%s", at ? " \xC2\xB7 " : "",
+                                   toupper((unsigned char)cls[0]), cls + 1);
+        return;
+    }
+    snprintf(txt, tn, "%s", intro ? intro : "");
+}
+
+/* A line of the detail pane: a run of the text it was wrapped from, the
+ * section's name in body or the help and the meta in small. */
+struct detail_ln {
+    const char *p;
+    size_t n;
+    int body, dim;
+};
+#define DETAIL_LINES 64
+
+/* The pane's lines for what the focus is on, every one of them (txt and
+ * meta hold the text they point into): the draw shows the first
+ * detail_lines, the introspection all. Returns how many. */
+static int detail_plan(const struct menu_layout *l, char *txt, size_t tn, char *meta, size_t mn,
+                       struct detail_ln *ln)
+{
+    mu_Font fs = role_font(OVL_ROLE_SMALL, l->s);
+    int page, nl = 0;
+    detail_of(txt, tn, meta, mn, &page);
+    /* The row's help names its owner's controls; the caller clears it. */
+    s_tok_row = s_focus == MENU_FOCUS_CONTENT && s_nrow ? row_owner(&s_row[s_sel[s_page]]) : -2;
+    if (page >= 0) {
+        ln[nl].p = s_page_name[page];
+        ln[nl].n = strlen(ln[nl].p);
+        ln[nl].body = 1;
+        ln[nl++].dim = 0;
+    }
+    for (int k = 0; k < 2; k++) {
+        const char *p = k ? meta : txt;
+        while (*p && nl < DETAIL_LINES) {
+            size_t n = wrap_take(fs, p, l->detail_text.w, strlen(p));
+            if (!n && *p != '\n')
+                break;
+            ln[nl].p = p;
+            ln[nl].n = n;
+            ln[nl].body = 0;
+            ln[nl++].dim = k;
+            p = wrap_next(p, n);
+        }
+    }
+    return nl;
+}
+
+/* The bytes of line i the pane draws, and whether the overflow cue goes
+ * on it: the last line shown, when there are more, keeps as much as fits
+ * before the cue. */
+static size_t detail_shown(const struct menu_layout *l, const struct detail_ln *ln, int i, int nl,
+                           int *cue)
+{
+    int cut_w = l->detail_text.w - l->detail_cue.w - l->gap;
+    mu_Font f = role_font(ln[i].body ? OVL_ROLE_BODY : OVL_ROLE_SMALL, l->s);
+    *cue = i == l->detail_lines - 1 && nl > l->detail_lines;
+    if (!*cue)
+        return ln[i].n;
+    return cut_w > 0 ? wrap_take(f, ln[i].p, cut_w, ln[i].n) : 0;
+}
+
+/* D5's detail pane: what the focus is on, wrapped in small lines inside
+ * the pane's insets; text past its last line ends in the overflow cue,
+ * never cut silently (D11.7), and nothing of it covers a row (D1). */
+static void draw_detail(mu_Context *ctx, const struct menu_layout *l)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    mu_Font fs = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(l->s, t->font_small), 0);
-    const struct menu_layout_row *vr = NULL;
-    const char *p = rw->help;
-    size_t take[3];
-    int nl = 0, lh = nv2a_ovl_text_height(fs), pad = l->pad, w, h, x, y, tw = 0;
-    int rad = nv2a_ovl_px(l->s, t->radius) / 2;
-    for (int i = 0; i < l->nvrow; i++)
-        if (l->row[i].index == s_sel[s_page])
-            vr = &l->row[i];
-    if (!vr)
+    mu_Font fs = role_font(OVL_ROLE_SMALL, l->s), fb = role_font(OVL_ROLE_BODY, l->s);
+    struct menu_rect d = l->detail, tr = l->detail_text;
+    int lh = l->lh[MENU_ROLE_SMALL], nl, avail = l->detail_lines;
+    char txt[PARA_LEN], meta[256];
+    struct detail_ln ln[DETAIL_LINES];
+    if (d.h <= 0 || avail <= 0)
         return;
-    w = l->content.w * 3 / 4;
-    while (*p && nl < 3) {
-        char line[200];
-        take[nl] = wrap_take(fs, p, w - 2 * pad, sizeof line - 1);
-        if (!take[nl])
-            break;
-        snprintf(line, sizeof line, "%.*s", (int)take[nl], p);
-        if (tok_w(fs, line) > tw)
-            tw = tok_w(fs, line);
-        p += take[nl++];
-        while (*p == ' ' || *p == '\n')
-            p++;
+    if (l->detail_col)
+        mu_draw_rect(ctx, mu_rect(d.x, d.y, 1, d.h), t->bg_row);
+    else
+        mu_draw_rect(ctx, mu_rect(d.x, d.y, d.w, 1), t->bg_row);
+    nl = detail_plan(l, txt, sizeof txt, meta, sizeof meta, ln);
+    /* detail_plan left the selected row's owner set for its help. */
+    for (int i = 0; i < nl && i < avail; i++) {
+        char line[PARA_LEN];
+        mu_Font f = ln[i].body ? fb : fs;
+        int cue, base = tr.y + i * lh + l->base[MENU_ROLE_SMALL];
+        size_t n = detail_shown(l, ln, i, nl, &cue);
+        if (cue)
+            enhance_text_draw_owned(ctx, fs, k_detail_cue, l->detail_cue.x,
+                                    top_for(fs, l->detail_cue.y + l->base[MENU_ROLE_SMALL]),
+                                    t->text_dim, XBOX_PAD_FAMILY_AUTO, ENHANCE_DEV_PAD, -1);
+        snprintf(line, sizeof line, "%.*s", (int)n, ln[i].p);
+        tok_draw(ctx, f, line, tr.x, top_for(f, base), ln[i].dim ? t->text_dim : t->text);
     }
-    if (!nl)
-        return;
-    w = tw + 2 * pad;
-    h = nl * lh + 2 * (pad / 2);
-    x = vr->r.x + pad;
-    y = vr->r.y + vr->r.h + l->gap / 2;
-    if (y + h > l->viewport.y + l->viewport.h)
-        y = vr->r.y - l->gap / 2 - h;
-    nv2a_ovl_ui_shadow(ctx, mu_rect(x, y, w, h), rad, nv2a_ovl_px(l->s, t->shadow), t->shadow_alpha);
-    nv2a_ovl_ui_rrect(ctx, mu_rect(x, y, w, h), rad, 1.0f, with_alpha(t->bg_row, 255));
-    p = rw->help;
-    for (int i = 0; i < nl; i++) {
-        char line[200];
-        snprintf(line, sizeof line, "%.*s", (int)take[i], p);
-        tok_draw(ctx, fs, line, x + pad, y + pad / 2 + i * lh, t->text);
-        p += take[i];
-        while (*p == ' ' || *p == '\n')
-            p++;
-    }
+    s_tok_row = -2;
 }
 
 /* D4's keyboard, docked under the name's row (above it near the foot). */
@@ -8914,7 +9358,7 @@ static void draw_osk(mu_Context *ctx, const struct menu_layout *l)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
     float s = l->s;
-    mu_Font fs = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 0);
+    mu_Font fs = role_font(OVL_ROLE_SMALL, s);
     struct menu_rect f = sel_row_rect();
     int lh = nv2a_ovl_text_height(fs), rad = nv2a_ovl_px(s, 6);
     enhance_osk_layout(f.x, f.y, f.w, f.h, l->place.w, l->place.h, nv2a_ovl_px(s, 44),
@@ -8952,15 +9396,18 @@ static void draw_osk(mu_Context *ctx, const struct menu_layout *l)
 void enhance_menu_draw(uint64_t now_ms)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    static unsigned char kinds[ROWS_MAX];
-    static int vw[ROWS_MAX], lead[ROWS_MAX];
+    static unsigned char kinds[ROWS_MAX], lines[ROWS_MAX];
+    static int vw[ROWS_MAX], vmax[ROWS_MAX], lead[ROWS_MAX], lmin[ROWS_MAX], vmin[ROWS_MAX];
     const struct menu_layout *l = &s_lay;
     struct menu_layout_in in;
     mu_Context *ctx;
-    int pages[PAGE_COUNT], sel, un, news, nl = 1;
+    int pages[PAGE_COUNT], sel, un, news, nl = 1, u, hint_w = 0;
     float s;
     mu_Font fb, fs, fv;
     char right[160];
+    const char *const *pairs;
+    const char *one[1];
+    int np, dev = menu_device();
 
     s_now = now_ms;
     if (s_state != ST_OPEN)
@@ -8974,24 +9421,51 @@ void enhance_menu_draw(uint64_t now_ms)
      * copies could drift and clip or overlap a wrapped row. */
     layout_base(&in, pages);
     s = in.s;
-    fb = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
-    fs = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 0);
-    fv = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 1);
-    for (int i = 0; i < s_nrow; i++) {
-        kinds[i] = (unsigned char)row_kind(&s_row[i], fb, fv, &vw[i]);
-        lead[i] = kinds[i] == MENU_ROW_CHOICE ? row_lead_w(&s_row[i], fb, fs, s) : 0;
+    u = menu_layout_unit(s);
+    fb = role_font(OVL_ROLE_BODY, s);
+    fs = role_font(OVL_ROLE_SMALL, s);
+    fv = nv2a_ovl_role_font(OVL_ROLE_BODY, s, 1);
+    if (s_hints == MENU_HINTS_INLINE) {
+        float hs;
+        hint_w = row_text_w(&hs);
     }
-    in.toolbar_open = enhance_menu_toolbar_open(now_ms);
+    for (int i = 0; i < s_nrow; i++) {
+        kinds[i] = (unsigned char)row_kind(&s_row[i], fv, &vw[i], &vmax[i]);
+        lead[i] = kinds[i] == MENU_ROW_HEADER || kinds[i] == MENU_ROW_PARA
+                       || kinds[i] == MENU_ROW_PARA_MORE
+                   ? 0 : row_lead_w(&s_row[i], fb, fs, u);
+        lmin[i] = lead[i] ? cut_min_w(fb, s_row[i].label) : 0;
+        vmin[i] = 0;
+        if (kinds[i] == MENU_ROW_CHOICE || kinds[i] == MENU_ROW_RANGE) {
+            char uv[VAL_MAX + 32];
+            row_uv(&s_row[i], uv, sizeof uv);
+            vmin[i] = cut_min_w(fv, uv);
+        }
+        /* A paragraph's lines; under inline hints a row's hint, wrapped to
+         * two lines at most (D11.5). */
+        s_tok_row = row_owner(&s_row[i]);
+        lines[i] = s_row[i].type == R_TEXT ? (unsigned char)(s_row[i].lines > 255 ? 255 : s_row[i].lines)
+                 : hint_w > 0 && s_row[i].sel && s_row[i].help[0]
+                     ? (unsigned char)wrap_count(fs, s_row[i].help, hint_w, 2) : 0;
+        s_tok_row = -2;
+    }
     in.nrow = s_nrow;
     in.scroll = s_scroll[s_page];
     in.sel = s_sel[s_page];
     in.free_scroll = s_free_scroll;
-    in.hint_h = s_hints == MENU_HINTS_INLINE ? in.small_h + nv2a_ovl_px(s, 4) : 0;
+    if (s_top_once)
+        in.first_sel = first_focusable();
     in.row_kind = kinds;
     in.row_value_w = vw;
+    in.row_value_max_w = vmax;
     in.row_lead_w = lead;
+    in.row_label_min_w = lmin;
+    in.row_value_min_w = vmin;
+    in.row_lines = lines;
     in.extra_h = s_page == PAGE_STATS ? nv2a_ovl_px(s, 110) : 0;
     un = enhance_menu_unsaved();
+    /* Transient status (Saved, a failed write) goes only to the footer's
+     * summary slot, never over the rows or into the pane (D5). */
     news = s_status[0] && s_status_t && now_ms - s_status_t < STATUS_MS;
     if (news)
         snprintf(right, sizeof right, "%s", s_status);
@@ -9000,6 +9474,24 @@ void enhance_menu_draw(uint64_t now_ms)
     else
         snprintf(right, sizeof right, "All saved");
     in.summary_w = text_w(fs, right);
+    /* The footer's pairs for the device (or the name's), dropped from the
+     * right by the layout. */
+    if (s_name_on && s_osk.on) {
+        one[0] = enhance_osk_hint(steam_present());
+        pairs = one;
+        np = 1;
+    } else if (s_name_on) {
+        pairs = k_hint_name;
+        np = (int)(sizeof k_hint_name / sizeof k_hint_name[0]);
+    } else {
+        pairs = dev == ENHANCE_DEV_PAD ? k_hint_pad : dev == ENHANCE_DEV_MOUSE ? k_hint_mouse
+                                                                             : k_hint_key;
+        for (np = 0; np < FOOT_PAIRS_MAX && pairs[np]; np++)
+            ;
+    }
+    in.nhint = np < MENU_LAYOUT_HINTS ? np : MENU_LAYOUT_HINTS;
+    for (int i = 0; i < in.nhint; i++)
+        in.hint_w[i] = enhance_text_width(fs, pairs[i], XBOX_PAD_FAMILY_AUTO, dev);
     in.dlg_on = s_dlg.on;
     for (const char *c = s_dlg.body; *c; c++)
         nl += *c == '\n';
@@ -9007,6 +9499,13 @@ void enhance_menu_draw(uint64_t now_ms)
     for (int b = 0; b < DLG_BUTTONS; b++)
         in.dlg_btn_w[b] = text_w(fs, k_dlg_button[b]);
     menu_layout_compute(&in, &s_lay);
+    s_top_once = 0;
+    if (!l->nhint && s_name_on && s_osk.on) {
+        /* No room for Steam's own keyboard too: the keys alone. */
+        one[0] = enhance_osk_hint(0);
+        in.hint_w[0] = enhance_text_width(fs, one[0], XBOX_PAD_FAMILY_AUTO, dev);
+        menu_layout_compute(&in, &s_lay);
+    }
     s_lay_ok = 1;
     memcpy(s_lay_pages, pages, sizeof s_lay_pages);
     s_scroll[s_page] = l->scroll;
@@ -9019,74 +9518,45 @@ void enhance_menu_draw(uint64_t now_ms)
      * so a live setting shows as it changes. */
     if (l->backdrop)
         mu_draw_rect(ctx, mr(l->place), with_alpha(t->bg, 217));
-    nv2a_ovl_ui_shadow(ctx, mr(l->panel), nv2a_ovl_px(s, t->radius), nv2a_ovl_px(s, t->shadow),
-                       t->shadow_alpha);
-    nv2a_ovl_ui_rrect(ctx, mr(l->panel), nv2a_ovl_px(s, t->radius), 1.0f, t->bg);
+    nv2a_ovl_ui_shadow(ctx, mr(l->panel), 2 * u, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
+    nv2a_ovl_ui_rrect(ctx, mr(l->panel), 2 * u, 1.0f, t->bg);
     draw_header(ctx, l);
+    /* The rules: the header's foot and the footer's top, inside their
+     * boxes (D2: rules are not boxes). */
+    mu_draw_rect(ctx, mu_rect(l->panel.x, l->header.y + l->header.h - 1, l->panel.w, 1), t->bg_row);
+    mu_draw_rect(ctx, mu_rect(l->panel.x, l->footer.y, l->panel.w, 1), t->bg_row);
 
-    /* The section's intro (A.8), then its rows. */
-    if (l->intro.w > 0) {
-        const char *intro = enhance_menu_page_intro_text(s_page);
-        char cut[400];
-        tok_draw(ctx, fs, tok_fit(fs, intro, l->intro.w, cut, sizeof cut), l->intro.x,
-                 l->intro.y, t->text_dim);
-    }
     mu_push_clip_rect(ctx, mr(l->viewport));
     for (int i = 0; i < l->nvrow; i++) {
         int r = l->row[i].index;
-        draw_row(ctx, &s_row[r], &l->row[i], r == sel && s_row[r].sel, s);
+        draw_row(ctx, &s_row[r], &l->row[i], r == sel && s_row[r].sel, l);
     }
     mu_pop_clip_rect(ctx);
     if (l->scrollbar)
         nv2a_ovl_ui_rrect(ctx, mr(l->sb_thumb), l->sb_thumb.w / 2, 1.0f, t->text_dim);
     if (l->extra.h > 0)
-        draw_graph(ctx, mr(l->extra), s);
-    /* After the rows: open, the bar lies over their left edge. */
-    draw_toolbar(ctx, l, pages);
+        draw_graph(ctx, mr(l->extra), u);
+    draw_rail(ctx, l, pages);
+    draw_detail(ctx, l);
 
     /* The footer (D9): the device's controls on the left as glyph pairs,
-     * dropped from the right when the room runs out, then the unsaved
-     * count (or a status for STATUS_MS) and the Cancel and Save buttons
-     * with the shortcut that presses each (Q11). */
+     * as many as the layout kept, then the unsaved count (or a status for
+     * STATUS_MS) and the Cancel and Save buttons with the shortcut that
+     * presses each (Q11). Every run sits on the buttons' baseline. */
     {
-        const char *const *pairs;
-        const char *one[1];
-        int np, dev = menu_device(), fit_n, sep = nv2a_ovl_px(s, 16), pw[FOOT_PAIRS_MAX];
         char cut[200];
         const char *rt;
-        int lh = nv2a_ovl_text_height(fs), fy = l->hints.y + (l->hints.h - lh) / 2;
-        int save_off = !un || dlg_save_off(), hx = l->hints.x;
-        if (s_name_on && s_osk.on) {
-            one[0] = enhance_osk_hint(steam_present());
-            pairs = one;
-            np = 1;
-        } else if (s_name_on) {
-            pairs = k_hint_name;
-            np = (int)(sizeof k_hint_name / sizeof k_hint_name[0]);
-        } else {
-            pairs = dev == ENHANCE_DEV_PAD ? k_hint_pad : dev == ENHANCE_DEV_MOUSE ? k_hint_mouse
-                                                                                 : k_hint_key;
-            for (np = 0; np < FOOT_PAIRS_MAX && pairs[np]; np++)
-                ;
-        }
-        for (int i = 0; i < np; i++)
-            pw[i] = enhance_text_width(fs, pairs[i], XBOX_PAD_FAMILY_AUTO, dev);
-        fit_n = menu_hints_fit(pw, np, sep, l->hints.w);
-        if (!fit_n && s_name_on && s_osk.on) {
-            /* No room for Steam's own keyboard too: the keys alone. */
-            one[0] = enhance_osk_hint(0);
-            pw[0] = enhance_text_width(fs, one[0], XBOX_PAD_FAMILY_AUTO, dev);
-            fit_n = menu_hints_fit(pw, 1, sep, l->hints.w);
-        }
-        for (int i = 0; i < fit_n; i++) {
-            enhance_text_draw(ctx, fs, pairs[i], hx, fy, t->text_dim, XBOX_PAD_FAMILY_AUTO, dev);
-            hx += pw[i] + sep;
-        }
+        int fbase = l->fbtn[MENU_FB_SAVE].y + (l->ctrl_h - l->lh[MENU_ROLE_SMALL]) / 2
+                  + l->base[MENU_ROLE_SMALL];
+        int ftop = top_for(fs, fbase);
+        int save_off = !un || dlg_save_off();
+        for (int i = 0; i < l->nhint; i++)
+            enhance_text_draw(ctx, fs, pairs[i], l->hint[i].x, ftop, t->text_dim,
+                              XBOX_PAD_FAMILY_AUTO, dev);
         if (l->summary.w > 0) {
             rt = fit(fs, right, l->summary.w, cut, sizeof cut);
-            mu_draw_text(ctx, fs, rt, -1,
-                         mu_vec2(l->summary.x + l->summary.w - text_w(fs, rt), fy),
-                         news ? t->text : un ? t->accent : t->text_dim);
+            text_on(ctx, fs, rt, l->summary.x + l->summary.w - text_w(fs, rt), fbase,
+                    news ? t->text : un ? t->accent : t->text_dim);
         }
         for (int b = 0; b < MENU_FB_COUNT; b++) {
             struct menu_rect br = l->fbtn[b];
@@ -9096,29 +9566,22 @@ void enhance_menu_draw(uint64_t now_ms)
             int lw;
             if (br.w <= 0)
                 continue;
-            nv2a_ovl_ui_rrect(ctx, mr(br), nv2a_ovl_px(s, 6), 1.0f,
+            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f,
                               foc ? with_alpha(t->accent, off ? 60 : 110)
                               : b == MENU_FB_SAVE && !off ? with_alpha(t->accent, 60) : t->bg_row);
             if (foc)
-                mu_draw_rect(ctx, mu_rect(br.x, br.y + br.h - nv2a_ovl_px(s, 3), br.w,
-                                          nv2a_ovl_px(s, 3)), t->accent);
+                mu_draw_rect(ctx, mu_rect(br.x, br.y + br.h - u, br.w, u), t->accent);
             if (!l->foot_glyph) {
                 /* No room for the glyph: the bare word, cut to the button. */
                 lab = fit(fs, k_foot_bare[b], br.w - 2 * l->fbtn_pad, cut, sizeof cut);
                 lw = text_w(fs, lab);
-                mu_draw_text(ctx, fs, lab, -1, mu_vec2(br.x + (br.w - lw) / 2, br.y + (br.h - lh) / 2),
-                             off ? t->text_dim : t->text);
+                text_on(ctx, fs, lab, br.x + (br.w - lw) / 2, fbase, off ? t->text_dim : t->text);
                 continue;
             }
             lw = enhance_text_width(fs, lab, XBOX_PAD_FAMILY_AUTO, foot_device());
-            enhance_text_draw(ctx, fs, lab, br.x + (br.w - lw) / 2, br.y + (br.h - lh) / 2,
+            enhance_text_draw(ctx, fs, lab, br.x + (br.w - lw) / 2, ftop,
                               off ? t->text_dim : t->text, XBOX_PAD_FAMILY_AUTO, foot_device());
         }
-    }
-    s_tip_drawn = 0;
-    if (tip_shown(now_ms)) {
-        draw_tooltip(ctx, l, &s_row[sel]);
-        s_tip_drawn = 1;
     }
     if (s_name_on && s_osk.on)
         draw_osk(ctx, l);
@@ -9129,8 +9592,6 @@ void enhance_menu_draw(uint64_t now_ms)
     nv2a_overlay_ui_publish(NV2A_OVL_MENU);
     s_draw_t = now_ms ? now_ms : 1;
     s_need_draw = 0;
-    if (s_peek_t && now_ms - s_peek_t >= PEEK_MS)
-        s_peek_drawn = 1;
 }
 
 /* ---- the hook --------------------------------------------------------------- */
@@ -9212,9 +9673,7 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
         if (s_need_draw || w != s_draw_w || h != s_draw_h
             || nv2a_overlay_atlas_gen() != s_draw_atlas
             || (live && now_ms - s_draw_t >= LIVE_DRAW_MS)
-            || (s_status_t && now_ms - s_status_t >= STATUS_MS && now_ms - s_draw_t >= STATUS_MS)
-            || (s_peek_t && !s_peek_drawn && now_ms - s_peek_t >= PEEK_MS)
-            || tip_shown(now_ms) != s_tip_drawn)
+            || (s_status_t && now_ms - s_status_t >= STATUS_MS && now_ms - s_draw_t >= STATUS_MS))
             enhance_menu_draw(now_ms);
     }
     if (s_state == ST_CLOSING) {
@@ -9253,7 +9712,7 @@ void enhance_menu_start(void)
     s_size = enhance_cfg_choice("overlay.menu_size", k_menu_size, MENU_SIZE_COMPACT);
     /* The mods' panels and glyph names work with the menu off too. */
     enhance_mod_status_start();
-    s_hints = enhance_cfg_choice("overlay.menu_hints", k_menu_hints, MENU_HINTS_TOOLTIP);
+    s_hints = hints_read();
     enhance_padrec_start();
     if (!enhance_actions_keyed("menu.enabled")) {
         fprintf(stderr, LOGP "menu.enabled=off\n");
@@ -9324,11 +9783,82 @@ int enhance_menu_row(int i, char *label, size_t ln, char *value, size_t vn, int 
         if (s_row[i].type == R_MOD)
             snprintf(value, vn, "%s", xbox_mod_enabled(s_row[i].ref) ? "true" : "false");
         else
-            snprintf(value, vn, "%s", s_row[i].value);
+            snprintf(value, vn, "%s", s_row[i].para ? s_row[i].para : s_row[i].value);
     }
     if (selectable)
         *selectable = s_row[i].sel;
     return 1;
+}
+
+int enhance_menu_row_lines(int i)
+{
+    if (i < 0 || i >= s_nrow)
+        return 0;
+    return s_row[i].type == R_TEXT ? s_row[i].lines : 1;
+}
+
+int enhance_menu_row_hint_drawn(int i, char *out, size_t n)
+{
+    int got;
+    if (!out || !n)
+        return -1;
+    out[0] = 0;
+    if (i < 0 || i >= s_nrow || !s_lay_ok)
+        return -1;
+    for (int k = 0; k < s_lay.nvrow; k++) {
+        const struct menu_layout_row *vr = &s_lay.row[k];
+        int lh = s_lay.lh[MENU_ROLE_SMALL];
+        if (vr->index != i)
+            continue;
+        if (vr->hint.h <= 0 || !s_row[i].help[0] || lh <= 0)
+            return -1;
+        s_tok_row = row_owner(&s_row[i]);
+        got = wrap_lines(role_font(OVL_ROLE_SMALL, s_lay.s), s_row[i].help, vr->hint.w,
+                         vr->hint.h / lh, 1, out, n);
+        s_tok_row = -2;
+        return got;
+    }
+    return -1;
+}
+
+int enhance_menu_detail_drawn(char *all, size_t an, char *shown, size_t sn, int *cue)
+{
+    char txt[PARA_LEN], meta[256];
+    struct detail_ln ln[DETAIL_LINES];
+    size_t ao = 0, so = 0;
+    int nl, any = 0;
+    if (!all || !an || !shown || !sn || !cue)
+        return -1;
+    all[0] = shown[0] = 0;
+    *cue = 0;
+    if (!s_lay_ok || s_lay.detail.h <= 0 || s_lay.detail_lines <= 0)
+        return -1;
+    nl = detail_plan(&s_lay, txt, sizeof txt, meta, sizeof meta, ln);
+    for (int i = 0; i < nl; i++) {
+        ao += (size_t)snprintf(all + ao, ao < an ? an - ao : 0, "%s%.*s", i ? "\n" : "",
+                               (int)ln[i].n, ln[i].p);
+        if (i < s_lay.detail_lines) {
+            int c;
+            size_t n = detail_shown(&s_lay, ln, i, nl, &c);
+            so += (size_t)snprintf(shown + so, so < sn ? sn - so : 0, "%s%.*s", i ? "\n" : "",
+                                   (int)n, ln[i].p);
+            any |= c;
+        }
+        if (ao >= an)
+            ao = an - 1;
+        if (so >= sn)
+            so = sn - 1;
+    }
+    *cue = any;
+    s_tok_row = -2;
+    return nl;
+}
+
+int enhance_menu_wrap_for_test(const char *text, int w, int n, int cut, char *out, size_t on)
+{
+    if (!text || !out || !on)
+        return -1;
+    return wrap_lines(role_font(OVL_ROLE_SMALL, 1.0f), text, w, n, cut, out, on);
 }
 
 int enhance_menu_row_live(int i)
@@ -9430,11 +9960,6 @@ int enhance_menu_device(void)
     return menu_device();
 }
 
-int enhance_menu_tooltip(uint64_t now_ms)
-{
-    return tip_shown(now_ms);
-}
-
 int enhance_menu_size(void)
 {
     return s_size;
@@ -9444,11 +9969,6 @@ void enhance_menu_set_toolbar_focus(int on)
 {
     focus_to(on ? MENU_FOCUS_TOOLBAR : MENU_FOCUS_CONTENT);
     s_need_draw = 1;
-}
-
-int enhance_menu_toolbar_open(uint64_t now_ms)
-{
-    return s_focus == MENU_FOCUS_TOOLBAR || (s_peek_t && now_ms - s_peek_t < PEEK_MS);
 }
 
 void enhance_menu_reset_for_test(void)
@@ -9502,10 +10022,7 @@ void enhance_menu_reset_for_test(void)
     s_drag_row = -1;
     s_free_scroll = 0;
     s_hover_row = -1;
-    s_tip_t = 0;
-    s_tip_sel = s_tip_page = -1;
     s_lay_ok = 0;
-    s_tip_drawn = 0;
     s_focus = MENU_FOCUS_CONTENT;
     s_foot_sel = MENU_FB_CANCEL;
     xbox_InputMouseCursorHide(0);
@@ -9519,10 +10036,8 @@ void enhance_menu_reset_for_test(void)
     memset(s_abase_n, 0, sizeof s_abase_n);
     memset(&s_dlg, 0, sizeof s_dlg);
     memset(s_page_intro, 0, sizeof s_page_intro);
-    s_hints = MENU_HINTS_TOOLTIP;
+    s_hints = MENU_HINTS_DETAIL;
     s_size = MENU_SIZE_COMPACT;
-    s_peek_t = 0;
-    s_peek_drawn = 0;
     s_rel_armed = s_rel_taint = 0;
     s_nslot = 0;
     s_nset = 0;

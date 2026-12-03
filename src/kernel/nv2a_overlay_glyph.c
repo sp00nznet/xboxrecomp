@@ -105,12 +105,17 @@ static const char *key_label(int vk, char *buf, int n)
     return s;
 }
 
-/* A cap's label is set a size below the line it sits in, so the cap's
- * edge shows around it. */
+/* A cap's label is the caption role (D2), from its own slot: 5/8 of the
+ * cap, which is the caption's em in a body line (a 20 px cap at 1080, a
+ * 12 em label), and no smaller than the caption's floor of 10 while the
+ * cap still holds that label's box. Shrunk from the small text it went
+ * soft, and at 720p under 10 px a cap's letters ran together. */
 static mu_Font cap_font(int h)
 {
     int px = (h * 5 + 4) / 8;
-    return OVL_FONT(OVL_FONT_SMALL, px < 1 ? 1 : px, 0);
+    if (px < 10 && h >= 13)
+        px = 10;
+    return OVL_FONT(OVL_FONT_CAPTION, px < 1 ? 1 : px, 0);
 }
 
 static int cap_width(const char *label, int h)
@@ -122,7 +127,12 @@ static int cap_width(const char *label, int h)
 int nv2a_ovl_glyph_box(nv2a_ovl_glyph g, mu_Font font)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    int h = nv2a_ovl_text_height(font);
+    int h = nv2a_ovl_text_height(font), inset = OVL_FONT_INSET(font);
+    /* A role's font (D2): the line less a half unit each side, so a glyph
+     * never stands taller than the line it sits in, and a row's glyph,
+     * label and value share one box. */
+    if (inset)
+        return h - 2 * inset > 1 ? h - 2 * inset : 1;
     /* A pad glyph is a letter or a shape inside a button's outline, so at
      * the small text's size Guide, Back and Start, or White and Black,
      * blur into one: it never goes under the body size. */
@@ -138,11 +148,12 @@ int nv2a_ovl_glyph_width(nv2a_ovl_glyph g, mu_Font font)
     char buf[64];
     switch (NV2A_OVL_GLYPH_KIND(g)) {
     case NV2A_OVL_GLYPH_ICON:
-        return h;
+        return OVL_FONT_INSET(font) ? nv2a_ovl_glyph_box(g, font) : h;
     case NV2A_OVL_GLYPH_INPUT:
         return nv2a_ovl_glyph_box(g, font);
     case NV2A_OVL_GLYPH_KEY:
-        return cap_width(key_label((int)NV2A_OVL_GLYPH_CODE(g), buf, sizeof buf), h);
+        return cap_width(key_label((int)NV2A_OVL_GLYPH_CODE(g), buf, sizeof buf),
+                         OVL_FONT_INSET(font) ? nv2a_ovl_glyph_box(g, font) : h);
     }
     return 0;
 }

@@ -9,8 +9,8 @@
 # pinned checksum. Pure C, no device:
 #   cmake -S tests/enhance_menu -B build/enhance_menu
 #   cmake --build build/enhance_menu && ctest --test-dir build/enhance_menu
-# MENU_REF_OUT=<dir> also writes the menu in both sizes, toolbar folded and
-# open, at 1080p, 720p and a narrow 600x800, as PPM from the CPU reference
+# MENU_REF_OUT=<dir> also writes the menu in both sizes, rail unfocused and
+# focused, at 1080p, 720p and a narrow 600x800, as PPM from the CPU reference
 # raster: the pictures to review before pinning new sums.
 cmake_minimum_required(VERSION 3.20)
 project(enhance_menu_test C)

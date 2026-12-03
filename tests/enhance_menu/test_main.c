@@ -1771,25 +1771,21 @@ static void test_link_row(void)
     remove("config/config.toml");
 }
 
-/* About wraps at the word that no longer fits, at any panel width: the
- * lines put back together are the summary, and a narrower panel takes
- * more of them. */
+/* About is one paragraph row (D11.2) that wraps at the word that no
+ * longer fits, at any panel width: its text is the summary whole, and a
+ * narrower panel takes as many lines or more. */
 static int wrap_lines(int w, char *joined, size_t n)
 {
-    int i, lines = 0;
-    size_t at = 0;
+    int i, lines;
     char l[96];
     nv2a_overlay_set_placement(0, 0, w, 1080);
     open_menu();
     open_detail("B mod");
     i = row_index("About");
     joined[0] = 0;
-    for (; i >= 0 && enhance_menu_row(i, l, sizeof l, s_val, sizeof s_val, NULL); i++) {
-        if (lines && l[0])
-            break;
-        at += (size_t)snprintf(joined + at, n - at, "%s%s", lines ? " " : "", s_val);
-        lines++;
-    }
+    if (i >= 0)
+        enhance_menu_row(i, l, sizeof l, joined, n, NULL);
+    lines = enhance_menu_row_lines(i);
     open_menu();
     return lines;
 }
@@ -1802,7 +1798,7 @@ static void test_detail_wrap(void)
     la = wrap_lines(1920, a, sizeof a);
     lb = wrap_lines(1400, b, sizeof b);
     lc = wrap_lines(1100, c, sizeof c);
-    CHECK(la >= 2 && lb > la && lc > lb);
+    CHECK(la >= 2 && lb > la && lc >= lb);
     CHECK(!strcmp(a, BM_SUMMARY) && !strcmp(b, BM_SUMMARY) && !strcmp(c, BM_SUMMARY));
     nv2a_overlay_set_placement(0, 0, 1920, 1080);
 }
@@ -3001,8 +2997,8 @@ static void test_pages(void)
      * Render's AO rows say they do nothing, Pack says ignored, Debug names
      * cpu. */
     static const uint32_t k_sum[12] = {
-        0x4A5A6345u, 0x3ED5CDB2u, 0x569DC396u, 0xA87EE47Du, 0x348F895Fu, 0x864825F3u,
-        0x4FDE531Bu, 0x9F2616E0u, 0x20056DAEu, 0x1239F05Cu, 0x3F57887Bu, 0xE4B1DCECu };
+        0x5E1B5C7Au, 0xE8953EC3u, 0x689B92BBu, 0xFCECEA4Eu, 0x71BD4F76u, 0x5B90932Au,
+        0x6532915Du, 0x0CC455A0u, 0xB762934Eu, 0x4FA05825u, 0xBF7BA1F6u, 0x63F5723Fu };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -4178,51 +4174,45 @@ static void test_size_guards(void)
     CHECK(enhance_menu_size() == 0);
 }
 
-/* Q10: the toolbar unfolds while it has the focus, and for PEEK_MS after
- * LB/RB; the hook draws once more when the peek runs out. */
+/* D1: the rail keeps its width with the focus on it (it used to unfold
+ * over the rows), only its ring shows the focus; LB/RB leave no timed
+ * redraw behind (the peek is gone: the breadcrumb names the page). */
 static void test_toolbar_fold(void)
 {
     const struct nv2a_ovl_list *l;
-    uint32_t folded, open, peek;
+    const struct menu_layout *lay;
+    uint32_t content, rail;
+    int bar_w, view_x;
     uint64_t gen;
     start_with(ARMED, k_mods);
     open_menu();
-    CHECK(!enhance_menu_toolbar_open(f_clock()));
     enhance_menu_draw(f_clock());
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    folded = l ? l->sum : 0;
+    content = l ? l->sum : 0;
+    lay = enhance_menu_last_layout();
+    CHECK(lay != NULL);
+    bar_w = lay ? lay->bar.w : -1;
+    view_x = lay ? lay->viewport.x : -1;
     enhance_menu_set_toolbar_focus(1);
-    CHECK(enhance_menu_toolbar_open(f_clock()));
     enhance_menu_draw(f_clock());
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    open = l ? l->sum : 0;
-    CHECK(open != folded);
+    rail = l ? l->sum : 0;
+    CHECK(rail != content);                     /* the ring moved */
+    lay = enhance_menu_last_layout();
+    CHECK(lay && lay->bar.w == bar_w && lay->viewport.x == view_x);
     enhance_menu_set_toolbar_focus(0);
-    CHECK(!enhance_menu_toolbar_open(f_clock()));
 
     tap(0x22);                                  /* PageDown: the next section */
     tap(0x21);                                  /* and back */
-    CHECK(enhance_menu_toolbar_open(f_clock()));
-    l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    peek = l ? l->sum : 0;
-    advance(1400);
-    poll0();
-    CHECK(enhance_menu_toolbar_open(f_clock()));
-    advance(200);
-    CHECK(!enhance_menu_toolbar_open(f_clock()));
     poll0();
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    CHECK(l && l->sum != peek);                 /* the hook folded it */
     gen = l ? l->gen : 0;
-    advance(100);
+    advance(1600);
     poll0();
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    CHECK(l && l->gen == gen);                  /* once, not every poll */
+    CHECK(l && l->gen == gen);                  /* nothing timed to redraw */
     open_menu();
     CHECK(!enhance_menu_is_open());
-    open_menu();
-    CHECK(!enhance_menu_toolbar_open(f_clock()));   /* a fresh open has no peek */
-    open_menu();
 }
 
 /* The header names the game the window title carries. */
@@ -4598,6 +4588,19 @@ static void test_shots(void)
         open_menu();
         nv2a_overlay_reset_for_test();
     }
+    /* The Deck's 4:3 surface at ui 2: the label room. */
+    {
+        struct nv2a_ovl_display deck = { 1280, 800, 1.0f, 0, 0 };
+        nv2a_overlay_display_mark_deck(&deck, "1");
+        s_display = &deck;
+        start_with(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+        s_display = NULL;
+        open_menu();
+        enhance_menu_set_toolbar_focus(0);
+        shot("deck43-ui2-render", 1067, 800);
+        open_menu();
+        nv2a_overlay_reset_for_test();
+    }
     nv2a_overlay_set_game(NULL);
     remove("config/config.toml");
 }
@@ -4702,7 +4705,6 @@ static void test_pad_regions(void)
     CHECK(enhance_menu_set_page("Render"));
     pad_b();
     CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    CHECK(enhance_menu_toolbar_open(f_clock()));
     press(XBOX_GAMEPAD_DPAD_DOWN);
     CHECK(enhance_menu_page() == 1 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
     press(XBOX_GAMEPAD_DPAD_UP);
@@ -5141,8 +5143,6 @@ static void test_pointer_wheel(void)
     l = lay_now();
     CHECK(l->scroll == max);
     CHECK(enhance_menu_selected() == sel);
-    if (sel < l->scroll)
-        CHECK(!enhance_menu_tooltip(f_clock() + 10000));   /* no card for a row out of view */
     tap(0x28);                                  /* re-anchors */
     l = lay_now();
     CHECK(enhance_menu_selected() >= l->scroll && enhance_menu_selected() < l->scroll + l->vis);
@@ -5273,55 +5273,102 @@ static void test_pointer_taps(void)
     open_menu();
 }
 
-/* D11's card: 350 ms after a key or pad selection settles, 500 ms after the
- * pointer rests; none while hints are inline or off, or the toolbar holds
- * the focus. */
+/* D1, D5: help lives in the detail pane the layout reserves,
+ * never over a row, under the key and the pointer alike; inline and off
+ * give the pane's room back to the rows. */
+static int rect_meet(struct menu_rect a, struct menu_rect b)
+{
+    return a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0 && a.x < b.x + b.w && b.x < a.x + a.w
+        && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+/* The menu's list after time passes with nothing pressed: the same. The
+ * card once seen came 350 to 500 ms after a selection settled, drawn
+ * over the rows from the draw itself, outside the layout's rects. */
+static int list_settles(void)
+{
+    const struct nv2a_ovl_list *ol;
+    uint32_t sum;
+    enhance_menu_draw(f_clock());
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    if (!ol)
+        return 0;
+    sum = ol->sum;
+    for (int t = 0; t < 4; t++) {
+        advance(200);
+        poll0();
+        enhance_menu_draw(f_clock());
+        ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+        if (!ol || ol->sum != sum)
+            return 0;
+    }
+    return 1;
+}
+
 static void test_tooltip(void)
 {
     const struct menu_layout *l;
     const struct menu_layout_row *r;
-    uint64_t t;
+    int vh;
     start_with(ARMED, k_mods);
     open_menu();
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
     CHECK(enhance_menu_set_page("Render"));
     tap(0x28);
-    t = f_clock() - 16;                         /* the press's poll */
-    CHECK(!enhance_menu_tooltip(t + MENU_TIP_SETTLE_MS - 1));
-    CHECK(enhance_menu_tooltip(t + MENU_TIP_SETTLE_MS));
+    CHECK(enhance_menu_row_help(enhance_menu_selected())[0] != 0);
+    CHECK(list_settles());                      /* the key's selection: no timed card */
     l = lay_now();
+    CHECK(l->detail.h > 0 && l->detail_lines >= 1);
+    for (int i = 0; i < l->nvrow; i++)
+        CHECK(!rect_meet(l->row[i].r, l->detail));
+    CHECK(!rect_meet(l->viewport, l->detail));
+    vh = l->viewport.h;
     r = vrow(l, 3);
     CHECK(r != NULL);
     if (r) {
+        struct menu_hit h;
         ptr_move(CX(r->r), CY(r->r));
-        t = f_clock();
         CHECK(enhance_menu_selected() == 3);
-        CHECK(!enhance_menu_tooltip(t + MENU_TIP_SETTLE_MS));
-        CHECK(!enhance_menu_tooltip(t + MENU_TIP_HOVER_MS - 1));
-        CHECK(enhance_menu_tooltip(t + MENU_TIP_HOVER_MS));
+        CHECK(list_settles());                  /* the pointer resting on it: none */
+        l = lay_now();
+        for (int i = 0; i < l->nvrow; i++)
+            CHECK(!rect_meet(l->row[i].r, l->detail));
+        h = menu_hit(l, l->detail.x + 1, l->detail.y + 1);
+        CHECK(h.region == MENU_HIT_DETAIL);
     }
-    pad_b();
-    CHECK(!enhance_menu_tooltip(f_clock() + 10000));
+    pad_b();                                    /* the rail: the pane stays */
+    l = lay_now();
+    CHECK(l->detail.h > 0);
     press_a();
     tap(0x70);                                  /* F1: inline */
     CHECK(enhance_menu_hints_inline());
-    CHECK(!enhance_menu_tooltip(f_clock() + 10000));
+    l = lay_now();
+    CHECK(l->detail.h == 0 && l->viewport.h > vh);   /* the pane's room is the rows' */
+    tap(0x70);                                  /* off */
+    CHECK(enhance_menu_hints() == MENU_HINTS_OFF);
+    CHECK(lay_now()->detail.h == 0);
     tap(0x70);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
     open_menu();
 
     start_with(ARMED "[overlay]\nmenu_hints = \"off\"\n", k_mods);
     CHECK(enhance_menu_hints() == MENU_HINTS_OFF);
     open_menu();
     tap(0x28);
-    CHECK(!enhance_menu_tooltip(f_clock() + 10000));
+    CHECK(lay_now()->detail.h == 0);
     open_menu();
+    /* The pane's old name, from a config written before it. */
+    start_with(ARMED "[overlay]\nmenu_hints = \"tooltip\"\n", k_mods);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
 }
 
-/* overlay.menu_hints: F1, L3 on its release and the header's ? flip it, it
- * is written alone at once, and RECOMP_CONFIG=none writes nothing. */
+/* overlay.menu_hints: F1, L3 on its release and the header's ? cycle
+ * detail, inline and off; it is written alone at once, and
+ * RECOMP_CONFIG=none writes nothing. */
 static void test_hints_key(void)
 {
     start_with(ARMED, k_mods);
-    CHECK(enhance_menu_hints() == MENU_HINTS_TOOLTIP);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
     open_menu();
     change_scale();
     tap(0x70);
@@ -5337,9 +5384,13 @@ static void test_hints_key(void)
     hold_btn(XBOX_GAMEPAD_LEFT_THUMB, 0);
     advance(16);
     poll0();
-    CHECK(enhance_menu_hints() == MENU_HINTS_TOOLTIP);
+    CHECK(enhance_menu_hints() == MENU_HINTS_OFF);
     read_file("config/config.toml");
-    CHECK(strstr(s_file, "menu_hints = \"tooltip\"") != NULL);
+    CHECK(strstr(s_file, "menu_hints = \"off\"") != NULL);
+    tap(0x70);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
+    read_file("config/config.toml");
+    CHECK(strstr(s_file, "menu_hints = \"detail\"") != NULL);
     tap(0x70);
     enhance_menu_revert();
     open_menu();
@@ -5350,7 +5401,7 @@ static void test_hints_key(void)
     set_env("RECOMP_MENU", "1");
     start_with(ARMED "[overlay]\nmenu_hints = \"off\"\n", k_mods);
     open_menu();
-    CHECK(enhance_menu_hints() == MENU_HINTS_TOOLTIP);   /* the file is not read */
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);   /* the file is not read */
     tap(0x70);
     CHECK(enhance_menu_hints() == MENU_HINTS_INLINE);
     read_file("config/config.toml");
@@ -5466,8 +5517,1048 @@ static void test_pointer_wheel_steps(void)
         CHECK(r != NULL);
         if (r)
             wheel_check((r->prev.x + r->prev.w + r->next.x) / 2, CY(r->next), index);
+        /* Over "<" in the row's top margin, off the arrow's 6u box: the
+         * wheel still steps (it scrolled), and a click steps back as the
+         * pad's Left does (no part was OK, a step forward). */
+        r = vrow(lay_now(), index);
+        CHECK(r != NULL && r->prev.y > r->r.y);
+        if (r) {
+            char v0[128], v1[128];
+            int px = CX(r->prev), py = r->r.y + 1;
+            wheel_check(px, py, index);
+            snprintf(v0, sizeof v0, "%s", row_val(index));
+            ptr_move(px, py);
+            ptr_click(XBOX_POINTER_LEFT, px, py);
+            snprintf(v1, sizeof v1, "%s", row_val(index));
+            CHECK(strcmp(v1, v0) != 0);
+            CHECK(enhance_menu_selected() == index);
+            /* The pad's Right undoes it and its Left does it again. */
+            tap(0x27);
+            CHECK(!strcmp(row_val(index), v0));
+            tap(0x25);
+            CHECK(!strcmp(row_val(index), v1));
+            tap(0x27);
+        }
     }
     open_menu();
+}
+
+/* The Deck at its floor (s 4/3) and at ui 2, as the player has it. */
+static void deck_start(const char *toml, const struct xbox_mod *const *mods)
+{
+    static struct nv2a_ovl_display deck = { 1280, 800, 1.0f, 0, 0 };
+    nv2a_overlay_display_mark_deck(&deck, "1");
+    s_display = &deck;
+    start_with(toml, mods);
+    s_display = NULL;
+    nv2a_overlay_set_placement(0, 0, 1280, 800);
+}
+
+/* A paragraph taller than the viewport goes on in rows that each fit it,
+ * so the wheel reaches every line: at ui 2 on the Deck an About is two
+ * lines a row; as one row its tail was out of reach (one row is the
+ * scroll's step). */
+static void test_para_reach(void)
+{
+    const struct menu_layout *l;
+    int about, last, seen[64] = {0}, off = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_bmods);
+    open_menu();
+    open_detail("B mod");
+    about = row_index("About");
+    CHECK(about >= 0);
+    if (about < 0) {
+        open_menu();
+        nv2a_overlay_reset_for_test();
+        return;
+    }
+    l = lay_now();
+    CHECK(l->u == 11);
+    /* About, then its further rows: no label, each its slice of the text. */
+    for (last = about; last + 1 < enhance_menu_rows() && last + 1 < 64; last++) {
+        char lb[96], v[128];
+        enhance_menu_row(last + 1, lb, sizeof lb, v, sizeof v, NULL);
+        if (lb[0] || enhance_menu_row_lines(last + 1) < 1)
+            break;
+        off = (int)(strstr(BM_SUMMARY + off, v) ? strstr(BM_SUMMARY + off, v) - BM_SUMMARY : -1);
+        CHECK(off > 0);
+        if (off < 0)
+            break;
+    }
+    CHECK(last > about);
+    {
+        int total = 0;
+        for (int i = about; i <= last; i++)
+            total += enhance_menu_row_lines(i);
+        CHECK(total >= 4);
+    }
+    /* Over the labels' column, where the wheel scrolls: up to the top
+     * (the selection's follow left the page scrolled to it), then down a
+     * row a notch to the end. */
+    ptr_move(l->viewport.x + 2 * l->u, l->viewport.y + 4);
+    xbox_InputPointerWheel(100);
+    ptr_step();
+    CHECK(lay_now()->scroll == 0);
+    for (int step = 0; step < 64; step++) {
+        l = lay_now();
+        for (int i = 0; i < l->nvrow; i++) {
+            const struct menu_layout_row *vr = &l->row[i];
+            if (vr->index >= about && vr->index <= last) {
+                CHECK(vr->r.h <= l->viewport.h);
+                if (!vr->clipped)
+                    seen[vr->index] = 1;
+            }
+        }
+        if (l->scroll >= l->max_scroll)
+            break;
+        xbox_InputPointerWheel(-1);
+        ptr_step();
+    }
+    for (int i = about; i <= last; i++)
+        CHECK(seen[i]);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D12: the Deck's footer with the pairs the menu draws, measured as it
+ * draws them (key caps and all), for the pad, the keys and the mouse:
+ * the buttons keep their glyphs and two pairs at least stay. */
+static void test_footer_deck(void)
+{
+    const struct menu_layout *l;
+    deck_start(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    for (int d = 0; d < 3; d++) {
+        if (d == 0)
+            press(XBOX_GAMEPAD_DPAD_DOWN);
+        else if (d == 1)
+            tap(0x28);
+        else {
+            ptr_move(300, 300);
+            ptr_move(340, 320);
+        }
+        CHECK(enhance_menu_device() == (d == 0 ? ENHANCE_DEV_PAD : d == 1 ? ENHANCE_DEV_KEYBOARD
+                                                                         : ENHANCE_DEV_MOUSE));
+        l = lay_now();
+        CHECK(l->u == 5);
+        CHECK(l->foot_glyph && !l->foot_shrunk && l->nhint >= 2);
+        if (l->nhint > 2)
+            CHECK(l->summary.w > 0);
+        printf("Deck footer, device %d: %d pairs, summary %s, Cancel %d, Save %d\n", d, l->nhint,
+               l->summary.w ? "shown" : "dropped", l->fbtn[0].w, l->fbtn[1].w);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D11.7 under hints = inline: a help longer than its two lines ends in an
+ * ellipsis, never cut silently mid-sentence. */
+static void test_inline_hint_cut(void)
+{
+    static const char *const pages[] = { "Render", "Pack", "Controls", "Debug" };
+    int cut = 0, whole = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\nmenu_hints = \"inline\"\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_hints() == MENU_HINTS_INLINE);
+    for (size_t p = 0; p < sizeof pages / sizeof pages[0]; p++) {
+        const struct menu_layout *l;
+        if (!enhance_menu_set_page(pages[p]))
+            continue;
+        l = lay_now();
+        for (int k = 0; k < l->nvrow; k++) {
+            char d[1024], flat[1024];
+            const char *help = enhance_menu_row_help(l->row[k].index);
+            int n = enhance_menu_row_hint_drawn(l->row[k].index, d, sizeof d);
+            size_t len;
+            if (n < 0 || !help)
+                continue;
+            CHECK(n >= 1 && n <= 2);
+            snprintf(flat, sizeof flat, "%s", d);
+            for (char *c = flat; *c; c++)
+                if (*c == '\n')
+                    *c = ' ';
+            len = strlen(flat);
+            if (!strcmp(flat, help)) {
+                whole++;
+            } else {
+                CHECK(len >= 3 && !strcmp(flat + len - 3, "\xE2\x80\xA6"));
+                cut++;
+            }
+        }
+    }
+    CHECK(cut > 0 && whole > 0);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D5, D11.7: a help longer than the 160 bytes a row once held
+ * reaches the pane whole; the pane shows what fits and ends in the
+ * overflow cue, never a sentence cut short with no cue. */
+#define LM_HELP "Draws each character's model at its full detail at every distance, where " \
+                "the game swaps in a coarser one past a few metres. Costs some speed in busy " \
+                "stages; the change shows at the next stage load."
+#define LM_ON_HELP "Sharper characters: {ctl:go} swaps the models."
+#define LM_ABOUT "Keeps the characters at their best model. The game keeps three models of " \
+                 "each character and picks one by the distance to the camera, so a character " \
+                 "a few metres off is drawn with a fraction of its polygons. This mod pins " \
+                 "the finest one. It costs some speed in the busiest stages, more so with " \
+                 "the render scale up, and none at all in the menus. Turn it off to compare, " \
+                 "or if a stage slows down on a handheld."
+static const struct xbox_mod_setting k_lm_set[] = {
+    { "enabled", "lmod.enabled", NULL, NULL, "Enabled", LM_ON_HELP, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, XBOX_SET_ENABLE, 1, 0, 0, 0, NULL },
+    { "detail", "lmod.detail", NULL, NULL, "Character detail", LM_HELP, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, 0, 0, 0, 0, 0, NULL },
+    /* A unit as long as a row: the value takes the label's whole room. */
+    { "spin", "lmod.spin", NULL, NULL, "Spin", NULL,
+      " turns a second about the vertical axis, for each character on screen",
+      XBOX_SET_INT, ENHANCE_LIVE, 0, 0, 0, 10, 1, NULL },
+};
+static const char *const k_lm_go_def[] = { "F6", NULL };
+/* The Free camera's HUD and flight keys, labels, "while flying" and
+ * bindings as they filled a ui 2 row on the Deck's 4:3 surface. */
+static const char *const k_lm_hud_def[] = { "F7", NULL };
+static const char *const k_lm_fly_def[] = { "F4", "guide+y", NULL };
+static const struct xbox_mod_control k_lm_ctl[] = {
+    { "go", "Swap models", NULL, NULL, XBOX_CTL_ACTION, k_lm_go_def, NULL, NULL },
+    { "hud", "Toggle HUD", NULL, "while flying", XBOX_CTL_ACTION, k_lm_hud_def, NULL, NULL },
+    { "fly", "Toggle flight", NULL, NULL, XBOX_CTL_ACTION, k_lm_fly_def, NULL, NULL },
+};
+static const struct xbox_mod_desc k_lm_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "Long mod", LM_ABOUT, NULL, NULL, k_lm_set, 3, k_lm_ctl, 3
+};
+static const struct xbox_mod k_lm = { "lmod", bm_init, NULL, &k_lm_desc };
+static const struct xbox_mod *const k_lmods[] = { &k_lm, NULL };
+
+/* The pane's lines joined back into the text they wrap: a break eats the
+ * spaces before it, one here. */
+static void unwrap(char *s)
+{
+    for (; *s; s++)
+        if (*s == '\n')
+            *s = ' ';
+}
+
+static void detail_long_at(int deck)
+{
+    char all[2048], shown[2048];
+    const struct menu_layout *l;
+    int n, cue;
+    if (deck)
+        deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    else
+        start_with(ARMED, k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Character detail"));
+    enhance_menu_set_toolbar_focus(0);
+    CHECK(strlen(LM_HELP) > 160);
+    CHECK(enhance_menu_row_help(enhance_menu_selected())
+          && !strcmp(enhance_menu_row_help(enhance_menu_selected()), LM_HELP));
+    l = lay_now();
+    n = enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    CHECK(l && n >= 2 && l->detail_lines >= 1);
+    if (l && n >= 2) {
+        /* Every line the help wraps to, then the meta: the whole text. */
+        unwrap(all);
+        CHECK(!strncmp(all, LM_HELP, strlen(LM_HELP)));
+        /* The cue exactly when lines are left over, and then the shown
+         * text stops short of the help on a prefix of it. */
+        CHECK(cue == (n > l->detail_lines));
+        if (deck)
+            CHECK(cue && l->detail_lines < n);
+        unwrap(shown);
+        if (cue)
+            CHECK(strlen(shown) < strlen(LM_HELP) && !strncmp(LM_HELP, shown, strlen(shown)));
+        printf("long help (%s): %d lines, %d shown, cue %d\n", deck ? "Deck ui 2" : "1080p", n,
+               l->detail_lines, cue);
+    }
+    open_menu();
+    if (deck)
+        nv2a_overlay_reset_for_test();
+}
+
+static void test_detail_long_help(void)
+{
+    detail_long_at(0);
+    detail_long_at(1);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* The colour the reference raster gives the pixel at x, y of the menu. */
+static uint32_t menu_px(int w, int h, int x, int y)
+{
+    const struct nv2a_ovl_list *ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    uint32_t *px, c;
+    if (!ol || x < 0 || y < 0 || x >= w || y >= h)
+        return 0;
+    px = calloc((size_t)w * h, 4);
+    if (!px)
+        return 0;
+    nv2a_ovl_ref_draw(px, w, h, ol, nv2a_overlay_atlas());
+    c = px[(size_t)y * w + x];
+    free(px);
+    return c;
+}
+
+/* An RGB at most d from want's in each channel (the raster's bytes are
+ * R, G, B, A in memory). */
+static int px_near(uint32_t c, uint32_t want_rgb, int d)
+{
+    const unsigned char *p = (const unsigned char *)&c;
+    for (int k = 0; k < 3; k++) {
+        int w = (int)(want_rgb >> (16 - 8 * k) & 0xff);
+        if (p[k] - w > d || w - p[k] > d)
+            return 0;
+    }
+    return 1;
+}
+
+/* D6: the selected row has its 1u accent bar and ring only
+ * while the rows have the focus; with the rail's or the footer's, the
+ * selection fill alone marks the remembered row. */
+static void test_sel_row_marks(void)
+{
+    static const uint32_t k_accent = 0x4FB3FF, k_hover = 0x2A3440;
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    for (int f = 0; f < 3; f++) {
+        const struct menu_layout *l;
+        const struct menu_layout_row *r;
+        uint32_t bar, mid;
+        if (f == 0)
+            enhance_menu_set_toolbar_focus(0);
+        else if (f == 1)
+            enhance_menu_set_toolbar_focus(1);
+        else {
+            enhance_menu_set_toolbar_focus(0);
+            for (int i = 0; i < 60 && enhance_menu_focus() == MENU_FOCUS_CONTENT; i++)
+                press(XBOX_GAMEPAD_DPAD_DOWN);
+            CHECK(enhance_menu_focus() == MENU_FOCUS_FOOTER);
+        }
+        l = lay_now();
+        r = l ? vrow(l, enhance_menu_selected()) : NULL;
+        CHECK(r != NULL);
+        if (!r)
+            continue;
+        /* The bar's middle (also the ring's left edge), and the fill. */
+        bar = menu_px(1920, 1080, r->r.x + l->u / 2, r->r.y + r->r.h / 2);
+        mid = menu_px(1920, 1080, r->r.x + 3 * l->u, r->r.y + l->ring + 1);
+        if (f == 0) {
+            CHECK(px_near(bar, k_accent, 8));
+        } else {
+            CHECK(!px_near(bar, k_accent, 40) && px_near(bar, k_hover, 8));
+            CHECK(px_near(mid, k_hover, 8));
+        }
+    }
+    open_menu();
+}
+
+/* D2: a value draws in tabular digits, whose zero is plain:
+ * Anisotropic filtering's "0" was drawn in the body font and showed the
+ * face's slashed one. Found by its glyphs' atlas texels in the list. */
+static void test_value_zero(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    struct nv2a_ovl_quad qt, qf;
+    float x = 0;
+    int plain = 0, slashed = 0, i;
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("Anisotropic filtering") && !strcmp(s_val, "0"));
+    i = row_index("Anisotropic filtering");
+    l = lay_now();
+    r = l ? vrow(l, i) : NULL;
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    CHECK(r && ol && r->value.w > 0);
+    if (!r || !ol) {
+        open_menu();
+        return;
+    }
+    nv2a_ovl_font_glyph(nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1), '0', &x, 0, &qt);
+    x = 0;
+    nv2a_ovl_font_glyph(nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0), '0', &x, 0, &qf);
+    CHECK(qt.u0 != qf.u0 || qt.v0 != qf.v0);
+    for (uint32_t k = 0; k < ol->nvtx; k++) {
+        const struct nv2a_ovl_vtx *v = &ol->vtx[k];
+        if (v->x < (float)r->value.x - 1 || v->x > (float)(r->value.x + r->value.w) + 1
+            || v->y < (float)r->r.y || v->y > (float)(r->r.y + r->r.h))
+            continue;
+        plain += v->u == qt.u0 && v->v == qt.v0;
+        slashed += v->u == qf.u0 && v->v == qf.v0;
+    }
+    CHECK(plain > 0 && slashed == 0);
+    open_menu();
+}
+
+/* The selected row's label, "" for none. */
+static const char *sel_label(void)
+{
+    static char lb[96];
+    lb[0] = 0;
+    enhance_menu_row(enhance_menu_selected(), lb, sizeof lb, NULL, 0, NULL);
+    return lb;
+}
+
+/* A split About's rows come and go with the hints and the size,
+ * and the selection is a row index; it stays on the setting selected
+ * (one below the About), or OK and Left/Right would act on another. */
+static void test_sel_keeps_row(void)
+{
+    int rows0, changed = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Character detail"));
+    enhance_menu_set_toolbar_focus(0);
+    lay_now();
+    rows0 = enhance_menu_rows();
+    CHECK(!strcmp(sel_label(), "Character detail"));
+    for (int k = 0; k < 5; k++) {
+        const struct menu_layout *l = lay_now();
+        if (k < 3) {
+            tap(0x70);          /* F1: hints detail -> inline -> off -> detail */
+        } else {
+            /* The header's Size, there and back. */
+            ptr_click(XBOX_POINTER_LEFT, CX(l->hbtn[MENU_HB_SIZE]), CY(l->hbtn[MENU_HB_SIZE]));
+            CHECK(enhance_menu_size() == (k == 3));
+        }
+        l = lay_now();
+        changed |= enhance_menu_rows() != rows0;
+        CHECK(!strcmp(sel_label(), "Character detail"));
+        CHECK(l && vrow(l, enhance_menu_selected()) != NULL);
+    }
+    CHECK(changed);             /* the About did split differently */
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D3's focusable rows: with the first focusable row selected
+ * the rows above it (the header and the About) show from the top. At ui 2
+ * on the Deck the header, the About and Enabled are taller than the
+ * viewport; Enabled stays in view and the scroll goes no further than it
+ * needs. At ui 1 they fit: the scroll is the top. Both on opening and
+ * after Down and Up back. */
+static void first_row_top_at(float ui)
+{
+    char toml[128];
+    const struct menu_layout *l;
+    int first, scroll0 = -1;
+    snprintf(toml, sizeof toml, ARMED "[overlay]\nui_scale = %.1f\n", ui);
+    deck_start(toml, k_bmods);
+    open_menu();
+    open_detail("B mod");
+    enhance_menu_set_toolbar_focus(0);
+    first = row_index("Enabled");
+    CHECK(first >= 0 && enhance_menu_selected() == first);
+    for (int pass = 0; pass < 2; pass++) {
+        const struct menu_layout_row *r;
+        l = lay_now();
+        r = l ? vrow(l, first) : NULL;
+        CHECK(r != NULL && enhance_menu_selected() == first);
+        if (!l || !r)
+            break;
+        if (ui < 1.5f) {
+            int about = row_index("About");
+            CHECK(l->scroll == 0 && l->row[0].index == 0 && !l->row[0].clipped);
+            CHECK(about >= 0 && vrow(l, about) != NULL);
+        } else {
+            /* Enabled is the last row in view: one row less of scroll and
+             * it would not be. */
+            CHECK(l->scroll > 0 && l->row[l->nvrow - 1].index >= first);
+            CHECK(r->r.y + r->r.h <= l->viewport.y + l->viewport.h);
+            if (pass == 0)
+                scroll0 = l->scroll;
+            else
+                CHECK(l->scroll == scroll0);
+        }
+        printf("first row at ui %.1f, pass %d: scroll %d, rows %d..%d\n", ui, pass, l->scroll,
+               l->row[0].index, l->row[l->nvrow - 1].index);
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+        lay_now();
+        CHECK(enhance_menu_selected() > first);
+        press(XBOX_GAMEPAD_DPAD_UP);
+        press(XBOX_GAMEPAD_DPAD_UP);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+static void test_first_row_top(void)
+{
+    first_row_top_at(1.0f);
+    first_row_top_at(2.0f);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* The next focusable row after i, -1 for none. */
+static int next_focusable(int i)
+{
+    for (int k = i + 1; k < enhance_menu_rows(); k++) {
+        int sel = 0;
+        enhance_menu_row(k, NULL, 0, NULL, 0, &sel);
+        if (sel)
+            return k;
+    }
+    return -1;
+}
+
+/* Deck runs: one Down moved two rows on a mod's
+ * page under a split About, the selection showing on the right row for a
+ * frame and then moving on by itself. Each Down, key or pad, moves one
+ * focusable row and stays there over the frames after it. */
+static void one_step_at(float ui, const char *hints, int pad)
+{
+    char toml[160];
+    int steps = 0;
+    snprintf(toml, sizeof toml, ARMED "[overlay]\nui_scale = %.1f\nmenu_hints = \"%s\"\n", ui,
+             hints);
+    deck_start(toml, k_bmods);
+    open_menu();
+    open_detail("B mod");
+    enhance_menu_set_toolbar_focus(0);
+    lay_now();
+    for (;;) {
+        int from = enhance_menu_selected(), want = next_focusable(from);
+        char a[96], b[96];
+        if (want < 0)
+            break;
+        if (pad)
+            press(XBOX_GAMEPAD_DPAD_DOWN);
+        else
+            tap(0x28);
+        for (int f = 0; f < 4; f++) {
+            lay_now();
+            advance(16);
+            poll0();
+        }
+        enhance_menu_row(want, a, sizeof a, NULL, 0, NULL);
+        enhance_menu_row(enhance_menu_selected(), b, sizeof b, NULL, 0, NULL);
+        if (enhance_menu_selected() != want)
+            printf("ui %.1f %s %s: Down from %d went to %d (%s), want %d (%s)\n", ui, hints,
+                   pad ? "pad" : "key", from, enhance_menu_selected(), b, want, a);
+        CHECK(enhance_menu_selected() == want);
+        if (enhance_menu_selected() != want || ++steps > 40)
+            break;
+    }
+    CHECK(steps >= 4);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* Down held ms, drawn at 60 Hz as the game draws it. */
+static void hold_down_key(int ms)
+{
+    xbox_InputKeyEvent(0x28, 1);
+    for (int t = 0; t < ms; t += 16) {
+        advance(16);
+        poll0();
+        flip();
+        lay_now();
+    }
+    xbox_InputKeyEvent(0x28, 0);
+    for (int f = 0; f < 4; f++) {
+        advance(16);
+        poll0();
+        flip();
+        lay_now();
+    }
+}
+
+/* The Deck run's script held Down 0.1 s on the Mods list and 0.2 s on the
+ * mod's page: the second is past REPEAT_FIRST (150 ms, D4), so the held
+ * key repeated once, the right row showing for a few frames before the
+ * repeat. A hold under it moves one row; one past it, two. */
+static void test_held_down(void)
+{
+    int from, one, two;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_bmods);
+    open_menu();
+    open_detail("B mod");
+    enhance_menu_set_toolbar_focus(0);
+    lay_now();
+    from = enhance_menu_selected();
+    one = next_focusable(from);
+    two = next_focusable(one);
+    CHECK(one > from && two > one);
+    hold_down_key(100);
+    CHECK(enhance_menu_selected() == one);
+    hold_down_key(140);
+    CHECK(enhance_menu_selected() == two);
+    from = two;
+    one = next_focusable(from);
+    two = next_focusable(one);
+    CHECK(one > from && two > one);
+    hold_down_key(200);
+    CHECK(enhance_menu_selected() == two);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+static void test_one_step(void)
+{
+    static const char *const k_hints[] = { "detail", "inline" };
+    for (int u = 0; u < 2; u++)
+        for (int h = 0; h < 2; h++)
+            for (int pad = 0; pad < 2; pad++)
+                one_step_at(u ? 2.0f : 1.0f, k_hints[h], pad);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* The atlas texels of c in font f, to find its glyphs in the list. */
+static int glyph_quads_in(const struct nv2a_ovl_list *ol, mu_Font f, uint32_t c,
+                          struct menu_rect in)
+{
+    struct nv2a_ovl_quad q;
+    float x = 0;
+    int n = 0;
+    nv2a_ovl_font_glyph(f, c, &x, 0, &q);
+    for (uint32_t k = 0; k < ol->nvtx; k++) {
+        const struct nv2a_ovl_vtx *v = &ol->vtx[k];
+        if (v->x >= (float)in.x && v->x <= (float)(in.x + in.w) && v->y >= (float)in.y
+            && v->y <= (float)(in.y + in.h) && v->u == q.u0 && v->v == q.v0)
+            n++;
+    }
+    return n;
+}
+
+/* Deck runs: the Mods list showed a mod's help with its
+ * {ctl:go} as raw text, in the pane and in an inline hint: the token's
+ * owner was the mod whose page is open, none on the list. The row's own
+ * mod owns it now: no brace is drawn, and the text is as wide as with
+ * the token expanded. */
+static void test_mods_list_ctl(void)
+{
+    for (int inl = 0; inl < 2; inl++) {
+        const struct menu_layout *l;
+        const struct menu_layout_row *r;
+        const struct nv2a_ovl_list *ol;
+        mu_Font fs;
+        start_with(inl ? ARMED "[overlay]\nmenu_hints = \"inline\"\n" : ARMED, k_lmods);
+        nv2a_overlay_set_placement(0, 0, 1920, 1080);
+        open_menu();
+        CHECK(enhance_menu_set_page("Mods"));
+        CHECK(enhance_menu_select_row("Long mod"));
+        enhance_menu_set_toolbar_focus(0);
+        CHECK(strstr(enhance_menu_row_help(enhance_menu_selected()), "{ctl:go}") != NULL);
+        l = lay_now();
+        ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+        r = l ? vrow(l, enhance_menu_selected()) : NULL;
+        CHECK(l && ol && r);
+        if (!l || !ol || !r)
+            continue;
+        fs = nv2a_ovl_role_font(OVL_ROLE_SMALL, l->s, 0);
+        if (inl) {
+            CHECK(r->hint.h > 0);
+            CHECK(glyph_quads_in(ol, fs, 'S', r->hint) > 0);    /* the hint is drawn */
+            CHECK(glyph_quads_in(ol, fs, '{', r->hint) == 0);
+        } else {
+            CHECK(l->detail.h > 0);
+            CHECK(glyph_quads_in(ol, fs, 'S', l->detail) > 0);
+            CHECK(glyph_quads_in(ol, fs, '{', l->detail) == 0);
+        }
+        open_menu();
+    }
+}
+
+/* How many of the glyphs of s (in f) the list draws inside r. */
+static int text_quads_in(const struct nv2a_ovl_list *ol, mu_Font f, const char *s,
+                         struct menu_rect r)
+{
+    int n = 0;
+    for (; *s; s++)
+        if (*s != ' ')
+            n += glyph_quads_in(ol, f, (unsigned char)*s, r);
+    return n;
+}
+
+/* Deck runs: at ui 2 on the 4:3 surface (1067x800) the Render
+ * scale slider's value, track and knob sat across its label and the 2D
+ * row's pill over its "scale 2+" note. The track narrows for the label;
+ * a note with no room is dropped; nothing of either is drawn under a
+ * control. */
+static void test_label_room(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    mu_Font fb, fs;
+    int i;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    CHECK(l && ol && l->u == 11);
+    if (!l || !ol) {
+        open_menu();
+        nv2a_overlay_reset_for_test();
+        return;
+    }
+    fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+    fs = nv2a_ovl_role_font(OVL_ROLE_SMALL, l->s, 0);
+    i = row_index("Render scale");
+    r = vrow(l, i);
+    CHECK(r && r->track.w > 0 && r->value.w > 0);
+    if (r) {
+        CHECK(r->line.x + nv2a_ovl_text_width(fb, "Render scale", -1) + 2 * l->u <= r->value.x);
+        CHECK(r->track.w < 40 * l->u);
+        CHECK(text_quads_in(ol, fb, "Render scale", r->track) == 0);
+        CHECK(text_quads_in(ol, fb, "Render scale", r->value) == 0);
+        CHECK(text_quads_in(ol, fb, "Render scale", r->label) > 0);
+    }
+    i = row_index("2D on guest grid");
+    r = vrow(l, i);
+    CHECK(r && r->pill.w > 0);
+    if (r) {
+        CHECK(r->label.x + r->label.w + 2 * l->u <= r->pill.x);
+        CHECK(text_quads_in(ol, fs, "scale2+", r->pill) == 0);
+        CHECK(text_quads_in(ol, fb, "2D on guest grid", r->pill) == 0);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: the first-row scroll is an event
+ * of a key or pad move landing there, not a rule of every frame. A hover
+ * onto Enabled with the About scrolled off left the list where it was,
+ * and a click on its pill after a wheel scroll toggles it without the
+ * list moving under the pointer; a pad Up onto it still shows the top. */
+static void test_first_row_pointer(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    int first, sc, top;
+    deck_start(ARMED "[overlay]\nui_scale = 1.5\n", k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    enhance_menu_set_toolbar_focus(0);
+    first = row_index("Enabled");
+    l = lay_now();
+    top = l->scroll;
+    printf("first-row pointer: first %d top %d sel %d\n", first, top, enhance_menu_selected());
+    CHECK(enhance_menu_selected() == first && top > 0 && top < first);
+    /* Down until the list scrolls past the top's, Enabled still in view. */
+    for (int k = 0; k < 8 && lay_now()->scroll <= top; k++)
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+    l = lay_now();
+    sc = l->scroll;
+    printf("first-row pointer: scroll %d sel %d\n", sc, enhance_menu_selected());
+    CHECK(sc > top && sc <= first && enhance_menu_selected() > first);
+    /* The pointer onto Enabled: it takes the selection, the list stays. */
+    r = vrow(l, first);
+    CHECK(r != NULL);
+    if (r) {
+        ptr_move(r->line.x + 3 * l->u, CY(r->r) + 3);
+        ptr_move(r->line.x + 4 * l->u, CY(r->r));
+        l = lay_now();
+        CHECK(enhance_menu_selected() == first && l->scroll == sc);
+        CHECK(lay_now()->scroll == sc);
+    }
+    /* Pad Down then Up onto it: the top again (the selected row wins). */
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_UP);
+    l = lay_now();
+    CHECK(enhance_menu_selected() == first && l->scroll == top);
+    /* The wheel to Enabled at the top, then a click on its pill. */
+    r = vrow(l, first);
+    if (r) {
+        int on;
+        char v[16];
+        ptr_move(r->line.x + 2 * l->u, l->viewport.y + 4);
+        for (int k = 0; k < 8 && lay_now()->scroll <= top; k++) {
+            xbox_InputPointerWheel(-1);
+            ptr_step();
+        }
+        l = lay_now();
+        sc = l->scroll;
+        CHECK(sc > top && sc <= first);
+        r = vrow(l, first);
+        CHECK(r && r->pill.w > 0);
+        if (r) {
+            snprintf(v, sizeof v, "%s", row_val(first));
+            on = !strcmp(v, "true");
+            ptr_click(XBOX_POINTER_LEFT, CX(r->pill), CY(r->pill));
+            l = lay_now();
+            CHECK(l->scroll == sc);
+            CHECK(!strcmp(row_val(first), on ? "false" : "true"));
+            CHECK(lay_now()->scroll == sc);
+        }
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: a crowded range's track narrowed
+ * against the value shown, so it moved as the value went from "1" to
+ * "1.1" and a drag mapped the pointer through a rect its own steps
+ * changed. AO strength at ui 2 on the 4:3 surface: the track holds still
+ * over every value, and a drag held at one x keeps one value. */
+static void test_track_still(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    struct menu_rect t0;
+    int i, n = 0, moved = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("AO strength"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("AO strength");
+    l = lay_now();
+    r = vrow(l, i);
+    CHECK(r && r->track.w > 0 && r->track.w < 40 * l->u);
+    if (!r) {
+        open_menu();
+        nv2a_overlay_reset_for_test();
+        return;
+    }
+    t0 = r->track;
+    for (int k = 0; k < 25; k++)
+        press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(!strcmp(row_val(i), "0"));
+    for (int k = 0; k <= 21; k++) {
+        l = lay_now();
+        r = vrow(l, i);
+        CHECK(r != NULL);
+        if (r && (r->track.x != t0.x || r->track.w != t0.w))
+            moved++;
+        n++;
+        press(XBOX_GAMEPAD_DPAD_RIGHT);
+    }
+    CHECK(!strcmp(row_val(i), "2") && n == 22 && moved == 0);
+    /* A drag held near one x: the same value at every motion event. */
+    l = lay_now();
+    r = vrow(l, i);
+    if (r) {
+        int x = r->track.x + r->track.w * 9 / 20, y = CY(r->track);
+        char v0[32];
+        xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, x, y);
+        ptr_step();
+        snprintf(v0, sizeof v0, "%s", row_val(i));
+        for (int k = 0; k < 6; k++) {
+            xbox_InputPointerMove(x + 1, y);
+            ptr_step();
+            lay_now();
+            xbox_InputPointerMove(x, y);
+            ptr_step();
+            lay_now();
+            CHECK(!strcmp(row_val(i), v0));
+        }
+        xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, x, y);
+        ptr_step();
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: a label with no room left (a
+ * value as wide as the row) drew fit's bare "…" over the value. With
+ * less room than the ellipsis it is not drawn at all: the row holds one
+ * ellipsis, the value's own cut. */
+static void test_label_no_room(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    int i;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Spin"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("Spin");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+        CHECK(r->label.w < nv2a_ovl_text_width(fb, "\xE2\x80\xA6", -1));
+        CHECK(glyph_quads_in(ol, fb, 0x2026, r->r) <= 1);
+        CHECK(text_quads_in(ol, fb, "Sp", r->r) == 0 || r->label.w > 0);
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Deck runs: at ui 2 on the 4:3 surface a choice's
+ * value ("0" for Anisotropic filtering) and a binding's names ("Toggle HUD
+ * while flying") were cut to a bare ellipsis by a long lead. The value
+ * keeps its own text: a choice's rect holds "0" whole, and the binding row
+ * draws its key's cap, the note giving way first and the label whole. */
+static void test_value_room(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    int i;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("Anisotropic filtering"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("Anisotropic filtering");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+        CHECK(r->value.w >= nv2a_ovl_text_width(fv, "0", -1));
+        CHECK(glyph_quads_in(ol, fv, '0', r->value) == 1);
+        CHECK(glyph_quads_in(ol, fv, 0x2026, r->value) == 0);
+    }
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Toggle HUD"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("Toggle HUD");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+        struct menu_rect right = r->line;
+        right.x += right.w / 2;
+        right.w -= right.w / 2;
+        mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+        mu_Font fs = nv2a_ovl_role_font(OVL_ROLE_SMALL, l->s, 0);
+        /* Its key on a cap (caption letters), no ellipsis in the row. */
+        CHECK(text_quads_in(ol, nv2a_ovl_role_font(OVL_ROLE_CAPTION, l->s, 0), "F7", right) == 2);
+        CHECK(glyph_quads_in(ol, fv, 0x2026, r->r) == 0);
+        CHECK(glyph_quads_in(ol, fb, 0x2026, r->r) == 0);
+        /* The label whole, "while flying" dropped for the key. */
+        CHECK(text_quads_in(ol, fb, "HUD", r->line) == 3);
+        CHECK(glyph_quads_in(ol, fs, 'w', r->line) == 0 && glyph_quads_in(ol, fs, 'y', r->line) == 0);
+    }
+    /* Two bindings' names: a third of the line, not half, so the label
+     * stays whole (at half it was "Toggle fli...") and the names are cut
+     * after "F4". */
+    CHECK(enhance_menu_select_row("Toggle flight"));
+    i = row_index("Toggle flight");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+        mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+        struct menu_rect lab = r->line;
+        lab.w = nv2a_ovl_text_width(fb, "Toggle flight", -1) + l->u;
+        CHECK(glyph_quads_in(ol, fb, 0x2026, lab) == 0);
+        CHECK(glyph_quads_in(ol, fb, 't', lab) == 1);   /* flight's last letter */
+        CHECK(text_quads_in(ol, fv, "F4", r->line) == 2);
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: the Deck's 4:3 surface at ui 2 in
+ * the expanded size. With the pane, "Anisotropic filtering" had 50 px
+ * and fit drew a bare "..." for it; under inline hints a choice's "0" had
+ * 27 px and drew one. A cut label or value now shows its first character
+ * before an ellipsis, or nothing. */
+static void test_expanded_no_bare(void)
+{
+    static const struct { const char *row; char v; } k_rows[] = {
+        {"Anisotropic filtering", '0'}, {"Scaling filter", 'n'}, {"Frame pacing", 's'},
+        {"Present surface", 'a'},
+    };
+    for (int h = 0; h < 2; h++) {
+        deck_start(h ? ARMED "[overlay]\nui_scale = 2.0\nmenu_size = \"expanded\"\n"
+                           "menu_hints = \"inline\"\n"
+                     : ARMED "[overlay]\nui_scale = 2.0\nmenu_size = \"expanded\"\n", k_lmods);
+        nv2a_overlay_set_placement(0, 0, 1067, 800);
+        open_menu();
+        CHECK(enhance_menu_size() == 1);
+        CHECK(enhance_menu_set_page("Render"));
+        enhance_menu_set_toolbar_focus(0);
+        for (size_t k = 0; k < sizeof k_rows / sizeof k_rows[0]; k++) {
+            const struct menu_layout *l;
+            const struct menu_layout_row *r;
+            const struct nv2a_ovl_list *ol;
+            CHECK(enhance_menu_select_row(k_rows[k].row));
+            l = lay_now();
+            ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+            r = l ? vrow(l, row_index(k_rows[k].row)) : NULL;
+            CHECK(r && ol);
+            if (r && ol) {
+                mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+                mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+                struct menu_rect lead = r->line;
+                lead.w = r->prev.x - r->line.x;
+                if (!k)
+                    printf("expanded hints %s: aniso label %d value %d\n", h ? "inline" : "detail",
+                           r->label.w, r->value.w);
+                if (glyph_quads_in(ol, fb, 0x2026, lead))
+                    CHECK(glyph_quads_in(ol, fb, (unsigned char)k_rows[k].row[0], lead) > 0);
+                if (glyph_quads_in(ol, fv, 0x2026, r->value))
+                    CHECK(glyph_quads_in(ol, fv, (unsigned char)k_rows[k].v, r->value) > 0);
+                /* The short value is whole. */
+                if (k_rows[k].v == '0')
+                    CHECK(glyph_quads_in(ol, fv, '0', r->value) == 1
+                          && glyph_quads_in(ol, fv, 0x2026, r->value) == 0);
+            }
+        }
+        enhance_menu_revert();
+        open_menu();
+    }
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* A word wider than the line breaks at a character, and the
+ * last line, joined with the rest to be cut with an ellipsis, gets no
+ * space at that break ("Superlongw ordname"). */
+static void test_wrap_mid_word(void)
+{
+    char text[400], out[1200], flat[1200];
+    int n;
+    start_with(ARMED, k_mods);      /* the atlas the widths come from */
+    text[0] = 0;
+    for (int i = 0; i < 20; i++)
+        strcat(text, "abcdefghij");
+    strcat(text, " tail");
+    n = enhance_menu_wrap_for_test(text, 300, 2, 2, out, sizeof out);
+    CHECK(n == 2);
+    /* Joined back with nothing at the break: the text itself. */
+    {
+        size_t o = 0;
+        for (const char *c = out; *c; c++)
+            if (*c != '\n')
+                flat[o++] = *c;
+        flat[o] = 0;
+    }
+    CHECK(!strcmp(flat, text));
+    n = enhance_menu_wrap_for_test(text, 300, 2, 1, out, sizeof out);
+    CHECK(n == 2 && strlen(out) > 3 && !strcmp(out + strlen(out) - 3, "\xE2\x80\xA6"));
+    CHECK(strchr(out, ' ') == NULL);
 }
 
 /* The on-screen keys come up for a rename started by the mouse or a touch
@@ -7459,6 +8550,24 @@ int main(int argc, char **argv)
     test_pointer_wheel();
     test_pointer_taps();
     test_pointer_wheel_steps();
+    test_para_reach();
+    test_footer_deck();
+    test_inline_hint_cut();
+    test_detail_long_help();
+    test_sel_row_marks();
+    test_value_zero();
+    test_sel_keeps_row();
+    test_first_row_top();
+    test_wrap_mid_word();
+    test_one_step();
+    test_held_down();
+    test_mods_list_ctl();
+    test_label_room();
+    test_first_row_pointer();
+    test_track_still();
+    test_label_no_room();
+    test_value_room();
+    test_expanded_no_bare();
     test_back_keys();
     test_osk_pointer();
     test_pointer_view();

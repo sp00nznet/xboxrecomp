@@ -133,7 +133,7 @@ enum enhance_menu_event {
     ENHANCE_EV_CLEAR,       /* X, Delete: clear an action's bindings */
     ENHANCE_EV_CLOSE,       /* the header's close: asks first when unsaved */
     ENHANCE_EV_CANCEL,      /* View (on release), Shift+Esc: leave, asking first */
-    ENHANCE_EV_HINTS,       /* L3 (on release), F1, the header's ?: hints inline or as a tooltip */
+    ENHANCE_EV_HINTS,       /* L3 (on release), F1, the header's ?: detail, inline, off */
     ENHANCE_EV_SIZE         /* R3 (on release), the header's size button: compact or expanded */
 };
 
@@ -183,6 +183,24 @@ void enhance_menu_revert(void);
 #define ENHANCE_ROW_NONDEFAULT 0x2  /* differs from the stock value */
 #define ENHANCE_ROW_FORCED     0x4  /* the environment sets it: read only */
 int  enhance_menu_row_state(int i);
+/* The lines row i takes: a paragraph row's wrapped lines (a mod's About,
+ * or its part in this row when it goes on in the next), 1 for any other
+ * row, 0 when i is out of range. */
+int  enhance_menu_row_lines(int i);
+/* Row i's inline hint as the last draw laid it out: its lines joined by
+ * newlines, the last ending in an ellipsis when text was left. Returns
+ * the lines, -1 when the row shows no hint. */
+int  enhance_menu_row_hint_drawn(int i, char *out, size_t n);
+/* The detail pane as the last draw laid it out (D5): every line its text
+ * wraps to, joined by newlines, into all; the lines it shows, the last
+ * cut before the overflow cue when there are more, into shown; *cue 1
+ * when the cue is drawn. Returns the lines in all, -1 with no pane. */
+int  enhance_menu_detail_drawn(char *all, size_t an, char *shown, size_t sn, int *cue);
+/* text wrapped to w px in the small font at scale 1, at most n lines,
+ * as an inline hint is (cut 1: the last ends in an ellipsis when text is
+ * left; 2: that line joined with the rest, not fitted). The lines joined
+ * by newlines into out; returns them. For the ctests. */
+int  enhance_menu_wrap_for_test(const char *text, int w, int n, int cut, char *out, size_t on);
 /* The unsaved-changes dialog: -1 when closed, else the focused button
  * (0 Exit without saving, 1 Exit and Save, 2 Go Back). */
 int  enhance_menu_dialog(void);
@@ -190,9 +208,9 @@ const char *enhance_menu_dialog_text(void);     /* its body, "" when closed */
 /* A section's intro, NULL for none. */
 const char *enhance_menu_page_intro_text(int page);
 /* 1 when hints show inline under the rows (L3, F1 and the header's ?
- * flip tooltip or off to inline and back to tooltip). */
+ * cycle the detail pane, inline and off). */
 int  enhance_menu_hints_inline(void);
-/* overlay.menu_hints (D11): 0 tooltip, 1 inline, 2 off (enum menu_hints). */
+/* overlay.menu_hints (D5): 0 detail, 1 inline, 2 off (enum menu_hints). */
 int  enhance_menu_hints(void);
 /* The focused region (D3, enum menu_focus): 0 content, 1 toolbar, 2 footer. */
 int  enhance_menu_focus(void);
@@ -200,8 +218,6 @@ int  enhance_menu_focus(void);
 int  enhance_menu_footer_selected(void);
 /* The latest device (ENHANCE_DEV_*): the footer's glyphs and hints follow it. */
 int  enhance_menu_device(void);
-/* 1 when the selected row's tooltip card shows at now_ms (D11). */
-int  enhance_menu_tooltip(uint64_t now_ms);
 /* 1 while the on-screen keyboard is up over the name field (D4). */
 int  enhance_menu_osk(void);
 /* The geometry of the last draw (enhance_menu_layout.h), NULL before one:
@@ -211,12 +227,9 @@ const struct menu_layout *enhance_menu_last_layout(void);
 /* The size mode (D2): 0 compact, 1 expanded. R3 and the header's button
  * flip it; overlay.menu_size keeps it across runs. */
 int  enhance_menu_size(void);
-/* The section toolbar holds the focus (Q10): it unfolds with its labels.
+/* The section rail holds the focus (Q10); its width stays the mode's (D1).
  * B at a section's top level puts it there; the screenshots set it. */
 void enhance_menu_set_toolbar_focus(int on);
-/* 1 while the toolbar shows its labels: the focus, or the 1.5 s after a
- * section change (the LB/RB peek). */
-int  enhance_menu_toolbar_open(uint64_t now_ms);
 /* The key and its TOML literal for each pending change, as Save would
  * write them (NULL value: the key is removed); returns the count. */
 int  enhance_menu_pending(const char **keys, const char **values, int max);

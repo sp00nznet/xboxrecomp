@@ -201,8 +201,8 @@ the stock settings, `present.pacing = "spin"` included.
 | `overlay.stats` | bool | the stats strip in the window's top right corner: fps, frame ms (average and worst of the last second), pacing, scale and backend, at 2 Hz; never in a frame dump | `false` | `RECOMP_OVERLAY_STATS` |
 | `overlay.ui_scale` | number | the menu's and the overlays' size over the automatic scale (`overlay.ui_fit`), 0.75 to 2 in quarter steps: larger for a TV across the room. Live from the menu: the font atlas is baked again between frames | `1` | `RECOMP_OVERLAY_UI_SCALE` |
 | `overlay.ui_fit` | string | what the automatic scale follows: `"display"` (the larger of the output height over 1080 and the display's floor: the OS's UI scale, and on a Steam Deck's own 1280x800 panel (`SteamDeck=1` or its SMBIOS names) its 216 ppi over 160, held to the output height over 600; [Overlay scale](#overlay-scale)) or `"output"` (the output height over 1080 alone, the rule before the display floor; the height shown, so under gamescope the window's lines after the compositor's fit to the screen). Live from the menu, like `overlay.ui_scale` | `"display"` | `RECOMP_OVERLAY_UI_FIT` |
-| `overlay.menu_size` | string | `"compact"` (a panel at the left, the game beside it) or `"expanded"` (the whole window over a dimmed game). R3 in the menu flips it and writes this key at once, alone; not with `RECOMP_CONFIG=none` | `"compact"` | none |
-| `overlay.menu_hints` | string | where the menu shows the selected row's help: `"tooltip"` (a card beside the row, 350 ms after a pad or key selection settles, 500 ms after the mouse rests), `"inline"` (a line under every row) or `"off"`. L3 (on release), F1 and the header's `?` flip between tooltip and inline (from off: inline) and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"tooltip"` | none |
+| `overlay.menu_size` | string | `"compact"` (a panel at the left, the game beside it) or `"expanded"` (most of the window over a dimmed game, the help in a column beside the rows). R3 and the header's button flip it and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"compact"` | `RECOMP_OVERLAY_MENU_SIZE` |
+| `overlay.menu_hints` | string | where the menu shows the focused row's help: `"detail"` (a pane under the rows, or a column beside them in the expanded size; it never covers a row), `"inline"` (each row's help under it, up to two lines) or `"off"`. `"tooltip"`, the card this pane replaced, is read as `"detail"`. L3 (on release), F1 and the header's `?` cycle detail, inline and off and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"detail"` | `RECOMP_OVERLAY_MENU_HINTS` |
 | `menu.enabled` | bool | the in-game menu, opened by the `menu.open` action ([In-game menu](#in-game-menu-menuenabled)) | `false` | `RECOMP_MENU` |
 | `padrec.clock` | string | the clock an in-game pad record is timed by ([Pad recordings](#pad-recordings)): `"auto"` (the game's `pad_clock`, else `poll` on the game's own pad poll, `flip` on the USB model when flips count, else `poll`), `"poll"` or `"flip"` | `"auto"` | `RECOMP_PADREC_CLOCK` |
 | `padrec.start` | string | when a record or playback started from the menu's Recordings page begins: `"menu_close"` (as the menu closes) or `"now"`; the shortcuts start at once | `"menu_close"` | `RECOMP_PADREC_START` |
@@ -1450,7 +1450,7 @@ a second after the close.
 | Y | F5, Ctrl+S, Cmd+S | Save |
 | X | Delete | clear an action's bindings |
 | View (on release) | Shift+Esc | Cancel: close, asking first when something is unsaved |
-| L3 (on release) | F1 | the hints: tooltip or inline (`overlay.menu_hints`) |
+| L3 (on release) | F1 | the hints: detail, inline or off (`overlay.menu_hints`) |
 | R3 (on release) | | the size: compact or expanded (`overlay.menu_size`) |
 
 In the toolbar, Up and Down (or LB and RB) walk the sections and A or
@@ -1487,20 +1487,27 @@ the text cursor. Shift gives one capital. Under Steam (`SteamGameId`, or
 its keys, and the right button cancels.
 
 `RECOMP_TRACE=menu_input` prints the menu's input as it happens: the
-device each event came from, focus moves, pointer hits and clicks, the
-tooltip's shows and the text field's input.
+device each event came from, focus moves, pointer hits and clicks and
+the text field's input.
 
 The menu comes in two sizes. Compact is a panel down the window's left,
-the game in view beside it; expanded fills the window over the game
-dimmed. The header names the game (the window title), and its buttons
-are the hints, the size and close. The sections sit in a toolbar down
-the panel's left: icons while the rows have the focus, unfolded with
-their names when the toolbar has it, drawn over the rows' left edge so
-the rows do not move. LB and RB unfold it for 1.5 s to show where they
-went. The footer holds the selected row's help, the unsaved count, and
-Cancel and Save with the input that fires them (View and Y on a pad,
-Shift+Esc and F5 on the keyboard). Everything scales with the
-automatic scale times `overlay.ui_scale` ([Overlay scale](#overlay-scale)).
+the game in view beside it; expanded fills most of the window over the
+game dimmed. The header is a breadcrumb, `Enhancements · <game> ›
+<section>` with the section shown (the section alone in a narrow
+window), and its buttons are the hints, the size and close. The sections
+sit in a rail down the panel's left: icons in the compact size, icons and
+names in the expanded one, at a width the focus never changes. Nothing
+covers a row but the unsaved-changes dialog and the on-screen keyboard:
+the focused row's help, its default and when it applies sit in a detail
+pane under the rows (a column beside them when expanded, with room), and
+a help longer than the pane ends in `…` and the right stick. The footer
+holds the device's controls, the unsaved count or a status, and Cancel
+and Save with the input that fires them (View and Y on a pad, Shift+Esc
+and F5 on the keyboard); when it is short of room the controls past the
+second go first, then the count. Every size is a whole number of grid
+units (four pixels at 1080 lines) and every run of text on a row sits on
+one baseline. Everything scales with the automatic scale times
+`overlay.ui_scale` ([Overlay scale](#overlay-scale)).
 
 <a id="overlay-scale"></a>
 **Overlay scale.** The theme's sizes are set for 1080 lines; the

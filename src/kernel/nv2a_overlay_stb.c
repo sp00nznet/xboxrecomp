@@ -26,3 +26,17 @@ int nv2a_ovl_stb_all_packed(const stbrp_rect *r, int n)
             return 0;
     return 1;
 }
+
+/* A box the bake packs beside the font's glyphs (the plain tabular zero):
+ * its size before the pack, its place after it. */
+void nv2a_ovl_stb_rect_size(stbrp_rect *r, int w, int h)
+{
+    r->w = w;
+    r->h = h;
+}
+
+void nv2a_ovl_stb_rect_pos(const stbrp_rect *r, int *x, int *y)
+{
+    *x = r->x;
+    *y = r->y;
+}

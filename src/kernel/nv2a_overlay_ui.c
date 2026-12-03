@@ -39,7 +39,8 @@ const struct nv2a_ovl_theme nv2a_ovl_theme_default = {
     .bad = RGBA(0xFF6B6B, 255),
     .good = RGBA(0x7BD88F, 255),
     .radius = 10, .pad = 16, .gap = 8, .row_h = 44,
-    .font_title = 30, .font_body = 22, .font_small = 17,
+    /* Ems (D2): the boxes the old pixel sizes 30, 22 and 17 named. */
+    .font_title = 24, .font_body = 18, .font_small = 14, .font_caption = 12,
     .shadow_alpha = 0.35f, .shadow = 12,
 };
 
@@ -486,9 +487,10 @@ static int conv_text(struct conv *c, const mu_TextCommand *t)
 {
     const char *s = t->str, *end = s + strlen(t->str);
     float x = (float)t->pos.x;
-    /* The baseline on a whole pixel keeps every glyph's rows on the
-     * atlas's rows at the baked size. */
-    float y = floorf((float)t->pos.y + nv2a_ovl_font_ascent(t->font) + 0.5f);
+    /* pos is the line's top; the baseline comes from the face's metrics
+     * in the font's line box (D2), on a whole pixel, which keeps every
+     * glyph's rows on the atlas's rows at the baked size. */
+    float y = (float)nv2a_ovl_text_baseline(t->font, t->pos.y, nv2a_ovl_text_height(t->font));
     uint32_t rgba = premul(t->color);
     set_tex(c, 0);
     while (s < end) {
@@ -710,7 +712,7 @@ void nv2a_ovl_compose_stats(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
     float s = nv2a_ovl_ui_scale(out_h);
-    mu_Font f = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 1);
+    mu_Font f = nv2a_ovl_role_font(OVL_ROLE_SMALL, s, 1);
     int pad = nv2a_ovl_px(s, t->pad), tw = nv2a_ovl_text_width(f, line, -1);
     int th = nv2a_ovl_text_height(f), hp = pad * 3 / 4, vp = pad / 3;
     mu_Rect r = mu_rect((int)out_w - pad - tw - 2 * hp, pad, tw + 2 * hp, th + 2 * vp);
@@ -733,7 +735,7 @@ void nv2a_ovl_compose_toasts(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
     float s = nv2a_ovl_ui_scale(out_h);
-    mu_Font f = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
+    mu_Font f = nv2a_ovl_role_font(OVL_ROLE_BODY, s, 0);
     int pad = nv2a_ovl_px(s, t->pad), gap = nv2a_ovl_px(s, t->gap);
     int th = nv2a_ovl_text_height(f), h = th + pad, y = (int)out_h - 2 * pad;
     int i;

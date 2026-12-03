@@ -475,6 +475,8 @@ static int walk(mu_Context *ctx, mu_Font font, const char *text, int x, int y, m
             if (m[i].g) {
                 int w = nv2a_ovl_glyph_width(m[i].g, font);
                 int gh = nv2a_ovl_glyph_box(m[i].g, font);
+                /* Centred on the line: a role's glyph box is inside it
+                 * (D2), a bare font's pad glyph may stand out of it. */
                 if (ctx)
                     nv2a_ovl_ui_glyph(ctx, m[i].g, mu_rect(x, y - (gh - h) / 2, w, gh), color);
                 x += w;

@@ -13,6 +13,7 @@
 #define NV2A_OVERLAY_INT_H
 
 #include "nv2a_overlay.h"
+#include "nv2a_overlay_role.h"
 #include "microui.h"
 
 #include <stddef.h>
@@ -25,7 +26,9 @@
 struct nv2a_ovl_theme {
     mu_Color bg, bg_row, bg_hover, accent, text, text_dim, warn, bad, good;
     int radius, pad, gap, row_h;
-    int font_title, font_body, font_small;
+    /* The text slots' em sizes (nv2a_overlay_role.h has the roles drawn
+     * from them, the menu's grid and line boxes). */
+    int font_title, font_body, font_small, font_caption;
     float shadow_alpha;
     int shadow;
 };
@@ -81,19 +84,31 @@ int nv2a_ovl_px(float s, int token);
 
 /* ── Font ── */
 
-/* The baked sizes, one per text token. */
-enum { OVL_FONT_SMALL, OVL_FONT_BODY, OVL_FONT_TITLE, OVL_FONT_SLOTS };
+/* The baked sizes are the OVL_FONT_* slots (nv2a_overlay_role.h). */
 
-/* A microui font handle: the token slot, the drawn size in pixels and
- * whether digits are tabular (each advanced by the widest digit). */
-#define OVL_FONT(slot, px, tab) \
+/* A microui font handle: the token slot, the drawn em in pixels, whether
+ * digits are tabular (each advanced by the widest digit), and for a role's
+ * font (nv2a_ovl_role_font) its line box and the glyph inset of its unit.
+ * Without a line box the line is the face's box at the em, rounded up:
+ * the stats strip and the toasts, which are not on the menu's grid. 28
+ * bits, so the handle fits a 32-bit pointer too. */
+#define OVL_FONT(slot, px, tab) OVL_FONT_LH(slot, px, tab, 0, 0)
+#define OVL_FONT_LH(slot, px, tab, lh, inset) \
     ((mu_Font)(uintptr_t)(((unsigned)(px) & 0xfffu) | ((unsigned)(slot) << 12) \
-                          | ((tab) ? 0x8000u : 0u)))
-#define OVL_FONT_PX(f)   ((int)((uintptr_t)(f) & 0xfffu))
-#define OVL_FONT_SLOT(f) ((int)(((uintptr_t)(f) >> 12) & 7u))
-#define OVL_FONT_TAB(f)  (((uintptr_t)(f) & 0x8000u) != 0)
+                          | ((tab) ? 0x8000u : 0u) | (((unsigned)(lh) & 0xfffu) << 16) \
+                          | (((unsigned)(inset) & 0xfu) << 28)))
+#define OVL_FONT_PX(f)    ((int)((uintptr_t)(f) & 0xfffu))
+#define OVL_FONT_SLOT(f)  ((int)(((uintptr_t)(f) >> 12) & 7u))
+#define OVL_FONT_TAB(f)   (((uintptr_t)(f) & 0x8000u) != 0)
+#define OVL_FONT_LHPX(f)  ((int)(((uintptr_t)(f) >> 16) & 0xfffu))
+#define OVL_FONT_INSET(f) ((int)(((uintptr_t)(f) >> 28) & 0xfu))
 
-/* Bakes Regular at the three text sizes for out_h lines into a coverage
+/* role's font at ui scale s: its em (floors applied), its line box on the
+ * grid of nv2a_ovl_unit(s) grown to hold the face (D2), and the glyph
+ * inset. Reads the face's metrics, so it needs no bake. */
+mu_Font nv2a_ovl_role_font(int role, float s, int tab);
+
+/* Bakes Regular at the text slots' ems for out_h lines into a coverage
  * atlas, with the symbol faces when symbols (the menu layer draws them),
  * expands it to premultiplied white, and logs the atlas line. Init
  * thread only, before any layer publishes. Returns 0 or -1. */
@@ -105,7 +120,15 @@ const struct nv2a_ovl_atlas *nv2a_ovl_font_atlas(void);   /* NULL before a bake 
 
 /* microui's callbacks. */
 int nv2a_ovl_text_width(mu_Font font, const char *str, int len);
+/* The line box: the role's lh, or the face's box rounded up. */
 int nv2a_ovl_text_height(mu_Font font);
+/* The baseline of a line of font whose box is lh tall at line_top (D2):
+ * the face's box centred in the line, then its ascent, on a whole pixel.
+ * Every run of a row takes the row's, so mixed sizes share it. */
+int nv2a_ovl_text_baseline(mu_Font font, int line_top, int lh);
+/* The face's ascender-to-descender box of font in pixels (the ctests'
+ * glyph-in-line check). */
+float nv2a_ovl_font_box(mu_Font font);
 
 /* The UV of the atlas's white texel, for solid fills. */
 void nv2a_ovl_font_white_uv(float *u, float *v);
@@ -115,16 +138,15 @@ void nv2a_ovl_font_white_uv(float *u, float *v);
 struct nv2a_ovl_quad { float x0, y0, x1, y1, u0, v0, u1, v1; };
 int nv2a_ovl_font_glyph(mu_Font font, uint32_t cp, float *x, float y,
                         struct nv2a_ovl_quad *q);
-/* The baseline offset below the top of a line of font. */
-float nv2a_ovl_font_ascent(mu_Font font);
 
 /* UTF-8 to a code point; advances *s, stops at end. 0xFFFD for a bad
  * sequence. */
 uint32_t nv2a_ovl_utf8_next(const char **s, const char *end);
 
 /* The symbol faces baked beside the text (overlay-revamp D7, D8): the
- * Lucide icon subset at the small, body and title sizes, and the input
- * glyphs (third_party/kenney-input) at small, body and twice body. */
+ * Lucide icon subset and the input glyphs (third_party/kenney-input), each
+ * at the glyph boxes the menu draws them in (4u, 5u and 6u for the icons,
+ * 4u, 5u and twice 5u for the rebinding prompt's input glyphs). */
 enum { OVL_FACE_ICONS, OVL_FACE_INPUT, OVL_FACES };
 #define OVL_SYM_SIZES 3
 /* Whether face has a glyph for cp; needs no bake, and is 0 once a bake

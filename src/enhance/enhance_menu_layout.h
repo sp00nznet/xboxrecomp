@@ -1,10 +1,20 @@
 /*
- * enhance_menu_layout.h - where everything in the in-game menu goes (D1,
- * D2): the panel in each size mode, the header and its buttons, the
- * section toolbar folded and unfolded, the content's intro line, rows and
- * their value controls, the scrollbar, the footer's slots and the unsaved-
- * changes dialog. One computation serves the draw, the text wrap and the
- * hit test, so the three cannot drift apart.
+ * enhance_menu_layout.h - where everything in the in-game menu goes
+ * (overlay-menu-rework D1-D4): the panel in each size mode, the header's
+ * breadcrumb and buttons, the section rail, the rows and their value
+ * controls, the scrollbar, the detail pane, the footer's slots and the
+ * unsaved-changes dialog. One computation serves the draw, the text wrap
+ * and the hit test, so the three cannot drift apart.
+ *
+ * Two rules hold for every output, scale and mode, and the ctest pins
+ * them:
+ *   - nothing covers a row but a modal (the dialog, the OSK): help lives
+ *     in the detail pane the layout reserves, never over the rows (D1);
+ *   - every height, every offset from the panel's top and every fixed
+ *     width is a whole multiple of the unit u (D2); the viewport, the
+ *     content's and the rows' widths and the panel's own size take the
+ *     remainder. The 1 px rules are drawn inside these boxes and are not
+ *     in the layout.
  *
  * Pure C11: no overlay, font or clock. The menu measures its text and
  * passes the sizes in, so tests/enhance_menu_layout can pin the geometry
@@ -20,8 +30,22 @@ extern "C" {
 #define MENU_LAYOUT_SECTIONS 16
 #define MENU_LAYOUT_ROWS     48   /* rows on screen at once, the clipped one too */
 #define MENU_LAYOUT_DLG_BTNS 3
+#define MENU_LAYOUT_HINTS    8    /* footer hint pairs */
+/* The tight-height ladder (D4): the pane gives lines while the viewport
+ * holds fewer than R_PREF rows, then the header and footer go tight while
+ * it holds fewer than R_MIN. */
+#define MENU_LAYOUT_R_PREF   6
+#define MENU_LAYOUT_R_MIN    2
 
 enum menu_size { MENU_SIZE_COMPACT, MENU_SIZE_EXPANDED };
+
+/* overlay.menu_hints (D5): the detail pane (the default; the old value
+ * tooltip is read as it), each row's hint under it, or neither. */
+enum menu_hints { MENU_HINTS_DETAIL, MENU_HINTS_INLINE, MENU_HINTS_OFF };
+
+/* The type roles the layout sizes lines by (nv2a_overlay_role.h's order). */
+enum { MENU_ROLE_TITLE, MENU_ROLE_HEADER, MENU_ROLE_BODY, MENU_ROLE_PARA, MENU_ROLE_SMALL,
+       MENU_ROLE_CAPTION, MENU_ROLES };
 
 /* The header's buttons, left to right. */
 enum { MENU_HB_HINTS, MENU_HB_SIZE, MENU_HB_CLOSE, MENU_HB_COUNT };
@@ -30,15 +54,16 @@ enum { MENU_FB_CANCEL, MENU_FB_SAVE, MENU_FB_COUNT };
 
 enum menu_row_kind {
     MENU_ROW_PLAIN,    /* a label and a text value */
-    MENU_ROW_HEADER,
-    MENU_ROW_TEXT,
+    MENU_ROW_HEADER,   /* a section header: 4u of air, a header line, 1u */
+    MENU_ROW_PARA,     /* a paragraph: a caption line, then lines of para text */
     MENU_ROW_TOGGLE,   /* a pill at the right */
     MENU_ROW_RANGE,    /* a track at the right, the value before it */
     MENU_ROW_CHOICE,   /* < value > at the right */
-    /* A wrapped text's lines after its MENU_ROW_TEXT: one line of body
-     * text each, at the text's leading rather than a row's pitch, and no
-     * hint line under it. */
-    MENU_ROW_TEXT_MORE,
+    /* A paragraph's further lines, under its PARA row: no caption. The
+     * scroll is a row index, so a paragraph taller than the viewport is
+     * cut into rows that each fit it (menu_layout_para_fit); one row of it
+     * all could be shown only from its top, the rest out of reach. */
+    MENU_ROW_PARA_MORE,
 };
 
 enum menu_region {
@@ -46,9 +71,10 @@ enum menu_region {
     MENU_HIT_BACKDROP,  /* the expanded mode's dimmed game */
     MENU_HIT_PANEL,     /* the panel, on nothing that acts */
     MENU_HIT_HEADER,    /* index: MENU_HB_*, or -1 */
-    MENU_HIT_TOOLBAR,   /* index: the section entry, or -1 */
+    MENU_HIT_TOOLBAR,   /* the rail; index: the section entry, or -1 */
     MENU_HIT_ROW,       /* index: the row (s_row's, not the screen's) */
     MENU_HIT_SCROLL,
+    MENU_HIT_DETAIL,    /* the detail pane: passive, it only shows */
     MENU_HIT_FOOTER,    /* index: MENU_FB_*, or -1 */
     MENU_HIT_DIALOG,    /* index: the button, or -1 */
 };
@@ -65,93 +91,133 @@ enum menu_part {
 
 struct menu_rect { int x, y, w, h; };
 
-/* The theme's tokens at 1080 lines (nv2a_ovl_theme_default's). */
-struct menu_layout_tokens {
-    int pad, gap, row_h, font_body;
-};
-
 struct menu_layout_in {
     int w, h;              /* the placement */
     float s;               /* nv2a_ovl_ui_scale(h) */
     float base;            /* nv2a_ovl_ui_base(h); 0: clamp(h / 1080, 0.5, 3) */
-    struct menu_layout_tokens tok;
     int size;              /* enum menu_size */
-    int toolbar_open;      /* the toolbar has the focus, or the LB/RB peek shows */
-    int intro;             /* draw the page's intro line */
-    /* Measured text: line heights, the widest section label, an icon and
-     * a choice arrow. */
-    int title_h, body_h, small_h;
-    int label_w, icon_w, arrow_w;
-    int nsec, sec_sel;     /* toolbar entries and the one shown */
+    int hints;             /* enum menu_hints */
+    /* The rail has the focus. It moves nothing (D1: the rail's width is
+     * the mode's, never the focus's); the ctest holds the layout to that. */
+    int rail_focus;
+    /* Each role's line box and the baseline below its top
+     * (nv2a_ovl_role_font, nv2a_ovl_text_baseline); 0 takes the role's
+     * units and three quarters of the line. */
+    int lh[MENU_ROLES], bl[MENU_ROLES];
+    /* Measured text: the widest section label (body). */
+    int label_w;
+    int nsec, sec_sel;     /* rail entries and the one shown */
     /* Rows: kinds and (for range and choice) the value's width, nrow each;
      * NULL kinds lay every row out plain. */
     int nrow, scroll, sel;
     /* The wheel scrolled (D3): scroll stands as given, even with sel out of
      * view; a pad or key move clears it. */
     int free_scroll;
-    /* Inline hints (D11): a line this tall under every row, 0 for none. */
-    int hint_h;
+    /* The page's first focusable row, -1 for none: with it selected the
+     * scroll goes to the top, so the header and the About above it stay
+     * readable (D3's focusable rows), the selected row still in view. */
+    int first_sel;
     const unsigned char *row_kind;
     const int *row_value_w;
+    /* A range's widest value, which its track narrows against so the
+     * track holds still as the value changes; NULL: row_value_w. */
+    const int *row_value_max_w;
     /* The label and the words after it ("set by ...", a note) with their
-     * gap, from the row's pad: a choice's arrows and value stop after
-     * them, so the draw and the hit test cut the same row. NULL: the pad. */
+     * gap, from the row's pad: a choice's arrows and value sit after them
+     * while the row holds both (past that the label gives way to the
+     * value's room, below), and a range's track narrows for them (to
+     * MENU_TRACK_MIN_U), so the draw and the hit test cut the same row.
+     * NULL: the pad. */
     const int *row_lead_w;
+    /* The least a cut label or value can show: its first character and
+     * an ellipsis, or the whole text when that is narrower. A label with
+     * less room than its minimum gets none (no bare "..."), and a
+     * choice's value gets its minimum before the label any. NULL: 0. */
+    const int *row_label_min_w;
+    const int *row_value_min_w;
+    /* Lines per row, NULL for none: a PARA or PARA_MORE row's text
+     * lines; any other row's inline hint lines (0 to 2) under hints =
+     * inline. The layout sizes each row from its kind and these, on the
+     * grid (D3). */
+    const unsigned char *row_lines;
     int extra_h;           /* a block under the rows (the Stats graph), or 0 */
-    /* The footer: the Cancel and Save labels' widths (glyph and text) and
-     * the summary's ("3 unsaved"). */
+    /* The footer: the hint pairs' widths, left first (D7: they drop from
+     * the right), the Cancel and Save labels' widths (glyph and text) and
+     * the summary's ("3 unsaved", or a status). */
+    int nhint, hint_w[MENU_LAYOUT_HINTS];
     int cancel_w, save_w, summary_w;
     /* The same labels without the glyph, for a footer too small for it;
      * 0 when there is no bare form. */
     int cancel_bare_w, save_bare_w;
+    /* The detail pane's overflow cue (an ellipsis and the RS glyph). */
+    int cue_w;
     /* The dialog: on, its body's line count and its buttons' label widths. */
     int dlg_on, dlg_lines;
     int dlg_btn_w[MENU_LAYOUT_DLG_BTNS];
 };
 
+/* A range's track: 40u wide, down to this on a row its label crowds. */
+#define MENU_TRACK_MIN_U 12
+
 struct menu_layout_row {
     int index;             /* the row */
     int clipped;           /* past the viewport's foot: drawn cut, never hit */
-    struct menu_rect r;    /* the row's band: label and value */
-    struct menu_rect hint; /* the inline hint's line under r, zero without */
-    /* A text row's line of text inside r (the draw centres the glyphs on
-     * it), zero for the other kinds. One wrapped text's lines are lead
-     * apart. */
-    struct menu_rect line;
+    struct menu_rect r;    /* the row's band: label, value, its hint */
+    int base;              /* the row's baseline: every run on it sits there */
+    struct menu_rect line; /* the main line (label and value), lh body tall */
+    /* The label's room on the main line, its class and note included: up
+     * to 2u before the value controls, which never cover it. Narrower
+     * than the label and its words, the draw drops the note, then the
+     * class, then cuts the label with an ellipsis. */
+    struct menu_rect label;
+    struct menu_rect hint; /* the inline hint's lines, zero without */
+    struct menu_rect text; /* a PARA row's text lines, under its caption line */
     /* Value controls, zero when the kind has none. */
     struct menu_rect pill, track, prev, next, value;
 };
 
 struct menu_layout {
     float s;
-    int pad, gap, rowh, rgap;
+    int u;                 /* nv2a_ovl_unit(s) */
+    int pad, gap, rgap, rowh, ctrl_h;
+    int ring;              /* the focus ring's width, max(2, u) */
+    int lh[MENU_ROLES], base[MENU_ROLES];
     int narrow;            /* under 640 wide or portrait: the width, icons only */
+    int tight;             /* the ladder's last step: header and footer 12u */
     struct menu_rect place;     /* the placement, at 0,0 */
     struct menu_rect panel;
     int backdrop;               /* the expanded mode dims place */
-    struct menu_rect header, title;
-    struct menu_rect hbtn[MENU_HB_COUNT];
-    /* The toolbar folded (icons) and unfolded (icons and labels, drawn over
-     * the content's left edge, which does not move). bar is the one shown. */
-    struct menu_rect bar_folded, bar_open, bar;
-    int open;                   /* bar is bar_open */
-    int labels;                 /* the unfolded bar has room for labels */
+    struct menu_rect header;
+    struct menu_rect crumb;     /* the breadcrumb's room, left of the buttons */
+    struct menu_rect hbtn[MENU_HB_COUNT];   /* zero when not shown (Size when narrow) */
+    /* The rail: icons, with labels in the expanded mode. */
+    struct menu_rect bar;
+    int labels;
     int nsec;
     struct menu_rect sec[MENU_LAYOUT_SECTIONS];      /* bar's entries */
     struct menu_rect sec_icon[MENU_LAYOUT_SECTIONS];
-    struct menu_rect sec_label[MENU_LAYOUT_SECTIONS];/* zero while folded */
-    struct menu_rect tooltip;   /* a label beside the shown entry with no room for it, or zero */
-    struct menu_rect content, intro, viewport, extra;
+    struct menu_rect sec_label[MENU_LAYOUT_SECTIONS];/* zero without labels */
+    struct menu_rect content, viewport, extra;
+    /* The detail pane (D1, D5): a band under the viewport, or a column at
+     * the content's right in the expanded mode when the rows keep 120u.
+     * Zero under hints inline or off. */
+    struct menu_rect detail;
+    int detail_col;             /* the pane is the column */
+    int detail_lines;           /* small lines it holds */
+    struct menu_rect detail_text;   /* the lines, inside the pane's insets */
+    struct menu_rect detail_cue;    /* the overflow cue on the last line */
     int scroll, vis;            /* the clamped scroll and the whole rows in view */
-    int scroll_max;             /* the last scroll that still fills the viewport */
-    int lead;                   /* a wrapped text's line pitch: body_h + MENU_LAYOUT_LEAD */
+    int max_scroll;             /* the last scroll that still fills the viewport */
     int nvrow;
     struct menu_layout_row row[MENU_LAYOUT_ROWS];
     int scrollbar;              /* more rows than fit */
     struct menu_rect sb_track, sb_thumb;
     struct menu_rect footer, hints, summary;
+    int nhint;                  /* the hint pairs that fit, from the left */
+    struct menu_rect hint[MENU_LAYOUT_HINTS];
     struct menu_rect fbtn[MENU_FB_COUNT];
     int foot_glyph;             /* the buttons have room for their glyphs */
+    int foot_shrunk;            /* the buttons share what is left: off the grid */
     int fbtn_pad;               /* a footer button's label inset */
     int dlg_on;
     struct menu_rect dlg, dlg_title;
@@ -166,15 +232,22 @@ struct menu_hit {
     int part;     /* enum menu_part */
 };
 
-/* A wrapped text's leading past the body font's height, the dialog's
- * (tokens at 1080). */
-#define MENU_LAYOUT_LEAD 4
-
 /* A token scaled and rounded to whole pixels, at least 1 for a non-zero
  * token: nv2a_ovl_px's rule, so the menu and the layout agree. */
 int menu_layout_px(float s, int token);
+/* The grid unit at scale s: nv2a_ovl_unit's rule. */
+int menu_layout_unit(float s);
 
 void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *out);
+
+/* The most para lines a PARA row (more 0) or a PARA_MORE row (more 1)
+ * holds in l's viewport, at least 1. The rows do not change the
+ * viewport, so a layout computed without them gives the cut. Every
+ * supported output and ui_scale holds one line (the layout ctest pins
+ * it); below them a 1-line row is taller than the viewport and is drawn
+ * cut by its clip, since 0 would leave a paragraph's rows no way to
+ * advance through its lines. */
+int menu_layout_para_fit(const struct menu_layout *l, int more);
 
 /* What is under x, y (the placement's pixels). */
 struct menu_hit menu_hit(const struct menu_layout *l, int x, int y);

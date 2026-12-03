@@ -208,9 +208,9 @@ static const struct nv2a_ovl_list *frame_menu(uint32_t w, uint32_t h)
 static void test_frames(void)
 {
     static const struct { uint32_t w, h, stats, toasts, menu, r_stats, r_toasts, r_menu; } k[] = {
-        { 1280, 720, 0xFD8E9965, 0xC53253A5, 0x8D3BDF3E, 0x12641917, 0xEBC8FED3, 0xFCE76C3F },
-        { 1920, 1080, 0xDD4A23F1, 0xA0D4E102, 0xCB4EB246, 0x43F3F099, 0xFC74F6D4, 0xD50FC312 },
-        { 3840, 2160, 0x9D985883, 0x5F2183B5, 0x19B3A385, 0xA795B36D, 0x776C110B, 0xAC983065 },
+        { 1280, 720, 0x197317DE, 0x61408912, 0x5986D26A, 0x3027EE82, 0x467ABAE0, 0xBC861BA7 },
+        { 1920, 1080, 0xC19F6A19, 0x5C099B3A, 0xEBBAFB7E, 0xCDDA0AEE, 0xC8122D02, 0xEB32571E },
+        { 3840, 2160, 0x586126C0, 0xB0720D2E, 0xD53DA0ED, 0xB8A08537, 0xF77098F6, 0x48CE1B57 },
     };
     const struct nv2a_ovl_atlas *a;
     unsigned i;
@@ -224,10 +224,67 @@ static void test_frames(void)
     if (!a)
         return;
     CHECK(a->px[2 * a->w + 2] == 0xffffffffu, "white texel 0x%08X", a->px[2 * a->w + 2]);
-    CHECK(nv2a_ovl_text_height(OVL_FONT(OVL_FONT_SMALL, 17, 0)) == 17, "line height");
+    /* A size is an em (D2): a plain handle's line is the face's ascender
+     * to descender box at it, a role's the role's units grown to hold it. */
+    {
+        mu_Font f = OVL_FONT(OVL_FONT_SMALL, 17, 0);
+        float box = nv2a_ovl_font_box(f);
+        CHECK(box > 17.0f && box < 17.0f * 1.5f, "17 em box %.2f", box);
+        CHECK(nv2a_ovl_text_height(f) == (int)box + ((float)(int)box < box), "line height");
+    }
+    {
+        static const struct { float s; int title, header, body, para, small, caption; } k_lh[] = {
+            { 1.0f, 32, 20, 24, 28, 20, 16 },        /* 1080: the D2 table's units */
+            { 720.0f / 1080.0f, 24, 15, 18, 21, 15, 15 },   /* 720p: the caption grows to 5u */
+            { 2.0f, 64, 40, 48, 56, 40, 32 },        /* 4K */
+        };
+        for (unsigned r = 0; r < sizeof k_lh / sizeof k_lh[0]; r++) {
+            const int want[OVL_ROLES] = { k_lh[r].title, k_lh[r].header, k_lh[r].body,
+                                          k_lh[r].para, k_lh[r].small, k_lh[r].caption };
+            int u = nv2a_ovl_unit(k_lh[r].s);
+            for (int role = 0; role < OVL_ROLES; role++) {
+                mu_Font f = nv2a_ovl_role_font(role, k_lh[r].s, 0);
+                int lh = nv2a_ovl_text_height(f), b = nv2a_ovl_text_baseline(f, 0, lh);
+                CHECK(lh == want[role], "role %d at %.3f: line %d, want %d", role, k_lh[r].s, lh,
+                      want[role]);
+                CHECK(lh % u == 0 && nv2a_ovl_font_box(f) <= (float)lh, "role %d off the grid", role);
+                CHECK(b > 0 && b < lh, "role %d baseline %d", role, b);
+                /* An icon or a pad glyph sits inside the line. */
+                CHECK(nv2a_ovl_glyph_box(nv2a_ovl_glyph_icon(NV2A_OVL_ICON_HELP), f) <= lh,
+                      "role %d glyph over its line", role);
+            }
+        }
+    }
     CHECK(nv2a_ovl_text_width(OVL_FONT(OVL_FONT_SMALL, 17, 1), "1111", -1)
               == nv2a_ovl_text_width(OVL_FONT(OVL_FONT_SMALL, 17, 1), "8888", -1),
           "tabular digits differ");
+    /* D2: the tabular digits' zero is plain. Atkinson's own is slashed,
+     * its slash running through the middle of the box; the plain one's
+     * middle is its counter. Checked at the atlas texels each draws, in
+     * every role a value or a number is drawn with. */
+    for (int role = 0; role < OVL_ROLES; role++) {
+        struct nv2a_ovl_quad qt, qf;
+        float x = 0;
+        int ink[2];
+        nv2a_ovl_font_glyph(nv2a_ovl_role_font(role, 1.0f, 1), '0', &x, 0, &qt);
+        x = 0;
+        nv2a_ovl_font_glyph(nv2a_ovl_role_font(role, 1.0f, 0), '0', &x, 0, &qf);
+        CHECK(qt.u0 != qf.u0 || qt.v0 != qf.v0, "role %d: the tabular zero is the face's", role);
+        for (int k = 0; k < 2; k++) {
+            const struct nv2a_ovl_quad *q = k ? &qf : &qt;
+            uint32_t cx = (uint32_t)((q->u0 + q->u1) * 0.5f * (float)a->w);
+            uint32_t cy = (uint32_t)((q->v0 + q->v1) * 0.5f * (float)a->h);
+            ink[k] = 0;
+            for (uint32_t dy = cy - 1; dy <= cy + 1; dy++)
+                for (uint32_t dx = cx - 1; dx <= cx + 1; dx++)
+                    ink[k] += (int)(a->px[dy * a->w + dx] & 0xff);
+        }
+        /* The 3x3 middle: clear in the plain zero (at the caption's 12 px
+         * its counter is narrow enough to catch a little edge), the
+         * slash's ink in the face's. */
+        CHECK(ink[0] * 4 < ink[1], "role %d: the tabular zero is slashed (middle ink %d, face %d)",
+              role, ink[0], ink[1]);
+    }
     CHECK(nv2a_ovl_text_width(OVL_FONT(OVL_FONT_SMALL, 34, 0), "fps", -1)
               > nv2a_ovl_text_width(OVL_FONT(OVL_FONT_SMALL, 17, 0), "fps", -1) * 3 / 2,
           "a scaled size is not wider");
@@ -709,8 +766,8 @@ static const struct nv2a_ovl_list *frame_glyphs(uint32_t w, uint32_t h)
 static void test_glyphs(void)
 {
     static const struct { uint32_t w, h, list, ref; } k[] = {
-        { 1920, 1080, 0x0183E721, 0xB1EF752D },
-        { 3840, 2160, 0x9C9F72C0, 0xCDC9E146 },
+        { 1920, 1080, 0xAC7DB570, 0x5CD827EF },
+        { 3840, 2160, 0x44FF01B1, 0x254CAEDB },
     };
     int fam, src, i;
     unsigned j;
@@ -787,8 +844,9 @@ static void test_glyphs(void)
     {
         mu_Font f = OVL_FONT(OVL_FONT_BODY, 22, 0);
         nv2a_ovl_glyph_set_key_namer(NULL);
-        CHECK(nv2a_ovl_glyph_width(nv2a_ovl_glyph_src(0, 1), f) == 22, "a symbol is a square");
-        CHECK(nv2a_ovl_glyph_width(nv2a_ovl_glyph_key(0x41), f) >= 22, "a cap narrower than tall");
+        int h = nv2a_ovl_text_height(f);
+        CHECK(nv2a_ovl_glyph_width(nv2a_ovl_glyph_src(0, 1), f) == h, "a symbol is a square");
+        CHECK(nv2a_ovl_glyph_width(nv2a_ovl_glyph_key(0x41), f) >= h, "a cap narrower than tall");
         nv2a_ovl_glyph_set_key_namer(test_namer);
         CHECK(nv2a_ovl_glyph_width(nv2a_ovl_glyph_key(0x20), f)
                   > nv2a_ovl_glyph_width(nv2a_ovl_glyph_key(0x70), f),
@@ -816,6 +874,48 @@ static void test_glyphs(void)
  * glyphs at small, body and twice body. At 3240 lines (effective scale
  * 3.0: 1080 lines at render scale 3) it must fit 2048x2048, the twice-body
  * input size left out if need be, and every glyph must have been packed. */
+/* A small line's and a body line's symbols are baked at the glyph box
+ * the draw asks for (the line less its insets), so they map texel for
+ * texel at an odd unit too: 720p (u 3), the Deck and 1440 (u 5), where
+ * the box is 4u + 1 and 5u + 1 and was drawn shrunk from the next size. */
+static void test_symbol_texels(void)
+{
+    static const uint32_t k_h[] = { 720, 1080, 1440, 2160 };
+    for (size_t i = 0; i < sizeof k_h / sizeof k_h[0]; i++) {
+        const struct nv2a_ovl_atlas *a;
+        float s;
+        nv2a_overlay_reset_for_test();
+        CHECK(nv2a_ovl_font_bake(k_h[i], 1) == 0, "no atlas at %u lines", k_h[i]);
+        a = nv2a_ovl_font_atlas();
+        s = nv2a_ovl_ui_scale_shown(nv2a_ovl_bake_lines(k_h[i]));
+        for (int r = 0; a && r < 2; r++) {
+            mu_Font f = nv2a_ovl_role_font(r ? OVL_ROLE_BODY : OVL_ROLE_SMALL, s, 0);
+            int u = nv2a_ovl_unit(s);
+            static const struct { int face; uint32_t cp; } k_sym[] = {
+                { OVL_FACE_ICONS, NV2A_OVL_ICON_GAMEPAD }, { OVL_FACE_INPUT, 0 },
+            };
+            for (size_t k = 0; k < sizeof k_sym / sizeof k_sym[0]; k++) {
+                struct nv2a_ovl_quad q;
+                uint32_t cp = k_sym[k].cp ? k_sym[k].cp : s_rows[0];
+                int box = nv2a_ovl_glyph_box(NV2A_OVL_GLYPH(k ? NV2A_OVL_GLYPH_INPUT
+                                                              : NV2A_OVL_GLYPH_ICON, cp), f);
+                float tw, th;
+                if (!k_sym[k].cp && !s_nrows)
+                    continue;
+                CHECK(nv2a_ovl_font_symbol(k_sym[k].face, cp, 0, 0, (float)box, &q),
+                      "U+%04X not at %u lines", cp, k_h[i]);
+                tw = (q.u1 - q.u0) * (float)a->w;
+                th = (q.v1 - q.v0) * (float)a->h;
+                CHECK(fabsf((q.x1 - q.x0) - tw) < 0.01f && fabsf((q.y1 - q.y0) - th) < 0.01f,
+                      "U+%04X at %u lines (u %d, box %d): %.2fx%.2f px from %.2fx%.2f texels", cp,
+                      k_h[i], u, box, q.x1 - q.x0, q.y1 - q.y0, tw, th);
+            }
+        }
+        nv2a_ovl_font_free();
+    }
+    nv2a_overlay_reset_for_test();
+}
+
 static void test_fit(void)
 {
     const struct nv2a_ovl_atlas *a;
@@ -1351,6 +1451,7 @@ int main(void)
     test_stats();
     test_glyphs();
     test_fit();
+    test_symbol_texels();
     test_ui_scale();
     test_view();
     test_display_scale();

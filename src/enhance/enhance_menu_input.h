@@ -12,6 +12,8 @@
 
 #include <stdint.h>
 
+#include "enhance_menu_layout.h"    /* enum menu_hints */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,9 +57,6 @@ int menu_pointer_moved(int ax, int ay, int x, int y, float s);
 #define MENU_TIP_SETTLE_MS 350u
 #define MENU_TIP_HOVER_MS  500u
 int menu_tip_due(int device, uint64_t since, uint64_t now);
-
-/* overlay.menu_hints (D11). */
-enum menu_hints { MENU_HINTS_TOOLTIP, MENU_HINTS_INLINE, MENU_HINTS_OFF };
 
 /* The footer's hint pairs (D9): of n pairs with widths w[], how many from
  * the left fit in avail with sep between two; the rest drop from the
