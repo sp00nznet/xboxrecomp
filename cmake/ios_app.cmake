@@ -10,7 +10,16 @@
 # executable, where ios_host.m and recomp_exe_dir look. EVA signs with the
 # Extended Virtual Addressing entitlement (paid teams only). The signing
 # team comes from -DCMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM on the command
-# line, never from a repo. No icon: no game art goes in a repo.
+# line, never from a repo.
+#
+# The icon is the PC packages' icon, from the player's own XBE title image:
+# `<game> setup --ios` writes it to build-ios-icon/AppIcon.png in the game's
+# tree (git-ignored; no game art goes in a repo), and this makes it the
+# app's asset catalog icon. XBOXRECOMP_IOS_ICON names another PNG (a
+# 1024x1024 opaque square). Without one the app has the system's blank icon.
+# The file is looked for when CMake configures: a tree configured before
+# the first setup --ios needs cmake run again (a changed icon after that
+# reconfigures by itself).
 #
 # Generator: Xcode (-G Xcode -DCMAKE_SYSTEM_NAME=iOS). Device or Simulator
 # is picked at configure time (-DCMAKE_OSX_SYSROOT=iphoneos|iphonesimulator),
@@ -39,6 +48,28 @@ function(xboxrecomp_ios_app target)
         configure_file(${A_CONFIG_DEFAULT} ${stage}/config.default.toml COPYONLY)
         list(APPEND res ${stage}/config.default.toml)
     endif()
+    set(XBOXRECOMP_IOS_ICON "${PROJECT_SOURCE_DIR}/build-ios-icon/AppIcon.png" CACHE FILEPATH
+        "the iOS app icon: a 1024x1024 PNG (<game> setup --ios writes the default)")
+    set(_icon)
+    set(cat ${stage}/Assets.xcassets)
+    if(EXISTS "${XBOXRECOMP_IOS_ICON}")
+        # One 1024 entry: Xcode's actool makes every size from it.
+        file(WRITE ${cat}/Contents.json
+            "{\"info\":{\"author\":\"xcode\",\"version\":1}}\n")
+        file(WRITE ${cat}/AppIcon.appiconset/Contents.json
+            "{\"images\":[{\"filename\":\"AppIcon.png\",\"idiom\":\"universal\","
+            "\"platform\":\"ios\",\"size\":\"1024x1024\"}],"
+            "\"info\":{\"author\":\"xcode\",\"version\":1}}\n")
+        # configure_file: a new icon (a new XBE) reconfigures and recopies.
+        configure_file(${XBOXRECOMP_IOS_ICON} ${cat}/AppIcon.appiconset/AppIcon.png COPYONLY)
+        list(APPEND res ${cat})
+        set(_icon AppIcon)
+        message(STATUS "${target}: iOS app icon from ${XBOXRECOMP_IOS_ICON}")
+    else()
+        file(REMOVE_RECURSE ${cat})
+        message(STATUS "${target}: no iOS app icon (${XBOXRECOMP_IOS_ICON}): "
+            "run '<game> setup --ios' to make it from the game's XBE")
+    endif()
     target_sources(${target} PRIVATE ${res})
 
     if(NOT PROJECT_VERSION)
@@ -64,6 +95,10 @@ function(xboxrecomp_ios_app target)
         # table, as on the other hosts: keep it.
         XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT "NO"
         XCODE_ATTRIBUTE_DEAD_CODE_STRIPPING "NO")
+    if(_icon)
+        set_target_properties(${target} PROPERTIES
+            XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME ${_icon})
+    endif()
     if(A_EVA)
         set_target_properties(${target} PROPERTIES
             XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS ${_XBOXRECOMP_IOS_DIR}/eva.entitlements)
