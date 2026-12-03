@@ -106,11 +106,69 @@ static void row_controls(const struct menu_layout_in *in, struct menu_layout *l,
     }
 }
 
+/* ---- the rows' heights ----
+ * A row is rowh tall with its hint line and a gap under it. A wrapped
+ * text is the exception: each of its lines took a whole row,
+ * twice the body font's height apart, so a mod's About read as a list.
+ * Its lines now sit lead apart in one band as tall as a row: the first
+ * row's band is the top margin and its line, each MORE line is a line,
+ * and the last one takes the bottom margin, so a one-line text is the row
+ * it always was. Past the rows the pitch is a plain row's, which keeps
+ * the whole rows in view (vis) what it was for a page of plain rows. */
+
+static int kind_at(const struct menu_layout_in *in, int i)
+{
+    return in->row_kind && i >= 0 && i < in->nrow ? in->row_kind[i] : MENU_ROW_PLAIN;
+}
+
+static int is_text(int kind)
+{
+    return kind == MENU_ROW_TEXT || kind == MENU_ROW_TEXT_MORE;
+}
+
+/* The text's top margin in a row's band: the line centred in rowh. */
+static int text_top(const struct menu_layout *l)
+{
+    return (l->rowh - l->lead) / 2;
+}
+
+static int band_h(const struct menu_layout_in *in, const struct menu_layout *l, int i)
+{
+    int k = kind_at(in, i), more = kind_at(in, i + 1) == MENU_ROW_TEXT_MORE;
+    if (k == MENU_ROW_TEXT_MORE)
+        return more ? l->lead : l->rowh - text_top(l);
+    if (k == MENU_ROW_TEXT && more)
+        return text_top(l) + l->lead;
+    return l->rowh;
+}
+
+static int hint_h(const struct menu_layout_in *in, int i)
+{
+    /* A text row has no help, so no hint line either. */
+    return in->hint_h > 0 && !is_text(kind_at(in, i)) ? in->hint_h : 0;
+}
+
+/* From row i's top to row i + 1's. */
+static int pitch(const struct menu_layout_in *in, const struct menu_layout *l, int i)
+{
+    int gap = kind_at(in, i + 1) == MENU_ROW_TEXT_MORE ? 0 : l->rgap;
+    return band_h(in, l, i) + hint_h(in, i) + gap;
+}
+
+/* The whole rows that fit in h from row a, at least 1. */
+static int fit_from(const struct menu_layout_in *in, const struct menu_layout *l, int a, int h)
+{
+    int n = 0, acc = 0;
+    while (acc + pitch(in, l, a + n) <= h)
+        acc += pitch(in, l, a + n++);
+    return n > 0 ? n : 1;
+}
+
 void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
 {
     float s = in->s;
     struct menu_rect P;
-    int bsz, bx, body_y, body_b, tbf, tbo, eh, em, bpad, btn_h, vy, vh, step, hh;
+    int bsz, bx, body_y, body_b, tbf, tbo, eh, em, bpad, btn_h, vy, vh;
 
     memset(l, 0, sizeof *l);
     l->s = s;
@@ -242,36 +300,55 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
     }
     l->viewport = rect(l->content.x, vy, l->content.w, vh);
     vh = l->viewport.h;
-    hh = in->hint_h > 0 ? in->hint_h : 0;
-    step = l->rowh + hh + l->rgap;
-    l->vis = vh / step;
-    if (l->vis < 1)
-        l->vis = 1;
+    /* The selection in view: rows scroll back to it, or on until the rows
+     * from the scroll to it fit. The scroll stops where the last row
+     * reaches the viewport's foot. */
+    l->lead = in->body_h + menu_layout_px(s, MENU_LAYOUT_LEAD);
+    if (l->lead > l->rowh)
+        l->lead = l->rowh;
     l->scroll = in->scroll;
     if (!in->free_scroll && in->sel < l->scroll)
         l->scroll = in->sel;
-    if (!in->free_scroll && in->sel >= l->scroll + l->vis)
-        l->scroll = in->sel - l->vis + 1;
-    if (l->scroll > in->nrow - l->vis)
-        l->scroll = in->nrow - l->vis > 0 ? in->nrow - l->vis : 0;
+    if (!in->free_scroll && in->sel > l->scroll) {
+        int acc = 0;
+        for (int i = l->scroll; i <= in->sel; i++)
+            acc += pitch(in, l, i);
+        while (l->scroll < in->sel && acc > vh)
+            acc -= pitch(in, l, l->scroll++);
+    }
+    {
+        int acc = 0, m = in->nrow;
+        while (m > 0 && acc + pitch(in, l, m - 1) <= vh)
+            acc += pitch(in, l, --m);
+        if (m == in->nrow && in->nrow > 0)
+            m = in->nrow - 1;
+        l->scroll_max = m;
+    }
+    if (l->scroll > l->scroll_max)
+        l->scroll = l->scroll_max;
     if (l->scroll < 0)
         l->scroll = 0;
-    for (int i = l->scroll; i < in->nrow && l->nvrow < MENU_LAYOUT_ROWS; i++) {
+    l->vis = fit_from(in, l, l->scroll, vh);
+    for (int i = l->scroll, y = vy; i < in->nrow && l->nvrow < MENU_LAYOUT_ROWS; i++) {
         struct menu_layout_row *vr = &l->row[l->nvrow];
-        int y = vy + (i - l->scroll) * step;
+        int bh = band_h(in, l, i), hh = hint_h(in, i), k = kind_at(in, i);
         if (y >= vy + vh)
             break;
         vr->index = i;
-        vr->r = rect(l->content.x, y, l->content.w, l->rowh);
-        vr->clipped = y + l->rowh + hh > vy + vh;
+        vr->r = rect(l->content.x, y, l->content.w, bh);
+        vr->clipped = y + bh + hh > vy + vh;
         row_controls(in, l, vr);
         if (hh)
-            vr->hint = rect(l->content.x + l->pad, y + l->rowh, l->content.w - 2 * l->pad, hh);
+            vr->hint = rect(l->content.x + l->pad, y + bh, l->content.w - 2 * l->pad, hh);
+        if (is_text(k))
+            vr->line = rect(vr->r.x, y + (k == MENU_ROW_TEXT ? text_top(l) : 0), vr->r.w,
+                            l->lead);
         l->nvrow++;
+        y += pitch(in, l, i);
     }
-    if (in->nrow > l->vis) {
+    if (l->scroll_max > 0) {
         int bw = menu_layout_px(s, 4), th = vh * l->vis / in->nrow;
-        int ty = vy + (vh - th) * l->scroll / (in->nrow - l->vis);
+        int ty = vy + (vh - th) * l->scroll / l->scroll_max;
         l->scrollbar = 1;
         l->sb_track = rect(l->content.x + l->content.w - bw - menu_layout_px(s, 4), vy, bw, vh);
         l->sb_thumb = rect(l->sb_track.x, ty, bw, th);

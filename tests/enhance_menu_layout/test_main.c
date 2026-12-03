@@ -309,6 +309,84 @@ static void one(int w, int h, float ui, int mode)
     CHECK(ht.region == MENU_HIT_NONE);
 }
 
+/* A wrapped text (a mod's About) takes one row's band for its
+ * first line and a line at the text's leading for each one after it, with
+ * no hint line, and the rows after it keep their pitch. A one-line text is
+ * the row it was. With the hints inline, scrolled to its foot, the page
+ * still ends at the viewport's foot. */
+static void wrapped_text(int w, int h, float ui, int hints)
+{
+    static unsigned char kind[NROW];
+    struct menu_layout_in in;
+    struct menu_layout l;
+    float s = eff_scale(h, ui);
+    int lead, top;
+    g_w = w, g_h = h, g_u = ui, g_mode = 0;
+    /* A header, Author (one line), About (five lines), State (one line),
+     * then plain rows. */
+    for (int i = 0; i < NROW; i++)
+        kind[i] = MENU_ROW_PLAIN;
+    kind[0] = MENU_ROW_HEADER;
+    kind[1] = MENU_ROW_TEXT;
+    kind[2] = MENU_ROW_TEXT;
+    for (int i = 3; i < 7; i++)
+        kind[i] = MENU_ROW_TEXT_MORE;
+    kind[7] = MENU_ROW_TEXT;
+    kind[8] = MENU_ROW_TOGGLE;
+    input(&in, w, h, s, MENU_SIZE_COMPACT, 0);
+    in.row_kind = kind;
+    in.hint_h = hints ? in.small_h + menu_layout_px(s, 4) : 0;
+    menu_layout_compute(&in, &l);
+    lead = in.body_h + menu_layout_px(s, MENU_LAYOUT_LEAD);
+    if (lead > l.rowh)
+        lead = l.rowh;
+    top = (l.rowh - lead) / 2;
+    CHECK(l.lead == lead && l.scroll == 0);
+    if (l.nvrow < 9)
+        return;     /* 360 lines at ui 2: the rows do not reach the State */
+    /* The header and the toggle keep the row's band and hint line. */
+    CHECK(l.row[0].r.h == l.rowh && l.row[0].line.h == 0);
+    CHECK(l.row[8].r.h == l.rowh && l.row[8].hint.h == in.hint_h);
+    /* Author: one line, the row it always was, no hint line. */
+    CHECK(l.row[1].r.h == l.rowh && l.row[1].hint.h == 0);
+    CHECK(l.row[1].line.y == l.row[1].r.y + top && l.row[1].line.h == lead);
+    CHECK(l.row[2].r.y == l.row[1].r.y + l.rowh + l.rgap);
+    /* About's lines: lead apart, the bands tiled with no gap, the whole
+     * text one row's height plus a lead for each line past the first. */
+    for (int i = 2; i < 7; i++) {
+        CHECK(l.row[i].hint.h == 0 && l.row[i].line.h == lead);
+        CHECK(within(l.row[i].line, l.row[i].r));
+        if (i > 2) {
+            CHECK(l.row[i].line.y == l.row[i - 1].line.y + lead);
+            CHECK(l.row[i].r.y == l.row[i - 1].r.y + l.row[i - 1].r.h);
+        }
+    }
+    CHECK(l.row[6].r.y + l.row[6].r.h - l.row[2].r.y == l.rowh + 4 * lead);
+    /* The line pitch is the text's, well under a row's. */
+    CHECK(lead < l.rowh + l.rgap);
+    /* State and the toggle follow at a row's pitch. */
+    CHECK(l.row[7].r.y == l.row[6].r.y + l.row[6].r.h + l.rgap);
+    CHECK(l.row[8].r.y == l.row[7].r.y + l.rowh + l.rgap);
+    for (int i = 1; i < 8; i++) {
+        struct menu_hit ht = menu_hit(&l, l.row[i].r.x + l.row[i].r.w / 2,
+                                      l.row[i].r.y + l.row[i].r.h / 2);
+        if (!l.row[i].clipped)
+            CHECK(ht.region == MENU_HIT_ROW && ht.index == i);
+    }
+    /* The last row selected: scrolled to the foot, which it reaches whole. */
+    in.sel = NROW - 1;
+    menu_layout_compute(&in, &l);
+    CHECK(l.scrollbar && l.scroll == l.scroll_max && l.scroll > 0);
+    CHECK(l.row[l.nvrow - 1].index == NROW - 1 && !l.row[l.nvrow - 1].clipped);
+    CHECK(l.sb_thumb.y + l.sb_thumb.h == l.sb_track.y + l.sb_track.h);
+    /* A scroll past the end stops at the same place. */
+    in.sel = 0;
+    in.scroll = NROW;
+    in.free_scroll = 1;
+    menu_layout_compute(&in, &l);
+    CHECK(l.scroll == l.scroll_max);
+}
+
 int main(void)
 {
     static const int k_size[][2] = {{640, 480},   {1280, 720},  {1280, 800}, {1920, 1080},
@@ -325,6 +403,11 @@ int main(void)
         for (size_t u = 0; u < sizeof k_ui / sizeof k_ui[0]; u++)
             for (int m = 0; m < 2; m++)
                 one(k_size[z][0], k_size[z][1], k_ui[u], m);
+
+    for (size_t z = 0; z < sizeof k_size / sizeof k_size[0]; z++)
+        for (size_t u = 0; u < sizeof k_ui / sizeof k_ui[0]; u++)
+            for (int hints = 0; hints < 2; hints++)
+                wrapped_text(k_size[z][0], k_size[z][1], k_ui[u], hints);
 
     /* Review: small outputs at ui 2 and narrow ones with long labels. */
     {

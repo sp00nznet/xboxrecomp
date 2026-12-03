@@ -35,6 +35,10 @@ enum menu_row_kind {
     MENU_ROW_TOGGLE,   /* a pill at the right */
     MENU_ROW_RANGE,    /* a track at the right, the value before it */
     MENU_ROW_CHOICE,   /* < value > at the right */
+    /* A wrapped text's lines after its MENU_ROW_TEXT: one line of body
+     * text each, at the text's leading rather than a row's pitch, and no
+     * hint line under it. */
+    MENU_ROW_TEXT_MORE,
 };
 
 enum menu_region {
@@ -110,6 +114,10 @@ struct menu_layout_row {
     int clipped;           /* past the viewport's foot: drawn cut, never hit */
     struct menu_rect r;    /* the row's band: label and value */
     struct menu_rect hint; /* the inline hint's line under r, zero without */
+    /* A text row's line of text inside r (the draw centres the glyphs on
+     * it), zero for the other kinds. One wrapped text's lines are lead
+     * apart. */
+    struct menu_rect line;
     /* Value controls, zero when the kind has none. */
     struct menu_rect pill, track, prev, next, value;
 };
@@ -135,6 +143,8 @@ struct menu_layout {
     struct menu_rect tooltip;   /* a label beside the shown entry with no room for it, or zero */
     struct menu_rect content, intro, viewport, extra;
     int scroll, vis;            /* the clamped scroll and the whole rows in view */
+    int scroll_max;             /* the last scroll that still fills the viewport */
+    int lead;                   /* a wrapped text's line pitch: body_h + MENU_LAYOUT_LEAD */
     int nvrow;
     struct menu_layout_row row[MENU_LAYOUT_ROWS];
     int scrollbar;              /* more rows than fit */
@@ -155,6 +165,10 @@ struct menu_hit {
     int index;
     int part;     /* enum menu_part */
 };
+
+/* A wrapped text's leading past the body font's height, the dialog's
+ * (tokens at 1080). */
+#define MENU_LAYOUT_LEAD 4
 
 /* A token scaled and rounded to whole pixels, at least 1 for a non-zero
  * token: nv2a_ovl_px's rule, so the menu and the layout agree. */

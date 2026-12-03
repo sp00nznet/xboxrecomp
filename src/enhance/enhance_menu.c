@@ -8218,7 +8218,7 @@ static void pointer_step(int modal)
                    && ht.region != MENU_HIT_BACKDROP) {
             /* Away from the player scrolls up; the selection stays where it
              * is until a key or the pad moves it (re_anchor). */
-            int max = s_nrow - s_lay.vis, *sc = &s_scroll[s_page];
+            int max = s_lay.scroll_max, *sc = &s_scroll[s_page];
             *sc -= p.wheel;
             if (*sc > max)
                 *sc = max;
@@ -8453,8 +8453,8 @@ static int row_kind(const struct row *rw, mu_Font fb, mu_Font fv, int *vw)
     *vw = 0;
     if (rw->type == R_HEADER)
         return MENU_ROW_HEADER;
-    if (rw->type == R_TEXT)
-        return MENU_ROW_TEXT;
+    if (rw->type == R_TEXT)   /* text_rows labels only a text's first line */
+        return rw->label[0] ? MENU_ROW_TEXT : MENU_ROW_TEXT_MORE;
     if (rw->type == R_MOD || (it && it->kind == ENHANCE_ITEM_TOGGLE))
         return MENU_ROW_TOGGLE;
     if (it && (it->kind == ENHANCE_ITEM_RANGE || it->kind == ENHANCE_ITEM_CHOICE)) {
@@ -8549,7 +8549,10 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         return;
     }
     if (rw->type == R_TEXT) {
-        /* The label column, then the wrapped line text_rows cut to fit. */
+        /* The label column, then the wrapped line text_rows cut to fit,
+         * on the line the layout gives it: a wrapped text's lines sit at
+         * the text's leading, not a row apart. */
+        ty = vr->line.y + (vr->line.h - th) / 2;
         mu_draw_text(ctx, fb, rw->label, -1, mu_vec2(x, ty), t->text);
         tok_draw(ctx, fb, rw->value, x + text_col(s), ty, rw->tint ? tint : t->text);
         return;
