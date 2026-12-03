@@ -243,6 +243,20 @@ void nv2a_overlay_to_output(int *x, int *y);
 void nv2a_overlay_to_window(int *x, int *y);
 void nv2a_overlay_view_fit(int ww, int wh, int ow, int oh, int r[4]);
 
+/* The placement inside the window's safe area: the notch, the Dynamic
+ * Island and the home indicator stay clear of the menu, the toasts and
+ * every other layer, as the touch controls already do. sa is the safe
+ * area (x, y, w, h) in window points, of a ww x wh point window shown as
+ * wpw x wph pixels; v is where the dw x dh output lands in the window
+ * (window pixels; any size 0 when the output is the window). r is the
+ * placement in output pixels, rounded inward. Where no edge is inset, r is
+ * the whole output, as is any input that cannot be mapped: SDL reports no
+ * inset on Windows, X11, Wayland and a windowed Mac, so their placement is
+ * unchanged. A fullscreen Mac window on a notched screen gets the notch's
+ * inset (SDL's Cocoa backend), as do iOS and Android. */
+void nv2a_overlay_safe_place(const int sa[4], int ww, int wh, int wpw, int wph, const int v[4],
+                             int dw, int dh, int r[4]);
+
 /* The presenter's name for the strip ("Metal", "D3D11", "SDL"). */
 void nv2a_overlay_set_presenter(const char *name);
 const char *nv2a_overlay_presenter(void);   /* NULL before the first present */

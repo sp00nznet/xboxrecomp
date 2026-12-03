@@ -1697,10 +1697,22 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                  * Metal: the overlay's size must not follow the filter or
                  * the frame's scale. */
                 SDL_FRect pl = {0, 0, 0, 0};
-                int ow = 0, oh = 0;
+                SDL_Rect sr;
+                int ow = 0, oh = 0, ww = 0, wh = 0, wpw = 0, wph = 0, r[4];
                 SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
-                pl.w = (float)ow;
-                pl.h = (float)oh;
+                /* Inside the window's safe area, as Metal (a phone's notch;
+                 * the whole output on a desktop). */
+                if (win && SDL_GetWindowSafeArea(win, &sr) && SDL_GetWindowSize(win, &ww, &wh)
+                        && SDL_GetWindowSizeInPixels(win, &wpw, &wph)) {
+                    int sa[4] = { sr.x, sr.y, sr.w, sr.h };
+                    nv2a_overlay_safe_place(sa, ww, wh, wpw, wph, NULL, ow, oh, r);
+                } else {
+                    nv2a_overlay_safe_place(NULL, 0, 0, 0, 0, NULL, ow, oh, r);
+                }
+                pl.x = (float)r[0];
+                pl.y = (float)r[1];
+                pl.w = (float)r[2];
+                pl.h = (float)r[3];
                 ovl_draw(ren, &pl);
             }
 #endif

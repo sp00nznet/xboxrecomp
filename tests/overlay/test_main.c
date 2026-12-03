@@ -1192,6 +1192,77 @@ static void test_view(void)
     CHECK(x == 77 && y == 88, "reset kept the view: %d,%d", x, y);
 }
 
+/* The placement in the safe area: an iPhone 17 Pro in
+ * landscape, 874x402 points at 3x (2622x1206 pixels), the Dynamic Island
+ * on the left (62 points) and the home indicator at the bottom (21). */
+static void test_safe_place(void)
+{
+    static const int phone[4] = { 62, 0, 750, 381 };
+    static const int whole[4] = { 0, 0, 1280, 800 };
+    static const int odd[4] = { 1, 1, 100, 100 };
+    static const int none[4] = { 0, 0, 0, 0 };
+    int r[4], v[4];
+
+    /* The output is the window: points times 3, the right edge 812 * 3. */
+    nv2a_overlay_safe_place(phone, 874, 402, 2622, 1206, NULL, 2622, 1206, r);
+    CHECK(r[0] == 186 && r[1] == 0 && r[2] == 2250 && r[3] == 1143, "phone %d,%d %dx%d", r[0],
+          r[1], r[2], r[3]);
+    /* A view of size 0 is the same as none. */
+    nv2a_overlay_safe_place(phone, 874, 402, 2622, 1206, none, 2622, 1206, r);
+    CHECK(r[0] == 186 && r[2] == 2250, "zero view %d %d", r[0], r[2]);
+
+    /* A desktop window: no inset, the whole output, unchanged. */
+    nv2a_overlay_safe_place(whole, 1280, 800, 2560, 1600, NULL, 2560, 1600, r);
+    CHECK(r[0] == 0 && r[1] == 0 && r[2] == 2560 && r[3] == 1600, "desktop %d,%d %dx%d", r[0],
+          r[1], r[2], r[3]);
+    /* No safe area, or no window: the whole output. */
+    nv2a_overlay_safe_place(NULL, 0, 0, 0, 0, NULL, 640, 480, r);
+    CHECK(r[0] == 0 && r[1] == 0 && r[2] == 640 && r[3] == 480, "no area %dx%d", r[2], r[3]);
+
+    /* Inward rounding: 1 point at 1.5 px is 1.5, so the left edge is 2 and
+     * the right (101 points, 151.5) is 151. */
+    nv2a_overlay_safe_place(odd, 200, 200, 300, 300, NULL, 300, 300, r);
+    CHECK(r[0] == 2 && r[1] == 2 && r[2] == 149 && r[3] == 149, "inward %d,%d %dx%d", r[0], r[1],
+          r[2], r[3]);
+
+    /* present.surface=internal: a 1608x1206 output fitted into the phone,
+     * pillarboxed at 507 px. The island (186 px) is in the bar, so the
+     * left edge is the output's own; the right inset (2436 px) is too. */
+    nv2a_overlay_view_fit(2622, 1206, 1608, 1206, v);
+    CHECK(v[0] == 507 && v[2] == 1608, "fit %d %d", v[0], v[2]);
+    nv2a_overlay_safe_place(phone, 874, 402, 2622, 1206, v, 1608, 1206, r);
+    CHECK(r[0] == 0 && r[1] == 0 && r[2] == 1608 && r[3] == 1143, "internal %d,%d %dx%d", r[0],
+          r[1], r[2], r[3]);
+    /* Half the output size: edges halve, still rounded inward. */
+    nv2a_overlay_safe_place(phone, 874, 402, 2622, 1206, NULL, 1311, 603, r);
+    CHECK(r[0] == 93 && r[1] == 0 && r[2] == 1125 && r[3] == 571, "half %d,%d %dx%d", r[0], r[1],
+          r[2], r[3]);
+    /* A view offset that puts the left edge a fraction of an output pixel
+     * outside the output: (186 - 187) * 1608 / 1609 = -0.999..., rounded up
+     * (inward) to 0, and the right edge (2436 - 187) * 1608 / 1609 =
+     * 2247.6, rounded down and clamped to 1608. */
+    {
+        static const int off[4] = { 187, 0, 1609, 1206 };
+        nv2a_overlay_safe_place(phone, 874, 402, 2622, 1206, off, 1608, 1206, r);
+        CHECK(r[0] == 0 && r[2] == 1608, "fractional negative %d %d", r[0], r[2]);
+    }
+    /* A right edge that maps to a fractional negative rounds down, away
+     * from the output: (186 - 187) * 1608 / 1609 is -0.999..., so -1, not
+     * C's 0. That leaves nothing, so the placement is the whole output. */
+    {
+        static const int left[4] = { 0, 0, 62, 402 };
+        static const int far[4] = { 187, 0, 1609, 1206 };
+        nv2a_overlay_safe_place(left, 874, 402, 2622, 1206, far, 1608, 1206, r);
+        CHECK(r[0] == 0 && r[2] == 1608, "negative right %d %d", r[0], r[2]);
+    }
+    /* A safe area that leaves nothing keeps the whole output. */
+    {
+        static const int empty[4] = { 300, 0, 0, 402 };
+        nv2a_overlay_safe_place(empty, 874, 402, 2622, 1206, NULL, 2622, 1206, r);
+        CHECK(r[0] == 0 && r[2] == 2622, "empty %d %d", r[0], r[2]);
+    }
+}
+
 /* The display's floor: the Deck's 1280x800 7" panel at 216 ppi
  * grows the menu by 1.35 (held to 800 / 600); docked on a 1080p TV, or
  * with SteamDeck unset, it is a desktop again. The OS's scale lifts a
@@ -1766,6 +1837,7 @@ int main(void)
     test_symbol_texels();
     test_ui_scale();
     test_view();
+    test_safe_place();
     test_display_scale();
     test_display_ready();
     test_shown_size();

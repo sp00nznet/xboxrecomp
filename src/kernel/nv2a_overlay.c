@@ -396,6 +396,53 @@ void nv2a_overlay_view_fit(int ww, int wh, int ow, int oh, int r[4])
     }
 }
 
+/* a * n / d rounded up (up = 1) or down, for d > 0. */
+static int64_t scale_round(int64_t a, int64_t n, int64_t d, int up)
+{
+    int64_t p = a * n, q = p / d;
+    if (p % d != 0 && ((p < 0) != up))
+        q += up ? 1 : -1;
+    return q;
+}
+
+void nv2a_overlay_safe_place(const int sa[4], int ww, int wh, int wpw, int wph, const int v[4],
+                             int dw, int dh, int r[4])
+{
+    int vx = 0, vy = 0, vw = wpw, vh = wph;
+    int64_t e[4];
+    r[0] = r[1] = 0;
+    r[2] = dw;
+    r[3] = dh;
+    if (!sa || ww <= 0 || wh <= 0 || wpw <= 0 || wph <= 0 || dw <= 0 || dh <= 0)
+        return;
+    if (sa[0] <= 0 && sa[1] <= 0 && sa[0] + sa[2] >= ww && sa[1] + sa[3] >= wh)
+        return;
+    if (v && v[2] > 0 && v[3] > 0) {
+        vx = v[0];
+        vy = v[1];
+        vw = v[2];
+        vh = v[3];
+    }
+    /* Points to window pixels to output pixels, each edge rounded inward
+     * so no pixel of the placement is outside the safe area. */
+    e[0] = scale_round(scale_round(sa[0], wpw, ww, 1) - vx, dw, vw, 1);
+    e[1] = scale_round(scale_round(sa[1], wph, wh, 1) - vy, dh, vh, 1);
+    e[2] = scale_round(scale_round((int64_t)sa[0] + sa[2], wpw, ww, 0) - vx, dw, vw, 0);
+    e[3] = scale_round(scale_round((int64_t)sa[1] + sa[3], wph, wh, 0) - vy, dh, vh, 0);
+    e[0] = e[0] < 0 ? 0 : e[0];
+    e[1] = e[1] < 0 ? 0 : e[1];
+    e[2] = e[2] > dw ? dw : e[2];
+    e[3] = e[3] > dh ? dh : e[3];
+    /* A safe area that leaves nothing (a mid-rotation report) keeps the
+     * whole output for this present rather than an empty menu. */
+    if (e[2] - e[0] <= 0 || e[3] - e[1] <= 0)
+        return;
+    r[0] = (int)e[0];
+    r[1] = (int)e[1];
+    r[2] = (int)(e[2] - e[0]);
+    r[3] = (int)(e[3] - e[1]);
+}
+
 void nv2a_overlay_set_presenter(const char *name)
 {
     __atomic_store_n(&s_presenter, name, __ATOMIC_RELAXED);

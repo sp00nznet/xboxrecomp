@@ -553,6 +553,23 @@ static struct ovl_set *ovl_set(const struct nv2a_ovl_list *l, id<MTLCommandBuffe
     return o;
 }
 
+/* The placement in the window's safe area (iOS: clear of the notch, the
+ * Dynamic Island and the home indicator); the whole drawable where SDL
+ * reports no inset, as for a windowed Mac. SDL also insets a fullscreen
+ * Mac window on a notched screen (NSScreen.safeAreaInsets). */
+static void ovl_safe_place(SDL_Window *win, int wpw, int wph, const int v[4], int dw, int dh,
+                           int pl[4])
+{
+    SDL_Rect sr;
+    int ww = 0, wh = 0;
+    if (SDL_GetWindowSafeArea(win, &sr) && SDL_GetWindowSize(win, &ww, &wh)) {
+        int sa[4] = { sr.x, sr.y, sr.w, sr.h };
+        nv2a_overlay_safe_place(sa, ww, wh, wpw, wph, v, dw, dh, pl);
+    } else {
+        nv2a_overlay_safe_place(NULL, 0, 0, 0, 0, NULL, dw, dh, pl);
+    }
+}
+
 /* The lists over the frame at r, in a drawable of dw x dh. edge: the
  * present starts or ends the menu's hold (or holds), so the drawable may
  * have changed shape since the lists were laid out. */
@@ -958,25 +975,31 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
             }
         }
 #ifdef XBOXRECOMP_ENHANCE
-        /* The overlay sits on the whole drawable, not the frame's
-         * rectangle: that follows render.scale, display.filter and
+        /* The overlay sits on the drawable's safe area (the whole drawable
+         * where the window has no insets), not the frame's rectangle: that
+         * follows render.scale, display.filter and
          * present.shader, and the overlay's size and hit areas must follow
          * none of them (D3D11 places on its back buffer). */
-        r.x = r.y = 0;
-        r.w = dw;
-        r.h = dh;
-        nv2a_overlay_set_placement(r.x, r.y, r.w, r.h);
-        /* Under internal the layer fits the drawable into the window after
-         * this pass, so the pointer's window pixels map through that fit
-         * (D3D11's stretch is the same call); else the two are one. */
-        if (internal) {
-            int ww = 0, wh = 0, v[4];
-            SDL_GetWindowSizeInPixels(win, &ww, &wh);
-            nv2a_overlay_view_fit(ww, wh, dw, dh, v);
-            nv2a_overlay_set_view(v[0], v[1], v[2], v[3], dw, dh);
-        } else {
-            nv2a_overlay_set_view(0, 0, 0, 0, 0, 0);
+        {
+            int wpw = 0, wph = 0, v[4] = { 0, 0, 0, 0 }, pl[4];
+            SDL_GetWindowSizeInPixels(win, &wpw, &wph);
+            /* Under internal the layer fits the drawable into the window
+             * after this pass, so the pointer's window pixels map through
+             * that fit (D3D11's stretch is the same call); else the two are
+             * one. */
+            if (internal) {
+                nv2a_overlay_view_fit(wpw, wph, dw, dh, v);
+                nv2a_overlay_set_view(v[0], v[1], v[2], v[3], dw, dh);
+            } else {
+                nv2a_overlay_set_view(0, 0, 0, 0, 0, 0);
+            }
+            ovl_safe_place(win, wpw, wph, v, dw, dh, pl);
+            r.x = pl[0];
+            r.y = pl[1];
+            r.w = pl[2];
+            r.h = pl[3];
         }
+        nv2a_overlay_set_placement(r.x, r.y, r.w, r.h);
         if (nlayers && s_pso_ovl)
             ovl_draw(enc, cb, layers, nlayers, r, dw, dh, edge);
 #else
