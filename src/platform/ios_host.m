@@ -16,7 +16,9 @@
  *     four path keys; the newest LOG_KEEP game logs; the open-file limit;
  *     the working directory logs/, where xbox_kernel.log opens.
  *  4. SDL_RunApp, which starts UIKit and calls the title's entry on the
- *     main thread, as macOS's main would run it.
+ *     main thread, as macOS's main would run it. If the game's XBE is not
+ *     in its folder yet, the first-run screen comes first and says where
+ *     to copy it; the title starts once it is there.
  *
  * Nothing here names a game: the display name comes from the bundle and the
  * files from the title's own keys.
@@ -41,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ios_notice.h"
 #include "launch_env.h"
 #include "recomp_env.h"
 
@@ -50,6 +53,7 @@ int xbox_MemoryReserveWindowEarly(void);
 int recomp_title_main(int argc, char *argv[]);
 
 static char s_env_err[512];
+static char s_first_note[1200];   /* what the first-run screen waited for */
 static dispatch_source_t s_mem_timer;
 
 static uint64_t footprint(void)
@@ -107,6 +111,8 @@ static void start_mem_log(void)
             fprintf(stderr, "[IOS] early window: 4096 MB held before UIKit started\n");
             if (s_env_err[0])
                 fprintf(stderr, "[IOS] %s (line skipped)\n", s_env_err);
+            if (s_first_note[0])
+                fprintf(stderr, "[IOS] %s\n", s_first_note);
         }
         fprintf(stderr, "[IOS] memory: os_proc_available_memory %llu MB, phys_footprint %llu MB\n",
                 (unsigned long long)(os_proc_available_memory() >> 20),
@@ -197,9 +203,100 @@ static int show_failure(int argc, char *argv[])
     return 1;
 }
 
+/* The first run. The player copies game_files in with the Files app or
+ * Finder, so the XBE can be missing on any launch: then, in place of the
+ * other hosts' fatal error, a screen says where it goes. It checks again
+ * when the app comes back to the foreground (the Files app was in front)
+ * and on a tap, a key or a pad button (Finder copies while the app is in
+ * front; a check on a timer could start the title on a half-copied
+ * folder). */
+static char s_xbe[1024];
+
+static int xbe_present(void)
+{
+    return access(s_xbe, R_OK) == 0;
+}
+
+static int first_run(int argc, char *argv[])
+{
+    NSString *name = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"]
+                  ?: [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"]
+                  ?: @"this app";
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask,
+                                                          YES) firstObject];
+    NSString *xbe = [NSString stringWithUTF8String:s_xbe];
+    NSString *shown = xbe, *msg;
+    SDL_Window *win;
+    int checks = 0;
+    time_t t0 = time(NULL);
+
+    /* Documents/ is what Files and Finder show, so the path from there. */
+    if ([xbe hasPrefix:[docs stringByAppendingString:@"/"]])
+        shown = [xbe substringFromIndex:docs.length + 1];
+    msg = [NSString stringWithFormat:
+        @"%@ needs the game files from your own copy of the game.\n\n"
+         "Copy the game's files into the game_files folder of this app:\n"
+         "• On the iPad: Files › On My iPad › %@ › game_files\n"
+         "• From a Mac: Finder › this iPad › Files › %@ › game_files\n\n"
+         "It looks for %@.\n\n"
+         "Come back to this app when the copy is done, or tap to check again.",
+        name, name, name, shown];
+
+    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+    win = SDL_CreateWindow([name UTF8String], 0, 0, SDL_WINDOW_BORDERLESS);
+    if (!win) {
+        fprintf(stderr, "[IOS] first run: no window (%s)\n", SDL_GetError());
+        return 1;
+    }
+    xbox_IosNotice(win, XBOX_IOS_NOTICE_SCREEN, [msg UTF8String]);
+    fprintf(stderr, "[IOS] first run: %s is missing; showing where to copy the game files\n",
+            s_xbe);
+    fflush(stderr);
+    while (!xbe_present()) {
+        SDL_Event ev;
+        int check = 0;
+
+        if (!SDL_WaitEvent(&ev))
+            continue;
+        do {
+            switch (ev.type) {
+            case SDL_EVENT_DID_ENTER_FOREGROUND:
+            case SDL_EVENT_FINGER_UP:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP:
+                check = 1;
+                break;
+            case SDL_EVENT_GAMEPAD_ADDED:
+                SDL_OpenGamepad(ev.gdevice.which);   /* for its buttons */
+                break;
+            default:
+                break;
+            }
+        } while (SDL_PollEvent(&ev));
+        if (check && !xbe_present())
+            fprintf(stderr, "[IOS] first run: check %d, still missing\n", ++checks);
+        fflush(stderr);
+    }
+    /* The game's log opens with the title: the timer's first line repeats
+     * this there. */
+    snprintf(s_first_note, sizeof s_first_note,
+             "first run: waited %lld s for %s (%d checks); starting the game",
+             (long long)(time(NULL) - t0), s_xbe, checks + 1);
+    fprintf(stderr, "[IOS] %s\n", s_first_note);
+    fflush(stderr);
+    start_mem_log();
+    /* The title makes its own window. SDL stays up under it: on iOS the
+     * subsystems are only counted down, and UIKit keeps the app's scene. */
+    xbox_IosNotice(win, XBOX_IOS_NOTICE_SCREEN, NULL);
+    SDL_DestroyWindow(win);
+    return recomp_title_main(argc, argv);
+}
+
 int main(int argc, char *argv[])
 {
     int rc;
+    const char *files;
 
     if (!xbox_MemoryReserveWindowEarly()) {
         snprintf(s_fail_msg, sizeof s_fail_msg,
@@ -215,6 +312,11 @@ int main(int argc, char *argv[])
     @autoreleasepool {
         documents_setup();
     }
+    /* The player's launch.env may move the folder; the key is read. */
+    files = recomp_env(RENV_GAME_FILES);
+    snprintf(s_xbe, sizeof s_xbe, "%s/default.xbe", files && *files ? files : ".");
+    if (!xbe_present())
+        return SDL_RunApp(argc, argv, first_run, NULL);
     start_mem_log();
     rc = SDL_RunApp(argc, argv, recomp_title_main, NULL);
     return rc;

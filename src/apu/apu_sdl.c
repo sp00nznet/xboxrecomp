@@ -33,6 +33,12 @@
 #include <SDL3/SDL.h>
 #include <time.h>
 #include "platform/sdl_env.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if TARGET_OS_IPHONE
+#include "host_lifecycle.h"
+#endif
 
 #define SDLA_SAMPLE_RATE   48000
 #define SDLA_CHANNELS      2
@@ -58,6 +64,23 @@ static int64_t   g_underrun_logged_ms;
  * frame thread submits and queries, so it needs no lock. */
 static int        g_virtual;
 static apu_vclock g_vclock;
+
+#if TARGET_OS_IPHONE
+/* The app going to the background (host_lifecycle.h): the device stops
+ * pulling, so the queue holds at the high mark and the pacer's stall rule
+ * takes over until it plays again. A phone call or Siri is SDL's own
+ * interruption path, which stops and restarts the same device. The
+ * virtual clock (dummy driver) has nothing to pause. */
+static void audio_lifecycle(int suspend, uint64_t deadline_ns)
+{
+    (void)deadline_ns;
+    if (!g_dev || g_virtual)
+        return;
+    if (suspend ? !SDL_PauseAudioStreamDevice(g_dev) : !SDL_ResumeAudioStreamDevice(g_dev))
+        fprintf(stderr, "[SDL3] audio %s failed: %s\n", suspend ? "pause" : "resume",
+                SDL_GetError());
+}
+#endif
 
 static int env_int(recomp_env_id id, int def, int lo, int hi)
 {
@@ -114,6 +137,12 @@ int xa2_init(void)
      * SIGTERM into SDL_EVENT_QUIT; nothing pumps events in a headless run, so
      * Ctrl-C would be swallowed. Keep the process defaults. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#if TARGET_OS_IPHONE
+    /* The default (soloambient) is muted by the silent switch and stops
+     * other apps' audio anyway; a game plays like a media app. Read when
+     * the device opens. */
+    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
+#endif
     if (!SDL_WasInit(SDL_INIT_AUDIO)) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             fprintf(stderr, "[SDL3] audio init failed: %s\n", SDL_GetError());
@@ -168,6 +197,9 @@ int xa2_init(void)
     if (g_virtual)
         apu_vclock_init(&g_vclock, SDLA_SAMPLE_RATE);
     g_initialized = 1;
+#if TARGET_OS_IPHONE
+    xbox_HostLifecycleHook(audio_lifecycle);
+#endif
 
     /* The device rate tells whether SDL resamples: its resampler holds
      * look-ahead frames that SDL_GetAudioStreamQueued still counts, so the

@@ -4012,6 +4012,9 @@ static long kernel_vblank_tick(void)
         count = 0;
         if (xbox_ProfOn())
             xbox_ProfCount(XBOX_PROF_SCHED_RESTART, now - due);
+        if (xbox_PacingTraceOn())
+            fprintf(stderr, "[PACING] vblank schedule restarted %lld ms behind"
+                    " (SCHED_RESTART)\n", now - due);
     }
     count++;
     wait = (long)(t0 + (long long)(count * 1000ull / 60ull) - now);
@@ -4050,6 +4053,12 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
     }
     if (late && xbox_ProfOn())
         xbox_ProfCount(XBOX_PROF_SCHED_RESTART, (long long)(late / 1000000u));
+    /* One line per restart: a debugger stop, a stalled host, an iOS app
+     * back from the background (host_lifecycle.h) shows one, never a
+     * burst of vblanks. */
+    if (late && xbox_PacingTraceOn())
+        fprintf(stderr, "[PACING] vblank schedule restarted %llu ms behind"
+                " (SCHED_RESTART)\n", (unsigned long long)(late / 1000000u));
     kernel_vblank_behind(late ? late
                               : now_ns - xbox_VblankScheduleLastDue(&sched));
     kernel_vblank_count(kernel_clock_ms());

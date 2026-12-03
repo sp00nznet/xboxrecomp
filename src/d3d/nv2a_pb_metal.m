@@ -102,6 +102,10 @@
 #ifdef XBOXRECOMP_ENHANCE
 #include "nv2a_dbg_draw.h"
 #endif
+#if TARGET_OS_IPHONE
+#include "host_lifecycle.h"
+#include "host_time.h"
+#endif
 /* xbox_memory_layout.h pulls in the Win32 shim (BOOL, GetCurrentThread),
  * which collides with Objective-C and CoreServices: declare what is used. */
 ptrdiff_t xbox_GetMemoryOffset(void);
@@ -364,6 +368,27 @@ static void end_encoder(void)
     s_enc_dt = NULL;
 }
 
+#if TARGET_OS_IPHONE
+/* Command buffers committed and not yet completed, for the wait on the way
+ * to the background (host_lifecycle.h): a buffer still running there
+ * fails. The completed handler runs on a Metal thread. */
+static int s_in_flight;
+
+static void gpu_lifecycle(int suspend, uint64_t deadline_ns)
+{
+    if (!suspend)
+        return;
+    /* The gate is closed and flush counts before it checks the gate
+     * (xbox_HostGateCount), so no new commit joins these. */
+    while (__atomic_load_n(&s_in_flight, __ATOMIC_SEQ_CST) > 0
+           && xbox_HostNowNs() < deadline_ns)
+        xbox_HostSleepNs(1000000);
+    if (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) > 0)
+        fprintf(stderr, LOGP "%d command buffer(s) still running at the background"
+                " deadline\n", __atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE));
+}
+#endif
+
 /* End the open pass, commit the frame's command buffer and (wait) block
  * until the GPU is done with it. After a wait the rings are free again. */
 static void flush(int wait)
@@ -377,6 +402,15 @@ static void flush(int wait)
         }
         return;
     }
+#if TARGET_OS_IPHONE
+    /* In the background a commit fails and may get the app ended: hold
+     * here, with the buffer encoded, until the app is back. */
+    xbox_HostGateCount(&s_in_flight);
+    [s_cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        (void)c;
+        __atomic_sub_fetch(&s_in_flight, 1, __ATOMIC_ACQ_REL);
+    }];
+#endif
     [s_cmd commit];
     [s_last_cmd release];
     s_last_cmd = [s_cmd retain];
@@ -543,6 +577,9 @@ static int init(void)
             fprintf(stderr, LOGP "buffer creation failed\n");
             return 0;
         }
+#if TARGET_OS_IPHONE
+        xbox_HostLifecycleHook(gpu_lifecycle);
+#endif
         fprintf(stderr, LOGP "device up: %s (unified memory %d), fast math off; present %s,"
                 " write-back %s\n", [[s_dev name] UTF8String], s_unified,
                 s_layer ? "CAMetalLayer slots" : "texture readback",

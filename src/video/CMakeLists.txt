@@ -36,6 +36,12 @@ else()
         # fbm_window_level raises an NSWindow; a UIKit window has no level.
         if(NOT IOS)
             target_link_libraries(xbox_video PUBLIC "-framework AppKit")
+        else()
+            # The controller notice and the first-run screen (ios_notice.h),
+            # UIKit views over SDL's window. ARC: it only makes views.
+            target_sources(xbox_video PRIVATE ios_notice.m)
+            set_source_files_properties(ios_notice.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+            target_link_libraries(xbox_video PUBLIC "-framework UIKit")
         endif()
         if(XBOXRECOMP_ENHANCE)
             # present.shader's Metal chain (librashader.h, loaded at run time).

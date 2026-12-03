@@ -95,8 +95,14 @@
 #include "kernel/nv2a_backend_common.h"
 #include "window_title.h"
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <strings.h>
 #include "fb_present_metal.h"
+#endif
+#if TARGET_OS_IPHONE
+#include "host_lifecycle.h"
+#include "ios_notice.h"
+#include "keyboard.h"         /* src/input: the notice's keyboard switch */
 #endif
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "mouse_sdl.h"        /* src/input: the mouse and its capture */
@@ -113,6 +119,10 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_log_thread_role(const char *role, uint32_t routine);
 extern void xbox_InputSetMainPump(int on);   /* src/input/xinput_device.c */
 extern void xbox_InputSdlPadSync(void);      /* src/input/xinput_device.c */
+#if TARGET_OS_IPHONE
+extern uint64_t xbox_InputSdlFirstReadMs(void);
+extern int xbox_InputSdlPadsOpen(void);
+#endif
 
 /* ── Handoff: three slots, one each for writer, reader and the ready frame ── */
 
@@ -874,6 +884,7 @@ static void present_filter_set(SDL_Renderer *ren, SDL_Texture *tex, uint32_t w, 
 }
 
 #if defined(__APPLE__)
+#if !TARGET_OS_IPHONE
 /* Whether present.fullscreen is a borderless window over the display (as
  * the D3D11 popup is) rather than a Spaces fullscreen. SDL3 defaults
  * SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES on, which makes every fullscreen
@@ -905,6 +916,7 @@ static const char *mac_spaces_off(void)
 #endif
     return NULL;
 }
+#endif
 
 /* SDL puts a fullscreen window without Spaces above the menu bar and the
  * Dock and leaves it there when the app loses focus, so after Cmd-Tab the
@@ -966,6 +978,82 @@ static int post_quit(const char *why)
     return SDL_PushEvent(&q) ? 1 : 0;
 }
 
+#if TARGET_OS_IPHONE
+/* "Connect a game controller": an iPad has no pad and often no keyboard,
+ * and a title waiting at its first screen looks hung without one. Shown
+ * once the title has read the host pads for this long with no pad open
+ * and no keyboard it plays with; a pad or keyboard taking it away. Host pads off (a
+ * script, RECOMP_HOST_PAD=0) means no read, so no notice.
+ *
+ * A keyboard counts once it has sent a key (key_seen). SDL lists a
+ * keyboard on iPadOS whenever GCKeyboard.coalescedKeyboard exists, and
+ * that is not proof a player has one in hand: a folio folded behind the
+ * iPad, or a Mac's keyboard lent through Universal Control, is listed too.
+ * The pad-less test iPad listed one on every stock launch, which kept the
+ * notice away. A keyboard player sees the banner until the first key. */
+#define CONTROLLER_NOTICE_MS 3000
+
+static void controller_notice(SDL_Window *win, int *shown, uint64_t *checked, int key_seen)
+{
+    uint64_t now = now_ns(CLOCK_MONOTONIC) / 1000000ull;
+    uint64_t first = xbox_InputSdlFirstReadMs();
+    int pads, listed, kbd, want;
+
+    if (!first || now - first < CONTROLLER_NOTICE_MS || now - *checked < 250)
+        return;
+    *checked = now;
+    pads = xbox_InputSdlPadsOpen();
+    /* A keyboard the player turned off (input.keyboard, RECOMP_KEYBOARD=0)
+     * does not play the game. */
+    listed = SDL_HasKeyboard();
+    kbd = xbox_InputKeyboardOn() && listed && key_seen;
+    want = !pads && !kbd;
+    if (want == *shown)
+        return;
+    if (want) {
+        xbox_IosNotice(win, XBOX_IOS_NOTICE_BANNER, "Connect a game controller");
+        fprintf(stderr, "[INPUT] notice: connect a game controller (no pad; keyboard %s)\n",
+                !listed ? "none" : !xbox_InputKeyboardOn() ? "off" : "listed, no key yet");
+    } else if (*shown > 0) {
+        xbox_IosNotice(win, XBOX_IOS_NOTICE_BANNER, NULL);
+        fprintf(stderr, "[INPUT] notice cleared: %s\n", pads ? "a pad connected" : "a keyboard key");
+    } else {
+        /* The first look found one (*shown was -1): said once, so a log
+         * tells why there was no notice. */
+        fprintf(stderr, "[INPUT] no controller notice: %d pad(s), %s\n", pads,
+                kbd ? "a keyboard in use" : "no keyboard in use");
+    }
+    *shown = want;
+}
+
+/* The app's lifecycle (host_lifecycle.h). SDL calls a watch as it queues
+ * the event, which for these is inside the UIKit callback on the main
+ * thread: the GPU work has to be off the queue before the callback
+ * returns, and a queued event would only be read after it. */
+static bool lifecycle_watch(void *ud, SDL_Event *ev)
+{
+    (void)ud;
+    switch (ev->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        xbox_HostSuspend();
+        break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        xbox_HostResume();
+        break;
+    case SDL_EVENT_LOW_MEMORY:
+        xbox_HostLowMemory();
+        break;
+    case SDL_EVENT_TERMINATING:
+        fprintf(stderr, "[PRESENT] the system is ending the app\n");
+        xbox_HostTerminating();
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+#endif
+
 /* The guest without a window. A d3d11 run in the dxvk-native build has no
  * window of its own to fall back on (the backend presents only to the one
  * lent here), so it draws with the CPU rasteriser instead of staying black
@@ -999,6 +1087,10 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     int stats = recomp_env_on(RENV_PRESENT_STATS);
     int scale = recomp_env(RENV_WINDOW_SCALE) ? atoi(recomp_env(RENV_WINDOW_SCALE)) : 2;
     int quit = 0, guest_done = 0, dirty = 0, shoot = 0;
+#if TARGET_OS_IPHONE
+    int quit_noted = 0, away = 0, notice = -1, key_seen = 0;
+    uint64_t notice_checked = 0;
+#endif
     double quit_after = recomp_env(RENV_WINDOW_QUIT_AFTER)
                       ? atof(recomp_env(RENV_WINDOW_QUIT_AFTER)) : 0.0;
     uint32_t shown_flip = 0;
@@ -1028,7 +1120,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         return run_headless(guest_main, "RECOMP_HEADLESS");
     shot_parse();
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
     {
         const char *why = mac_spaces_off();
         /* The environment's value outranks a normal-priority hint, and
@@ -1054,6 +1146,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
          * fullscreen; set after creation. */
         SDL_WindowFlags wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
                                | (eo->fullscreen ? SDL_WINDOW_FULLSCREEN : 0);
+#if TARGET_OS_IPHONE
+        /* SDL's view controller shows the status bar over a window that is
+         * neither fullscreen nor borderless, whatever Info.plist says; a
+         * UIKit window fills the screen either way. */
+        wflags |= SDL_WINDOW_BORDERLESS;
+#endif
         /* display.aspect: the padded frame's shape (854x480 at 16:9). */
         int win_w = (int)nv2a_host_window_w(640, 480, (unsigned)scale);
 #ifdef XBOXRECOMP_DXVK_NATIVE
@@ -1183,6 +1281,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
 
     t_start = t_stat = now_ns(CLOCK_MONOTONIC);
     cpu_start = cpu_stat = now_ns(CLOCK_THREAD_CPUTIME_ID);
+#if TARGET_OS_IPHONE
+    if (!SDL_AddEventWatch(lifecycle_watch, NULL))
+        fprintf(stderr, "[PRESENT] lifecycle watch failed (%s): no pause in the"
+                " background\n", SDL_GetError());
+#endif
 
     /* A quit asked for on another thread (RECOMP_DEBUG=pad_quit) comes as
      * the close button's SDL_EVENT_QUIT, so the window ends the run here. */
@@ -1201,9 +1304,24 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 xbox_InputSdlEvent(&ev);
                 xbox_InputSdlMouseEvent(&ev);
                 xbox_InputSdlTextEvent(&ev);
-                if (ev.type == SDL_EVENT_QUIT)
+#if TARGET_OS_IPHONE
+                if (ev.type == SDL_EVENT_KEY_DOWN)
+                    key_seen = 1;
+#endif
+                if (ev.type == SDL_EVENT_QUIT) {
+#if TARGET_OS_IPHONE
+                    /* An iOS app does not end itself: the system ends it
+                     * (TERMINATING, then this) and the watch has flushed
+                     * the logs. The pad quit and RECOMP_WINDOW_QUIT_AFTER
+                     * come here too and are ignored. */
+                    if (!quit_noted) {
+                        quit_noted = 1;
+                        fprintf(stderr, "[PRESENT] quit ignored: the system ends an iOS app\n");
+                    }
+#else
                     quit = 1;
-                else if (ev.type == s_guest_done_event)
+#endif
+                } else if (ev.type == s_guest_done_event)
                     guest_done = 1;
                 else if (ev.type == s_frame_event)
                     __atomic_store_n(&s_wake_pending, 0, __ATOMIC_RELEASE);
@@ -1227,6 +1345,13 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         /* Pads come and go here, on the thread that pumps their events
          * (xinput_device.c says why it cannot be a poll thread). */
         xbox_InputSdlPadSync();
+#if TARGET_OS_IPHONE
+        controller_notice(win, &notice, &notice_checked, key_seen);
+        /* The app switcher's snapshot can leave SDL's window at another
+         * size after a trip to the background (ios_notice.h). */
+        if (xbox_IosWindowFit(win))
+            dirty = 1;
+#endif
         if (s_swap_win)
             swap_sync(win);
         /* Live present options (nv2a_host_opts_request): the walker applies
@@ -1349,6 +1474,18 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 ovl_seen = e;
                 dirty = 1;
             }
+        }
+#endif
+#if TARGET_OS_IPHONE
+        /* In the background nothing is drawn (host_lifecycle.h): a present
+         * there fails. The frame waits in its slot and is drawn on return. */
+        if (xbox_HostSuspended()) {
+            away = 1;
+            continue;
+        }
+        if (away) {
+            away = 0;
+            dirty = 1;
         }
 #endif
 #if defined(__APPLE__)
@@ -1533,9 +1670,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     /* The main pump flag stays set: guest and OHCI threads keep running
      * until exit(), and must not start calling SDL_UpdateGamepads
      * while SDL is torn down under them. */
+#if TARGET_OS_IPHONE
+    SDL_RemoveEventWatch(lifecycle_watch, NULL);
+#endif
     SDL_QuitSubSystem(XBOX_PRESENT_SDL_QUIT);
+#if !TARGET_OS_IPHONE
     if (quit)
         exit(0);
+#endif
     return s_guest_rc;
 }
 

@@ -4,8 +4,10 @@
  * The timer thread raises vblank N at t0 + N * 10^9 / 60 ns. Driven here with
  * made-up clocks: a steady grid, a pass 50 ms late (caught up one vblank per
  * call, no restart), a 150 ms stall (the grid restarts at now instead of
- * firing a burst), 10^6 vblanks fired at jittered times with no drift, and an
- * epoch near 2^62 ns, a host that has been up for a very long time.
+ * firing a burst), a 30 s gap (an iPad app sent to the background and back:
+ * one restart, no burst, the grid steady after it), 10^6 vblanks fired at
+ * jittered times with no drift, and an epoch near 2^62 ns, a host that has
+ * been up for a very long time.
  */
 #include "kernel_pacing.h"
 
@@ -101,6 +103,41 @@ static void stall_restart(void)
           "150 ms stall: nothing more until the new edge");
 }
 
+static void background_gap(void)
+{
+    XboxVblankSchedule s = {0};
+    uint64_t t0 = 4 * NS_PER_S, now, back, next, late, n;
+    int fired = 0, restarts = 0, ok = 1;
+
+    /* Ten seconds on the grid, then the app goes to the background: iOS
+     * freezes the timer thread mid-wait and it wakes 30 s later. */
+    xbox_VblankSchedule(&s, t0, &next, &late);
+    for (n = 1; n <= 600; n++)
+        xbox_VblankSchedule(&s, edge(t0, n), &next, &late);
+    back = edge(t0, 600) + 30 * NS_PER_S + 7 * MS;
+    /* Its first pass back: everything due is asked for at once, as the
+     * thread's loop does. */
+    while (xbox_VblankSchedule(&s, back, &next, &late) && fired < 1000) {
+        fired++;
+        restarts += late != 0;
+    }
+    check(fired == 1, "30 s gap: one vblank on return, no burst");
+    check(restarts == 1, "30 s gap: counted as one restart");
+    check(s.t0_ns == back && next == edge(back, 1),
+          "30 s gap: the grid restarts at the return");
+    /* The next second is a plain grid again: 60 edges, none late. */
+    fired = 0;
+    for (now = back + MS; now <= back + NS_PER_S; now += MS) {
+        while (xbox_VblankSchedule(&s, now, &next, &late)) {
+            fired++;
+            ok &= late == 0;
+            if (fired > 100)
+                break;
+        }
+    }
+    check(ok && fired == 60, "30 s gap: then 60 vblanks a second, no restart");
+}
+
 static void no_drift(void)
 {
     XboxVblankSchedule s = {0};
@@ -151,6 +188,7 @@ int main(void)
     steady_grid();
     late_tick();
     stall_restart();
+    background_gap();
     no_drift();
     large_epoch();
     printf(failures ? "FAILED (%d)\n" : "all passed\n", failures);

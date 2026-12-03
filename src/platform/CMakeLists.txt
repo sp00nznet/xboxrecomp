@@ -47,8 +47,9 @@ if(WIN32)
     target_include_directories(platform INTERFACE ${XBOXRECOMP_SRC_DIR})
 else()
     # launch_env.c: the launcher's KEY=value files for a host that starts the
-    # game from its own main (iOS, ios_host.m).
-    add_library(platform STATIC win32_compat.c launch_env.c)
+    # game from its own main (iOS, ios_host.m). host_lifecycle.c: the gate
+    # and hooks for an app sent to the background (iOS; plain C, pthreads).
+    add_library(platform STATIC win32_compat.c launch_env.c host_lifecycle.c)
     target_include_directories(platform PUBLIC
         ${XBOXRECOMP_SRC_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}

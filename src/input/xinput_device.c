@@ -233,6 +233,8 @@ static uint64_t         g_last_scan;
 static int              g_wanted;       /* atomic: sdl_init ran (host pads on) */
 static int              g_ready;        /* subsystem up and watched; lock held */
 static pthread_cond_t   g_ready_cv = PTHREAD_COND_INITIALIZER;
+static int              g_open;         /* atomic: ports holding a pad */
+static uint64_t         g_first_read;   /* atomic: sdl_now_ms at the first read, 0 before */
 
 /* How long the first poll waits for the window thread to open the pads, so
  * a pad plugged in before launch is connected at the title's first read
@@ -294,6 +296,7 @@ static void close_slot(int port)
 {
     SDL_CloseGamepad(g_slot[port].pad);
     g_slot[port].pad = NULL;
+    __atomic_sub_fetch(&g_open, 1, __ATOMIC_RELEASE);
     xbox_RumbleGateReset(&g_slot[port].rumble);
     __atomic_store_n(&g_slot[port].family, XBOX_PAD_FAMILY_XBOX, __ATOMIC_RELEASE);
     __atomic_store_n(&g_slot[port].steam, 0, __ATOMIC_RELEASE);
@@ -328,6 +331,7 @@ static void open_device(SDL_JoystickID id)
     g_slot[port].id   = id;
     g_slot[port].guid = g;
     g_slot[port].had  = 1;
+    __atomic_add_fetch(&g_open, 1, __ATOMIC_RELEASE);
     xbox_RumbleGateReset(&g_slot[port].rumble);
     __atomic_store_n(&g_slot[port].family, pad_family(c), __ATOMIC_RELEASE);
     __atomic_store_n(&g_slot[port].steam, pad_steam(c), __ATOMIC_RELEASE);
@@ -479,12 +483,31 @@ static void sdl_read_pad(SDL_Gamepad *c, XBOX_HOST_SDL_GAMEPAD *pad)
         pad->axis[a] = SDL_GetGamepadAxis(c, (SDL_GamepadAxis)a);
 }
 
+/* The window's "Connect a game controller" notice (fb_present_sdl.c)
+ * waits a while after the title's first read of a host pad: before it
+ * the title is not asking yet, and a pad that was on at launch is opened
+ * by then (the boot wait above). */
+uint64_t xbox_InputSdlFirstReadMs(void)
+{
+    return __atomic_load_n(&g_first_read, __ATOMIC_ACQUIRE);
+}
+
+int xbox_InputSdlPadsOpen(void)
+{
+    return __atomic_load_n(&g_open, __ATOMIC_ACQUIRE);
+}
+
 static DWORD sdl_get_raw(DWORD port, InputRaw *raw, DWORD *packet, int extras)
 {
     SDL_Gamepad *c;
     XBOX_HOST_SDL_GAMEPAD pad;
     uint32_t extra;
+    uint64_t none = 0;
 
+    /* | 1: a clock read of 0 must still count as read. */
+    if (!__atomic_load_n(&g_first_read, __ATOMIC_RELAXED))
+        __atomic_compare_exchange_n(&g_first_read, &none, sdl_now_ms() | 1, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_slot_lock);
     if (!g_main_pump && g_ready)
         maybe_rescan();

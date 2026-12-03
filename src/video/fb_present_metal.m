@@ -70,6 +70,10 @@
 #include "fb_present_metal.h"
 #include "img_dump.h"
 #include "metal_compile.h"
+#if TARGET_OS_IPHONE
+#include "host_lifecycle.h"
+#include "host_time.h"
+#endif
 
 #if __has_feature(objc_arc)
 #error "fb_present_metal.m is manual retain/release: build it without -fobjc-arc"
@@ -168,6 +172,25 @@ static int fail(char *err, size_t n, const char *what)
     snprintf(err, n, "%s", what);
     return 0;
 }
+
+#if TARGET_OS_IPHONE
+/* Present passes committed and not yet completed. On the way to the
+ * background (host_lifecycle.h) the loop stops presenting and this waits
+ * for the last ones: a pass still running there fails. */
+static int s_in_flight;
+
+static void present_lifecycle(int suspend, uint64_t deadline_ns)
+{
+    if (!suspend)
+        return;
+    while (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) > 0
+           && xbox_HostNowNs() < deadline_ns)
+        xbox_HostSleepNs(1000000);
+    if (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) > 0)
+        fprintf(stderr, "[PRESENT] %d present pass(es) still running at the background"
+                " deadline\n", __atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE));
+}
+#endif
 
 int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
 {
@@ -277,6 +300,9 @@ int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
     /* Every backend presents through here on macOS, the CPU rasteriser's
      * frames too, so the menu's Shaders page is shown for all of them. */
     nv2a_present_chain_host("Metal");
+#endif
+#if TARGET_OS_IPHONE
+    xbox_HostLifecycleHook(present_lifecycle);
 #endif
     return 1;
 }
@@ -973,6 +999,13 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
             }
         }
         [cb presentDrawable:d];
+#if TARGET_OS_IPHONE
+        __atomic_add_fetch(&s_in_flight, 1, __ATOMIC_ACQ_REL);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            (void)c;
+            __atomic_sub_fetch(&s_in_flight, 1, __ATOMIC_ACQ_REL);
+        }];
+#endif
         [cb commit];
         [s_slot_cb[k] release];
         s_slot_cb[k] = [cb retain];

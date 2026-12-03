@@ -40,6 +40,8 @@ static int g_window;     /* this thread stands in for the window's loop */
 
 extern void xbox_InputSetMainPump(int on);
 extern void xbox_InputSdlPadSync(void);
+extern uint64_t xbox_InputSdlFirstReadMs(void);
+extern int xbox_InputSdlPadsOpen(void);
 
 static void sync_pads(void)
 {
@@ -219,13 +221,20 @@ static void test_basic(void)
     EXPECT(0x0, 0, 0, "start, no pad");
     CHECK(xbox_InputGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "port 0 with no pad");
 
+    /* The iOS controller notice's inputs: the first read is recorded,
+     * and the open count follows the ports. */
+    CHECK(xbox_InputSdlFirstReadMs() != 0, "no first host pad read recorded");
+    CHECK(xbox_InputSdlPadsOpen() == 0, "%d pads open with none plugged", xbox_InputSdlPadsOpen());
+
     a = attach(1);
     EXPECT(0x1, 0x1, 0, "A plugged");
     CHECK(port_of(a) == 0, "A on port %d, want 0", port_of(a));
+    CHECK(xbox_InputSdlPadsOpen() == 1, "%d pads open with A, want 1", xbox_InputSdlPadsOpen());
 
     b = attach(1);
     EXPECT(0x3, 0x2, 0, "B plugged");
     CHECK(port_of(b) == 1, "B on port %d, want 1", port_of(b));
+    CHECK(xbox_InputSdlPadsOpen() == 2, "%d pads open with A and B, want 2", xbox_InputSdlPadsOpen());
 
     /* Removal is seen at the next read of the port, not a second later. */
     detach(a);
@@ -250,6 +259,7 @@ static void test_basic(void)
     /* Everything out, then one back: a pad connecting alone is player 1. */
     detach(c);
     EXPECT(0x0, 0, 0x1, "C pulled");
+    CHECK(xbox_InputSdlPadsOpen() == 0, "%d pads open after all pulled", xbox_InputSdlPadsOpen());
     for (DWORD p = 0; p < XBOX_MAX_CONTROLLERS; p++)
         CHECK(xbox_InputGetState(p, &st) == ERROR_DEVICE_NOT_CONNECTED, "port %u with no pad", p);
     a = attach(1);

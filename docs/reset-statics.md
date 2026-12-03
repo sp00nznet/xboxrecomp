@@ -2271,6 +2271,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_prof_ncmd | file_static | keep | - | profiled command buffer count |
 | src/d3d/nv2a_pb_metal.m | - | s_pa | file_static | keep | - | profiler totals |
 | src/d3d/nv2a_pb_metal.m | - | s_last_cmd | file_static | keep | - | last committed command buffer, waited by drain |
+| src/d3d/nv2a_pb_metal.m | - | s_in_flight | file_static | keep | - | iOS: command buffers committed and not completed, the background wait's count |
 | src/d3d/nv2a_pb_metal.m | - | s_decode_syncs | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_pitch_alias_binds | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_pitch_alias_seen | file_static | keep | - | trace log-once pair set |
@@ -2848,9 +2849,24 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/xinput_device.c | - | g_wanted | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_ready | once | keep | - | no rerun: SDL gamepad subsystem stays up |
 | src/input/xinput_device.c | - | g_ready_cv | file_static | keep | - | host pad slots stay connected |
+| src/input/xinput_device.c | - | g_open | file_static | keep | - | host pad slots stay connected; counts them for the iOS controller notice |
+| src/input/xinput_device.c | - | g_first_read | once | keep | - | no rerun: the title's first host pad read, for the iOS controller notice |
 | src/input/xinput_device.c | - | g_main_pump | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_packet | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_xi_seen | file_static | keep | - | host pad log state; slots stay connected |
+
+### src/platform/host_lifecycle.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/host_lifecycle.c | - | s_mu | file_static | keep | - | iOS lifecycle gate lock, one per process |
+| src/platform/host_lifecycle.c | - | s_cv | file_static | keep | - | iOS lifecycle gate wake, one per process |
+| src/platform/host_lifecycle.c | - | s_hooks | file_static | keep | - | iOS lifecycle hooks registered by host modules (audio, presenter, Metal executor) |
+| src/platform/host_lifecycle.c | - | s_nhooks | file_static | keep | - | iOS lifecycle hooks registered by host modules (audio, presenter, Metal executor) |
+| src/platform/host_lifecycle.c | - | s_suspended | file_static | keep | - | the app is in the background: a host fact a reset does not change |
+| src/platform/host_lifecycle.c | - | s_since_ns | file_static | keep | - | iOS lifecycle: when the app last went to the background |
+| src/platform/host_lifecycle.c | - | s_last_away_ns | file_static | keep | - | iOS lifecycle stats |
+| src/platform/host_lifecycle.c | - | s_resumes | file_static | keep | - | iOS lifecycle stats |
 
 ### src/platform/host_prof.c
 
@@ -2932,6 +2948,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/ios_host.m | - | s_env_err | file_static | keep | - | iOS entry: the launcher-file error, logged once the log is open |
 | src/platform/ios_host.m | - | s_mem_timer | file_static | keep | - | iOS entry: the memory-figures timer, one per process |
 | src/platform/ios_host.m | - | s_fail_msg | file_static | keep | - | iOS entry: the no-window failure screen's text |
+| src/platform/ios_host.m | - | s_xbe | file_static | keep | - | iOS entry: the XBE path the first-run screen waits for |
+| src/platform/ios_host.m | - | s_first_note | file_static | keep | - | iOS entry: the first-run wait, logged once the log is open |
 
 ### src/platform/mem_stats.c
 
@@ -3219,6 +3237,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present_metal.m | - | s_unified | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_slot | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_slot_cb | file_static | keep | - | Metal present chain and overlay |
+| src/video/fb_present_metal.m | - | s_in_flight | file_static | keep | - | iOS: present passes committed and not completed, the background wait's count |
 | src/video/fb_present_metal.m | - | s_conv | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_conv_cap | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_internal | file_static | keep | - | Metal present chain and overlay |
@@ -3318,6 +3337,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/video/video_pump.c | - | s_playing | file_static | reset | video | FMV pump state |
 | src/video/video_pump.c | - | s_path | file_static | reset | video | FMV pump state |
+| src/video/ios_notice.m | xbox_IosWindowFit | refits | local_static | keep | - | iOS window refit count for the log (host window, not the guest) |
 
 ## Enhancements, overlay and mods layer
 
