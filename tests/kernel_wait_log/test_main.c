@@ -39,7 +39,8 @@ static int count_of(const char *hay, const char *needle)
 int main(void)
 {
     const int want = getenv("RECOMP_WAIT_LOG") != NULL;
-    const char *path = "wait_log_test.stderr";
+    const char *path = want ? "wait_log_test_set.stderr"     /* one each: ctest runs both */
+                            : "wait_log_test_unset.stderr";  /* side by side */
     char buf[4096];
     size_t got;
     FILE *f;
