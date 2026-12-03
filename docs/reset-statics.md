@@ -1263,6 +1263,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | - | s_ff_cache_next | file_static | keep | - | fixed-function cache keyed by content |
 | src/kernel/nv2a_pb_exec.c | - | s_ff_serial | file_static | keep | - | backends memoise shaders on it; never reset |
 | src/kernel/nv2a_pb_exec.c | - | s_ff_save | file_static | reset | pgraph | fixed-function state from guest |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_cache | file_static | reset | pgraph | lit-tail cache keyed by guest upload count (prog_dwords) |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_cache_n | file_static | reset | pgraph | lit-tail cache keyed by guest upload count (prog_dwords) |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_cache_next | file_static | reset | pgraph | lit-tail cache keyed by guest upload count (prog_dwords) |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_active | file_static | reset | pgraph | lit-tail state from guest |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_save | file_static | reset | pgraph | lit-tail state from guest |
+| src/kernel/nv2a_pb_exec.c | lit_begin | said | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | vsh_note_program | said | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | - | s_zbc | file_static | reset | renderer.common | depth slots keyed by guest zeta offset |
 | src/kernel/nv2a_pb_exec.c | - | s_zb_z | file_static | reset | renderer.common | depth slots keyed by guest zeta offset |

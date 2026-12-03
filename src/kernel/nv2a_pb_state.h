@@ -245,6 +245,9 @@ struct nv2a_pb_vsh {
     uint32_t mode_sets, ff_matrix_dwords, vp_dwords;
     uint32_t batches_prog, batches_fixed, verts_run, verts_bad;
     uint32_t batches_ff, ff_too_long, ff_programs;
+    /* Program batches with SET_LIGHTING_ENABLE on; those whose colours the
+     * lit tail replaced, and those it could not (lit_begin). */
+    uint32_t batches_prog_lit, batches_lit, lit_refused;
     uint32_t tris, tris_culled, tris_clipped, tris_textured;
     uint64_t z_rejected, a_rejected;
     uint32_t clears_seen, zclears, batches_3d, dumps_3d;

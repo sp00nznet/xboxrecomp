@@ -14,6 +14,8 @@
  * the eye vector, R6 and R9..R11 scratch. R12 is oPos.
  */
 #include "nv2a_vsh_ff.h"
+#include "nv2a_vsh_cpu.h"
+#include "nv2a_vsh_fields.h"
 
 #include <math.h>
 #include <string.h>
@@ -32,14 +34,16 @@ enum {
     XF_FOG = 0x39, XF_VPOFF = 0x3B, XF_TG0MAT = 0x40, XF_T0MAT = 0x44
 };
 
-/* Light-constant rows, relative to NV2A_FF_LC_BASE. */
+/* Light-constant rows, relative to the program's base (Asm.lcb):
+ * NV2A_FF_LC_BASE for a fixed-function program, a free window for the lit
+ * tail over a title's program (nv2a_ff_lit_over). */
 enum {
     LC_K = 0, LC_SCENE = 1, LC_EMIS = 2, LC_SPEC = 3, LC_PTS = 4, LC_PP0 = 5,
     LC_PP1 = 6, LC_LIGHT0 = 7
 };
 enum { L_AMB, L_DIF, L_SPC, L_DIR, L_HALF, L_POS, L_ATT, L_SPOT, L_FALL };
 
-#define LC(row) (NV2A_FF_LC_BASE + (row))
+#define LC(row) (a->lcb + (row))
 #define LROW(i, k) LC(LC_LIGHT0 + (i) * NV2A_FF_LROWS + (k))
 
 /* Raw SET_TEXGEN_* values. */
@@ -81,6 +85,7 @@ static Dst O(int o, int mask) { Dst d = { 0, 0, o, mask }; return d; }
 typedef struct {
     uint32_t (*p)[4];
     int n, max, bad;
+    int lcb;                           /* row of LC_K */
 } Asm;
 
 static void put_src(uint32_t w[4], int which, Src s)
@@ -479,14 +484,81 @@ static void light(Asm *a, const struct nv2a_ff_regs *r, int i, uint32_t type,
         acc_term(a, 4, (cm >> 6) & 3u, LROW(i, L_SPC), rep(R(11), 1));
 }
 
+/* Eye-space position R0 and normal R2 (xemu: tPosition, tNormal). */
+static void eye_normal(Asm *a, const struct nv2a_ff_regs *r, int skinned,
+                       int need_eye, int need_normal)
+{
+    int j;
+
+    if (skinned) {
+        skin(a, r->skin, need_normal);
+    } else {
+        if (need_eye)
+            for (j = 0; j < 4; j++)
+                op2(a, MAC_DP4, T(0, MX >> j), V(0), C(XF_MMAT0 + j));
+        if (need_normal)
+            for (j = 0; j < 3; j++)
+                op2(a, MAC_DP3, T(2, MX >> j), V(2), C(XF_IMMAT0 + j));
+    }
+    if (need_normal && r->normalize)
+        normalize3(a, 2, R(2), 6);
+}
+
+/* The lit colours into oD0 and, with specular on, oD1, from R0 and R2. */
+static void lit_colours(Asm *a, const struct nv2a_ff_regs *r)
+{
+    Src k0 = rep(C(LC(LC_K)), 0);
+    uint32_t cm = r->color_material;
+    uint32_t em = cm & 3u, amb = (cm >> 2) & 3u, dif = (cm >> 4) & 3u;
+    int specular = r->spec_enable != 0;
+    int local_eye = (r->light_ctl & 0x10000u) != 0;
+    int separate = (r->light_ctl & 1u) != 0;
+    int i;
+
+    /* oD0 starts as xemu's emission and scene-ambient terms. */
+    if (em == 0 || amb == 0) {
+        uint32_t added = em != 0 ? em : amb;
+        mov(a, T(3, MXYZ), C(LC(LC_SCENE)));
+        if (added)
+            mad(a, T(3, MXYZ), V(color_input(added)), C(LC(LC_EMIS)), R(3));
+    } else {
+        op2(a, MAC_MUL, T(6, MXYZ), V(color_input(amb)), C(LC(LC_EMIS)));
+        add(a, T(3, MXYZ), R(6), V(color_input(em)));
+    }
+    if (dif == 0) mov(a, T(3, MW), rep(C(LC(LC_K)), 3));
+    else mov(a, T(3, MW), rep(V(color_input(dif)), 3));
+    mov(a, T(4, MXYZ), k0);
+    mov(a, T(4, MW), rep(V(4), 3));
+
+    if (r->light_mask) {
+        /* R7 = position / w, for local lights and the eye vector. */
+        ilu(a, ILU_RCP, rep(R(0), 3));
+        op2(a, MAC_MUL, T(7, MXYZ), R(0), rep(R(1), 0));
+    }
+    if (local_eye) {
+        ilu(a, ILU_RCP, rep(C(XF_EYEP), 3));
+        op2(a, MAC_MUL, T(6, MXYZ), C(XF_EYEP), rep(R(1), 0));
+        add(a, T(8, MXYZ), R(6), neg(R(7)));
+        normalize3(a, 8, R(8), 6);
+    }
+    for (i = 0; i < NV2A_FF_LIGHTS; i++) {
+        uint32_t type = (r->light_mask >> (2 * i)) & 3u;
+        if (type)
+            light(a, r, i, type, local_eye, specular);
+    }
+    if (specular && !separate)
+        add(a, T(3, MXYZ), R(3), R(4));
+    if (specular)
+        mov(a, O(O_D1, MALL), separate ? R(4) : V(4));
+    mov(a, O(O_D0, MALL), R(3));
+}
+
 int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
                   int max_slots, float lc[NV2A_FF_LC_ROWS][4])
 {
-    Asm a = { prog, 0, max_slots, 0 };
+    Asm as = { prog, 0, max_slots, 0, NV2A_FF_LC_BASE }, *a = &as;
     Src k0 = rep(C(LC(LC_K)), 0);
     int lit = r->lighting != 0, skinned = r->skin != 0 && r->skin <= 6;
-    int local_eye = lit && (r->light_ctl & 0x10000u);
-    int separate = (r->light_ctl & 1u) != 0;
     int fog = r->fog_enable ? (int)(r->fog_gen & 7u) : -1;
     int need_eye = lit || skinned || fog == 1 || fog == 2 || fog == 3;
     int need_normal = lit, need_refl = 0, i, j;
@@ -504,78 +576,26 @@ int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
             }
         }
 
-    /* Eye-space position and normal (xemu: tPosition, tNormal). */
-    if (skinned) {
-        skin(&a, r->skin, need_normal);
-    } else {
-        if (need_eye)
-            for (j = 0; j < 4; j++)
-                op2(&a, MAC_DP4, T(0, MX >> j), V(0), C(XF_MMAT0 + j));
-        if (need_normal)
-            for (j = 0; j < 3; j++)
-                op2(&a, MAC_DP3, T(2, MX >> j), V(2), C(XF_IMMAT0 + j));
-    }
-    if (need_normal && r->normalize)
-        normalize3(&a, 2, R(2), 6);
-
+    eye_normal(a, r, skinned, need_eye, need_normal);
     if (lit) {
-        uint32_t cm = r->color_material;
-        uint32_t em = cm & 3u, amb = (cm >> 2) & 3u, dif = (cm >> 4) & 3u;
-        int specular = r->spec_enable != 0;
-
-        /* oD0 starts as xemu's emission and scene-ambient terms. */
-        if (em == 0 || amb == 0) {
-            uint32_t added = em != 0 ? em : amb;
-            mov(&a, T(3, MXYZ), C(LC(LC_SCENE)));
-            if (added)
-                mad(&a, T(3, MXYZ), V(color_input(added)), C(LC(LC_EMIS)), R(3));
-        } else {
-            op2(&a, MAC_MUL, T(6, MXYZ), V(color_input(amb)), C(LC(LC_EMIS)));
-            add(&a, T(3, MXYZ), R(6), V(color_input(em)));
-        }
-        if (dif == 0) mov(&a, T(3, MW), rep(C(LC(LC_K)), 3));
-        else mov(&a, T(3, MW), rep(V(color_input(dif)), 3));
-        mov(&a, T(4, MXYZ), k0);
-        mov(&a, T(4, MW), rep(V(4), 3));
-
-        if (r->light_mask) {
-            /* R7 = position / w, for local lights and the eye vector. */
-            ilu(&a, ILU_RCP, rep(R(0), 3));
-            op2(&a, MAC_MUL, T(7, MXYZ), R(0), rep(R(1), 0));
-        }
-        if (local_eye) {
-            ilu(&a, ILU_RCP, rep(C(XF_EYEP), 3));
-            op2(&a, MAC_MUL, T(6, MXYZ), C(XF_EYEP), rep(R(1), 0));
-            add(&a, T(8, MXYZ), R(6), neg(R(7)));
-            normalize3(&a, 8, R(8), 6);
-        }
-        for (i = 0; i < NV2A_FF_LIGHTS; i++) {
-            uint32_t type = (r->light_mask >> (2 * i)) & 3u;
-            if (type)
-                light(&a, r, i, type, local_eye, specular);
-        }
-        if (specular && !separate)
-            add(&a, T(3, MXYZ), R(3), R(4));
-        if (specular)
-            mov(&a, O(O_D1, MALL), separate ? R(4) : V(4));
-        mov(&a, O(O_D0, MALL), R(3));
+        lit_colours(a, r);
     } else {
-        mov(&a, O(O_D0, MALL), V(3));
+        mov(a, O(O_D0, MALL), V(3));
         if (r->spec_enable)
-            mov(&a, O(O_D1, MALL), V(4));
+            mov(a, O(O_D1, MALL), V(4));
     }
-    mov(&a, O(O_B0, MALL), V(7));
+    mov(a, O(O_B0, MALL), V(7));
     /* xemu: with specular off both specular outputs are (0, 0, 0, 1), lit
      * or not; with it on, LIGHT_CONTROL bit 17 (alpha from material
      * specular) clear means the specular alpha is ignored, forced to 1. */
     if (!r->spec_enable) {
-        mov(&a, O(O_D1, MALL), swz(C(LC(LC_K)), 0, 0, 0, 1));
-        mov(&a, O(O_B1, MALL), swz(C(LC(LC_K)), 0, 0, 0, 1));
+        mov(a, O(O_D1, MALL), swz(C(LC(LC_K)), 0, 0, 0, 1));
+        mov(a, O(O_B1, MALL), swz(C(LC(LC_K)), 0, 0, 0, 1));
     } else {
-        mov(&a, O(O_B1, MALL), V(8));
+        mov(a, O(O_B1, MALL), V(8));
         if (!(r->light_ctl & 0x20000u)) {
-            mov(&a, O(O_D1, MW), rep(C(LC(LC_K)), 1));
-            mov(&a, O(O_B1, MW), rep(C(LC(LC_K)), 1));
+            mov(a, O(O_D1, MW), rep(C(LC(LC_K)), 1));
+            mov(a, O(O_B1, MW), rep(C(LC(LC_K)), 1));
         }
     }
 
@@ -583,44 +603,44 @@ int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
     if (need_refl) {
         /* R10 = reflect(u, N), u the eye ray (0, 0, 1 for an infinite viewer). */
         if (r->texgen_view)
-            mov(&a, T(10, MXYZ), swz(C(LC(LC_K)), 0, 0, 1, 1));
+            mov(a, T(10, MXYZ), swz(C(LC(LC_K)), 0, 0, 1, 1));
         else
-            normalize3(&a, 10, R(0), 11);
-        op2(&a, MAC_DP3, T(11, MX), R(2), R(10));
-        add(&a, T(11, MX), rep(R(11), 0), rep(R(11), 0));
-        mad(&a, T(10, MXYZ), neg(R(2)), rep(R(11), 0), R(10));
+            normalize3(a, 10, R(0), 11);
+        op2(a, MAC_DP3, T(11, MX), R(2), R(10));
+        add(a, T(11, MX), rep(R(11), 0), rep(R(11), 0));
+        mad(a, T(10, MXYZ), neg(R(2)), rep(R(11), 0), R(10));
         /* R11.w = 1 / (2 |r + (0, 0, 1)|), the sphere map's scale. */
-        add(&a, T(11, MXYZ), R(10), swz(C(LC(LC_K)), 0, 0, 1, 1));
-        op2(&a, MAC_DP3, T(11, MW), R(11), R(11));
-        ilu(&a, ILU_RSQ, rep(R(11), 3));
-        op2(&a, MAC_MUL, T(11, MW), rep(R(1), 0), rep(C(LC(LC_K)), 2));
+        add(a, T(11, MXYZ), R(10), swz(C(LC(LC_K)), 0, 0, 1, 1));
+        op2(a, MAC_DP3, T(11, MW), R(11), R(11));
+        ilu(a, ILU_RSQ, rep(R(11), 3));
+        op2(a, MAC_MUL, T(11, MW), rep(R(1), 0), rep(C(LC(LC_K)), 2));
     }
     for (i = 0; i < 4; i++) {
         int any = 0;
         for (j = 0; j < 4; j++)
             any |= r->texgen[i][j] != TG_DISABLE;
         if (!any && !r->texmat[i]) {
-            mov(&a, O(O_T0 + i, MALL), V(9 + i));
+            mov(a, O(O_T0 + i, MALL), V(9 + i));
             continue;
         }
-        mov(&a, T(9, MALL), V(9 + i));
+        mov(a, T(9, MALL), V(9 + i));
         for (j = 0; j < 4; j++) {
             int m = MX >> j;
             switch (r->texgen[i][j]) {
             case TG_EYE:
-                op2(&a, MAC_DP4, T(9, m), R(0), C(XF_TG0MAT + 8 * i + j));
+                op2(a, MAC_DP4, T(9, m), R(0), C(XF_TG0MAT + 8 * i + j));
                 break;
             case TG_OBJECT:
-                op2(&a, MAC_DP4, T(9, m), V(0), C(XF_TG0MAT + 8 * i + j));
+                op2(a, MAC_DP4, T(9, m), V(0), C(XF_TG0MAT + 8 * i + j));
                 break;
             case TG_SPHERE:
-                mad(&a, T(9, m), R(10), rep(R(11), 3), rep(C(LC(LC_K)), 2));
+                mad(a, T(9, m), R(10), rep(R(11), 3), rep(C(LC(LC_K)), 2));
                 break;
             case TG_REFLECTION:
-                mov(&a, T(9, m), R(10));
+                mov(a, T(9, m), R(10));
                 break;
             case TG_NORMAL:
-                mov(&a, T(9, m), R(2));
+                mov(a, T(9, m), R(2));
                 break;
             default:
                 break;
@@ -628,32 +648,32 @@ int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
         }
         if (r->texmat[i])
             for (j = 0; j < 4; j++)
-                op2(&a, MAC_DP4, O(O_T0 + i, MX >> j), R(9), C(XF_T0MAT + 8 * i + j));
+                op2(a, MAC_DP4, O(O_T0 + i, MX >> j), R(9), C(XF_T0MAT + 8 * i + j));
         else
-            mov(&a, O(O_T0 + i, MALL), R(9));
+            mov(a, O(O_T0 + i, MALL), R(9));
     }
 
     /* Fog distance in oFog.x; the backends' fog stage takes it from there,
      * as it does for a program (xemu vsh.c). */
     switch (fog) {
     case 0:                                     /* specular alpha */
-        op2(&a, MAC_MAX, T(6, MX), rep(V(4), 3), k0);
-        op2(&a, MAC_MIN, O(O_FOG, MX), rep(R(6), 0), rep(C(LC(LC_K)), 1));
+        op2(a, MAC_MAX, T(6, MX), rep(V(4), 3), k0);
+        op2(a, MAC_MIN, O(O_FOG, MX), rep(R(6), 0), rep(C(LC(LC_K)), 1));
         break;
     case 1:                                     /* radial */
-        op2(&a, MAC_DP3, T(6, MX), R(0), R(0));
-        ilu(&a, ILU_RSQ, rep(R(6), 0));
-        op2(&a, MAC_MUL, O(O_FOG, MX), rep(R(6), 0), rep(R(1), 0));
+        op2(a, MAC_DP3, T(6, MX), R(0), R(0));
+        ilu(a, ILU_RSQ, rep(R(6), 0));
+        op2(a, MAC_MUL, O(O_FOG, MX), rep(R(6), 0), rep(R(1), 0));
         break;
     case 2:                                     /* planar */
-        op2(&a, MAC_DPH, O(O_FOG, MX), R(0), C(XF_FOG));
+        op2(a, MAC_DPH, O(O_FOG, MX), R(0), C(XF_FOG));
         break;
     case 3:                                     /* abs planar */
-        op2(&a, MAC_DPH, T(6, MX), R(0), C(XF_FOG));
-        op2(&a, MAC_MAX, O(O_FOG, MX), rep(R(6), 0), neg(rep(R(6), 0)));
+        op2(a, MAC_DPH, T(6, MX), R(0), C(XF_FOG));
+        op2(a, MAC_MAX, O(O_FOG, MX), rep(R(6), 0), neg(rep(R(6), 0)));
         break;
     case 6:                                     /* fog coordinate */
-        mov(&a, O(O_FOG, MX), rep(V(5), 0));
+        mov(a, O(O_FOG, MX), rep(V(5), 0));
         break;
     default:
         break;
@@ -664,20 +684,20 @@ int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
      * as xemu), clamped. NV2A's rsq takes |x| where GLSL gives NaN. */
     if (r->point_params_enable) {
         for (j = 0; j < 4; j++)
-            op2(&a, MAC_DP4, T(6, MX >> j), V(0), C(XF_MMAT0 + j));
-        op2(&a, MAC_DP4, T(6, MX), R(6), R(6));
-        ilu(&a, ILU_RSQ, rep(R(6), 0));
-        op2(&a, MAC_MUL, T(6, MY), rep(R(6), 0), rep(R(1), 0));
-        mad(&a, T(6, MZ), rep(R(6), 1), rep(C(LC(LC_PP0)), 2), rep(C(LC(LC_PP0)), 1));
-        mad(&a, T(6, MZ), rep(R(6), 2), rep(R(6), 1), rep(C(LC(LC_PP0)), 0));
-        ilu(&a, ILU_RSQ, rep(R(6), 2));
-        add(&a, T(6, MW), rep(R(1), 0), rep(C(LC(LC_PP1)), 2));
-        op2(&a, MAC_MUL, T(6, MW), rep(R(6), 3), rep(C(LC(LC_PP0)), 3));
-        add(&a, T(6, MW), rep(R(6), 3), rep(C(LC(LC_PP1)), 3));
-        op2(&a, MAC_MAX, T(6, MW), rep(R(6), 3), rep(C(LC(LC_PTS)), 1));
-        op2(&a, MAC_MIN, O(O_PTS, MX), rep(R(6), 3), rep(C(LC(LC_PTS)), 2));
+            op2(a, MAC_DP4, T(6, MX >> j), V(0), C(XF_MMAT0 + j));
+        op2(a, MAC_DP4, T(6, MX), R(6), R(6));
+        ilu(a, ILU_RSQ, rep(R(6), 0));
+        op2(a, MAC_MUL, T(6, MY), rep(R(6), 0), rep(R(1), 0));
+        mad(a, T(6, MZ), rep(R(6), 1), rep(C(LC(LC_PP0)), 2), rep(C(LC(LC_PP0)), 1));
+        mad(a, T(6, MZ), rep(R(6), 2), rep(R(6), 1), rep(C(LC(LC_PP0)), 0));
+        ilu(a, ILU_RSQ, rep(R(6), 2));
+        add(a, T(6, MW), rep(R(1), 0), rep(C(LC(LC_PP1)), 2));
+        op2(a, MAC_MUL, T(6, MW), rep(R(6), 3), rep(C(LC(LC_PP0)), 3));
+        add(a, T(6, MW), rep(R(6), 3), rep(C(LC(LC_PP1)), 3));
+        op2(a, MAC_MAX, T(6, MW), rep(R(6), 3), rep(C(LC(LC_PTS)), 1));
+        op2(a, MAC_MIN, O(O_PTS, MX), rep(R(6), 3), rep(C(LC(LC_PTS)), 2));
     } else {
-        mov(&a, O(O_PTS, MX), rep(C(LC(LC_PTS)), 0));
+        mov(a, O(O_PTS, MX), rep(C(LC(LC_PTS)), 0));
     }
 
     /* Position. Unskinned, the composite matrix already holds the
@@ -685,12 +705,107 @@ int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
      * XDK epilogue's divide, with only the xy offset added (xemu adds
      * VPOFF.xy and divides z by w). */
     for (j = 0; j < 4; j++)
-        op2(&a, MAC_DP4, O(O_POS, MX >> j), skinned ? R(0) : V(0), C(XF_CMAT0 + j));
-    ilu(&a, ILU_RCC, rep(R(12), 3));
-    mad(&a, O(O_POS, MX | MY), R(12), rep(R(1), 0), C(XF_VPOFF));
-    op2(&a, MAC_MUL, O(O_POS, MZ), R(12), rep(R(1), 0));
-    if (a.bad || a.n == 0)
+        op2(a, MAC_DP4, O(O_POS, MX >> j), skinned ? R(0) : V(0), C(XF_CMAT0 + j));
+    ilu(a, ILU_RCC, rep(R(12), 3));
+    mad(a, O(O_POS, MX | MY), R(12), rep(R(1), 0), C(XF_VPOFF));
+    op2(a, MAC_MUL, O(O_POS, MZ), R(12), rep(R(1), 0));
+    if (a->bad || a->n == 0)
         return 0;
-    a.p[a.n - 1][3] |= 1u;                      /* FINAL */
-    return a.n;
+    a->p[a->n - 1][3] |= 1u;                      /* FINAL */
+    return a->n;
+}
+
+int nv2a_ff_lit_replaces(uint32_t mode, const struct nv2a_ff_regs *r)
+{
+    return (mode & 3u) == 2u && r->lighting && r->spec_enable
+        && (r->light_ctl & 1u);
+}
+
+int nv2a_ff_lit_rows(const struct nv2a_ff_regs *r)
+{
+    int i, last = -1;
+
+    for (i = 0; i < NV2A_FF_LIGHTS; i++)
+        if ((r->light_mask >> (2 * i)) & 3u)
+            last = i;
+    return LC_LIGHT0 + (last + 1) * NV2A_FF_LROWS;
+}
+
+/* Marks the constant rows slots [from, to) read. Returns 0, or -1 for a
+ * relative read (A0X with a constant source), whose row is a0's. */
+static int const_reads(const uint32_t (*p)[4], int from, int to,
+                       uint8_t used[NV2A_VSH_CONSTANTS])
+{
+    int pc, k;
+
+    for (pc = from; pc < to; pc++) {
+        struct nv2a_vsh_src s;
+        int reads = 0;
+        for (k = 0; k < 3; k++) {
+            nv2a_vsh_src_decode(p[pc], k, &s);
+            reads |= s.mux == NV2A_VSH_MUX_C;
+        }
+        if (!reads)
+            continue;
+        if (NV2A_VSH_A0X(p[pc]))
+            return -1;
+        used[NV2A_VSH_CONST(p[pc]) % NV2A_VSH_CONSTANTS] = 1;
+    }
+    return 0;
+}
+
+static int lit_tail(const struct nv2a_ff_regs *r, int lcb,
+                    uint32_t (*prog)[4], int max_slots)
+{
+    Asm as = { prog, 0, max_slots, 0, lcb }, *a = &as;
+
+    eye_normal(a, r, r->skin != 0 && r->skin <= 6, 1, 1);
+    lit_colours(a, r);
+    /* The specular alpha, as nv2a_ff_build: 1 unless LIGHT_CONTROL takes it
+     * from the material. The backends' epilogue does the same again. */
+    if (!(r->light_ctl & 0x20000u))
+        mov(a, O(O_D1, MW), rep(C(LC(LC_K)), 1));
+    return a->bad ? 0 : a->n;
+}
+
+int nv2a_ff_lit_over(const struct nv2a_ff_regs *r, const uint32_t (*title)[4],
+                     uint32_t start, uint32_t (*out)[4], int *lc_base)
+{
+    uint8_t used[NV2A_VSH_CONSTANTS];
+    int len = 0, need = nv2a_ff_lit_rows(r), base, n = 0, i;
+    uint32_t pc;
+
+    for (pc = start; pc < NV2A_VSH_SLOTS; pc++)
+        if (NV2A_VSH_FINAL(title[pc])) {
+            len = (int)(pc - start) + 1;
+            break;
+        }
+    if (!len)
+        return NV2A_FF_LIT_NO_FINAL;
+    memset(used, 0, sizeof used);
+    if (const_reads(title, (int)start, (int)start + len, used) < 0)
+        return NV2A_FF_LIT_RELATIVE;
+
+    /* The highest window first, where the fixed-function rows go too. The
+     * window must miss every row the title reads, and stays above
+     * XF_TG0MAT: the rows below hold the model-view, inverse and skinning
+     * matrices and the eye position, which the tail reads where they are. */
+    for (base = NV2A_VSH_CONSTANTS - need; base >= XF_TG0MAT; base--) {
+        int clash = 0;
+        for (i = base; i < base + need && !clash; i++)
+            clash = used[i];
+        if (!clash)
+            break;
+    }
+    if (base < XF_TG0MAT)
+        return NV2A_FF_LIT_NO_ROOM;
+    /* out may be title itself: the copy goes first, the tail after it. */
+    memmove(out, title + start, (size_t)len * sizeof out[0]);
+    n = lit_tail(r, base, out + len, NV2A_VSH_SLOTS - len);
+    if (n <= 0)
+        return NV2A_FF_LIT_TOO_LONG;
+    out[len - 1][3] &= ~1u;                     /* not FINAL any more */
+    out[len + n - 1][3] |= 1u;
+    *lc_base = base;
+    return len + n;
 }

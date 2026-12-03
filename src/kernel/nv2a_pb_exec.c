@@ -3200,6 +3200,146 @@ static void ff_end(void)
     s_ff_active = 0;
 }
 
+/* Lit colours over a title's program (the rule and its evidence:
+ * nv2a_vsh_ff.h). With a program running and lighting, specular and
+ * separate specular all on, NV2A writes the fixed-function lit colours over
+ * the program's oD0 and oD1. lit_begin puts the title's program with
+ * nv2a_ff_lit_over's tail behind it in slots 0.., and the tail's light
+ * constants in a window of rows the program never reads, so the CPU
+ * interpreter and both translators run it as any program; lit_end puts the
+ * slots and rows back. A program the tail cannot join (a relative constant
+ * read, no free window, too long) keeps its own colours and is counted.
+ * RECOMP_PB_FF=0 turns it off with the rest of the synthesis. */
+#define LIT_CACHE 16
+static struct {
+    uint32_t prog_dwords, start, serial;
+    uint32_t fields[NV2A_FF_KEY_WORDS];
+    int      n, base, rows;              /* n <= 0: refused, the reason */
+    uint32_t prog[NV2A_VSH_SLOTS][4];
+} s_lit_cache[LIT_CACHE];
+static int s_lit_cache_n, s_lit_cache_next, s_lit_active;
+
+static struct {
+    uint32_t prog[NV2A_VSH_SLOTS][4];
+    float    c[NV2A_VSH_CONSTANTS][4];
+    uint32_t start, prog_dwords;
+    int      n, base, rows;
+} s_lit_save;
+
+static const char *lit_reason(int n)
+{
+    switch (n) {
+    case NV2A_FF_LIT_NO_FINAL: return "no FINAL";
+    case NV2A_FF_LIT_RELATIVE: return "a relative constant read";
+    case NV2A_FF_LIT_NO_ROOM:  return "no free constant rows";
+    default:                   return "too long for the slots";
+    }
+}
+
+static void lit_begin(void)
+{
+    uint32_t fields[NV2A_FF_KEY_WORDS];
+    int i, e = -1;
+
+    if ((s_vsh.mode & 3u) != 2u || !vsh_enabled() || !s_vsh.ff_ready)
+        return;
+    if (!s_vsh.ff.lighting)
+        return;
+    s_vsh.batches_prog_lit += s_draw_batches;
+    s_vsh.ff.light_ctl = s_vsh.light_ctl;
+    s_vsh.ff.spec_enable = s_vsh.spec_enable;
+    if (!nv2a_ff_lit_replaces(s_vsh.mode, &s_vsh.ff) || !ff_enabled())
+        return;
+    if (s_vsh.cxt_write) {
+        /* The program may write any row, the window's included. */
+        if (s_vsh.lit_refused == 0)
+            fprintf(stderr, "  [VSH] lit colours over a program:"
+                            " not with constant writes on; kept its own\n");
+        s_vsh.lit_refused += s_draw_batches;
+        return;
+    }
+    nv2a_ff_key_fields(&s_vsh.ff, fields);
+    for (i = 0; i < s_lit_cache_n; i++)
+        if (s_lit_cache[i].prog_dwords == s_vsh.prog_dwords
+                && s_lit_cache[i].start == s_vsh.start
+                && !memcmp(s_lit_cache[i].fields, fields, sizeof fields)) {
+            e = i;
+            break;
+        }
+    if (e < 0) {
+        uint32_t len, h = nv2a_vsh_program_hash(&s_vsh, &len);
+        if (s_lit_cache_n < LIT_CACHE)
+            e = s_lit_cache_n++;
+        else {
+            e = s_lit_cache_next;
+            s_lit_cache_next = (s_lit_cache_next + 1) % LIT_CACHE;
+        }
+        s_lit_cache[e].prog_dwords = s_vsh.prog_dwords;
+        s_lit_cache[e].start = s_vsh.start;
+        memcpy(s_lit_cache[e].fields, fields, sizeof fields);
+        s_lit_cache[e].serial = ++s_ff_serial;
+        s_lit_cache[e].rows = nv2a_ff_lit_rows(&s_vsh.ff);
+        s_lit_cache[e].n = nv2a_ff_lit_over(&s_vsh.ff,
+                (const uint32_t (*)[4])s_vsh.prog, s_vsh.start,
+                s_lit_cache[e].prog, &s_lit_cache[e].base);
+        /* Which titles reach this state at all is the open question, so
+         * the first programs say so whatever the trace setting. */
+        {
+            static int said;
+            if (said++ < 8)
+                fprintf(stderr, "  [VSH] lit colours over program %08X"
+                                " (light mask 0x%X, light control"
+                                " 0x%X): %s%d slots, constants c[%d..%d]\n",
+                        h, s_vsh.ff.light_mask, s_vsh.light_ctl,
+                        s_lit_cache[e].n > 0 ? "" : "refused, ",
+                        s_lit_cache[e].n > 0 ? s_lit_cache[e].n : (int)len,
+                        s_lit_cache[e].n > 0 ? s_lit_cache[e].base : -1,
+                        s_lit_cache[e].n > 0
+                            ? s_lit_cache[e].base + s_lit_cache[e].rows - 1 : -1);
+            if (s_lit_cache[e].n <= 0 && said <= 8)
+                fprintf(stderr, "  [VSH]   refused: %s; the program keeps its"
+                                " own oD0/oD1\n", lit_reason(s_lit_cache[e].n));
+        }
+    }
+    if (s_lit_cache[e].n <= 0) {
+        s_vsh.lit_refused += s_draw_batches;
+        return;
+    }
+    s_lit_save.n = s_lit_cache[e].n;
+    s_lit_save.base = s_lit_cache[e].base;
+    s_lit_save.rows = s_lit_cache[e].rows;
+    s_lit_save.start = s_vsh.start;
+    s_lit_save.prog_dwords = s_vsh.prog_dwords;
+    memcpy(s_lit_save.prog, s_vsh.prog, (size_t)s_lit_save.n * sizeof s_vsh.prog[0]);
+    memcpy(s_lit_save.c, &s_vsh.c[s_lit_save.base],
+           (size_t)s_lit_save.rows * sizeof s_vsh.c[0]);
+    memcpy(s_vsh.prog, s_lit_cache[e].prog, (size_t)s_lit_save.n * sizeof s_vsh.prog[0]);
+    {
+        float lc[NV2A_FF_LC_ROWS][4];
+        nv2a_ff_consts(&s_vsh.ff, lc);
+        memcpy(&s_vsh.c[s_lit_save.base], lc,
+               (size_t)s_lit_save.rows * sizeof s_vsh.c[0]);
+    }
+    s_vsh_cgen++;
+    s_vsh.start = 0;
+    s_vsh.prog_dwords = 0xC0000000u | s_lit_cache[e].serial;
+    s_lit_active = 1;
+    s_vsh.batches_lit += s_draw_batches;
+}
+
+static void lit_end(void)
+{
+    if (!s_lit_active)
+        return;
+    memcpy(s_vsh.prog, s_lit_save.prog, (size_t)s_lit_save.n * sizeof s_vsh.prog[0]);
+    memcpy(&s_vsh.c[s_lit_save.base], s_lit_save.c,
+           (size_t)s_lit_save.rows * sizeof s_vsh.c[0]);
+    s_vsh_cgen++;
+    s_vsh.start = s_lit_save.start;
+    s_vsh.prog_dwords = s_lit_save.prog_dwords;
+    s_lit_active = 0;
+}
+
 /* Track the program a batch runs, for the report and for RECOMP_VSH_TRACE.
  * Returns the program's length in slots. */
 static uint32_t vsh_note_program(void)
@@ -5861,6 +6001,10 @@ static void vsh_report(void)
             s_vsh.batches_ff, s_vsh.ff_programs, s_vsh.ff_too_long,
             s_vsh.ff_composite ? "" : "  [no composite matrix sent]",
             ff_enabled() ? "" : "  [pb_ff=0: off]");
+    fprintf(stderr, "[VSH] lit colours over programs: %u program"
+                    " batches with lighting on, %u with their oD0/oD1"
+                    " replaced, %u refused\n",
+            s_vsh.batches_prog_lit, s_vsh.batches_lit, s_vsh.lit_refused);
     tex_log_report();
     fprintf(stderr, "[VSH] clipping %s: %llu tris clipped (%llu partly behind"
                     " the eye, %llu wholly behind, %llu guard band, %llu z) ->"
@@ -6714,6 +6858,7 @@ static void draw_primitive(void)
         s_perf.batches += s_draw_batches;
         return;
     }
+    lit_begin();
     vsh_const_dump_draw();
     vsh_note_gpu();
     fb_prog_draw();
@@ -6753,6 +6898,7 @@ static void draw_primitive(void)
         if (s_backend->writes_back)
             s_gpu_backend_batches += s_draw_batches;
     }
+    lit_end();
     ff_end();
     s_perf.batches += s_draw_batches;
 

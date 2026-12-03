@@ -98,4 +98,41 @@ int nv2a_ff_build(const struct nv2a_ff_regs *r, uint32_t (*prog)[4],
  * by nv2a_ff_key, does not. */
 void nv2a_ff_consts(const struct nv2a_ff_regs *r, float lc[NV2A_FF_LC_ROWS][4]);
 
+/* Lit colours over a vertex program.
+ *
+ * With a program running (SET_TRANSFORM_EXECUTION_MODE 2), LIGHTING_ENABLE,
+ * SPECULAR_ENABLE and LIGHT_CONTROL's SEPARATE_SPECULAR all on, NV2A does
+ * not keep the program's oD0 and oD1: it writes the fixed-function lit
+ * diffuse and specular there, as if no program ran. The evidence is real
+ * hardware's nxdk_pgraph_tests goldens, Specular ControlFlags_VS against
+ * ControlFlags_FF and ControlFlagsLightDisable_VS (the program passes the
+ * vertex colours through; the lit columns come out as the fixed-function
+ * ones). xemu keeps the program's colours.
+ *
+ * nv2a_ff_lit_replaces is the state decision: 1 when the rule applies. r
+ * carries light_ctl and spec_enable as for nv2a_ff_build. */
+int nv2a_ff_lit_replaces(uint32_t mode, const struct nv2a_ff_regs *r);
+
+/* The light-constant rows the lit tail reads, from its base: the fixed rows
+ * and those of the lights up to the last one enabled. */
+int nv2a_ff_lit_rows(const struct nv2a_ff_regs *r);
+
+/* The title's program from slot start to its FINAL, then a tail that
+ * recomputes oD0 and oD1 as the fixed-function pipeline lights them, into
+ * out[0..] (the last slot FINAL). The tail reads its light constants from
+ * nv2a_ff_lit_rows(r) rows at *lc_base, a window the title's program never
+ * reads and the tail reads nothing else from (the caller fills it from
+ * nv2a_ff_consts for the draw and restores it after), and the transform
+ * context's model-view matrices, as on hardware, where they share memory
+ * with the program's constants. Returns the slot count, or a reason it
+ * could not: */
+enum {
+    NV2A_FF_LIT_NO_FINAL = -1,     /* no FINAL from start */
+    NV2A_FF_LIT_RELATIVE = -2,     /* a constant read through a0: any row */
+    NV2A_FF_LIT_NO_ROOM  = -3,     /* no window of free constant rows */
+    NV2A_FF_LIT_TOO_LONG = -4      /* title + tail past the slots */
+};
+int nv2a_ff_lit_over(const struct nv2a_ff_regs *r, const uint32_t (*title)[4],
+                     uint32_t start, uint32_t (*out)[4], int *lc_base);
+
 #endif

@@ -8,6 +8,7 @@
  * from the interpreter would draw on the GPUs and not in this test. */
 #include "nv2a_vsh_cpu.h"
 #include "nv2a_vsh_ff.h"
+#include "nv2a_vsh_fields.h"
 #include "d3d8_vsh_parse.h"
 
 #include <math.h>
@@ -431,6 +432,201 @@ static void test_key(void)
     }
 }
 
+/* The lit tail over a title's program: the state decision, then
+ * a pass-through program (the unlit fixed-function one, which copies v3 and
+ * v4 to oD0 and oD1) with the tail behind it must come out with the lit
+ * colours of test_infinite and the title's own position and point size. */
+static uint32_t title[NV2A_VSH_SLOTS][4], over[NV2A_VSH_SLOTS][4];
+
+static void lit_state(struct nv2a_ff_regs *r)
+{
+    reset(r);
+    material(r);
+    nv2a_ff_method(r, 0x03BC, 1);          /* light 0 infinite */
+    setf(r, 0x1000, 0.2f);
+    setf(r, 0x1010, 0.5f);
+    setf(r, 0x1020, 1.0f);
+    setf(r, 0x1030, 1.0f);
+    setf(r, 0x103C, 3.0f);
+    nv2a_ff_method(r, 0x0314, 1);          /* lighting */
+    r->spec_enable = 1;
+    r->light_ctl = 0x20001;                /* separate, alpha from specular */
+}
+
+static void test_lit_decision(void)
+{
+    static const struct { uint32_t mode, lighting, spec, ctl; int want; } t[] = {
+        { 2, 1, 1, 0x00001, 1 },
+        { 2, 1, 1, 0x30001, 1 },           /* local eye, alpha: still on */
+        { 2, 0, 1, 0x00001, 0 },           /* lighting off: the goldens pass oD1 */
+        { 2, 1, 0, 0x00001, 0 },
+        { 2, 1, 1, 0x20000, 0 },           /* not separate */
+        { 0, 1, 1, 0x00001, 0 },           /* fixed function: its own program */
+        { 1, 1, 1, 0x00001, 0 },
+        { 6, 1, 1, 0x00001, 1 },           /* mode's low two bits */
+    };
+    struct nv2a_ff_regs r;
+    unsigned i;
+
+    for (i = 0; i < sizeof t / sizeof t[0]; i++) {
+        nv2a_ff_init(&r);
+        r.lighting = t[i].lighting;
+        r.spec_enable = t[i].spec;
+        r.light_ctl = t[i].ctl;
+        if (nv2a_ff_lit_replaces(t[i].mode, &r) != t[i].want) {
+            printf("FAIL lit decision %u: mode %u lighting %u spec %u ctl 0x%X"
+                   " gave %d\n", i, t[i].mode, t[i].lighting, t[i].spec,
+                   t[i].ctl, !t[i].want);
+            failures++;
+        }
+    }
+}
+
+/* Slot k of title reads c[row] (patched), for the refusal cases. */
+static void read_row(int k, int row)
+{
+    title[k][1] = (title[k][1] & ~(0xFFu << 13)) | ((uint32_t)row << 13);
+}
+
+static void test_lit_over(void)
+{
+    struct nv2a_ff_regs lit, unlit;
+    float tlc[NV2A_FF_LC_ROWS][4];
+    Nv2aVshOut o, ot;
+    int n, tn, base = -1, k, cread = -1;
+
+    lit_state(&lit);
+    unlit = lit;
+    unlit.lighting = 0;
+    if (nv2a_ff_lit_rows(&lit) != 7 + NV2A_FF_LROWS) {
+        printf("FAIL lit rows: %d\n", nv2a_ff_lit_rows(&lit));
+        failures++;
+    }
+    tn = nv2a_ff_build(&unlit, title, NV2A_VSH_SLOTS, tlc);
+    if (tn <= 0) {
+        printf("FAIL lit over: title build %d\n", tn);
+        failures++;
+        return;
+    }
+    /* The title's run, with only its own constants. */
+    memcpy(c[NV2A_FF_LC_BASE], tlc, sizeof tlc);
+    nv2a_vsh_run((const uint32_t (*)[4])title, 0, c, 0,
+                 (const float (*)[4])in, &ot);
+    expect("lit over title oD0", ot.o[NV2A_VSH_O_D0], 0.1f, 0.2f, 0.3f, 0.4f);
+
+    n = nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])title, 0, over, &base);
+    if (n <= tn) {
+        printf("FAIL lit over: returned %d for a %d-slot title\n", n, tn);
+        failures++;
+        return;
+    }
+    /* The window misses the rows the title reads (k, point size) and the
+     * transform context below 0x40. */
+    if (base < 0x40 || base + nv2a_ff_lit_rows(&lit) > NV2A_VSH_CONSTANTS
+            || (base <= NV2A_FF_LC_BASE + 4
+                && base + nv2a_ff_lit_rows(&lit) > NV2A_FF_LC_BASE)) {
+        printf("FAIL lit over: window at %d\n", base);
+        failures++;
+    }
+    nv2a_ff_consts(&lit, lc);
+    memcpy(c[base], lc, sizeof(float) * 4 * (size_t)nv2a_ff_lit_rows(&lit));
+    nv2a_vsh_run((const uint32_t (*)[4])over, 0, c, 0,
+                 (const float (*)[4])in, &o);
+    if (!o.ok) {
+        printf("FAIL lit over: no FINAL\n");
+        failures++;
+        return;
+    }
+    expect("lit over oD0", o.o[NV2A_VSH_O_D0], 0.3f, 0.6f, 0.1f, 0.7f);
+    expect("lit over oD1", o.o[NV2A_VSH_O_D1], 0, 0, 1, 0.8f);
+    for (k = 0; k < NV2A_VSH_O_COUNT; k++)
+        if (k != NV2A_VSH_O_D0 && k != NV2A_VSH_O_D1)
+            expect("lit over keeps the title's outputs", o.o[k], ot.o[k][0],
+                   ot.o[k][1], ot.o[k][2], ot.o[k][3]);
+    d3d8_vsh_parse(&over[0][0], n, &parsed);
+    if (parsed.length != n || !parsed.insns[n - 1].is_final) {
+        printf("FAIL lit over: parser read %d slots of %d\n", parsed.length, n);
+        failures++;
+    }
+    for (k = 0; k < n - 1; k++)
+        if (parsed.insns[k].is_final) {
+            printf("FAIL lit over: slot %d still FINAL\n", k);
+            failures++;
+        }
+
+    /* Without the alpha bit the specular alpha is 1, as on the FF path. */
+    lit.light_ctl = 1;
+    n = nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])title, 0, over, &base);
+    nv2a_ff_consts(&lit, lc);
+    memcpy(c[base], lc, sizeof(float) * 4 * (size_t)nv2a_ff_lit_rows(&lit));
+    nv2a_vsh_run((const uint32_t (*)[4])over, 0, c, 0,
+                 (const float (*)[4])in, &o);
+    expect("lit over oD1 alpha", o.o[NV2A_VSH_O_D1], 0, 0, 1, 1);
+
+    /* A title away from slot 0. */
+    memmove(title[40], title[0], (size_t)tn * sizeof title[0]);
+    memset(title, 0, 40 * sizeof title[0]);
+    n = nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])title, 40, over, &base);
+    nv2a_vsh_run((const uint32_t (*)[4])over, 0, c, 0,
+                 (const float (*)[4])in, &o);
+    if (n <= tn || !o.ok) {
+        printf("FAIL lit over at slot 40: %d\n", n);
+        failures++;
+    } else {
+        expect("lit over at slot 40 oD0", o.o[NV2A_VSH_O_D0], 0.3f, 0.6f, 0.1f, 0.7f);
+    }
+
+    /* Refusals. */
+    tn = nv2a_ff_build(&unlit, title, NV2A_VSH_SLOTS, NULL);
+    for (k = 0; k < tn && cread < 0; k++) {
+        struct nv2a_vsh_src s;
+        int j;
+        for (j = 0; j < 3; j++) {
+            nv2a_vsh_src_decode(title[k], j, &s);
+            if (s.mux == NV2A_VSH_MUX_C)
+                cread = k;
+        }
+    }
+    title[cread][3] |= 2u;                 /* A0X: c[a0 + n] */
+    if (nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])title, 0, over, &base)
+            != NV2A_FF_LIT_RELATIVE) {
+        printf("FAIL lit over: a relative read was not refused\n");
+        failures++;
+    }
+    title[cread][3] &= ~2u;
+    memset(over, 0, sizeof over);
+    if (nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])over, 0, title, &base)
+            != NV2A_FF_LIT_NO_FINAL) {
+        printf("FAIL lit over: a program with no FINAL was not refused\n");
+        failures++;
+    }
+    /* Rows read every 8 from 0x40: no 16-row window. */
+    tn = nv2a_ff_build(&unlit, title, NV2A_VSH_SLOTS, NULL);
+    for (k = 0; k < 16; k++)
+        memcpy(title[tn + k], title[cread], sizeof title[0]);
+    title[tn - 1][3] &= ~1u;
+    title[tn + 15][3] |= 1u;
+    for (k = 0; k < 16; k++)
+        read_row(tn + k, 0x40 + 8 * k);
+    if (nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])title, 0, over, &base)
+            != NV2A_FF_LIT_NO_ROOM) {
+        printf("FAIL lit over: a crowded constant file was not refused\n");
+        failures++;
+    }
+    /* A title that leaves no slots for the tail. */
+    for (k = 0; k < NV2A_VSH_SLOTS; k++) {
+        memcpy(title[k], title[cread], sizeof title[0]);
+        read_row(k, 0);
+        title[k][3] &= ~1u;
+    }
+    title[NV2A_VSH_SLOTS - 10][3] |= 1u;
+    if (nv2a_ff_lit_over(&lit, (const uint32_t (*)[4])title, 0, over, &base)
+            != NV2A_FF_LIT_TOO_LONG) {
+        printf("FAIL lit over: a long title was not refused\n");
+        failures++;
+    }
+}
+
 int main(void)
 {
     test_unlit();
@@ -444,6 +640,8 @@ int main(void)
     test_points();
     test_overflow();
     test_key();
+    test_lit_decision();
+    test_lit_over();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;
