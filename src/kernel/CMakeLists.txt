@@ -90,13 +90,21 @@ if(XBOXRECOMP_ENHANCE)
     set(_ovl_fonts_c "${CMAKE_CURRENT_BINARY_DIR}/nv2a_overlay_fonts.c")
     # "|" between list items: a ";" would split the command's argument.
     string(REPLACE ";" "|" _ovl_fonts_arg "${_ovl_fonts}")
+    set(_ovl_font_names "nv2a_ovl_font_regular|nv2a_ovl_font_bold|nv2a_ovl_font_icons|nv2a_ovl_font_input")
+    # The names and files as a dependency: Ninja reruns the command when its
+    # line changes, the Xcode generator does not, and a face added from git
+    # is older than the existing output (an iOS tree then failed to link
+    # nv2a_ovl_font_bold). file(CONFIGURE) rewrites it only on a change.
+    set(_ovl_fonts_list "${CMAKE_CURRENT_BINARY_DIR}/nv2a_overlay_fonts.list")
+    file(CONFIGURE OUTPUT "${_ovl_fonts_list}"
+        CONTENT "${_ovl_font_names}\n${_ovl_fonts_arg}\n" @ONLY)
     add_custom_command(
         OUTPUT "${_ovl_fonts_c}"
         COMMAND ${CMAKE_COMMAND} "-DOUT=${_ovl_fonts_c}"
-                "-DNAMES=nv2a_ovl_font_regular|nv2a_ovl_font_bold|nv2a_ovl_font_icons|nv2a_ovl_font_input"
+                "-DNAMES=${_ovl_font_names}"
                 "-DFILES=${_ovl_fonts_arg}"
                 -P "${_xr_root}/cmake/embed_files.cmake"
-        DEPENDS ${_ovl_fonts} "${_xr_root}/cmake/embed_files.cmake"
+        DEPENDS ${_ovl_fonts} "${_xr_root}/cmake/embed_files.cmake" "${_ovl_fonts_list}"
         COMMENT "Embedding the overlay fonts"
         VERBATIM)
     set(_ovl_vendored "${_xr_tp}/microui/microui.c"
