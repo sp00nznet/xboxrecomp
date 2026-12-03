@@ -1714,6 +1714,74 @@ static void test_tex_pack_key(void)
     nv2a_tex_pack_unload();
 }
 
+/* textures.edits: an edit pack over the pack, logged on a line of its own
+ * after the pack's (whose shape the golden check parses); unset says
+ * nothing and sets no edit pack. */
+static void test_tex_pack_edits_key(void)
+{
+    char base[4200], edits[4200], dir[4200], want[4400];
+    const char *out;
+
+    enhance_reset_env();
+    MKDIR("ecfg_root");
+    snprintf(dir, sizeof dir, "%s/ecfg_enhance", recomp_exe_dir());
+    MKDIR(dir);
+    snprintf(base, sizeof base, "%s/t.pack", dir);
+    snprintf(edits, sizeof edits, "%s/e.pack", dir);
+    write_pack(base);
+    write_pack(edits);      /* the same hash: one replace */
+
+    /* Unset: stock, nothing said. */
+    recomp_env_set(RENV_TEXTURES_PACK, "ecfg_enhance/t.pack");
+    recomp_env_set(RENV_TEXTURES_EDITS, NULL);
+    capture_begin();
+    CHECK(xbox_enhance_init("ecfg_root", NULL) == 0);
+    out = capture_end();
+    CHECK(strstr(out, "textures.edits") == NULL);
+    CHECK(!*nv2a_tex_pack_edits_path() && !nv2a_tex_pack_edits_loaded());
+    CHECK(nv2a_tex_pack_count() == 1);
+
+    /* Over a pack: the pack's line as before, then the edit pack's. */
+    recomp_env_set(RENV_TEXTURES_EDITS, "ecfg_enhance/e.pack");
+    capture_begin();
+    CHECK(xbox_enhance_init("ecfg_root", NULL) == 0);
+    out = capture_end();
+    CHECK(strstr(out, "[ENHANCE] textures.pack=ecfg_enhance/t.pack (1 entries: 1 ui,") != NULL);
+    CHECK(strstr(out, "[ENHANCE] textures.edits=ecfg_enhance/e.pack (1 entries: 1 replace, 0 new)\n")
+          != NULL);
+    CHECK(nv2a_tex_pack_count() == 1 && nv2a_tex_pack_edits_loaded());
+    CHECK(!strcmp(nv2a_tex_pack_edits_path(), edits));
+
+    /* Refused alone: the base stays. */
+    recomp_env_set(RENV_TEXTURES_EDITS, "ecfg_enhance/missing.pack");
+    capture_begin();
+    CHECK(xbox_enhance_init("ecfg_root", NULL) == 0);
+    out = capture_end();
+    snprintf(want, sizeof want, "[ENHANCE] textures.edits=ecfg_enhance/missing.pack: cannot open"
+             " (%s/missing.pack); base pack alone\n", dir);
+    CHECK(strstr(out, want) != NULL);
+    CHECK(nv2a_tex_pack_count() == 1 && !nv2a_tex_pack_edits_loaded());
+
+    /* No base: said, never opened. */
+    recomp_env_set(RENV_TEXTURES_EDITS, "ecfg_enhance/e.pack");
+    recomp_env_set(RENV_TEXTURES_PACK, "none");
+    capture_begin();
+    CHECK(xbox_enhance_init("ecfg_root", NULL) == 0);
+    out = capture_end();
+    CHECK(strstr(out, "[ENHANCE] textures.pack=none\n[ENHANCE] textures.edits=ecfg_enhance/e.pack"
+                      " ignored: no base pack\n") != NULL);
+    CHECK(nv2a_tex_pack_count() == 0 && !nv2a_tex_pack_edits_loaded());
+
+    remove(base);
+    remove(edits);
+    enhance_reset_env();
+    recomp_env_set(RENV_TEXTURES_PACK, NULL);
+    recomp_env_set(RENV_TEXTURES_EDITS, NULL);
+    enhance_cfg_shutdown();
+    nv2a_tex_pack_set_edits(NULL);
+    nv2a_tex_pack_unload();
+}
+
 /* A bare name, as the menu's pack picker writes it: the textures folder
  * beside the config folder (<root>/textures here) first,
  * then <exe dir>/textures, then the old rule (the exe dir itself). A file
@@ -2359,6 +2427,7 @@ int main(void)
     test_enhance_init();
     test_present_surface();
     test_tex_pack_key();
+    test_tex_pack_edits_key();
     test_tex_pack_bare_name();
     test_tex_pack_detile_default();
     test_input();

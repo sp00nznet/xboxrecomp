@@ -227,6 +227,23 @@ int xbox_enhance_pack_path(const char *v, char *out, size_t n)
     return 1;
 }
 
+/* textures.edits after the pack's line, which keeps its shape for the
+ * tools that parse it: said only when the key is set. */
+static void log_edits(const char *edits, const char *path, int base)
+{
+    if (!edits)
+        return;
+    if (!base)
+        fprintf(stderr, LOGP "textures.edits=%s ignored: no base pack\n", edits);
+    else if (nv2a_tex_pack_edits_loaded())
+        fprintf(stderr, LOGP "textures.edits=%s (%u entries: %u replace, %u new)\n", edits,
+                nv2a_tex_pack_edits_count(), nv2a_tex_pack_edits_replaced(),
+                nv2a_tex_pack_edits_count() - nv2a_tex_pack_edits_replaced());
+    else
+        fprintf(stderr, LOGP "textures.edits=%s: %s (%s); base pack alone\n", edits,
+                nv2a_tex_pack_edits_error(), path);
+}
+
 /* textures.pack (xbox_enhance_pack_path): a bad or missing pack is said
  * and the run stays stock; nothing in the backends runs until
  * nv2a_tex_pack_count() > 0. Only the key loads a pack: a file in a
@@ -234,14 +251,24 @@ int xbox_enhance_pack_path(const char *v, char *out, size_t n)
 static void load_tex_pack(const struct nv2a_host_opts *o)
 {
     const char *pack = enhance_cfg_string("textures.pack", "");
-    char path[1024], err[128];
+    const char *edits = enhance_cfg_string("textures.edits", "");
+    char path[1024], epath[1024], err[128];
     int n;
 
     /* Before the "none" return: a pack the menu loads later keeps it too. */
     nv2a_tex_pack_set_keep(recomp_env_on(RENV_TEX_PACK_KEEP));
+    /* The edit pack layers over whatever pack loads, this one or the
+     * menu's pick; unset, nothing of it runs (stock). */
+    if (xbox_enhance_pack_path(edits, epath, sizeof epath))
+        nv2a_tex_pack_set_edits(epath);
+    else {
+        nv2a_tex_pack_set_edits(NULL);
+        edits = NULL;
+    }
     if (!xbox_enhance_pack_path(pack, path, sizeof path)) {
         nv2a_tex_pack_unload();     /* a re-init's "none" is true too */
         fprintf(stderr, LOGP "textures.pack=none\n");
+        log_edits(edits, epath, 0);
         return;
     }
     n = nv2a_tex_pack_load(path, err, sizeof err);
@@ -261,6 +288,7 @@ static void load_tex_pack(const struct nv2a_host_opts *o)
                 (o->pack_off & NV2A_PACK_OFF_FONT) ? "off" : "on",
                 (o->pack_off & NV2A_PACK_OFF_TEXT) ? "off" : "on",
                 (o->pack_off & NV2A_PACK_OFF_WORLD) ? "off" : "on");
+    log_edits(edits, epath, n >= 0);
     if (n >= 0 && o->detile)
         fprintf(stderr, LOGP "textures.detile=on (%u entries marked)\n",
                 nv2a_tex_pack_detile_count());

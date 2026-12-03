@@ -196,6 +196,7 @@ the stock settings, `present.pacing = "spin"` included.
 | `textures.font` | string | `"on"`, `"off"`: the pack's font-atlas entries | `"on"` | `RECOMP_TEXTURES_FONT` |
 | `textures.text` | string | `"on"`, `"off"`: the pack's baked-text entries | `"on"` | `RECOMP_TEXTURES_TEXT` |
 | `textures.world` | string | `"on"`, `"off"`: the pack's world entries (version 3) | `"on"` | `RECOMP_TEXTURES_WORLD` |
+| `textures.edits` | string | an edit pack layered over `textures.pack` ([texture-pack.md](../formats/texture-pack.md), "Edit pack"): its entries replace the pack's of the same hash and add new ones; resolved as `textures.pack`; ignored without a pack | none | `RECOMP_TEXTURES_EDITS` |
 | `textures.detile` | string | `"on"`, `"off"`: hex-tile sampling of the world entries the pack marks (version 4) | `"off"` | `RECOMP_TEXTURES_DETILE` |
 | `audio.volume` | int | the master volume, 0 to 100 percent, applied once to the final mix before the host output (SDL, XAudio2, waveOut) and the WAV dump, after the DSP and the software mixer, so every path takes it. The gain is the square of the fraction, close to how loudness is heard: 50 is -12 dB, 0 is silence. At 100 no sample is touched, so the stock output is bit-identical. Live from the menu's Audio page in 5% steps | `100` | `RECOMP_AUDIO_VOLUME` |
 | `overlay.stats` | bool | the stats strip in the window's top right corner: fps, frame ms (average and worst of the last second), pacing, scale and backend, at 2 Hz; never in a frame dump | `false` | `RECOMP_OVERLAY_STATS` |
@@ -908,6 +909,22 @@ declares `OriginalSize` in its uniform block) is not a read.
   ` (text off)` (or art, font), ` (pack off)`, or ` (entry refused)` when
   the backend could not take the entry (a GPU without BC3, such as an
   older iPad, says so once; a texture too large; a failed read).
+- **`textures.edits = "<file>"`.** An edit pack over the pack
+  ([texture-pack.md](../formats/texture-pack.md), "Edit pack"): a pack of
+  the same format holding only the entries an owner changed or added (`xbr
+  enhance textures repack DIR --edits`), so a customised HD pack is a few
+  MB beside the base instead of a full repack. The path resolves as
+  `textures.pack`'s. At load the two indexes merge: an edit entry wins over
+  the base's of its hash, a new hash is added, and the lookup is still one
+  search. Unset (the default) is stock: nothing is opened and nothing is
+  logged. Set, a line follows the pack's (whose shape does not change):
+  `[ENHANCE] textures.edits=<v> (N entries: R replace, A new)`, or
+  `[ENHANCE] textures.edits=<v>: <reason> (<resolved>); base pack alone`
+  when the edit pack is refused (the base loads as without it), or
+  `[ENHANCE] textures.edits=<v> ignored: no base pack`. The key is read at
+  startup and kept: the menu's picker layers it over the pack it loads
+  (`[ENHANCE] textures.edits live: ...`). The golden check fails a run
+  whose edit pack loaded, as it does a pack.
 - **`textures.detile` = `"on" | "off"`, default `"off"`.** A version 4 pack
   can mark world entries `detile = hex` (organic ground: rock, sand, grass;
   never bricks or planks, whose lines would break). With `on`, a combiner
@@ -1961,6 +1978,7 @@ exist only when the layer is built (`RECOMP_ENV_HAVE_ENHANCE_KEYS`):
 | `RECOMP_PRESENT_SURFACE` | overrides `present.surface` |
 | `RECOMP_HOST_GAMESCOPE` | set by the SteamOS launcher (`1`) when it runs under gamescope; `present.surface = "auto"` then means `internal`. No file key binds it; a line in the bundle's `config/launch.env` overrides it |
 | `RECOMP_TEXTURES_PACK` | overrides `textures.pack` |
+| `RECOMP_TEXTURES_EDITS` | overrides `textures.edits` |
 | `RECOMP_TEXTURES_ART` | overrides `textures.art` |
 | `RECOMP_TEXTURES_FONT` | overrides `textures.font` |
 | `RECOMP_TEXTURES_TEXT` | overrides `textures.text` |

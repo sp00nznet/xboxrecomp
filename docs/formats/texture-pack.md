@@ -186,6 +186,30 @@ the entries for people (archive entry names, kinds, hashes, sizes, the
 scales and kernel, the languages, the game's XBE sha256); the runtime never
 reads it.
 
+## Edit pack
+
+An edit pack is a pack of this same format holding only the entries an owner
+changed or added, layered over the pack `textures.pack` names
+(`textures.edits`, [config.md](../runtime/config.md)). Customising an HD pack
+then writes a few MB beside it instead of the whole pack again
+(`xbr enhance textures repack DIR --edits` in xboxrecomp-cli; a pack made
+by `enhance hud --import` serves too).
+
+At load (`nv2a_tex_pack_load`, `nv2a_tex_pack_set_edits`) the two sorted
+indexes merge into one: on a hash both hold, the edit entry is kept and the
+base entry dropped, whatever their sizes or aspects; a hash only the edit
+pack holds is added. The lookup is still one binary search, so the order is
+the edit pack, then the base. Each entry reads its payload from its own file,
+and each file has its own stale check: an edit pack rewritten while the game
+runs stops serving its entries until the next load, the base's go on. The
+resident budget, the kind switches, recolour and the miss ring cover the
+merged index; the counts in the load line do too, while its version and
+scales are the base's.
+
+The edit pack goes through every check the base does, on its own version. One
+that fails any is refused whole and alone: the base loads as without it. With
+no base loaded it is never opened. Unset, nothing of this runs.
+
 ## Misses
 
 While a pack is loaded, a backend upload the pack did not replace is
@@ -206,8 +230,8 @@ plane's palette keeps changing, or ` (entry refused)` when the backend could not
 (a GPU without BC1 or BC3, a size the device refuses, a failed read). The list is what an
 owner checks after a run to see what a pack still misses.
 
-Tests: `tests/tex_pack` (ctest `tex_pack`), `tests/host_opts_live` (turning
-kinds off and on at a flip).
+Tests: `tests/tex_pack` (ctest `tex_pack`, the edit pack included),
+`tests/host_opts_live` (turning kinds off and on at a flip).
 
 ## Recolour entries (v5)
 

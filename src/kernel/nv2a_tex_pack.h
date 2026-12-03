@@ -39,7 +39,16 @@
  * needs it and released once the backend holds the GPU copy
  * (nv2a_tex_pack_release), so a large pack costs VRAM, not RAM twice over.
  * Held payloads stay within NV2A_TEX_PACK_RESIDENT_MAX, the least recently
- * used freed past it. Lives in the kernel library like nv2a_host_opts, so the backends
+ * used freed past it.
+ *
+ * An edit pack (textures.edits, nv2a_tex_pack_set_edits) can sit over the
+ * pack: a file of the same format holding only the entries an owner changed
+ * or added, so a customised HD pack is a few MB beside the base instead of a
+ * full repack. The load merges both indexes into one, the edit entry winning
+ * on a shared hash, so the lookup stays one binary search; each entry reads
+ * its payload from its own file. Without one, nothing of this runs.
+ *
+ * Lives in the kernel library like nv2a_host_opts, so the backends
  * never link the enhancements layer: without a pack nv2a_tex_pack_count()
  * is 0 and nothing else runs. Not thread-safe: load at startup or at a
  * flip on the walker (nv2a_host_opts_apply), use from the thread that
@@ -116,10 +125,15 @@ extern "C" {
 #define XRTP_BC_1    1
 #define XRTP_BC_3    3
 
+/* nv2a_tex_pack_entry.src: the file an entry was read from. */
+#define NV2A_TEX_PACK_BASE  0u
+#define NV2A_TEX_PACK_EDITS 1u
+
 struct nv2a_tex_pack_entry {
     uint64_t  hash;
     uint32_t  width, height, levels, flags;
-    uint64_t  offset;         /* of the payload in the file */
+    uint64_t  offset;         /* of the payload in its file */
+    unsigned  src;            /* its file: NV2A_TEX_PACK_BASE or _EDITS */
     size_t    texels;         /* over every level */
     size_t    bytes;          /* of the payload: texels * 4, or the blocks */
     uint32_t  kind;           /* XRTP_KIND_* */
@@ -140,6 +154,27 @@ struct nv2a_tex_pack_entry {
  * the menu's picker) re-uploads every cached texture. */
 int nv2a_tex_pack_load(const char *path, char *err, size_t errlen);
 void nv2a_tex_pack_unload(void);
+/* The edit pack every later load layers over its pack (resolved like the
+ * pack's path), or none for NULL or "". Kept across unload and load, like
+ * the switches: the menu's picker layers it over the pack it loads. Read
+ * by each load only, never by itself. An edit pack that cannot be read or
+ * fails any check the pack's load makes is refused whole and alone: the
+ * base loads as without it, and nv2a_tex_pack_edits_error() says why. With
+ * no base loaded it is never opened. Its entries replace the base's of the
+ * same hash, whatever their aspect, and add the hashes the base lacks; the
+ * counts, switches and misses then cover the merged index, while the
+ * version and scales stay the base's. */
+void nv2a_tex_pack_set_edits(const char *path);
+const char *nv2a_tex_pack_edits_path(void);   /* as set; "" for none */
+/* 1 when the loaded pack carries the edit pack. */
+int nv2a_tex_pack_edits_loaded(void);
+/* The edit pack's entries, and those of them that replaced a base entry
+ * (the rest are new hashes); 0 when none is loaded. */
+unsigned nv2a_tex_pack_edits_count(void);
+unsigned nv2a_tex_pack_edits_replaced(void);
+/* Why the last load refused the edit pack, or "" (loaded, none set, or no
+ * base loaded). */
+const char *nv2a_tex_pack_edits_error(void);
 /* 1 if `path` (UTF-8, as the loader opens it) is a regular file: a folder
  * or a dangling link named *.pack is not a pack. */
 int nv2a_tex_pack_is_file(const char *path);
@@ -230,7 +265,8 @@ void nv2a_tex_pack_recolour_texels(const uint32_t *idx, size_t n, const uint32_t
  * held. The file is opened before anything is freed, so a pack that cannot
  * be opened keeps what is held; one whose size or mtime differs from the
  * load's (rebuilt in place) is never read again, said once, until the next
- * load. */
+ * load. The base and the edit pack are checked apart: either one rebuilt
+ * stops only its own entries. */
 const uint32_t *nv2a_tex_pack_texels(struct nv2a_tex_pack_entry *e);
 /* The backend's GPU copy of the entry exists: the payload is freed, and a
  * later upload reads it again. A recolour entry's is kept (see

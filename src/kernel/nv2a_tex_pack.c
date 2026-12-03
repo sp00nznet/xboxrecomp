@@ -90,7 +90,6 @@ struct nv2a_tex_pack_palettes {
     uint32_t quiet;               /* flips without a change that end it */
     int      vol, any;
 };
-static char     *s_path;
 static uint64_t  s_hits;
 
 /* Read entries, most recently used at the head, and their payload bytes. */
@@ -98,13 +97,22 @@ static struct nv2a_tex_pack_entry *s_lru_head, *s_lru_tail;
 static size_t s_resident, s_resident_max = NV2A_TEX_PACK_RESIDENT_MAX;
 static int s_keep;        /* RECOMP_DEBUG=tex_pack_keep */
 static uint64_t s_freed;   /* payloads freed for the budget, for the trace */
-/* The file as loaded. A payload is read later, at offsets checked against
- * this file; a pack rebuilt in place since then (a new `enhance hud` while
- * the game runs) would give other bytes there, so a read from a file of
- * another size or mtime is refused and the guest texels go up instead. */
-static uint64_t s_file_size;
-static long long s_file_mtime;
-static int s_file_changed;
+/* The files as loaded, the base and the edit pack (nv2a_tex_pack_entry.src).
+ * A payload is read later, at offsets checked against its file; a pack
+ * rebuilt in place since then (a new `enhance hud` or repack while the game
+ * runs) would give other bytes there, so a read from a file of another size
+ * or mtime is refused and the guest texels go up instead. */
+#define PACK_FILES 2u
+static char     *s_path[PACK_FILES];
+static uint64_t  s_file_size[PACK_FILES];
+static long long s_file_mtime[PACK_FILES];
+static int       s_file_changed[PACK_FILES];
+/* The edit pack each load layers (nv2a_tex_pack_set_edits), kept across
+ * loads, and what the last load made of it. */
+static char     *s_edits_want;
+static int       s_edits_loaded;
+static unsigned  s_edits_count, s_edits_replaced;
+static char      s_edits_err[128];
 
 /* What find matches: bit k for kind k, PACK_ON for the whole pack.
  * Kept across unload and load, since the toggles belong to the player,
@@ -210,15 +218,20 @@ void nv2a_tex_pack_unload(void)
         free(s_entries[i].pal);
     }
     free(s_entries);
-    free(s_path);
     s_entries = NULL;
-    s_path = NULL;
+    for (i = 0; i < PACK_FILES; i++) {
+        free(s_path[i]);
+        s_path[i] = NULL;
+        s_file_size[i] = 0;
+        s_file_mtime[i] = 0;
+        s_file_changed[i] = 0;
+    }
+    s_edits_loaded = 0;
+    s_edits_count = s_edits_replaced = 0;
+    s_edits_err[0] = 0;
     s_lru_head = s_lru_tail = NULL;
     s_resident = 0;
     s_freed = 0;
-    s_file_size = 0;
-    s_file_mtime = 0;
-    s_file_changed = 0;
     s_count = 0;
     s_scale = 0;
     s_text_scale = 0;
@@ -243,7 +256,17 @@ void nv2a_tex_pack_unload(void)
     bump_gen();
 }
 
-int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
+/* One pack file read and checked: its sorted entries (each marked src) and
+ * what the header and the file say. */
+struct pack_file {
+    struct nv2a_tex_pack_entry *entries;
+    unsigned  count, version, scale, text_scale;
+    uint64_t  size;
+    long long mtime;
+};
+
+static int pack_parse(const char *path, unsigned src, struct pack_file *out, char *err,
+                      size_t errlen)
 {
     uint8_t hdr[NV2A_TEX_PACK_HDR];
     uint8_t *index = NULL;
@@ -251,12 +274,11 @@ int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
     long long size;
     uint64_t index_off;
     uint32_t count, version, scale, text_scale = 0, known = 0, kinds_read = 0;
-    unsigned i, kinds[XRTP_KIND_COUNT] = {0}, bc1 = 0, bc3 = 0, detile = 0, recolour = 0,
-             blend = 0;
+    unsigned i;
     struct nv2a_tex_pack_entry *entries = NULL;
     const char *why = NULL;
 
-    nv2a_tex_pack_unload();
+    memset(out, 0, sizeof *out);
     if (!path || !*path) {
         fail(err, errlen, "no path");
         return -1;
@@ -339,7 +361,7 @@ int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
     }
     {
         pack_stat_t st;
-        s_file_mtime = pack_fstat(f, &st) == 0 ? (long long)st.st_mtime : -1;
+        out->mtime = pack_fstat(f, &st) == 0 ? (long long)st.st_mtime : -1;
     }
     fclose(f);
     for (i = 0; i < count && !why; i++) {
@@ -351,6 +373,7 @@ int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
         e->levels = rd32(p + 16);
         e->flags = rd32(p + 20);
         e->offset = rd64(p + 24);
+        e->src = src;
         if (!e->width || !e->height || e->width > NV2A_TEX_PACK_MAX_DIM
                 || e->height > NV2A_TEX_PACK_MAX_DIM || !e->levels
                 || e->levels > max_levels(e->width, e->height))
@@ -388,12 +411,6 @@ int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
             if (e->offset < NV2A_TEX_PACK_HDR || e->offset > (uint64_t)size
                     || (uint64_t)e->bytes > (uint64_t)size - e->offset)
                 why = "entry texels outside the file";
-            kinds[e->kind]++;
-            bc1 += e->bc == XRTP_BC_1 ? 1u : 0u;
-            bc3 += e->bc == XRTP_BC_3 ? 1u : 0u;
-            detile += (e->flags & XRTP_FLAG_DETILE_HEX) ? 1u : 0u;
-            recolour += (e->flags & XRTP_FLAG_RECOLOUR) ? 1u : 0u;
-            blend += (e->flags & XRTP_FLAG_MIP_BLEND) ? 1u : 0u;
         }
     }
     free(index);
@@ -402,19 +419,154 @@ int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
         fail(err, errlen, why);
         return -1;
     }
-    s_path = (char *)malloc(strlen(path) + 1);
-    if (!s_path) {
-        free(entries);
+    out->entries = entries;
+    out->count = count;
+    out->version = version;
+    out->scale = scale;
+    out->text_scale = text_scale;
+    out->size = (uint64_t)size;
+    return 0;
+}
+
+static char *dup_str(const char *s)
+{
+    char *d = (char *)malloc(strlen(s) + 1);
+    if (d)
+        strcpy(d, s);
+    return d;
+}
+
+/* The base's entries with the edit pack's over them, both sorted by hash:
+ * one sorted index, the edit entry kept on a shared hash, so the lookup
+ * stays one binary search and answers edits first, then the base. Takes
+ * both arrays; NULL when out of memory (both freed). */
+static struct nv2a_tex_pack_entry *pack_merge(struct pack_file *b, struct pack_file *e,
+                                              unsigned *count, unsigned *replaced)
+{
+    struct nv2a_tex_pack_entry *m;
+    unsigned i = 0, j = 0, n = 0, r = 0;
+    size_t total = (size_t)b->count + e->count;
+
+    m = total ? (struct nv2a_tex_pack_entry *)calloc(total, sizeof *m) : NULL;
+    if (total && !m) {
+        free(b->entries);
+        free(e->entries);
+        b->entries = e->entries = NULL;
+        return NULL;
+    }
+    while (i < b->count || j < e->count) {
+        if (j == e->count || (i < b->count && b->entries[i].hash < e->entries[j].hash))
+            m[n++] = b->entries[i++];
+        else {
+            if (i < b->count && b->entries[i].hash == e->entries[j].hash) {
+                i++;
+                r++;
+            }
+            m[n++] = e->entries[j++];
+        }
+    }
+    free(b->entries);
+    free(e->entries);
+    b->entries = e->entries = NULL;
+    *count = n;
+    *replaced = r;
+    return m;
+}
+
+void nv2a_tex_pack_set_edits(const char *path)
+{
+    free(s_edits_want);
+    s_edits_want = path && *path ? dup_str(path) : NULL;
+}
+
+const char *nv2a_tex_pack_edits_path(void)
+{
+    return s_edits_want ? s_edits_want : "";
+}
+
+int nv2a_tex_pack_edits_loaded(void)
+{
+    return s_edits_loaded;
+}
+
+unsigned nv2a_tex_pack_edits_count(void)
+{
+    return s_edits_count;
+}
+
+unsigned nv2a_tex_pack_edits_replaced(void)
+{
+    return s_edits_replaced;
+}
+
+const char *nv2a_tex_pack_edits_error(void)
+{
+    return s_edits_err;
+}
+
+int nv2a_tex_pack_load(const char *path, char *err, size_t errlen)
+{
+    struct pack_file base, edits;
+    struct nv2a_tex_pack_entry *entries;
+    unsigned i, count, replaced = 0, kinds[XRTP_KIND_COUNT] = {0}, bc1 = 0, bc3 = 0,
+             detile = 0, recolour = 0, blend = 0;
+    int with_edits = 0;
+
+    nv2a_tex_pack_unload();
+    if (pack_parse(path, NV2A_TEX_PACK_BASE, &base, err, errlen) < 0)
+        return -1;
+    s_path[NV2A_TEX_PACK_BASE] = dup_str(path);
+    if (!s_path[NV2A_TEX_PACK_BASE]) {
+        free(base.entries);
         fail(err, errlen, "out of memory");
         return -1;
     }
-    strcpy(s_path, path);
+    /* Refused alone: the base is the player's pack whatever its overlay. */
+    if (s_edits_want) {
+        if (pack_parse(s_edits_want, NV2A_TEX_PACK_EDITS, &edits, s_edits_err,
+                       sizeof s_edits_err) == 0) {
+            if ((s_path[NV2A_TEX_PACK_EDITS] = dup_str(s_edits_want)) != NULL)
+                with_edits = 1;
+            else {
+                free(edits.entries);
+                fail(s_edits_err, sizeof s_edits_err, "out of memory");
+            }
+        }
+    }
+    if (with_edits) {
+        unsigned n_edits = edits.count;
+        count = 0;
+        entries = pack_merge(&base, &edits, &count, &replaced);
+        if (!entries && (size_t)base.count + n_edits) {   /* both freed */
+            nv2a_tex_pack_unload();
+            fail(err, errlen, "out of memory");
+            return -1;
+        }
+        s_file_size[NV2A_TEX_PACK_EDITS] = edits.size;
+        s_file_mtime[NV2A_TEX_PACK_EDITS] = edits.mtime;
+        s_edits_loaded = 1;
+        s_edits_count = n_edits;
+        s_edits_replaced = replaced;
+    } else {
+        entries = base.entries;
+        count = base.count;
+    }
+    for (i = 0; i < count; i++) {
+        const struct nv2a_tex_pack_entry *e = &entries[i];
+        kinds[e->kind]++;
+        bc1 += e->bc == XRTP_BC_1 ? 1u : 0u;
+        bc3 += e->bc == XRTP_BC_3 ? 1u : 0u;
+        detile += (e->flags & XRTP_FLAG_DETILE_HEX) ? 1u : 0u;
+        recolour += (e->flags & XRTP_FLAG_RECOLOUR) ? 1u : 0u;
+        blend += (e->flags & XRTP_FLAG_MIP_BLEND) ? 1u : 0u;
+    }
     s_entries = entries;
     s_count = count;
-    s_file_size = (uint64_t)size;
-    s_scale = scale;
-    s_version = version;
-    s_text_scale = text_scale ? text_scale : scale;
+    s_file_size[NV2A_TEX_PACK_BASE] = base.size;
+    s_file_mtime[NV2A_TEX_PACK_BASE] = base.mtime;
+    s_scale = base.scale;
+    s_version = base.version;
+    s_text_scale = base.text_scale ? base.text_scale : base.scale;
     memcpy(s_kind_count, kinds, sizeof kinds);
     s_bc1_count = bc1;
     s_bc3_count = bc3;
@@ -733,7 +885,8 @@ static void read_failed(const struct nv2a_tex_pack_entry *e)
     static unsigned said;
     if (said++ < 4)
         fprintf(stderr, "[ENHANCE] textures.pack: cannot read entry %016llX from %s\n",
-                (unsigned long long)e->hash, s_path ? s_path : "?");
+                (unsigned long long)e->hash,
+                e->src < PACK_FILES && s_path[e->src] ? s_path[e->src] : "?");
 }
 
 const uint32_t *nv2a_tex_pack_texels(struct nv2a_tex_pack_entry *e)
@@ -749,11 +902,11 @@ const uint32_t *nv2a_tex_pack_texels(struct nv2a_tex_pack_entry *e)
         }
         return e->data;
     }
-    if (s_file_changed)
+    if (e->src >= PACK_FILES || s_file_changed[e->src])
         return NULL;
     /* Opened before anything is freed: a pack that cannot be read keeps
      * what is held. */
-    f = s_path ? fopen(s_path, "rb") : NULL;
+    f = s_path[e->src] ? pack_fopen(s_path[e->src]) : NULL;
     if (!f) {
         read_failed(e);
         return NULL;
@@ -762,11 +915,12 @@ const uint32_t *nv2a_tex_pack_texels(struct nv2a_tex_pack_entry *e)
         pack_stat_t st;
         long long size = fseek(f, 0, SEEK_END) == 0 ? (long long)pack_tell(f) : -1;
         long long mtime = pack_fstat(f, &st) == 0 ? (long long)st.st_mtime : -1;
-        if (size < 0 || (uint64_t)size != s_file_size || mtime != s_file_mtime) {
-            fprintf(stderr, "[ENHANCE] textures.pack: %s changed since it was loaded; "
+        if (size < 0 || (uint64_t)size != s_file_size[e->src]
+                || mtime != s_file_mtime[e->src]) {
+            fprintf(stderr, "[ENHANCE] textures.%s: %s changed since it was loaded; "
                             "entries not held go up from the guest until it is loaded again\n",
-                    s_path);
-            s_file_changed = 1;
+                    e->src == NV2A_TEX_PACK_EDITS ? "edits" : "pack", s_path[e->src]);
+            s_file_changed[e->src] = 1;
             fclose(f);
             return NULL;
         }

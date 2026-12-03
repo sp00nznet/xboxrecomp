@@ -1262,6 +1262,15 @@ static void pack_apply_file(const char *path)
         if (nv2a_tex_pack_recolour_count())
             fprintf(stderr, "[ENHANCE] textures.pack live: %u recolour entries\n",
                     nv2a_tex_pack_recolour_count());
+        /* textures.edits, kept from the start, layered over the pick. */
+        if (nv2a_tex_pack_edits_loaded())
+            fprintf(stderr, "[ENHANCE] textures.edits live: %s (%u entries: %u replace,"
+                    " %u new)\n", nv2a_tex_pack_edits_path(), nv2a_tex_pack_edits_count(),
+                    nv2a_tex_pack_edits_replaced(),
+                    nv2a_tex_pack_edits_count() - nv2a_tex_pack_edits_replaced());
+        else if (*nv2a_tex_pack_edits_path())
+            fprintf(stderr, "[ENHANCE] textures.edits live: %s: %s; base pack alone\n",
+                    nv2a_tex_pack_edits_path(), nv2a_tex_pack_edits_error());
     }
     req_lock();
     memcpy(s_pack_said, said, sizeof s_pack_said);

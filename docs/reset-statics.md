@@ -1536,6 +1536,11 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_pack.c | - | s_file_size | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_file_mtime | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_file_changed | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_want | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_loaded | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_count | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_replaced | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_err | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
 | src/kernel/nv2a_tex_pack.c | - | s_mask | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_gen | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_miss | file_static | keep | - | texture pack keyed by content hash |

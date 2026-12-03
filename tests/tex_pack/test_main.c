@@ -70,6 +70,14 @@
  *             be opened, or was rewritten since the load (another size, or
  *             the same size with another mtime), is not read and keeps the
  *             held entries
+ *   edits     an edit pack over the base (nv2a_tex_pack_set_edits): one
+ *             merged index, the edit entry winning on a shared hash (its
+ *             texels read from the edit file, the base's from the base) and
+ *             adding the hashes the base lacks; an edit of another aspect
+ *             replaces the base entry whole; the counts cover the merge;
+ *             each file's own stale check; a bad or missing edit pack
+ *             refused alone (the base loads, the reason kept); no base, no
+ *             edits; none set is the plain load; the path kept across loads
  *
  * The cases before v2 build version 1 packs, which the reader still takes.
  */
@@ -1232,6 +1240,110 @@ static void test_resident(void)
     nv2a_tex_pack_set_resident_max(NV2A_TEX_PACK_RESIDENT_MAX);
 }
 
+static void test_edits(void)
+{
+    uint8_t base[512], ed[512], ed2[512];
+    char err[128] = "";
+    size_t nb = build_pack(base, HASH_A, HASH_B, 1);
+    /* A again (2x2, edited texels) and C, a hash the base lacks. */
+    size_t ne = build_pack(ed, HASH_A, HASH_C, 1);
+    size_t pay_a = NV2A_TEX_PACK_HDR + 2 * NV2A_TEX_PACK_ENTRY;
+    struct nv2a_tex_pack_entry *a, *b, *c;
+    const uint32_t *px;
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < TEXELS_A; i++)
+        wr32(ed + pay_a + i * 4, 0xFF00FF00u | i);
+    write_file("ebase.pack", base, nb);
+    write_file("edits.pack", ed, ne);
+
+    /* None set: the plain load, nothing said of edits. */
+    nv2a_tex_pack_set_edits(NULL);
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 2, "plain: %s", err);
+    CHECK(!nv2a_tex_pack_edits_loaded() && !nv2a_tex_pack_edits_count()
+          && !*nv2a_tex_pack_edits_error() && !*nv2a_tex_pack_edits_path(), "plain: edits state");
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    CHECK(a && a->src == NV2A_TEX_PACK_BASE, "plain: A not the base's");
+    nv2a_tex_pack_unload();
+
+    nv2a_tex_pack_set_edits("edits.pack");
+    rc = nv2a_tex_pack_load("ebase.pack", err, sizeof err);
+    CHECK(rc == 3, "layered: %d (%s)", rc, err);
+    CHECK(nv2a_tex_pack_count() == 3 && nv2a_tex_pack_kind_count(XRTP_KIND_ART) == 3,
+          "layered counts %u, %u art", nv2a_tex_pack_count(),
+          nv2a_tex_pack_kind_count(XRTP_KIND_ART));
+    CHECK(nv2a_tex_pack_edits_loaded() && nv2a_tex_pack_edits_count() == 2
+          && nv2a_tex_pack_edits_replaced() == 1 && !*nv2a_tex_pack_edits_error(),
+          "layered: edits %d, %u entries, %u replaced, '%s'", nv2a_tex_pack_edits_loaded(),
+          nv2a_tex_pack_edits_count(), nv2a_tex_pack_edits_replaced(),
+          nv2a_tex_pack_edits_error());
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    b = nv2a_tex_pack_find(HASH_B, 2, 1);
+    c = nv2a_tex_pack_find(HASH_C, 2, 1);
+    CHECK(a && a->src == NV2A_TEX_PACK_EDITS, "A not the edit's");
+    CHECK(b && b->src == NV2A_TEX_PACK_BASE, "B not the base's");
+    CHECK(c && c->src == NV2A_TEX_PACK_EDITS && c->width == 4, "C not added");
+    px = a ? nv2a_tex_pack_texels(a) : NULL;
+    CHECK(px && px[0] == 0xFF00FF00u && px[3] == 0xFF00FF03u, "A's texels not the edit's");
+    px = b ? nv2a_tex_pack_texels(b) : NULL;
+    CHECK(px && px[0] == 0x80000000u && px[9] == 0x80000900u, "B's texels not the base's");
+    px = c ? nv2a_tex_pack_texels(c) : NULL;
+    CHECK(px && px[9] == 0x80000900u, "C's texels");
+
+    /* The edit pack rebuilt in place: its entries stop, the base's go on. */
+    if (a && b) {
+        nv2a_tex_pack_release(a);
+        nv2a_tex_pack_release(b);
+        write_file("edits.pack", ed, ne + 4);
+        CHECK(nv2a_tex_pack_texels(a) == NULL, "A read from a rewritten edit pack");
+        CHECK(nv2a_tex_pack_texels(b) != NULL, "B stopped with the edit pack");
+    }
+    nv2a_tex_pack_unload();
+    CHECK(!nv2a_tex_pack_edits_loaded() && !nv2a_tex_pack_edits_count(), "unload kept edits");
+    CHECK(!strcmp(nv2a_tex_pack_edits_path(), "edits.pack"), "the path not kept");
+
+    /* A new load takes the rewritten file (4 bytes longer, still valid). */
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 3, "reload: %s", err);
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    CHECK(a && nv2a_tex_pack_texels(a) != NULL, "a reload did not reset the edit check");
+    nv2a_tex_pack_unload();
+
+    /* An edit of another aspect replaces the base entry whole. */
+    write_file("edits.pack", ed2, build_pack(ed2, HASH_B, HASH_C, 1));
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 3, "aspect: %s", err);
+    CHECK(nv2a_tex_pack_find(HASH_B, 2, 1) == NULL, "the base's B under an edit");
+    b = nv2a_tex_pack_find(HASH_B, 1, 1);
+    CHECK(b && b->src == NV2A_TEX_PACK_EDITS, "the edit's B");
+    nv2a_tex_pack_unload();
+
+    /* A bad or missing edit pack is refused alone. */
+    ed[0] = 'Y';
+    write_file("edits.pack", ed, ne);
+    rc = nv2a_tex_pack_load("ebase.pack", err, sizeof err);
+    CHECK(rc == 2, "bad edits: %d (%s)", rc, err);
+    CHECK(!nv2a_tex_pack_edits_loaded() && strstr(nv2a_tex_pack_edits_error(), "bad magic"),
+          "bad edits: '%s'", nv2a_tex_pack_edits_error());
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    CHECK(a && a->src == NV2A_TEX_PACK_BASE && nv2a_tex_pack_texels(a), "bad edits: A");
+    nv2a_tex_pack_unload();
+    remove("edits.pack");
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 2, "no edits file: %s", err);
+    CHECK(strstr(nv2a_tex_pack_edits_error(), "cannot open") != NULL, "missing: '%s'",
+          nv2a_tex_pack_edits_error());
+    nv2a_tex_pack_unload();
+
+    /* No base: the edit pack is never opened. */
+    write_file("edits.pack", ed, ne);
+    CHECK(nv2a_tex_pack_load("no_base.pack", err, sizeof err) == -1, "no base loaded");
+    CHECK(!nv2a_tex_pack_edits_loaded() && !*nv2a_tex_pack_edits_error(), "no base: edits");
+    CHECK(nv2a_tex_pack_count() == 0, "no base: count");
+
+    nv2a_tex_pack_set_edits(NULL);
+    remove("edits.pack");
+    remove("ebase.pack");
+}
+
 int main(void)
 {
     test_write();
@@ -1249,6 +1361,7 @@ int main(void)
     test_recolour_buffer();
     test_misses();
     test_resident();
+    test_edits();
     if (fails) {
         printf("tex_pack: %d failure(s)\n", fails);
         return 1;
