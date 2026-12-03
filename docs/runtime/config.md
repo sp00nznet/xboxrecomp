@@ -2440,7 +2440,8 @@ same flag. A second mod's `hud_table` is refused, and a failed init drops
 the table.
 
 **The schema.** An unknown key or table, a duplicate `ret_va`, or a wrapper
-without a hook slot refuses the whole table with one `[hud]` line:
+projection or split without a hook slot refuses the whole table with one
+`[hud]` line:
 
 ```toml
 version = 1                  # required
@@ -2477,6 +2478,38 @@ kind = "left"
 ret_va = 0x0006B25A
 element = "portrait"
 group = "panel"              # or kind = "...": its own group
+note = "free text"
+
+[[projection]]               # a matrix a screen-space 3D model is drawn with
+fn = 0x00012340              # the function that writes it (hooked by the layer)
+name = "gauge_camera"
+out = "stack:0"              # the matrix pointer: "ecx", "edx" (at entry),
+                             # "eax" (the return value) or "stack:N"
+order = "row"                # "row": clip = v * M, D3D's layout and a column-major
+                             # OpenGL matrix; "column": the 16 floats are M row by
+                             # row and clip = M * v (D3D's transpose)
+caller = 0x00012400          # optional: [esp] at entry must be this
+chain = [0x00012500]         # optional: one of these on the wrapper chain
+group = "right"              # a left, right or centre group: its offset
+viewport_w = 640             # optional: guest px the clip range spans
+                             # (default: the canvas's view width)
+note = "free text"
+
+[[split]]                    # a static mesh widened about its centre
+fn = 0x00012600              # the function that draws it (hooked by the layer)
+name = "frame"
+mesh = "stack:0"             # its record: "ecx", "edx" or "stack:N"
+vertices = [0x1C, 0x04]      # pointer hops from the record to the vertex data
+physical = true              # that pointer is physical (+ 0x80000000)
+stride = 36                  # bytes per vertex, 8..256
+x_off = 0                    # optional: the f32 x, with y after it
+count = 120                  # vertices, 1..1024
+count_at = 0x28              # optional: the record's u32 vertex count; the row
+                             # picks only a mesh whose count is `count`
+bbox = [-32, -24, 32, 24]    # the mesh's x0, y0, x1, y1, to pick it
+tol = 0.05                   # optional: how near each bound must be
+centre = 0                   # optional: the split's x (default the bbox's)
+px_per_unit = 10             # guest px per mesh unit where it is drawn
 note = "free text"
 
 [[capture.draws]]            # level 0 of the mapping capture (below);
@@ -2525,6 +2558,72 @@ allowed on `stretch` and `world` groups. A call whose vertex count is not a mult
 has more than 1024 vertices under `XBOX_HUD_RESTORE`, is left untouched,
 with one `[hud.skip]` trace line per site.
 
+**Projections.** A HUD piece the game draws as a 3D model in camera space,
+under a projection of its own (a tachometer, say; Auto Modellista is the
+first user), is a 3D batch to Hor+, which centres it; no vertex call names it. A
+`[[projection]]` row names the function that writes that projection
+matrix instead. The layer hooks `fn` (it needs a slot in the game's
+`hook_functions`, as a wrapper does) and, when the call's `[esp]` is
+`caller` and one of `chain` is on the wrapper chain (each when given),
+moves the matrix's clip-space x by the group's offset at the call's
+return: `d = 2 * dx / viewport_w`, then `M[i][0] += d * M[i][3]` in row
+order, or `M[0][i] += d * M[3][i]` in column order, with `M[r][c]` the
+float at `4r + c`. The order is the memory layout, not the API: an OpenGL
+matrix is column-major, the same 16 floats as D3D's, so it takes `"row"`.
+`dx` is the group's
+edge offset (`-hud_pad`, `+hud_pad`, or 0 for `centre`), so the model
+moves with the 2D sites of its group. Proportional, world and stretch
+groups are refused. Rows may share a function (one hook); the first row
+that matches a call wins. The shift adds to the matrix in memory, so `fn`
+must write the whole matrix on every call: a function that returns early
+and leaves the last one (a cached matrix) is a wrong `fn` for the row.
+As a guard, a matrix still equal bit for bit to the one the row shifted
+last, at the same address, is not shifted again. The guard keeps one
+matrix per row per thread, for the last address only. A matrix with a
+value that is not finite is left alone. Nothing changes while the layer
+is not active (4:3, the mod off, a capture alone), so stock is unchanged; the change is in the guest's own
+matrix, which the title uploads as constants, so D3D11, Metal and the CPU
+rasteriser see the same picture with no backend change. A pretransformed
+(XYZRHW) piece drawn under the same camera is not moved by it.
+
+**Splits.** A screen-wide frame the game draws as one static mesh (a TV
+around the menus) keeps its 4:3 width under Hor+. A
+`[[split]]` row widens it nine-slice style: while the layer is active,
+every vertex left of `centre` moves left by the frame's Hor+ pad
+(`pad / px_per_unit` mesh units), every one right of it moves right, and a
+vertex on it stays. The pad is the presented frame's, from its ratio alone
+(`nv2a_host_pad_ratio`: no square frame's overscan), whatever target the
+mesh is drawn into. A mesh drawn into an offscreen target of another size
+(Auto Modellista's menus draw into 640x448, whose own pad would be 78
+against the frame's 107) moves by the frame's pad scaled by that target's
+mapping, so it can overshoot or fall short of the visible pad;
+`px_per_unit` is the knob that places it, and a surround that is meant to
+run past the edge can take the overshoot. Only the triangles that cross the centre stretch, so
+corners keep their shape and size. The layer hooks `fn`, follows
+`vertices` from the mesh record (each hop reads a pointer at that offset),
+and picks the mesh by its first `count` vertices' bounds. When the record
+holds the mesh's vertex count, `count_at` (its offset in the record, a
+multiple of 4) makes the row pick only a mesh of exactly `count` vertices:
+a short strip and a longer one whose first vertices share their bounds then
+each take their own row, and a row never reads or writes past a shorter
+mesh's end. The buffer is
+static and the walker reads it after the draw returns, so the split is
+written once into guest memory and kept; a new pad rewrites it from the
+game's values. When the layer goes inactive (the mod off, 4:3) every split
+mesh gets the game's values back, bit for bit. A buffer whose x no longer
+holds what the layer wrote (the game reused it) is forgotten and never
+written; a fresh copy with the bounds is split again. Up to 16 rows and 32
+split meshes at once. When all 32 are taken, the slot of a mesh the game
+has rewritten is reused first, then that of the mesh drawn longest ago
+(put back as the game wrote it first, and split again at its next draw);
+when all 32 were drawn this frame or the last, a new mesh stays as the
+game drew it, with one `[hud.split] ... not split` trace line. A buffer a
+row's bounds did not pick is remembered with the x and y of its first,
+middle and last vertex, and scanned again only once those change, so a
+function that draws every mesh of a scene scans each once. As with
+projections, the change is in guest memory, so every backend draws the
+same.
+
 **The backends.** While the layer is active, Metal and D3D11 give a 2D
 batch drawn on the canvas's target the 3D box (the lift), so moved sprites
 show in the pads. Full-width batches (movies, fades) keep their box. On that
@@ -2540,7 +2639,8 @@ clipped there.
 **Logs.**
 
 - Always:
-  - `[hud] table: N sites, G groups, W wrappers` at registration;
+  - `[hud] table: N sites, G groups, W wrappers` at registration, with
+    `, P projections, S splits` when the table has either;
   - after the inits, with a table and a pad (`hud_pad` > 0), `[ENHANCE] display.hud_aspect=... display.hud_margin=... hud_pad=N`; none at 4:3, so the goldens' logs do not change.
 - With `RECOMP_TRACE=hud`, once per site or change:
   - `[hud.site]`: an element's group, kind and offset;
@@ -2548,7 +2648,11 @@ clipped there.
   - `[hud] lift on|off pad P hud_pad H`;
   - `[hud.unlisted]`: an unlisted site drawn past the 4:3 columns;
   - `[hud.skew]`: a site with a primitive the window cuts that is not axis-aligned, left unclipped;
-  - `[hud.skip]`.
+  - `[hud.skip]`;
+  - `[hud.projection] <name> dx <d>`: a projection row's offset, once per change.
+  - `[hud.split] <name> <va> <n> vertices by <pad> px`: a mesh split.
+  - `[hud.split] <name> <va> not split: 32 meshes split already`: the split
+    table is full (once while the layer stays active).
 
 **The mapping capture** (`src/enhance/hud_capture.h`, design A15 of the
 openspec change hud-anchors) records what the game draws as HUD, for

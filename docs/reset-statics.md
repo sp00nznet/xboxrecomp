@@ -3641,6 +3641,15 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/hud_anchor.c | - | s_sites | file_static | constant | - | HUD sites by fixed return VA |
 | src/enhance/hud_anchor.c | - | s_nsites | file_static | constant | - | HUD site count |
 | src/enhance/hud_anchor.c | - | s_nwrappers | file_static | constant | - | HUD wrapper count |
+| src/enhance/hud_anchor.c | - | s_projs | file_static | constant | - | HUD [[projection]] rows by fixed fn VA; last_dx is trace state |
+| src/enhance/hud_anchor.c | - | s_nprojs | file_static | constant | - | HUD projection row count |
+| src/enhance/hud_anchor.c | - | s_splits | file_static | constant | - | HUD [[split]] rows by fixed fn VA and mesh bounds |
+| src/enhance/hud_anchor.c | - | s_nsplits | file_static | constant | - | HUD split row count |
+| src/enhance/hud_anchor.c | - | s_live | file_static | reset | enhance | split meshes in guest buffers with their stock x; stale after a reset reloads guest memory |
+| src/enhance/hud_anchor.c | - | s_live_lock | file_static | keep | - | spin lock over s_live and s_miss; must be free across reset |
+| src/enhance/hud_anchor.c | - | s_miss | file_static | reset | enhance | split miss cache keyed on guest buffer VA |
+| src/enhance/hud_anchor.c | - | s_nmiss | file_static | reset | enhance | split miss cache entries in use |
+| src/enhance/hud_anchor.c | - | s_live_full | file_static | reset | enhance | full-table trace line, rearmed when the splits are put back (split_restore_all) |
 | src/enhance/hud_anchor.c | - | s_table | file_static | keep | - | a HUD table is registered; mod registration stays |
 | src/enhance/hud_anchor.c | - | s_on | file_static | reset | enhance | HUD active flag from the guest canvas |
 | src/enhance/hud_anchor.c | - | s_mod | file_static | reset | enhance | HUD mod part active, from guest canvas pad |
@@ -3666,6 +3675,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/hud_anchor.c | - | t_nchain | file_static | reset | enhance | per-thread wrapper chain depth |
 | src/enhance/hud_anchor.c | - | t_save | file_static | reset | enhance | per-thread RESTORE saves: guest esp, VA, old x/u |
 | src/enhance/hud_anchor.c | - | t_nsave | file_static | reset | enhance | per-thread RESTORE save depth |
+| src/enhance/hud_anchor.c | - | t_proj | file_static | reset | enhance | per-thread open projection calls: guest esp, row, matrix VA |
+| src/enhance/hud_anchor.c | - | t_nproj | file_static | reset | enhance | per-thread open projection call depth |
+| src/enhance/hud_anchor.c | - | t_proj_last | file_static | reset | enhance | per-thread last shifted matrix per row and its guest VA (no second shift) |
 | src/enhance/hud_anchor.c | trace_on | on | local_static | keep | - | cached RENV_HUD_TRACE |
 | src/enhance/hud_anchor.c | - | s_seen | file_static | keep | - | trace say-once set |
 

@@ -79,6 +79,7 @@ static const char *capture_end(void)
 static struct {
     uint32_t va;
     xbox_mod_hook_fn pre, post;
+    void *user;
 } s_hooks[8];
 static int s_nhooks, s_hook_refuse;
 
@@ -86,12 +87,12 @@ static int fake_hook(uint32_t va, xbox_mod_hook_fn pre, xbox_mod_hook_fn post, u
                      void *user)
 {
     (void)flags;
-    (void)user;
     if (s_hook_refuse || s_nhooks >= 8)
         return 0;
     s_hooks[s_nhooks].va = va;
     s_hooks[s_nhooks].pre = pre;
     s_hooks[s_nhooks].post = post;
+    s_hooks[s_nhooks].user = user;
     s_nhooks++;
     return 1;
 }
@@ -804,6 +805,628 @@ static void test_threads_chain(void)
 }
 #endif
 
+
+/* [[projection]]: the parse and its refusals, the
+ * shift in row and column order, the caller and chain scope, eax and
+ * register outs, and the no-ops (layer off, a centre group, 4:3). */
+#define MAT 0x5000u
+static void mat_set(uint32_t va, const float m[16])
+{
+    memcpy(g_mem + va, m, 64);
+}
+static float mat_at(uint32_t va, unsigned i) { return rdf(va + 4u * i); }
+
+/* A D3D perspective-like matrix: w = -z (RH), x scaled by 0.75. */
+static const float k_persp[16] = { 0.75f, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1.01f, -1, 0, 0, -0.1f, 0 };
+
+static int hook_of(uint32_t va)
+{
+    for (int i = 0; i < s_nhooks; i++)
+        if (s_hooks[i].va == va)
+            return i;
+    return -1;
+}
+
+/* A call of the hooked function: pre at entry, post after it "wrote" the
+ * matrix (the test writes it between the two, as the body would; a NULL m
+ * is a call that writes nothing). */
+static void proj_call(uint32_t fn, uint32_t esp, uint32_t ret, uint32_t ecx, uint32_t eax,
+                      const float *m, uint32_t mva)
+{
+    int h = hook_of(fn);
+    struct xbox_mod_call c = at(esp, ret);
+    CHECK(h >= 0);
+    if (h < 0)
+        return;
+    c.ecx = ecx;
+    s_hooks[h].pre(&c, s_hooks[h].user);
+    if (m)
+        mat_set(mva, m);
+    c.eax = eax;
+    s_hooks[h].post(&c, s_hooks[h].user);
+}
+
+static void test_projection(void)
+{
+    static const char *const bad[] = {
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"stack:0\"\ngroup = \"nope\"\n",
+        HEAD "[[group]]\nname = \"m\"\nkind = \"proportional\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"stack:0\"\ngroup = \"m\"\n",
+        HEAD "[[group]]\nname = \"w\"\nkind = \"world\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"stack:0\"\ngroup = \"w\"\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"stack:2\"\ngroup = \"r\"\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"esi\"\ngroup = \"r\"\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\ngroup = \"r\"\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"eax\"\norder = \"diag\"\n"
+             "group = \"r\"\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"eax\"\ngroup = \"r\"\n"
+             "viewport_w = 0\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"eax\"\ngroup = \"r\"\n"
+             "chain = []\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"eax\"\ngroup = \"r\"\n"
+             "[[projection]]\nfn = 0x3004\nname = \"p\"\nout = \"eax\"\ngroup = \"r\"\n",
+        HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n"
+             "[[projection]]\nfn = 0x3000\nname = \"p\"\nout = \"eax\"\ngroup = \"r\"\n"
+             "scale = 2\n",
+    };
+    static const char k_proj[] = HEAD
+        "[[wrapper]]\nva = 0x1000\nname = \"camera\"\n"
+        "[[group]]\nname = \"left\"\nkind = \"left\"\n"
+        "[[group]]\nname = \"right\"\nkind = \"right\"\n"
+        "[[group]]\nname = \"mid\"\nkind = \"centre\"\n"
+        "[[projection]]\nfn = 0x3000\nname = \"gauge\"\nout = \"stack:0\"\n"
+        "caller = 0x3100\nchain = [0x3200, 0x3204]\ngroup = \"right\"\nviewport_w = 640\n"
+        "[[projection]]\nfn = 0x3000\nname = \"map\"\nout = \"stack:0\"\ncaller = 0x3110\n"
+        "order = \"column\"\ngroup = \"left\"\n"
+        "[[projection]]\nfn = 0x3010\nname = \"ret\"\nout = \"eax\"\ngroup = \"right\"\n"
+        "[[projection]]\nfn = 0x3020\nname = \"this\"\nout = \"ecx\"\ngroup = \"right\"\n"
+        "[[projection]]\nfn = 0x3030\nname = \"still\"\nout = \"eax\"\ngroup = \"mid\"\n";
+    const float d = 2.0f * 107.0f / 640.0f;
+    struct xbox_mod_call w;
+    float col[16];
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        int rc = load(bad[i]);
+        if (rc >= 0)
+            printf("accepted bad projection table %zu\n", i);
+        CHECK(rc < 0 && !hud_layer_has_table());
+    }
+    /* No hook slot: the table is refused. */
+    s_hook_refuse = 1;
+    CHECK(load(HEAD "[[group]]\nname = \"r\"\nkind = \"right\"\n[[projection]]\nfn = 0x3000\n"
+                    "name = \"p\"\nout = \"eax\"\ngroup = \"r\"\n")
+          < 0);
+    s_hook_refuse = 0;
+
+    capture_begin();
+    CHECK(load(k_proj) == 0);
+    {
+        const char *log = capture_end();
+        CHECK(strstr(log, "table: 0 sites, 3 groups, 1 wrappers, 5 projections") != NULL);
+    }
+    /* the wrapper, then one hook per function (two rows share 0x3000) */
+    CHECK(s_nhooks == 5 && hook_of(0x3000) >= 0 && hook_of(0x3010) >= 0);
+    set_aspect(16, 9);
+    hud_layer_set_keys(0, 0, 0);
+    CHECK(hud_layer_frame(1) == 1);
+
+    /* Scoped by caller and chain: no wrapper open, no shift. */
+    wr32(0x7004, MAT);
+    proj_call(0x3000, 0x7000, 0x3100, 0, 0, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 0), 0.75f) && NEAR(mat_at(MAT, 8), 0) && NEAR(mat_at(MAT, 12), 0));
+    /* Inside the wrapper called from 0x3204: row order, x column += d * w column. */
+    w = at(0x7400, 0x3204);
+    s_hooks[hook_of(0x1000)].pre(&w, NULL);
+    wr32(0x7004, MAT);
+    capture_begin();
+    proj_call(0x3000, 0x7000, 0x3100, 0, 0, k_persp, MAT);
+    {
+        const char *log = capture_end();
+        CHECK(strstr(log, "[hud.projection] gauge dx 107") != NULL);
+    }
+    CHECK(NEAR(mat_at(MAT, 0), 0.75f));
+    CHECK(NEAR(mat_at(MAT, 8), d * -1.0f));   /* m20 += d * m23 */
+    CHECK(NEAR(mat_at(MAT, 12), 0.0f));       /* m33 = 0 */
+    CHECK(NEAR(mat_at(MAT, 10), -1.01f) && NEAR(mat_at(MAT, 11), -1.0f));
+    /* Another caller of the same function: not this row. */
+    wr32(0x7004, MAT);
+    proj_call(0x3000, 0x7000, 0x3108, 0, 0, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), 0));
+    s_hooks[hook_of(0x1000)].post(&w, NULL);
+    /* Outside the wrapper again: no shift. */
+    wr32(0x7004, MAT);
+    proj_call(0x3000, 0x7000, 0x3100, 0, 0, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), 0));
+
+    /* Column order, group left, the canvas's view (640): x row -= d * w row. */
+    for (int i = 0; i < 16; i++)
+        col[i] = k_persp[(i % 4) * 4 + i / 4];
+    wr32(0x7004, MAT);
+    proj_call(0x3000, 0x7000, 0x3110, 0, 0, col, MAT);
+    CHECK(NEAR(mat_at(MAT, 0), 0.75f) && NEAR(mat_at(MAT, 2), -d * -1.0f));
+    CHECK(NEAR(mat_at(MAT, 8), 0) && NEAR(mat_at(MAT, 11), -0.1f) && NEAR(mat_at(MAT, 14), -1.0f));
+
+    /* eax at the post, ecx at entry. */
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), -d));
+    /* A call that leaves the matrix it shifted last is not shifted again;
+     * a fresh matrix is. */
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, NULL, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), -d) && NEAR(mat_at(MAT, 0), 0.75f));
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, NULL, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), -d));
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), -d));
+    proj_call(0x3020, 0x7000, 0x3300, MAT, 0, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), -d));
+    /* A centre group: no change. */
+    proj_call(0x3030, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), 0));
+    /* The margin moves it less: 107 - 20. */
+    hud_layer_set_keys(0, 0, 20);
+    hud_layer_frame(1);
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), -2.0f * 87.0f / 640.0f));
+    hud_layer_set_keys(0, 0, 0);
+
+    /* The layer off (owner off) and 4:3: the matrix is the game's. */
+    CHECK(hud_layer_frame(0) == 0);
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), 0));
+    set_aspect(0, 0);
+    CHECK(hud_layer_frame(1) == 0);
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), 0) && NEAR(mat_at(MAT, 0), 0.75f));
+    /* A capture alone records and changes nothing. */
+    set_aspect(16, 9);
+    hud_layer_set_capture(1);
+    CHECK(hud_layer_frame(0) == 0);
+    proj_call(0x3010, 0x7000, 0x3300, 0, MAT, k_persp, MAT);
+    CHECK(NEAR(mat_at(MAT, 8), 0));
+    hud_layer_set_capture(0);
+    /* A matrix with a NaN is left alone. */
+    CHECK(hud_layer_frame(1) == 1);
+    {
+        float m[16];
+        memcpy(m, k_persp, sizeof m);
+        m[5] = NAN;
+        proj_call(0x3010, 0x7000, 0x3300, 0, MAT, m, MAT);
+        CHECK(NEAR(mat_at(MAT, 8), 0));
+    }
+    /* An out that is not a matrix in guest memory (a status in eax, a
+     * wrong stack slot) is skipped, never read or written. */
+    {
+        static const uint32_t wild[] = { 0x10000000u, 0x80004005u, 0x03FFFFF0u, 0xFFFFFFC0u,
+                                         0x00000800u };
+        for (size_t i = 0; i < sizeof wild / sizeof wild[0]; i++) {
+            proj_call(0x3010, 0x7000, 0x3300, 0, wild[i], k_persp, MAT);
+            CHECK(NEAR(mat_at(MAT, 8), 0));
+        }
+        wr32(0x7004, 0x7FFF0000u);
+        w = at(0x7400, 0x3204);
+        s_hooks[hook_of(0x1000)].pre(&w, NULL);
+        proj_call(0x3000, 0x7000, 0x3100, 0, 0, k_persp, MAT);
+        s_hooks[hook_of(0x1000)].post(&w, NULL);
+        CHECK(NEAR(mat_at(MAT, 8), 0));
+    }
+    /* A table without projections keeps its old line. */
+    capture_begin();
+    CHECK(load(k_table) == 9);
+    {
+        const char *log = capture_end();
+        CHECK(strstr(log, "table: 9 sites, 8 groups, 1 wrappers\n") != NULL);
+    }
+}
+
+/* [[split]]: a static mesh widened about its centre while
+ * the layer is active, kept between draws, put back when it is not, and
+ * never written once the game has rewritten the buffer. */
+#define MESH 0x6000u
+#define MVB  0x6100u
+#define MDAT 0x6200u
+#define MSTR 12u
+static const float k_tv[8][2] = { { -10, -5 }, { -3, -4 }, { 0, -5 }, { 3, -4 },
+                                  { 10, -5 },  { -10, 5 }, { 0, 5 },  { 10, 5 } };
+static void tv_reset(void)
+{
+    wr32(MESH + 0x1c, MVB);
+    wr32(MVB + 4, MDAT);
+    for (uint32_t i = 0; i < 8; i++) {
+        wrf(MDAT + i * MSTR, k_tv[i][0]);
+        wrf(MDAT + i * MSTR + 4, k_tv[i][1]);
+        wrf(MDAT + i * MSTR + 8, 0.5f);
+    }
+}
+static float tv_x(uint32_t i) { return rdf(MDAT + i * MSTR); }
+static void tv_draw(void)
+{
+    int h = hook_of(0x3800);
+    struct xbox_mod_call c = at(0x7000, 0x3900);
+    CHECK(h >= 0 && s_hooks[h].post == NULL);
+    if (h < 0)
+        return;
+    wr32(0x7004, MESH);
+    s_hooks[h].pre(&c, s_hooks[h].user);
+}
+
+#define SPLIT_ROW                                                                                  \
+    "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nvertices = [0x1C, 4]\n"           \
+    "stride = 12\ncount = 8\nbbox = [-10, -5, 10, 5]\npx_per_unit = 10.7\n"
+
+static void test_split(void)
+{
+    static const char *const bad[] = {
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"eax\"\nstride = 12\ncount = 8\n"
+             "bbox = [-10, -5, 10, 5]\npx_per_unit = 10.7\n",
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nstride = 12\ncount = 0\n"
+             "bbox = [-10, -5, 10, 5]\npx_per_unit = 10.7\n",
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nstride = 4\ncount = 8\n"
+             "bbox = [-10, -5, 10, 5]\npx_per_unit = 10.7\n",
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nstride = 12\ncount = 8\n"
+             "bbox = [-10, -5, 10]\npx_per_unit = 10.7\n",
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nstride = 12\ncount = 8\n"
+             "bbox = [10, -5, -10, 5]\npx_per_unit = 10.7\n",
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nstride = 12\ncount = 8\n"
+             "bbox = [-10, -5, 10, 5]\n",
+        HEAD "[[split]]\nfn = 0x3800\nname = \"tv\"\nmesh = \"stack:0\"\nstride = 12\ncount = 8\n"
+             "bbox = [-10, -5, 10, 5]\npx_per_unit = 10.7\nvertices = [1, 2, 3, 4, 5]\n",
+        HEAD SPLIT_ROW "x_off = 8\n",
+        HEAD SPLIT_ROW "x_off = 0xFFFFFFF8\n", /* x_off + 8 wraps to 0 in uint32 */
+        HEAD SPLIT_ROW SPLIT_ROW,
+    };
+    float d = 107.0f / 10.7f;
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        int rc = load(bad[i]);
+        if (rc >= 0)
+            printf("accepted bad split table %zu\n", i);
+        CHECK(rc < 0 && !hud_layer_has_table());
+    }
+    s_hook_refuse = 1;
+    CHECK(load(HEAD SPLIT_ROW) < 0);
+    s_hook_refuse = 0;
+
+    tv_reset();
+    capture_begin();
+    CHECK(load(HEAD SPLIT_ROW) == 0);
+    {
+        const char *log = capture_end();
+        CHECK(strstr(log, "0 projections, 1 splits") != NULL);
+    }
+    /* Inactive (4:3): untouched. */
+    set_aspect(0, 0);
+    CHECK(hud_layer_frame(1) == 0);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10) && NEAR(tv_x(4), 10));
+    /* Active: each side out by the pad, the centre column kept, y kept. */
+    set_aspect(16, 9);
+    CHECK(hud_layer_frame(1) == 1);
+    capture_begin();
+    tv_draw();
+    {
+        const char *log = capture_end();
+        CHECK(strstr(log, "[hud.split] tv 0x00006200 8 vertices by 107 px") != NULL);
+    }
+    CHECK(NEAR(tv_x(0), -10 - d) && NEAR(tv_x(1), -3 - d) && NEAR(tv_x(2), 0));
+    CHECK(NEAR(tv_x(3), 3 + d) && NEAR(tv_x(4), 10 + d) && NEAR(rdf(MDAT + 4), -5));
+    /* Kept, never split twice. */
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - d) && NEAR(tv_x(4), 10 + d));
+    /* A wider aspect: from the game's values again. */
+    set_aspect(21, 9);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - 240.0f / 10.7f) && NEAR(tv_x(2), 0));
+    /* A square frame: the ratio's pad, without the overscan for bumped
+     * reads (nv2a_host_pad gives 140 for 480x480 at 16:9). */
+    set_aspect(16, 9);
+    nv2a_aspect_frame_publish(480, 480);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(nv2a_host_pad_ratio(480, 480) == 80 && nv2a_host_pad(480, 480) == 140);
+    CHECK(NEAR(tv_x(0), -10 - 80.0f / 10.7f) && NEAR(tv_x(4), 10 + 80.0f / 10.7f));
+    nv2a_aspect_frame_publish(640, 480);
+    set_aspect(21, 9);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - 240.0f / 10.7f));
+    /* Inactive again: the game's values, bit for bit. */
+    CHECK(hud_layer_frame(0) == 0);
+    for (uint32_t i = 0; i < 8; i++)
+        CHECK(rdf(MDAT + i * MSTR) == k_tv[i][0]);
+    /* A mesh with other bounds is left alone. */
+    set_aspect(16, 9);
+    hud_layer_frame(1);
+    wrf(MDAT + 4 * MSTR, 12.0f);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10) && NEAR(tv_x(4), 12));
+    /* The game rewrites a split buffer: forgotten, not put back. */
+    tv_reset();
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - d));
+    wrf(MDAT, 99.0f);
+    CHECK(hud_layer_frame(0) == 0);
+    CHECK(NEAR(tv_x(0), 99) && NEAR(tv_x(4), 10 + d));
+    /* ... and a fresh copy at the same address is split anew. */
+    tv_reset();
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - d) && NEAR(tv_x(4), 10 + d));
+    /* A record whose pointers leave guest memory: not followed. */
+    hud_layer_frame(0);
+    tv_reset();
+    wr32(MESH + 0x1c, 0xFFFF0000u);
+    hud_layer_frame(1);
+    tv_draw();
+    wr32(MESH + 0x1c, 0);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10));
+    tv_reset();
+    /* A capture alone changes nothing; the reset puts the mesh back. */
+    hud_layer_frame(0);
+    CHECK(NEAR(tv_x(0), -10));
+    hud_layer_set_capture(1);
+    hud_layer_frame(0);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10));
+    hud_layer_set_capture(0);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - d));
+    hud_layer_reset();
+    CHECK(NEAR(tv_x(0), -10) && NEAR(tv_x(4), 10));
+}
+
+/* count_at: a short mesh and a longer one that share their first vertices'
+ * bounds. Without it the short row, listed first, takes the long mesh and
+ * splits only its head; with it each row picks only a record of its count,
+ * and the short mesh's row never reaches past its end. */
+#define SPLIT_HEAD_ROW                                                                             \
+    "[[split]]\nfn = 0x3800\nname = \"head\"\nmesh = \"stack:0\"\nvertices = [0x1C, 4]\n"         \
+    "stride = 12\ncount = 5\nbbox = [-10, -5, 10, -4]\ncentre = 0\npx_per_unit = 10.7\n"
+static void test_split_count_at(void)
+{
+    static const char *const bad[] = {
+        HEAD SPLIT_ROW "count_at = 0x2A\n",
+        HEAD SPLIT_ROW "count_at = 0x10000\n",
+        HEAD SPLIT_ROW "count_at = -4\n",
+    };
+    float d = 107.0f / 10.7f;
+
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        int rc = load(bad[i]);
+        if (rc >= 0)
+            printf("accepted bad count_at table %zu\n", i);
+        CHECK(rc < 0 && !hud_layer_has_table());
+    }
+    set_aspect(16, 9);
+    /* No count_at: the head row takes the 8-vertex mesh and splits 5. */
+    tv_reset();
+    wr32(MESH + 0x28, 8);
+    CHECK(load(HEAD SPLIT_HEAD_ROW SPLIT_ROW) == 0);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(4), 10 + d) && NEAR(tv_x(7), 10));
+    hud_layer_reset();
+    CHECK(NEAR(tv_x(4), 10) && NEAR(tv_x(7), 10));
+    /* count_at: the record says 8, so the full row splits all 8. */
+    CHECK(load(HEAD SPLIT_HEAD_ROW "count_at = 0x28\n" SPLIT_ROW "count_at = 0x28\n") == 0);
+    hud_layer_frame(1);
+    capture_begin();
+    tv_draw();
+    {
+        const char *log = capture_end();
+        CHECK(strstr(log, "[hud.split] tv 0x00006200 8 vertices by 107 px") != NULL);
+    }
+    CHECK(NEAR(tv_x(0), -10 - d) && NEAR(tv_x(5), -10 - d) && NEAR(tv_x(7), 10 + d));
+    hud_layer_reset();
+    CHECK(NEAR(tv_x(0), -10) && NEAR(tv_x(7), 10));
+    /* A record of 5: the head row, and nothing past the fifth vertex. */
+    wr32(MESH + 0x28, 5);
+    CHECK(load(HEAD SPLIT_HEAD_ROW "count_at = 0x28\n" SPLIT_ROW "count_at = 0x28\n") == 0);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10 - d) && NEAR(tv_x(4), 10 + d));
+    CHECK(NEAR(tv_x(5), -10) && NEAR(tv_x(7), 10));
+    /* A count no row has: left alone. */
+    hud_layer_reset();
+    wr32(MESH + 0x28, 9);
+    CHECK(load(HEAD SPLIT_HEAD_ROW "count_at = 0x28\n" SPLIT_ROW "count_at = 0x28\n") == 0);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x(0), -10) && NEAR(tv_x(7), 10));
+    hud_layer_reset();
+    wr32(MESH + 0x28, 0);
+}
+
+/* More split meshes over time than the live table holds (32): the slot of
+ * a mesh drawn longest ago is reused and that mesh put back; 33 meshes
+ * drawn in one frame leave the 33rd as drawn, with one trace line; and a
+ * buffer the bounds did not pick is scanned again only once its sampled
+ * values change; a full table reclaims a slot only for a buffer a row
+ * picks; and two misses whose hashes share a set are both kept. */
+#define TVS     0xA000u
+#define TV_STEP 0x80u
+static void tv_reset_at(uint32_t data)
+{
+    wr32(MESH + 0x1c, MVB);
+    wr32(MVB + 4, data);
+    for (uint32_t i = 0; i < 8; i++) {
+        wrf(data + i * MSTR, k_tv[i][0]);
+        wrf(data + i * MSTR + 4, k_tv[i][1]);
+        wrf(data + i * MSTR + 8, 0.5f);
+    }
+}
+static float tv_x_at(uint32_t data, uint32_t i) { return rdf(data + i * MSTR); }
+
+static void test_split_many(void)
+{
+    float d = 107.0f / 10.7f;
+    uint32_t n = 40;
+
+    CHECK(load(HEAD SPLIT_ROW) == 0);
+    set_aspect(16, 9);
+    for (uint32_t k = 0; k < n; k++)
+        tv_reset_at(TVS + k * TV_STEP);
+    /* One new mesh per frame: all 40 split, the first 8 put back as their
+     * slots were reused. */
+    for (uint32_t k = 0; k < n; k++) {
+        CHECK(hud_layer_frame(1) == 1);
+        wr32(MVB + 4, TVS + k * TV_STEP);
+        tv_draw();
+        CHECK(NEAR(tv_x_at(TVS + k * TV_STEP, 0), -10 - d));
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        float want = k < n - 32u ? -10 : -10 - d;
+        CHECK(NEAR(tv_x_at(TVS + k * TV_STEP, 0), want));
+        CHECK(NEAR(tv_x_at(TVS + k * TV_STEP, 2), 0));
+    }
+    /* A reused buffer drawn again is split again. */
+    hud_layer_frame(1);
+    wr32(MVB + 4, TVS);
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10 - d) && NEAR(tv_x_at(TVS, 4), 10 + d));
+    /* Off: every mesh still held goes back. */
+    CHECK(hud_layer_frame(0) == 0);
+    for (uint32_t k = 0; k < n; k++)
+        CHECK(NEAR(tv_x_at(TVS + k * TV_STEP, 0), -10));
+
+    /* 33 meshes in one frame: the 33rd stays as drawn, one trace line. */
+    CHECK(hud_layer_frame(1) == 1);
+    capture_begin();
+    for (uint32_t k = 0; k < 34; k++) {
+        wr32(MVB + 4, TVS + k * TV_STEP);
+        tv_draw();
+    }
+    {
+        const char *log = capture_end();
+        const char *at1 = strstr(log, "not split: 32 meshes split already");
+        CHECK(at1 != NULL);
+        CHECK(at1 && strstr(at1 + 1, "not split") == NULL);
+    }
+    CHECK(NEAR(tv_x_at(TVS + 31 * TV_STEP, 0), -10 - d));
+    CHECK(NEAR(tv_x_at(TVS + 32 * TV_STEP, 0), -10));
+    /* Next frame the slots are still in use; two frames on, the oldest
+     * goes back and the 33rd is split. */
+    hud_layer_frame(1);
+    hud_layer_frame(1);
+    wr32(MVB + 4, TVS + 32 * TV_STEP);
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS + 32 * TV_STEP, 0), -10 - d));
+    CHECK(NEAR(tv_x_at(TVS, 0), -10));
+    /* A slot whose buffer the game rewrote is reused before an old one. */
+    hud_layer_frame(0);
+    hud_layer_frame(1);
+    for (uint32_t k = 0; k < 32; k++) {
+        wr32(MVB + 4, TVS + k * TV_STEP);
+        tv_draw();
+    }
+    wrf(TVS + 5 * TV_STEP, 77.0f);
+    wr32(MVB + 4, TVS + 32 * TV_STEP);
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS + 32 * TV_STEP, 0), -10 - d));
+    CHECK(NEAR(tv_x_at(TVS + 5 * TV_STEP, 0), 77) && NEAR(tv_x_at(TVS + 5 * TV_STEP, 4), 10 + d));
+    CHECK(hud_layer_frame(0) == 0);
+    for (uint32_t k = 0; k < 33; k++)
+        if (k != 5)
+            CHECK(NEAR(tv_x_at(TVS + k * TV_STEP, 0), -10));
+
+    /* The miss cache: a buffer with other bounds is remembered by its
+     * first, middle and last vertex. */
+    CHECK(hud_layer_frame(1) == 1);
+    tv_reset_at(TVS);
+    wrf(TVS + 1 * MSTR, -11.0f);    /* vertex 1: bounds -11, not sampled */
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10));
+    wrf(TVS + 1 * MSTR, -3.0f);     /* fixed, but the samples did not change */
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10));
+    wrf(TVS + 7 * MSTR + 4, 5.5f);  /* a sampled value changes: scanned, no pick */
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10));
+    wrf(TVS + 7 * MSTR + 4, 5.0f);  /* and back to the TV's bounds: picked */
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10 - d) && NEAR(tv_x_at(TVS, 1), -3 - d));
+    /* Inactive clears the cache. */
+    hud_layer_frame(0);
+    wrf(TVS + 1 * MSTR, -11.0f);
+    hud_layer_frame(1);
+    tv_draw();
+    wrf(TVS + 1 * MSTR, -3.0f);
+    hud_layer_frame(0);
+    hud_layer_frame(1);
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10 - d));
+    hud_layer_reset();
+    CHECK(NEAR(tv_x_at(TVS, 0), -10));
+
+    /* A full table reclaims a split mesh only for a buffer a row picks: a
+     * new buffer with other bounds leaves the oldest split mesh split. */
+    CHECK(load(HEAD SPLIT_ROW) == 0);
+    set_aspect(16, 9);
+    for (uint32_t k = 0; k < 33; k++)
+        tv_reset_at(TVS + k * TV_STEP);
+    wrf(TVS + 32 * TV_STEP + 1 * MSTR, -11.0f);
+    for (uint32_t k = 0; k < 32; k++) {
+        hud_layer_frame(1);
+        wr32(MVB + 4, TVS + k * TV_STEP);
+        tv_draw();
+    }
+    hud_layer_frame(1);
+    hud_layer_frame(1);
+    wr32(MVB + 4, TVS + 32 * TV_STEP);
+    tv_draw();
+    CHECK(NEAR(tv_x_at(TVS + 32 * TV_STEP, 0), -10));
+    CHECK(NEAR(tv_x_at(TVS, 0), -10 - d));
+    hud_layer_reset();
+
+    /* The miss cache holds two buffers whose hashes share a set: neither
+     * evicts the other. Two such addresses (row 0), found with the layer's
+     * hash; a buffer still remembered as a miss is not scanned again, so
+     * fixing an unsampled vertex leaves it as drawn. */
+    {
+        uint32_t a = 0, bb = 0;
+        for (uint32_t va = 0xC000u; va < 0xF000u && !bb; va += TV_STEP)
+            for (uint32_t vb = va + TV_STEP; vb < 0xF000u; vb += TV_STEP)
+                if (((va >> 2) * 2654435761u) % 256u == ((vb >> 2) * 2654435761u) % 256u) {
+                    a = va;
+                    bb = vb;
+                    break;
+                }
+        CHECK(bb != 0);
+        CHECK(load(HEAD SPLIT_ROW) == 0);
+        set_aspect(16, 9);
+        tv_reset_at(a);
+        tv_reset_at(bb);
+        wrf(a + 1 * MSTR, -11.0f);
+        wrf(bb + 1 * MSTR, -11.0f);
+        hud_layer_frame(1);
+        wr32(MVB + 4, a);
+        tv_draw();
+        wr32(MVB + 4, bb);
+        tv_draw();
+        wrf(a + 1 * MSTR, -3.0f);
+        wrf(bb + 1 * MSTR, -3.0f);
+        hud_layer_frame(1);
+        wr32(MVB + 4, a);
+        tv_draw();
+        wr32(MVB + 4, bb);
+        tv_draw();
+        CHECK(NEAR(tv_x_at(a, 0), -10) && NEAR(tv_x_at(bb, 0), -10));
+        hud_layer_reset();
+    }
+}
+
 int main(void)
 {
     g_base = (uintptr_t)g_mem;
@@ -819,6 +1442,10 @@ int main(void)
     test_canvas();
     test_restore_and_state();
     test_restore_exact();
+    test_projection();
+    test_split();
+    test_split_count_at();
+    test_split_many();
 #ifndef _WIN32
     test_threads_group();
     test_threads_chain();

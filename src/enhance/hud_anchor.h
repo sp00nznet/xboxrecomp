@@ -48,11 +48,15 @@ extern "C" {
 typedef int (*hud_hook_fn)(uint32_t va, xbox_mod_hook_fn pre, xbox_mod_hook_fn post,
                            uint32_t flags, void *user);
 
-/* Parse and register a table. Each [[wrapper]] is hooked through `hook`.
- * The number of sites, or < 0 with one "[hud] ..." line and nothing kept:
- * a parse error, an unknown version, table, key, group or kind, a
- * duplicate ret_va, a bad canvas or layout, a wrapper with no hook slot,
- * or a table already registered. */
+/* Parse and register a table. Each [[wrapper]] is hooked through `hook`,
+ * each [[projection]]'s function once (its post moves the matrix the
+ * function wrote by the row's group offset, in clip space), and each
+ * [[split]]'s function once, pre only (it widens the named static mesh in
+ * guest memory, nine-slice style). The number of sites, or < 0 with one
+ * "[hud] ..." line and nothing kept: a parse error, an unknown version,
+ * table, key, group or kind, a duplicate ret_va, a bad canvas, layout,
+ * projection or split row, a wrapper, projection or split with no hook
+ * slot, or a table already registered. */
 int hud_layer_table(const char *toml, size_t len, hud_hook_fn hook);
 
 /* Where guest memory is mapped: a pointer to a base that may still be 0

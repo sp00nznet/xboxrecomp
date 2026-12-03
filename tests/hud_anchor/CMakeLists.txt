@@ -5,8 +5,14 @@
 # and park, skewed and skipped calls with their trace lines, the wrappers'
 # call chain, the canvas (view, top-left, memory with its fallback),
 # byte-exact and nested restore, the backends' lift flag, and on POSIX two
-# threads sharing a group's reference with chains of their own. Guest
-# memory is a static buffer. Pure C, no device:
+# threads sharing a group's reference with chains of their own, and the
+# [[projection]] rows (row and column order, caller and chain scope, eax
+# and register outs, the no-ops, no second shift of a matrix left as is),
+# and the [[split]] rows (the table's refusals, x_off's wrap, the split
+# and its restore, a rewritten buffer forgotten, slot reuse when the 32
+# live meshes are taken, the full-table refusal and its
+# trace line, reclaim only for a buffer a row picks, and the miss cache
+# with its two-way sets). Guest memory is a static buffer. Pure C, no device:
 #   cmake -S tests/hud_anchor -B build/hud_anchor
 #   cmake --build build/hud_anchor && ctest --test-dir build/hud_anchor
 cmake_minimum_required(VERSION 3.20)

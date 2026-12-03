@@ -67,6 +67,74 @@ struct hud_canvas {
     float mem_scale;
 };
 
+/* A [[projection]] row: a function that writes the projection matrix a
+ * screen-space 3D model (a gauge cluster drawn under its own camera) is
+ * drawn with. The layer hooks fn and moves the matrix's clip-space x by the
+ * group's offset, so the model follows its group as the 2D sites do. */
+#define HUD_PROJ_MAX  16
+#define HUD_PROJ_HOOK 4u        /* projection calls open at once per thread */
+enum { PLOC_STACK = 0, PLOC_ECX, PLOC_EDX, PLOC_EAX };
+struct hud_proj {
+    uint32_t fn;
+    char name[HUD_NAME_MAX];
+    int out;                    /* PLOC_*: where the matrix pointer is */
+    uint32_t out_off;           /* PLOC_STACK: bytes past the return address */
+    int column;                 /* the 16 floats are M row by row and clip = M * v
+                                 * (D3D's transpose); else clip = v * M, as D3D and
+                                 * a column-major OpenGL matrix store it */
+    uint32_t caller;            /* 0: any; else [esp] at entry */
+    uint32_t chain[HUD_CHAIN_MAX];
+    unsigned nchain;            /* 0: any; else one of them on the wrapper chain */
+    int group;
+    float viewport_w;           /* guest px; 0: the canvas's view width */
+    int last_dx;                /* the trace's last [hud.projection] dx, INT_MIN */
+};
+
+/* A [[split]] row: a static mesh the layer widens about its centre while it
+ * is active, nine-slice style (a screen-wide frame around the menus).
+ * Its vertex buffer lives in guest memory and the walker reads it after
+ * the draw returns, so the split is written once and kept, not undone at
+ * the call's return, and put back when the layer goes inactive. */
+#define HUD_SPLIT_MAX   16
+#define HUD_SPLIT_PATH  4
+#define HUD_SPLIT_VERTS 1024u
+#define HUD_SPLIT_LIVE  32
+#define HUD_SPLIT_MISS  256     /* vertex buffers a row's bounds did not pick */
+#define HUD_SPLIT_WAYS  2       /* s_miss is set-associative: two per set */
+struct hud_split {
+    uint32_t fn;
+    char name[HUD_NAME_MAX];
+    int mesh;                   /* PLOC_*: where the mesh record is (no eax) */
+    uint32_t mesh_off;          /* PLOC_STACK: bytes past the return address */
+    uint32_t path[HUD_SPLIT_PATH];
+    unsigned npath;             /* pointer hops from the record to the vertices */
+    int physical;               /* the last pointer is physical: + 0x80000000 */
+    uint32_t stride, count, x_off;
+    int has_count_at;           /* count_at given: the record must say count */
+    uint32_t count_at;          /* the record's u32 vertex count, at this offset */
+    float bbox[4], tol, centre, px_per_unit;
+};
+
+/* A mesh the layer has split: its vertices' x as the game wrote them, and
+ * the offset (guest px) they were split by. */
+struct hud_split_live {
+    uint32_t va;                /* 0: free */
+    int row;
+    int pad;
+    uint32_t seen;              /* s_epoch of its last draw */
+    float *orig, *now;          /* count values each */
+};
+
+/* A buffer a row was tried on and did not pick, with a few of its values:
+ * the bounds scan is skipped while they hold, so a function that draws
+ * every mesh of a scene scans each one once, not per frame.
+ * Values that change (the game reloaded the buffer) scan it again. */
+struct hud_split_miss {
+    uint32_t va;                /* 0: free */
+    int row;
+    uint32_t sig[6];            /* x, y of the first, middle and last vertex */
+};
+
 /* What hud_layer_apply reads: one guest frame's canvas and target. */
 struct hud_snap {
     float w, h, vx, vy, vw, vh;
@@ -88,6 +156,15 @@ static int s_mod;               /* atomic: its mod part, which alone changes ver
 static int s_cap;               /* atomic: a capture runs (hud_layer_set_capture) */
 static int s_table_cap;         /* atomic: the table came from hud_capture_table, not a mod */
 static hud_record_fn s_rec;     /* atomic: the capture's recorder */
+static struct hud_proj s_projs[HUD_PROJ_MAX];
+static int s_nprojs;
+static struct hud_split s_splits[HUD_SPLIT_MAX];
+static int s_nsplits;
+static struct hud_split_live s_live[HUD_SPLIT_LIVE];
+static int s_live_lock;         /* atomic: a spin lock over s_live and s_miss */
+static struct hud_split_miss s_miss[HUD_SPLIT_MISS];
+static int s_nmiss;             /* under s_live_lock: s_miss entries in use */
+static int s_live_full;         /* under s_live_lock: the full line was shown */
 static struct hud_draw s_draws[HUD_DRAWS_MAX];
 static int s_ndraws;
 static const uintptr_t *s_memp;
@@ -119,6 +196,24 @@ static HUD_TLS struct {
     float x[HUD_RESTORE_MAX], u[HUD_RESTORE_MAX];
 } t_save[HUD_SAVE_MAX];
 static HUD_TLS unsigned t_nsave;
+
+/* A projection call between its pre and post: the row its pre matched and
+ * the matrix pointer it read at entry (eax rows read theirs at the post). */
+static HUD_TLS struct {
+    uint32_t esp, epoch, ptr;
+    int row;
+} t_proj[HUD_PROJ_HOOK];
+static HUD_TLS unsigned t_nproj;
+
+/* Each row's last shifted matrix and where it was written. The shift adds
+ * to what is in memory, so a call that returns without rewriting the whole
+ * matrix (a cached early out in the title's function) would shift it a
+ * second time; a matrix still equal bit for bit to the one this row left
+ * is skipped instead. Per thread, as the calls are. */
+static HUD_TLS struct {
+    uint32_t ptr;
+    uint32_t m[16];
+} t_proj_last[HUD_PROJ_MAX];
 
 /* ---- trace ------------------------------------------------------------- */
 
@@ -386,6 +481,8 @@ static void canvas_line(const struct hud_snap *sn, const char *why)
 
 /* ---- the active flag ------------------------------------------------------ */
 
+static void split_restore_all(void);
+
 int hud_layer_frame(int owner_on)
 {
     struct hud_snap sn;
@@ -419,6 +516,10 @@ int hud_layer_frame(int owner_on)
         s_lift_hud = ph;
     }
     nv2a_aspect_hud_set(on, sn.tw, sn.th);
+    /* Split meshes go back as the game wrote them whenever the mod part is
+     * off: the owner switched off, or the aspect back to 4:3. */
+    if (!on && s_nsplits)
+        split_restore_all();
     /* A capture widens the flag for recording only (design A15): the
      * wrappers keep their chain and apply reports its calls, while the
      * lift, the shifts and the clips follow the mod part alone. */
@@ -1011,6 +1112,495 @@ void hud_layer_post_off(const struct xbox_mod_call *c)
     hud_layer_restore(c);
 }
 
+/* ---- [[projection]]: a screen-space model's camera ----------------------
+ *
+ * A model drawn in camera space under a projection of its own (a gauge
+ * cluster) is centred by Hor+ like any 3D batch. Its group's offset goes
+ * into the guest's own matrix, inside the call that writes it, so the
+ * backends see it in-band as every other constant: D3D11, Metal and the
+ * CPU rasteriser agree with no backend change. A shift of d in clip x is
+ * x' = x + d * w; with the offset dx in guest px over a viewport vw px
+ * wide, d = 2 * dx / vw. */
+
+/* A guest pointer the table's rows may follow: retail RAM below 64 MB (the
+ * stacks and heap included, xbox_memory_layout.h), or its contiguous view
+ * at 0x80000000, for len bytes. A wrong row (an out that holds a status,
+ * a record that is not a mesh) then reads and writes nothing. */
+static int guest_va_ok(uint32_t va, uint32_t len)
+{
+    uint32_t lo = va & 0x7FFFFFFFu;
+    if ((va & 0x80000000u) && lo >= HUD_VA_TOP)
+        return 0;
+    if (!(va & 0x80000000u) && (va < 0x1000u || va >= HUD_VA_TOP))
+        return 0;
+    return (uint64_t)lo + len <= HUD_VA_TOP;
+}
+
+static int proj_dx(const struct hud_proj *r, const struct hud_snap *sn)
+{
+    int ph = pad_hud_of(sn->tw, sn->th, sn->pad);
+    int kind = s_groups[r->group].kind;
+    return kind == XBOX_HUD_LEFT ? -ph : kind == XBOX_HUD_RIGHT ? ph : 0;
+}
+
+static int proj_matches(const struct hud_proj *r, uint8_t *b, const struct xbox_mod_call *c,
+                        uint32_t now)
+{
+    unsigned i, k;
+
+    if (r->caller && rd32(b, c->esp) != r->caller)
+        return 0;
+    if (!r->nchain)
+        return 1;
+    for (i = 0; i < t_nchain; i++) {
+        if (!chain_live(t_chain[i].epoch, now))
+            continue;
+        for (k = 0; k < r->nchain; k++)
+            if (t_chain[i].ret == r->chain[k])
+                return 1;
+    }
+    return 0;
+}
+
+static uint32_t proj_ptr(const struct hud_proj *r, uint8_t *b, const struct xbox_mod_call *c)
+{
+    switch (r->out) {
+    case PLOC_ECX:
+        return c->ecx;
+    case PLOC_EDX:
+        return c->edx;
+    case PLOC_EAX:
+        return c->eax;
+    default:
+        return rd32(b, c->esp + 4u + r->out_off);
+    }
+}
+
+/* The shift itself, on the 16 floats at ptr: row order (D3D, clip = v * M)
+ * adds d times the w column to the x column, column order (clip = M * v)
+ * d times the w row to the x row. A matrix with a value that is not finite
+ * is left alone. The shift is additive, so the row's fn must write the
+ * whole matrix on every call; proj_post skips a matrix it already shifted
+ * (t_proj_last), which covers a call that writes nothing. */
+static int proj_shift(uint8_t *b, uint32_t ptr, int column, float d)
+{
+    float m[16];
+    unsigned i;
+
+    memcpy(m, b + ptr, sizeof m);
+    for (i = 0; i < 16; i++)
+        if (!isfinite(m[i]))
+            return 0;
+    for (i = 0; i < 4; i++) {
+        if (column)
+            m[i] += d * m[12 + i];
+        else
+            m[i * 4] += d * m[i * 4 + 3];
+    }
+    memcpy(b + ptr, m, sizeof m);
+    return 1;
+}
+
+static void proj_pre(struct xbox_mod_call *c, void *user)
+{
+    uint32_t fn = (uint32_t)(uintptr_t)user, now;
+    uint8_t *b;
+    int i;
+
+    if (!__atomic_load_n(&s_mod, __ATOMIC_ACQUIRE) || !(b = mem_base()))
+        return;
+    now = __atomic_load_n(&s_epoch, __ATOMIC_RELAXED);
+    /* An entry at or below this esp, or two frames old, is a call that
+     * returned without its post. */
+    while (t_nproj && (t_proj[t_nproj - 1u].esp <= c->esp
+                       || !chain_live(t_proj[t_nproj - 1u].epoch, now)))
+        t_nproj--;
+    if (t_nproj >= HUD_PROJ_HOOK)
+        return;
+    for (i = 0; i < s_nprojs; i++) {
+        const struct hud_proj *r = &s_projs[i];
+        if (r->fn != fn || !proj_matches(r, b, c, now))
+            continue;
+        t_proj[t_nproj].esp = c->esp;
+        t_proj[t_nproj].epoch = now;
+        t_proj[t_nproj].row = i;
+        t_proj[t_nproj].ptr = r->out == PLOC_EAX ? 0 : proj_ptr(r, b, c);
+        t_nproj++;
+        return;
+    }
+}
+
+static void proj_post(struct xbox_mod_call *c, void *user)
+{
+    struct hud_snap sn;
+    struct hud_proj *r;
+    uint32_t ptr;
+    uint8_t *b;
+    unsigned top;
+    int dx;
+    float vw;
+
+    (void)user;
+    for (top = t_nproj; top-- > 0;)
+        if (t_proj[top].esp == c->esp)
+            break;
+    if (top >= t_nproj)
+        return;
+    t_nproj = top;
+    if (!__atomic_load_n(&s_mod, __ATOMIC_ACQUIRE) || !(b = mem_base()))
+        return;
+    if (!chain_live(t_proj[top].epoch, __atomic_load_n(&s_epoch, __ATOMIC_RELAXED)))
+        return;
+    r = &s_projs[t_proj[top].row];
+    ptr = r->out == PLOC_EAX ? c->eax : t_proj[top].ptr;
+    /* A matrix is 16 aligned floats in guest memory: a status such as an
+     * HRESULT in eax, or a wrong stack slot, is skipped. */
+    if ((ptr & 3u) || !guest_va_ok(ptr, 64u))
+        return;
+    snap_read(&sn);
+    dx = proj_dx(r, &sn);
+    vw = r->viewport_w > 0.0f ? r->viewport_w : sn.vw;
+    if (dx && vw > 0.0f) {
+        int row = t_proj[top].row;
+        int again = t_proj_last[row].ptr == ptr && !memcmp(b + ptr, t_proj_last[row].m, 64);
+        if (!again && proj_shift(b, ptr, r->column, 2.0f * (float)dx / vw)) {
+            t_proj_last[row].ptr = ptr;
+            memcpy(t_proj_last[row].m, b + ptr, 64);
+        }
+    }
+    if (trace_on() && __atomic_exchange_n(&r->last_dx, dx, __ATOMIC_RELAXED) != dx)
+        fprintf(stderr, "[hud.projection] %s dx %d\n", r->name, dx);
+}
+
+/* ---- [[split]]: a mesh widened about its centre --------------------------
+ *
+ * A screen-wide frame drawn as one static mesh (a TV around the menus)
+ * keeps the 4:3 width under Hor+. Moving every vertex left of the mesh's
+ * centre out by the pad, and every one right of it the other way,
+ * stretches only the triangles that cross the centre: the corners keep
+ * their shape and size, as a nine-slice. One matrix cannot do that, so the
+ * layer writes the vertices' x in guest memory. The buffer is static and
+ * the walker reads it after the draw returns, so the split stays written
+ * while the layer is active and is put back, value for value, when it is
+ * not (hud_layer_frame). A buffer whose x no longer holds what the layer
+ * wrote has been reused by the game: it is forgotten, never written. */
+
+static void live_lock(void)
+{
+    while (__atomic_exchange_n(&s_live_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+}
+
+static void live_unlock(void)
+{
+    __atomic_store_n(&s_live_lock, 0, __ATOMIC_RELEASE);
+}
+
+static void live_free(struct hud_split_live *e)
+{
+    free(e->orig);
+    free(e->now);
+    memset(e, 0, sizeof *e);
+}
+
+static int live_ours(uint8_t *b, const struct hud_split_live *e)
+{
+    const struct hud_split *r = &s_splits[e->row];
+    for (uint32_t i = 0; i < r->count; i++)
+        if (f_bits(rdf(b, e->va + i * r->stride + r->x_off)) != f_bits(e->now[i]))
+            return 0;
+    return 1;
+}
+
+/* Split by `pad` guest px from the game's values; pad 0 writes them back. */
+static void live_write(uint8_t *b, struct hud_split_live *e, int pad)
+{
+    const struct hud_split *r = &s_splits[e->row];
+    float d = (float)pad / r->px_per_unit;
+
+    for (uint32_t i = 0; i < r->count; i++) {
+        float x = e->orig[i];
+        if (x > r->centre)
+            x += d;
+        else if (x < r->centre)
+            x -= d;
+        e->now[i] = x;
+        wrf(b, e->va + i * r->stride + r->x_off, x);
+    }
+    e->pad = pad;
+}
+
+/* Every split mesh back as the game wrote it (the layer went inactive). */
+static void split_restore_all(void)
+{
+    uint8_t *b = mem_base();
+
+    live_lock();
+    for (int i = 0; i < HUD_SPLIT_LIVE; i++) {
+        struct hud_split_live *e = &s_live[i];
+        if (!e->va)
+            continue;
+        if (b && live_ours(b, e)) {
+            const struct hud_split *r = &s_splits[e->row];
+            for (uint32_t k = 0; k < r->count; k++)
+                wrf(b, e->va + k * r->stride + r->x_off, e->orig[k]);
+        }
+        live_free(e);
+    }
+    if (s_nmiss) {
+        memset(s_miss, 0, sizeof s_miss);
+        s_nmiss = 0;
+    }
+    s_live_full = 0;
+    live_unlock();
+}
+
+static uint32_t split_vtx(const struct hud_split *r, uint8_t *b, const struct xbox_mod_call *c)
+{
+    uint32_t p;
+
+    switch (r->mesh) {
+    case PLOC_ECX:
+        p = c->ecx;
+        break;
+    case PLOC_EDX:
+        p = c->edx;
+        break;
+    default:
+        p = rd32(b, c->esp + 4u + r->mesh_off);
+        break;
+    }
+    /* A record that says how many vertices it has picks only the row of
+     * that count: meshes that share their first vertices' bounds (a short
+     * strip and a longer one) then never take each other's row, and a row
+     * never reads or writes past a shorter mesh's end. */
+    if (r->has_count_at
+        && (!guest_va_ok(p, r->count_at + 4u) || rd32(b, p + r->count_at) != r->count))
+        return 0;
+    /* A hop that leaves guest memory (a record that is not a mesh) ends
+     * the walk: retail RAM below 64 MB, or its contiguous view at
+     * 0x80000000. */
+    for (unsigned k = 0; k < r->npath && p; k++) {
+        if (!guest_va_ok(p, r->path[k] + 4u))
+            return 0;
+        p = rd32(b, p + r->path[k]);
+    }
+    if (!p)
+        return 0;
+    if (r->physical)
+        p |= 0x80000000u;
+    return guest_va_ok(p, r->count * r->stride) ? p : 0;
+}
+
+/* A free slot when s_live is full: first the meshes the game has since
+ * rewritten (their buffers reused), then the one drawn longest ago, put
+ * back as the game wrote it so that a later draw splits it anew. One drawn
+ * this frame or the last is kept: then the table is full, and says so. */
+static struct hud_split_live *live_reclaim(uint8_t *b, uint32_t now)
+{
+    struct hud_split_live *old = NULL;
+
+    for (int i = 0; i < HUD_SPLIT_LIVE; i++) {
+        struct hud_split_live *e = &s_live[i];
+        if (!live_ours(b, e)) {
+            live_free(e);
+            return e;
+        }
+        if (!old || now - e->seen > now - old->seen)
+            old = e;
+    }
+    if (!old || chain_live(old->seen, now))
+        return NULL;
+    live_write(b, old, 0);
+    live_free(old);
+    return old;
+}
+
+static void miss_sig(uint8_t *b, const struct hud_split *r, uint32_t va, uint32_t sig[6])
+{
+    const uint32_t at[3] = { 0, r->count / 2u, r->count - 1u };
+    for (int k = 0; k < 3; k++) {
+        uint32_t a = va + at[k] * r->stride + r->x_off;
+        sig[2 * k] = f_bits(rdf(b, a));
+        sig[2 * k + 1] = f_bits(rdf(b, a + 4u));
+    }
+}
+
+/* The set (HUD_SPLIT_WAYS entries) the buffer at va falls in for row. Two
+ * ways, so two buffers drawn each frame that hash alike do not evict each
+ * other and get scanned again every frame. */
+static struct hud_split_miss *miss_set(uint32_t va, int row)
+{
+    uint32_t h = (va >> 2) * 2654435761u + (uint32_t)row * 40503u;
+    return &s_miss[(h % (HUD_SPLIT_MISS / HUD_SPLIT_WAYS)) * HUD_SPLIT_WAYS];
+}
+
+/* 1 when row was tried on the buffer at va and its values have not changed. */
+static int miss_hit(uint8_t *b, int row, uint32_t va)
+{
+    const struct hud_split_miss *m = miss_set(va, row);
+    uint32_t sig[6];
+
+    for (int w = 0; w < HUD_SPLIT_WAYS; w++, m++) {
+        if (m->va != va || m->row != row)
+            continue;
+        miss_sig(b, &s_splits[row], va, sig);
+        return !memcmp(sig, m->sig, sizeof sig);
+    }
+    return 0;
+}
+
+/* Remember a miss: its own entry when there is one, else a free way, else
+ * the set's older entry goes (way 0 holds the newest). */
+static void miss_put(uint8_t *b, int row, uint32_t va)
+{
+    struct hud_split_miss *set = miss_set(va, row), *m = NULL;
+
+    for (int w = 0; w < HUD_SPLIT_WAYS && !m; w++)
+        if (set[w].va == va && set[w].row == row)
+            m = &set[w];
+    for (int w = 0; w < HUD_SPLIT_WAYS && !m; w++)
+        if (!set[w].va) {
+            m = &set[w];
+            s_nmiss++;
+        }
+    if (!m) {
+        memmove(&set[1], &set[0], (HUD_SPLIT_WAYS - 1) * sizeof *set);
+        m = &set[0];
+    }
+    m->va = va;
+    m->row = row;
+    miss_sig(b, &s_splits[row], va, m->sig);
+}
+
+/* The row whose object-space bounds the count vertices at va have, or -1.
+ * A row's scan stops at the first vertex past its bounds (with tol): the
+ * running min and max only grow, so it cannot match after that. */
+static int split_match(uint8_t *b, uint32_t fn, uint32_t va, const struct xbox_mod_call *c)
+{
+    for (int i = 0; i < s_nsplits; i++) {
+        const struct hud_split *r = &s_splits[i];
+        float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+        uint32_t k;
+        if (r->fn != fn || split_vtx(r, b, c) != va)
+            continue;
+        for (k = 0; k < r->count; k++) {
+            uint32_t at = va + k * r->stride + r->x_off;
+            float x = rdf(b, at), y = rdf(b, at + 4u);
+            if (!isfinite(x) || !isfinite(y))
+                return -1;
+            x0 = x < x0 ? x : x0;
+            x1 = x > x1 ? x : x1;
+            y0 = y < y0 ? y : y0;
+            y1 = y > y1 ? y : y1;
+            if (x0 < r->bbox[0] - r->tol || y0 < r->bbox[1] - r->tol
+                || x1 > r->bbox[2] + r->tol || y1 > r->bbox[3] + r->tol)
+                break;
+        }
+        if (k == r->count && fabsf(x0 - r->bbox[0]) <= r->tol && fabsf(y0 - r->bbox[1]) <= r->tol
+            && fabsf(x1 - r->bbox[2]) <= r->tol && fabsf(y1 - r->bbox[3]) <= r->tol)
+            return i;
+    }
+    return -1;
+}
+
+static void split_pre(struct xbox_mod_call *c, void *user)
+{
+    uint32_t fn = (uint32_t)(uintptr_t)user;
+    struct hud_snap sn;
+    uint32_t seen[HUD_SPLIT_MAX];
+    unsigned nseen = 0;
+    uint32_t now;
+    uint8_t *b;
+    int pad;
+
+    if (!__atomic_load_n(&s_mod, __ATOMIC_ACQUIRE) || !(b = mem_base()))
+        return;
+    snap_read(&sn);
+    /* The frame's ratio pad, without a square frame's overscan (that is for
+     * bumped reads, not for what the player sees). A mesh drawn into an
+     * offscreen target of another size still moves by the frame's pad:
+     * px_per_unit is what places it there. */
+    pad = sn.pad > 0 ? (int)nv2a_host_pad_ratio(sn.tw, sn.th) : 0;
+    if (pad <= 0)
+        return;
+    now = __atomic_load_n(&s_epoch, __ATOMIC_RELAXED);
+    /* Each row of this function names its vertices its own way. */
+    for (int i = 0; i < s_nsplits; i++) {
+        const struct hud_split *r = &s_splits[i];
+        struct hud_split_live *e = NULL, *slot = NULL;
+        const struct hud_split *m;
+        uint32_t va;
+        unsigned k;
+        int row;
+
+        if (r->fn != fn || !(va = split_vtx(r, b, c)))
+            continue;
+        for (k = 0; k < nseen && seen[k] != va; k++)
+            ;
+        if (k < nseen)
+            continue;
+        seen[nseen++] = va;
+        live_lock();
+        for (k = 0; k < HUD_SPLIT_LIVE; k++) {
+            if (s_live[k].va == va)
+                e = &s_live[k];
+            else if (!s_live[k].va && !slot)
+                slot = &s_live[k];
+        }
+        if (e && !live_ours(b, e)) {
+            /* The game wrote this buffer since: another mesh, maybe. */
+            live_free(e);
+            slot = slot ? slot : e;
+            e = NULL;
+        }
+        if (e) {
+            if (e->pad != pad)
+                live_write(b, e, pad);
+            e->seen = now;
+            live_unlock();
+            continue;
+        }
+        if (miss_hit(b, i, va)) {
+            live_unlock();
+            continue;
+        }
+        /* Match first: a full table reclaims a split mesh only for a
+         * buffer that is one, never for one a row will not pick. */
+        row = split_match(b, fn, va, c);
+        if (row < 0) {
+            miss_put(b, i, va);
+            live_unlock();
+            continue;
+        }
+        if (!slot && !(slot = live_reclaim(b, now))) {
+            if (trace_on() && !s_live_full)
+                fprintf(stderr, "[hud.split] %s 0x%08X not split: %d meshes split already\n",
+                        r->name, (unsigned)va, HUD_SPLIT_LIVE);
+            s_live_full = 1;
+            live_unlock();
+            continue;
+        }
+        m = &s_splits[row];
+        slot->orig = malloc(m->count * sizeof(float));
+        slot->now = malloc(m->count * sizeof(float));
+        if (slot->orig && slot->now) {
+            slot->va = va;
+            slot->row = row;
+            slot->seen = now;
+            for (uint32_t v = 0; v < m->count; v++)
+                slot->orig[v] = rdf(b, va + v * m->stride + m->x_off);
+            live_write(b, slot, pad);
+            if (trace_on())
+                fprintf(stderr, "[hud.split] %s 0x%08X %u vertices by %d px\n", m->name,
+                        (unsigned)va, (unsigned)m->count, pad);
+        } else {
+            live_free(slot);
+        }
+        live_unlock();
+    }
+}
+
 /* ---- the table (design A5, A11, A14; schema in docs/runtime/config.md) --- */
 
 static int fail(const char *fmt, ...)
@@ -1055,6 +1645,11 @@ static int check_keys(const recomp_cfg *cfg)
     static const char *const wrapper[] = { "va", "name", NULL };
     static const char *const group[] = { "name", "kind", "ref_x", "park", "full", NULL };
     static const char *const site[] = { "ret_va", "element", "group", "kind", "note", NULL };
+    static const char *const proj[] = { "fn", "name", "out", "order", "caller", "chain",
+                                        "group", "viewport_w", "note", NULL };
+    static const char *const split[] = { "fn", "name", "mesh", "vertices", "physical", "stride",
+                                         "count", "count_at", "x_off", "bbox", "tol", "centre",
+                                         "px_per_unit", "note", NULL };
     size_t i, n = recomp_cfg_count(cfg);
 
     for (i = 0; i < n; i++) {
@@ -1074,6 +1669,10 @@ static int check_keys(const recomp_cfg *cfg)
         if ((sub = aot_key(k, "group")) && in_list(sub, group))
             continue;
         if ((sub = aot_key(k, "site")) && in_list(sub, site))
+            continue;
+        if ((sub = aot_key(k, "projection")) && in_list(sub, proj))
+            continue;
+        if ((sub = aot_key(k, "split")) && in_list(sub, split))
             continue;
         return fail("unknown key %s (line %d)", k, recomp_cfg_line(cfg, k));
     }
@@ -1230,7 +1829,9 @@ static void drop_table(void)
     free(s_sites);
     s_groups = NULL;
     s_sites = NULL;
-    s_ngroups = s_nsites = s_nwrappers = s_ndraws = 0;
+    s_ngroups = s_nsites = s_nwrappers = s_ndraws = s_nprojs = s_nsplits = 0;
+    memset(s_projs, 0, sizeof s_projs);
+    memset(s_splits, 0, sizeof s_splits);
 }
 
 /* ---- [capture] draws: lenient (design A15) --------------------------------
@@ -1385,6 +1986,205 @@ static void parse_draws(const recomp_cfg *cfg)
     }
 }
 
+/* [[projection]] rows. Strict, as the sites: a bad row
+ * refuses the table. Their hooks are taken with the wrappers'. */
+static int parse_projs(const recomp_cfg *cfg)
+{
+    size_t np = recomp_cfg_table_count(cfg, "projection");
+    char key[96];
+    size_t i;
+
+    if (np > HUD_PROJ_MAX)
+        return fail("more than %d projection rows", HUD_PROJ_MAX);
+    for (i = 0; i < np; i++) {
+        struct hud_proj *r = &s_projs[s_nprojs];
+        const char *name, *gn, *out, *order;
+        size_t nc, k;
+
+        memset(r, 0, sizeof *r);
+        snprintf(key, sizeof key, "projection.%zu.name", i);
+        name = recomp_cfg_string(cfg, key, NULL);
+        if (!name || !*name || strlen(name) >= HUD_NAME_MAX)
+            return fail("projection %zu: a name of 1..%d characters is needed", i,
+                        HUD_NAME_MAX - 1);
+        snprintf(r->name, sizeof r->name, "%s", name);
+        snprintf(key, sizeof key, "projection.%zu.fn", i);
+        if (!u32_key(cfg, key, &r->fn) || !r->fn)
+            return fail("projection %s: fn is not an address", name);
+        snprintf(key, sizeof key, "projection.%zu.out", i);
+        out = recomp_cfg_string(cfg, key, NULL);
+        if (!out)
+            return fail("projection %s: out is needed (ecx, edx, eax or stack:N)", name);
+        if (!strcmp(out, "ecx")) {
+            r->out = PLOC_ECX;
+        } else if (!strcmp(out, "edx")) {
+            r->out = PLOC_EDX;
+        } else if (!strcmp(out, "eax")) {
+            r->out = PLOC_EAX;
+        } else if (!strncmp(out, "stack:", 6)) {
+            char *end;
+            unsigned long v = strtoul(out + 6, &end, 0);
+            if (end == out + 6 || *end || v % 4u || v >= 4096u)
+                return fail("projection %s: out %s is not stack:N (N a multiple of 4)", name,
+                            out);
+            r->out = PLOC_STACK;
+            r->out_off = (uint32_t)v;
+        } else {
+            return fail("projection %s: out %s is not ecx, edx, eax or stack:N", name, out);
+        }
+        snprintf(key, sizeof key, "projection.%zu.order", i);
+        order = recomp_cfg_string(cfg, key, "row");
+        if (!order || (strcmp(order, "row") && strcmp(order, "column")))
+            return fail("projection %s: order must be \"row\" or \"column\"", name);
+        r->column = !strcmp(order, "column");
+        snprintf(key, sizeof key, "projection.%zu.caller", i);
+        if (recomp_cfg_find(cfg, key) >= 0 && (!u32_key(cfg, key, &r->caller) || !r->caller))
+            return fail("projection %s: caller is not an address", name);
+        snprintf(key, sizeof key, "projection.%zu.chain", i);
+        if (recomp_cfg_find(cfg, key) >= 0) {
+            nc = recomp_cfg_array_len(cfg, key);
+            if (!nc || nc > HUD_CHAIN_MAX)
+                return fail("projection %s: chain needs 1..%u addresses", name,
+                            (unsigned)HUD_CHAIN_MAX);
+            for (k = 0; k < nc; k++) {
+                long long v = recomp_cfg_array_type(cfg, key, k) == RCFG_INT
+                                  ? recomp_cfg_array_int(cfg, key, k, 0)
+                                  : 0;
+                if (v <= 0 || v > 0xFFFFFFFFll)
+                    return fail("projection %s: chain has a value that is not an address",
+                                name);
+                r->chain[k] = (uint32_t)v;
+            }
+            r->nchain = (unsigned)nc;
+        }
+        snprintf(key, sizeof key, "projection.%zu.group", i);
+        gn = recomp_cfg_string(cfg, key, NULL);
+        if (!gn || (r->group = group_find(gn)) < 0)
+            return fail("projection %s: unknown group %s", name, gn ? gn : "(none)");
+        {
+            int kind = s_groups[r->group].kind;
+            if (kind != XBOX_HUD_LEFT && kind != XBOX_HUD_RIGHT && kind != XBOX_HUD_CENTRE)
+                return fail("projection %s: group %s is %s; a projection moves with a left, "
+                            "right or centre group",
+                            name, gn, kind_name(kind));
+        }
+        snprintf(key, sizeof key, "projection.%zu.viewport_w", i);
+        if (recomp_cfg_find(cfg, key) >= 0
+            && (!num(cfg, key, &r->viewport_w) || !dim_ok(r->viewport_w)))
+            return fail("projection %s: viewport_w is not a number in (0, 4096]", name);
+        for (k = 0; k < (size_t)s_nprojs; k++)
+            if (!strcmp(s_projs[k].name, name))
+                return fail("projection %s: listed twice", name);
+        r->last_dx = INT_MIN;
+        s_nprojs++;
+    }
+    return 0;
+}
+
+/* [[split]] rows. Strict: a bad row refuses the table. */
+static int parse_splits(const recomp_cfg *cfg)
+{
+    size_t ns = recomp_cfg_table_count(cfg, "split");
+    char key[96];
+    size_t i, k;
+
+    if (ns > HUD_SPLIT_MAX)
+        return fail("more than %d split rows", HUD_SPLIT_MAX);
+    for (i = 0; i < ns; i++) {
+        struct hud_split *r = &s_splits[s_nsplits];
+        const char *name, *mesh;
+        long long v;
+
+        memset(r, 0, sizeof *r);
+        snprintf(key, sizeof key, "split.%zu.name", i);
+        name = recomp_cfg_string(cfg, key, NULL);
+        if (!name || !*name || strlen(name) >= HUD_NAME_MAX)
+            return fail("split %zu: a name of 1..%d characters is needed", i, HUD_NAME_MAX - 1);
+        snprintf(r->name, sizeof r->name, "%s", name);
+        for (k = 0; k < (size_t)s_nsplits; k++)
+            if (!strcmp(s_splits[k].name, name))
+                return fail("split %s: listed twice", name);
+        snprintf(key, sizeof key, "split.%zu.fn", i);
+        if (!u32_key(cfg, key, &r->fn) || !r->fn)
+            return fail("split %s: fn is not an address", name);
+        snprintf(key, sizeof key, "split.%zu.mesh", i);
+        mesh = recomp_cfg_string(cfg, key, NULL);
+        if (!mesh)
+            return fail("split %s: mesh is needed (ecx, edx or stack:N)", name);
+        if (!strcmp(mesh, "ecx")) {
+            r->mesh = PLOC_ECX;
+        } else if (!strcmp(mesh, "edx")) {
+            r->mesh = PLOC_EDX;
+        } else if (!strncmp(mesh, "stack:", 6)) {
+            char *end;
+            unsigned long o = strtoul(mesh + 6, &end, 0);
+            if (end == mesh + 6 || *end || o % 4u || o >= 4096u)
+                return fail("split %s: mesh %s is not stack:N (N a multiple of 4)", name, mesh);
+            r->mesh = PLOC_STACK;
+            r->mesh_off = (uint32_t)o;
+        } else {
+            return fail("split %s: mesh %s is not ecx, edx or stack:N", name, mesh);
+        }
+        snprintf(key, sizeof key, "split.%zu.vertices", i);
+        if (recomp_cfg_find(cfg, key) >= 0) {
+            size_t n = recomp_cfg_array_len(cfg, key);
+            if (n > HUD_SPLIT_PATH)
+                return fail("split %s: vertices has more than %d hops", name, HUD_SPLIT_PATH);
+            for (k = 0; k < n; k++) {
+                v = recomp_cfg_array_type(cfg, key, k) == RCFG_INT
+                        ? recomp_cfg_array_int(cfg, key, k, -1)
+                        : -1;
+                if (v < 0 || v > 0xFFFF)
+                    return fail("split %s: vertices has an offset that is not 0..0xFFFF", name);
+                r->path[k] = (uint32_t)v;
+            }
+            r->npath = (unsigned)n;
+        }
+        snprintf(key, sizeof key, "split.%zu.physical", i);
+        r->physical = recomp_cfg_bool(cfg, key, 0);
+        snprintf(key, sizeof key, "split.%zu.stride", i);
+        if (!u32_key(cfg, key, &r->stride) || r->stride < 8u || r->stride > 256u)
+            return fail("split %s: stride must be 8..256", name);
+        snprintf(key, sizeof key, "split.%zu.x_off", i);
+        if (recomp_cfg_find(cfg, key) >= 0
+            && (!u32_key(cfg, key, &r->x_off) || r->x_off > r->stride - 8u))
+            return fail("split %s: x_off and the y after it must lie in the stride", name);
+        snprintf(key, sizeof key, "split.%zu.count", i);
+        if (!u32_key(cfg, key, &r->count) || !r->count || r->count > HUD_SPLIT_VERTS)
+            return fail("split %s: count must be 1..%u", name, HUD_SPLIT_VERTS);
+        snprintf(key, sizeof key, "split.%zu.count_at", i);
+        if (recomp_cfg_find(cfg, key) >= 0) {
+            if (!u32_key(cfg, key, &r->count_at) || r->count_at > 0xFFFCu || (r->count_at & 3u))
+                return fail("split %s: count_at is not a multiple of 4 in 0..0xFFFC", name);
+            r->has_count_at = 1;
+        }
+        snprintf(key, sizeof key, "split.%zu.bbox", i);
+        if (recomp_cfg_array_len(cfg, key) != 4)
+            return fail("split %s: bbox is not [x0, y0, x1, y1]", name);
+        for (k = 0; k < 4; k++) {
+            r->bbox[k] = (float)recomp_cfg_array_float(cfg, key, k, NAN);
+            if (!isfinite(r->bbox[k]))
+                return fail("split %s: bbox has a value that is not a number", name);
+        }
+        if (r->bbox[0] >= r->bbox[2] || r->bbox[1] > r->bbox[3])
+            return fail("split %s: bbox is not x0 < x1, y0 <= y1", name);
+        r->tol = 0.05f;
+        snprintf(key, sizeof key, "split.%zu.tol", i);
+        if (recomp_cfg_find(cfg, key) >= 0
+            && (!num(cfg, key, &r->tol) || !isfinite(r->tol) || r->tol < 0.0f))
+            return fail("split %s: tol is not a number >= 0", name);
+        r->centre = (r->bbox[0] + r->bbox[2]) * 0.5f;
+        snprintf(key, sizeof key, "split.%zu.centre", i);
+        if (recomp_cfg_find(cfg, key) >= 0 && (!num(cfg, key, &r->centre) || !isfinite(r->centre)))
+            return fail("split %s: centre is not a number", name);
+        snprintf(key, sizeof key, "split.%zu.px_per_unit", i);
+        if (!num(cfg, key, &r->px_per_unit) || !dim_ok(r->px_per_unit))
+            return fail("split %s: px_per_unit is not a number in (0, 4096]", name);
+        s_nsplits++;
+    }
+    return 0;
+}
+
 static int parse_table(const recomp_cfg *cfg, hud_hook_fn hook)
 {
     size_t ng = recomp_cfg_table_count(cfg, "group");
@@ -1477,6 +2277,8 @@ static int parse_table(const recomp_cfg *cfg, hud_hook_fn hook)
         st->last_dx = INT_MIN;
         s_nsites++;
     }
+    if (parse_projs(cfg) < 0 || parse_splits(cfg) < 0)
+        return -1;
     qsort(s_sites, (size_t)s_nsites, sizeof *s_sites, site_cmp);
     for (i = 1; i < (size_t)s_nsites; i++)
         if (s_sites[i].ret == s_sites[i - 1].ret)
@@ -1495,6 +2297,27 @@ static int parse_table(const recomp_cfg *cfg, hud_hook_fn hook)
         if (!hook || !hook(va, wrap_pre, wrap_post, 0, NULL))
             return fail("wrapper 0x%08X: no hook slot", (unsigned)va);
         s_nwrappers++;
+    }
+    /* One hook per projection function, whatever rows share it. */
+    for (i = 0; i < (size_t)s_nprojs; i++) {
+        uint32_t fn = s_projs[i].fn;
+        size_t k;
+        for (k = 0; k < i && s_projs[k].fn != fn; k++)
+            ;
+        if (k < i)
+            continue;
+        if (!hook || !hook(fn, proj_pre, proj_post, 0, (void *)(uintptr_t)fn))
+            return fail("projection 0x%08X: no hook slot", (unsigned)fn);
+    }
+    for (i = 0; i < (size_t)s_nsplits; i++) {
+        uint32_t fn = s_splits[i].fn;
+        size_t k;
+        for (k = 0; k < i && s_splits[k].fn != fn; k++)
+            ;
+        if (k < i)
+            continue;
+        if (!hook || !hook(fn, split_pre, NULL, 0, (void *)(uintptr_t)fn))
+            return fail("split 0x%08X: no hook slot", (unsigned)fn);
     }
     return s_nsites;
 }
@@ -1526,8 +2349,12 @@ int hud_layer_table(const char *toml, size_t len, hud_hook_fn hook)
         return rc;
     }
     __atomic_store_n(&s_table, 1, __ATOMIC_RELEASE);
-    fprintf(stderr, LOGP "table: %d sites, %d groups, %d wrappers\n", s_nsites, s_ngroups,
-            s_nwrappers);
+    if (s_nprojs || s_nsplits)
+        fprintf(stderr, LOGP "table: %d sites, %d groups, %d wrappers, %d projections, %d splits\n",
+                s_nsites, s_ngroups, s_nwrappers, s_nprojs, s_nsplits);
+    else
+        fprintf(stderr, LOGP "table: %d sites, %d groups, %d wrappers\n", s_nsites, s_ngroups,
+                s_nwrappers);
     if (trace_on()) {
         struct hud_snap sn;
         char why[64];
@@ -1549,6 +2376,7 @@ void hud_layer_reset(void)
     __atomic_store_n(&s_rec, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s_table, 0, __ATOMIC_RELEASE);
     nv2a_aspect_hud_set(0, 0, 0);
+    split_restore_all();
     drop_table();
     memset(&s_cv, 0, sizeof s_cv);
     memset(s_seen, 0, sizeof s_seen);
@@ -1557,4 +2385,6 @@ void hud_layer_reset(void)
     s_lift_shown = s_lift_pad = s_lift_hud = -1;
     t_nchain = 0;
     t_nsave = 0;
+    t_nproj = 0;
+    memset(t_proj_last, 0, sizeof t_proj_last);
 }
