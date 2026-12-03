@@ -125,16 +125,24 @@ enum enhance_menu_event {
     ENHANCE_EV_NONE = 0,
     ENHANCE_EV_UP, ENHANCE_EV_DOWN, ENHANCE_EV_LEFT, ENHANCE_EV_RIGHT,
     ENHANCE_EV_OK,          /* A, Enter, Space: toggle, enter, run */
-    ENHANCE_EV_BACK,        /* B, Esc, Backspace, right-click: leave a sub-list; at the
-                             * top B goes to the toolbar (a second B leaves), Esc leaves */
-    ENHANCE_EV_PAGE_PREV,   /* LB, Q, PgUp */
-    ENHANCE_EV_PAGE_NEXT,   /* RB, E, PgDn */
+    ENHANCE_EV_BACK,        /* B, Esc, Backspace, right-click: leave a sub-level; at a
+                             * section's root to the rail; in the rail back to the rows */
+    ENHANCE_EV_PAGE_PREV,   /* LB, Q, Ctrl+Shift+Tab: the section before */
+    ENHANCE_EV_PAGE_NEXT,   /* RB, E, Ctrl+Tab: the section after */
     ENHANCE_EV_SAVE,        /* Y, F5 */
     ENHANCE_EV_CLEAR,       /* X, Delete: clear an action's bindings */
-    ENHANCE_EV_CLOSE,       /* the header's close: asks first when unsaved */
+    ENHANCE_EV_CLOSE,       /* Start (on release), the header's close: asks first when unsaved */
     ENHANCE_EV_CANCEL,      /* View (on release), Shift+Esc: leave, asking first */
     ENHANCE_EV_HINTS,       /* L3 (on release), F1, the header's ?: detail, inline, off */
-    ENHANCE_EV_SIZE         /* R3 (on release), the header's size button: compact or expanded */
+    ENHANCE_EV_SIZE,        /* R3 (on release), F2, the header's size button */
+    /* overlay-menu-rework D7; appended, so the earlier values keep their
+     * numbers. */
+    ENHANCE_EV_PAGE_UP,     /* LT, PgUp: a page of rows up; the rail's first section */
+    ENHANCE_EV_PAGE_DOWN,   /* RT, PgDn: a page down; the rail's last section */
+    ENHANCE_EV_HOME,        /* Home: the first focusable row; the rail's first section */
+    ENHANCE_EV_END,         /* End: the last focusable row; the rail's last section */
+    ENHANCE_EV_SCROLL_UP,   /* RS up, the wheel over the pane: the detail pane a line up */
+    ENHANCE_EV_SCROLL_DOWN  /* RS down: a line down */
 };
 
 int  enhance_menu_open(uint64_t now_ms);
@@ -151,7 +159,10 @@ void enhance_menu_draw(uint64_t now_ms);
 int  enhance_menu_page_count(void);
 const char *enhance_menu_page_name(int page);
 int  enhance_menu_page(void);
-int  enhance_menu_set_page(const char *name);   /* 1 when found and shown */
+/* Shows the page at its root (a mod's page, a sub-list, the browser or a
+ * recording's page that LB/RB would keep is closed); 1 when found and
+ * shown. */
+int  enhance_menu_set_page(const char *name);
 /* 0 for a page left out of the tab strip (Shaders, where none can run). */
 int  enhance_menu_page_shown(int page);
 /* 1 while the page's tab carries the unsaved dot. */
@@ -205,6 +216,7 @@ int  enhance_menu_wrap_for_test(const char *text, int w, int n, int cut, char *o
  * (0 Exit without saving, 1 Exit and Save, 2 Go Back). */
 int  enhance_menu_dialog(void);
 const char *enhance_menu_dialog_text(void);     /* its body, "" when closed */
+const char *enhance_menu_dialog_shown(void);    /* the body as drawn: wrapped lines */
 /* A section's intro, NULL for none. */
 const char *enhance_menu_page_intro_text(int page);
 /* 1 when hints show inline under the rows (L3, F1 and the header's ?
@@ -212,10 +224,18 @@ const char *enhance_menu_page_intro_text(int page);
 int  enhance_menu_hints_inline(void);
 /* overlay.menu_hints (D5): 0 detail, 1 inline, 2 off (enum menu_hints). */
 int  enhance_menu_hints(void);
-/* The focused region (D3, enum menu_focus): 0 content, 1 toolbar, 2 footer. */
+/* The focused region (D6, enum menu_focus): 0 content, 1 rail, 2 footer. */
 int  enhance_menu_focus(void);
 /* The footer button with the focus (MENU_FB_*), -1 when the footer has none. */
 int  enhance_menu_footer_selected(void);
+/* The footer's hint pairs as the last draw laid them out (D7), every one
+ * the focus has, kept or dropped: their token text joined by newlines
+ * into out. Returns how many, and the layout's l->nhint says how many
+ * fit. */
+int  enhance_menu_footer_hints(char *out, size_t n);
+/* The rail's cursor (D6): the section Up and Down preview while the rail
+ * has the focus; the shown page otherwise. */
+int  enhance_menu_rail_cursor(void);
 /* The latest device (ENHANCE_DEV_*): the footer's glyphs and hints follow it. */
 int  enhance_menu_device(void);
 /* 1 while the on-screen keyboard is up over the name field (D4). */

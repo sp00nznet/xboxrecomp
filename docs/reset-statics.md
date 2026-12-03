@@ -2770,6 +2770,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/mouse.c | - | s_have_abs | file_static | keep | - | host mouse state |
 | src/input/mouse.c | - | s_wheel_rem | file_static | keep | - | host mouse state |
 | src/input/mouse.c | - | s_cur_hidden | file_static | keep | - | host mouse state |
+| src/input/mouse.c | - | s_place_x | file_static | keep | - | host mouse state |
+| src/input/mouse.c | - | s_place_y | file_static | keep | - | host mouse state |
 | src/input/mouse.c | xbox_InputMouseWin32Sync | hooked | local_static | keep | - | host mouse state |
 
 ### src/input/mouse_sdl.c
@@ -2797,6 +2799,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/pointer.c | - | s_y | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_buttons | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_seq | file_static | keep | - | host pointer state |
+| src/input/pointer.c | - | s_placed | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_wheel | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_presses | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_press_x | file_static | keep | - | host pointer state |
@@ -3331,6 +3334,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_actions.c | - | s_stats_act | file_static | keep | - | overlay.stats action id |
 | src/enhance/enhance_actions.c | - | s_menu_act | file_static | keep | - | menu.open action id |
 | src/enhance/enhance_actions.c | - | s_menu_hook | file_static | keep | - | menu's post-step hook fn pointer |
+| src/enhance/enhance_actions.c | - | s_menu_keys | file_static | keep | - | the open menu's key test fn pointer |
 | src/enhance/enhance_actions.c | - | s_panel_hook | file_static | keep | - | menu panel stop hook fn pointer |
 | src/enhance/enhance_actions.c | - | s_menu_req | file_static | keep | - | pending menu.open request; menu UI state |
 | src/enhance/enhance_actions.c | - | s_quiet | file_static | keep | - | menu capture quiets action fires |
@@ -3406,7 +3410,32 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_shaders_said | file_static | keep | - | shaders-off said once |
 | src/enhance/enhance_menu.c | - | s_scroll | file_static | keep | - | per-page scroll |
 | src/enhance/enhance_menu.c | - | s_mod_sub | file_static | keep | - | mod listed on Mods page |
-| src/enhance/enhance_menu.c | - | s_confirm | file_static | keep | - | settings Reset row confirm |
+| src/enhance/enhance_menu.c | - | s_mods_list_sel | file_static | keep | - | Mods list selection a mod's page returns to |
+| src/enhance/enhance_menu.c | - | s_mods_list_scroll | file_static | keep | - | Mods list scroll a mod's page returns to |
+| src/enhance/enhance_menu.c | - | s_dlg_hint | file_static | keep | - | dialog glyph hint line |
+| src/enhance/enhance_menu.c | - | s_dlg_shown | file_static | keep | - | dialog body as drawn |
+| src/enhance/enhance_menu.c | - | s_rail_cur | file_static | keep | - | rail cursor (previewed section) |
+| src/enhance/enhance_menu.c | - | s_pane_top | file_static | keep | - | detail pane RS scroll |
+| src/enhance/enhance_menu.c | - | s_pane_nl | file_static | keep | - | detail pane's line count at the last draw |
+| src/enhance/enhance_menu.c | - | s_pane_vis | file_static | keep | - | detail pane's shown lines at the last draw |
+| src/enhance/enhance_menu.c | - | s_pane_key | file_static | keep | - | detail pane's subject (its scroll resets on a new one) |
+| src/enhance/enhance_menu.c | - | s_hb_hover | file_static | keep | - | header button under the pointer |
+| src/enhance/enhance_menu.c | - | s_hb_press | file_static | keep | - | header button pressed, acts on release |
+| src/enhance/enhance_menu.c | - | s_sb_grab | file_static | keep | - | scrollbar thumb drag's grab offset |
+| src/enhance/enhance_menu.c | - | s_rail_hover | file_static | keep | - | the rail's focus came from a pointer hover |
+| src/enhance/enhance_menu.c | - | s_s_claim | file_static | keep | - | an S press the menu took (Ctrl+S, the dialog's Save) |
+| src/enhance/enhance_menu.c | - | s_rs_dir | file_static | keep | - | right stick's held scroll direction |
+| src/enhance/enhance_menu.c | - | s_rs_next | file_static | keep | - | right stick's next repeat time |
+| src/enhance/enhance_menu.c | - | s_rfoc | file_static | keep | - | each row's focusability, the last layout's |
+| src/enhance/enhance_menu.c | - | s_lay_in | file_static | keep | - | the last layout's input |
+| src/enhance/enhance_menu.c | - | s_rkind | file_static | keep | - | scratch row kinds |
+| src/enhance/enhance_menu.c | - | s_rlines | file_static | keep | - | scratch paragraph and inline-hint line counts |
+| src/enhance/enhance_menu.c | - | s_rvw | file_static | keep | - | scratch row widths |
+| src/enhance/enhance_menu.c | - | s_rvmax | file_static | keep | - | scratch widest range values |
+| src/enhance/enhance_menu.c | - | s_rlead | file_static | keep | - | scratch label widths (a choice's arrows stop after them while the row holds both) |
+| src/enhance/enhance_menu.c | - | s_rlmin | file_static | keep | - | scratch label minimums (first character and an ellipsis) |
+| src/enhance/enhance_menu.c | - | s_rvmin | file_static | keep | - | scratch value minimums (choice rows only) |
+| src/enhance/enhance_menu.c | - | s_foot | file_static | keep | - | footer hint pairs of the last layout |
 | src/enhance/enhance_menu.c | - | s_dlg | file_static | keep | - | open dialog state |
 | src/enhance/enhance_menu.c | - | s_hints | file_static | keep | - | overlay.menu_hints |
 | src/enhance/enhance_menu.c | - | s_size | file_static | keep | - | overlay.menu_size |
@@ -3433,6 +3462,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_mouse | file_static | keep | - | mouse leads flag |
 | src/enhance/enhance_menu.c | - | s_kbd_seen | file_static | keep | - | physical keyboard seen |
 | src/enhance/enhance_menu.c | - | s_ptr_seq | file_static | keep | - | pointer snapshot sequence |
+| src/enhance/enhance_menu.c | - | s_ptr_placed | file_static | keep | - | host cursor placements seen |
 | src/enhance/enhance_menu.c | - | s_ptr_ax | file_static | keep | - | pointer motion anchor x |
 | src/enhance/enhance_menu.c | - | s_ptr_ay | file_static | keep | - | pointer motion anchor y |
 | src/enhance/enhance_menu.c | - | s_ptr_x | file_static | keep | - | pointer x |
@@ -3511,13 +3541,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_simp | file_static | keep | - | saves import plan |
 | src/enhance/enhance_menu.c | files_import_plan | p | local_static | keep | - | scratch import profile |
 | src/enhance/enhance_menu.c | - | s_lay_pages | file_static | keep | - | per-page layout cache |
-| src/enhance/enhance_menu.c | enhance_menu_draw | kinds | local_static | keep | - | scratch row kinds |
-| src/enhance/enhance_menu.c | enhance_menu_draw | vw | local_static | keep | - | scratch row widths |
-| src/enhance/enhance_menu.c | enhance_menu_draw | vmax | local_static | keep | - | scratch widest range values |
-| src/enhance/enhance_menu.c | enhance_menu_draw | lead | local_static | keep | - | scratch label widths (a choice's arrows stop after them) |
-| src/enhance/enhance_menu.c | enhance_menu_draw | lmin | local_static | keep | - | scratch label minimums (first character and an ellipsis) |
-| src/enhance/enhance_menu.c | enhance_menu_draw | vmin | local_static | keep | - | scratch value minimums (first character and an ellipsis) |
-| src/enhance/enhance_menu.c | enhance_menu_draw | lines | local_static | keep | - | scratch paragraph and inline-hint line counts |
+| src/enhance/enhance_menu.c | content_move | at | local_static | keep | - | scratch trial layout for a move |
+| src/enhance/enhance_menu.c | content_page | at | local_static | keep | - | scratch paged layout for LT/RT |
 | src/enhance/enhance_menu.c | saves_signing_load | said | local_static | keep | - | the missing saves-signing.toml logged once per process |
 | src/enhance/enhance_menu.c | - | s_ao | file_static | keep | - | the AO menu items; note and help set from render.ao_suited |
 | src/enhance/enhance_menu.c | - | s_prf | file_static | keep | - | Recordings page state (file list, start point text) |

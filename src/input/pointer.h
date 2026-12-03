@@ -52,6 +52,7 @@ struct xbox_pointer {
     uint32_t seq;       /* events since the start; 0 for none */
     unsigned pressed;   /* XBOX_POINTER_* pressed since the last take, held or let go */
     struct { int x, y; } press[XBOX_POINTER_BUTTONS];   /* each one's latest press */
+    uint32_t placed;    /* host placements (xbox_InputPointerPlace) since the start */
 };
 
 /* ---- the writer: the window's thread ----------------------------------- */
@@ -62,6 +63,12 @@ void xbox_InputPointerButton(unsigned button, int down, int x, int y);
 void xbox_InputPointerWheel(int steps);
 /* The window lost focus: no button stays held. */
 void xbox_InputPointerFocusLost(void);
+/* The host put the cursor at x, y itself (the capture warps it to the
+ * window's centre, and leaves it there when it ends): a new place, not the
+ * player's motion. Under Wine the move a warp posts can come much later
+ * than the warp; the reader starts measuring from here, so that move, at
+ * the same place, is none. */
+void xbox_InputPointerPlace(int x, int y);
 
 /* One Win32 message (WM_MOUSEMOVE, the button messages, WM_MOUSEWHEEL,
  * WM_KILLFOCUS), decoded from its numbers; others are ignored. Returns 1

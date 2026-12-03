@@ -235,6 +235,11 @@ void enhance_actions_quiet(int on);
 typedef void (*enhance_menu_hook_fn)(unsigned port, uint32_t held,
                                      XBOX_INPUT_STATE *st, uint64_t now_ms);
 void enhance_actions_set_menu_hook(enhance_menu_hook_fn fn);
+/* The keys the open menu reads (enhance_menu.c): while reads(vk) says 1, a
+ * key binding on vk does not fire, so a game's Home or End (the free
+ * camera's) stays quiet while the menu pages with them. menu.open's own
+ * bindings are never swallowed. NULL: none. */
+void enhance_actions_set_menu_keys(int (*reads)(int vk));
 int enhance_actions_menu_request(void);
 /* The padrec.* fires since the last call, taken: bit 0 padrec.record, 1
  * padrec.play, 2 padrec.stop (pad-recording-ui R3). Without the hook a

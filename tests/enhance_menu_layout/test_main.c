@@ -580,9 +580,11 @@ static void mods_wrap(int w, int h, float base, float ui, int size, int hints)
     in.sel = about_end + 1;
     in.first_sel = about_end + 1;
     menu_layout_compute(&in, &l);
-    /* One line height, the role table's, at every scale: under a row's. */
+    /* One line height, the role table's, at every scale: a unit over the
+     * body's at most (7u against 6u, both grown alike by one face), never
+     * near a row's pitch. */
     CHECK(l.lh[MENU_ROLE_PARA] == role_lh(MENU_ROLE_PARA, in.s));
-    CHECK(l.lh[MENU_ROLE_PARA] < l.rowh + l.rgap);
+    CHECK(l.lh[MENU_ROLE_PARA] <= l.lh[MENU_ROLE_BODY] + l.u);
     lines(&in, &l);
     hits(&l);
     for (int i = 0; i < l.nvrow; i++) {
@@ -693,6 +695,317 @@ static void first_sel_top(void)
     CHECK(l.scroll == 2);
 }
 
+
+/* ---- the pad's moves in the content (D6, D7) ---- */
+
+static unsigned char s_focus[NROW];
+
+/* Row i whole in l's view. */
+static int in_view_t(const struct menu_layout *l, int i)
+{
+    for (int k = 0; k < l->nvrow; k++)
+        if (l->row[k].index == i)
+            return !l->row[k].clipped;
+    return 0;
+}
+
+/* Each row's focus from its kind: headers, paragraphs and the plain info
+ * rows (k_info) take none. */
+static void focus_of(int n, const unsigned char *info)
+{
+    for (int i = 0; i < n; i++)
+        s_focus[i] = s_kind[i] != MENU_ROW_HEADER && s_kind[i] != MENU_ROW_PARA
+                     && s_kind[i] != MENU_ROW_PARA_MORE && !(info && info[i]);
+}
+
+/* l (from in) with the move applied as the menu applies it: the scroll
+ * the move names, which a select's row then holds in view; a scroll's is
+ * a free one. */
+static void apply(struct menu_layout_in *in, struct menu_layout *l, struct menu_move m)
+{
+    if (m.kind == MENU_MOVE_SELECT)
+        in->sel = m.sel;
+    in->scroll = m.scroll;
+    in->free_scroll = m.kind == MENU_MOVE_SCROLL;
+    menu_layout_compute(in, l);
+    in->scroll = l->scroll;
+}
+
+/* Review of P2: a focusable row taller than the view (a long inline hint
+ * at ui 2 on the Deck) is never whole; Down from it at the view's top
+ * still moves on, and Up from it goes back. */
+static void tall_row(void)
+{
+    static struct menu_layout l, at;
+    struct menu_layout_in in;
+    struct menu_move m;
+    snprintf(g_what, sizeof g_what, "tall focusable row");
+    /* The Deck's 4:3 at ui 2, its height cut until the hint row no longer
+     * fits (a short window): the row the layout cannot show whole. */
+    for (int h = 800; h >= 300; h -= 20) {
+        input(&in, 1280, h, 4.0f / 3.0f, 2.0f, MENU_SIZE_COMPACT, MENU_HINTS_INLINE, 0);
+        for (int i = 0; i < 4; i++)
+            s_kind[i] = MENU_ROW_TOGGLE, s_lines[i] = 0;
+        s_lines[1] = 60;
+        in.nrow = 4;
+        focus_of(4, NULL);
+        in.sel = 1;
+        in.scroll = 1;
+        menu_layout_compute(&in, &l);
+        if (!in_view_t(&l, 1))
+            break;
+    }
+    CHECK(l.scroll == 1 && !in_view_t(&l, 1));
+    m = menu_layout_move(&in, &l, s_focus, -1, &at);
+    CHECK(m.kind == MENU_MOVE_SELECT && m.sel == 0);
+    /* Down: a scroll or the next row, never the same row again; within a
+     * few presses the selection is on row 2. */
+    for (int k = 0; k < 4 && in.sel == 1; k++) {
+        m = menu_layout_move(&in, &l, s_focus, 1, &at);
+        CHECK(!(m.kind == MENU_MOVE_SELECT && m.sel == 1));
+        CHECK(m.kind == MENU_MOVE_SELECT || m.kind == MENU_MOVE_SCROLL);
+        apply(&in, &l, m);
+    }
+    CHECK(in.sel == 2);
+}
+
+/* Up and Down skip what nothing selects; Up from the first focusable row
+ * goes to the rail, Down from the last to the footer. 1080 holds the
+ * whole page, so every move is a select. */
+static void focus_skip(void)
+{
+    static struct menu_layout l, at;
+    static const unsigned char info[NROW] = {[2] = 1, [3] = 1};
+    struct menu_layout_in in;
+    struct menu_move m;
+    snprintf(g_what, sizeof g_what, "focus skip");
+    input(&in, 1920, 1080, 1.0f, 1.0f, MENU_SIZE_COMPACT, MENU_HINTS_DETAIL, 0);
+    for (int i = 0; i < 8; i++)
+        s_kind[i] = MENU_ROW_TOGGLE, s_lines[i] = 0;
+    s_kind[0] = MENU_ROW_HEADER;
+    s_kind[5] = MENU_ROW_PARA, s_lines[5] = 2;
+    s_kind[6] = MENU_ROW_HEADER;
+    in.nrow = 8;
+    focus_of(8, info);
+    in.sel = 1;
+    menu_layout_compute(&in, &l);
+    m = menu_layout_move(&in, &l, s_focus, 1, &at);
+    CHECK(m.kind == MENU_MOVE_SELECT && m.sel == 4);
+    apply(&in, &l, m);
+    m = menu_layout_move(&in, &l, s_focus, 1, &at);
+    CHECK(m.kind == MENU_MOVE_SELECT && m.sel == 7);
+    apply(&in, &l, m);
+    m = menu_layout_move(&in, &l, s_focus, 1, &at);
+    CHECK(m.kind == MENU_MOVE_FOOTER);
+    m = menu_layout_move(&in, &l, s_focus, -1, &at);
+    CHECK(m.kind == MENU_MOVE_SELECT && m.sel == 4);
+    apply(&in, &l, m);
+    m = menu_layout_move(&in, &l, s_focus, -1, &at);
+    CHECK(m.kind == MENU_MOVE_SELECT && m.sel == 1);
+    apply(&in, &l, m);
+    m = menu_layout_move(&in, &l, s_focus, -1, &at);
+    CHECK(m.kind == MENU_MOVE_RAIL);
+}
+
+/* P2's carried P1 gap: at ui 2 on the Deck a mod's About above its
+ * first setting is taller than the view, and the first setting selected
+ * wins the view. Up reads it a row at a time, each row whole in turn, to
+ * the top, then goes to the rail; Down reads back to the setting. A page
+ * with no focusable row (the page item: Stats info, Debug) reads its
+ * rows with Up and Down the same way, the rail and the footer past its
+ * ends. */
+static void about_reach(int w, int h, float base, float ui, int hints, int total, int item)
+{
+    static struct menu_layout l0, l, at;
+    struct menu_layout_in in;
+    int n = 0, first, seen[NROW] = {0}, rail = 0, foot = 0;
+    snprintf(g_what, sizeof g_what, "about reach %dx%d ui %.2f hints %d, %d lines%s", w, h, ui,
+             hints, total, item ? ", page item" : "");
+    input(&in, w, h, base, ui, MENU_SIZE_COMPACT, hints, 0);
+    in.nrow = 0;
+    menu_layout_compute(&in, &l0);
+    s_kind[n] = MENU_ROW_HEADER, s_lines[n++] = 0;
+    s_kind[n] = MENU_ROW_PARA, s_lines[n++] = 1;
+    for (int left = total, more = 0; left > 0 && n < NROW - 4; more = 1) {
+        int fit = menu_layout_para_fit(&l0, more), k = left < fit ? left : fit;
+        s_kind[n] = more ? MENU_ROW_PARA_MORE : MENU_ROW_PARA;
+        s_lines[n++] = (unsigned char)k;
+        left -= k;
+    }
+    s_kind[n] = MENU_ROW_PARA, s_lines[n++] = 1;
+    first = n;
+    for (int k = 0; k < 3; k++)
+        s_kind[n] = item ? MENU_ROW_PLAIN : MENU_ROW_TOGGLE, s_lines[n++] = 0;
+    in.nrow = n;
+    {
+        unsigned char info[NROW];
+        for (int i = 0; i < n; i++)
+            info[i] = item && s_kind[i] == MENU_ROW_PLAIN;
+        focus_of(n, info);
+    }
+    /* The page opened on its first focusable row (or, with none, at the
+     * top with the selection nowhere): the first row's scroll. */
+    in.sel = item ? 0 : first;
+    in.first_sel = item ? -1 : first;
+    in.scroll = 0;
+    menu_layout_compute(&in, &l);
+    in.first_sel = -1;
+    in.scroll = l.scroll;
+    if (!item) {
+        if (ui >= 2.0f && w == 1280)
+            CHECK(l.scroll > 0);     /* the gap: the About's start is out of view */
+        for (int step = 0; step < 4 * NROW && !rail; step++) {
+            struct menu_move m;
+            for (int k = 0; k < l.nvrow; k++)
+                if (!l.row[k].clipped)
+                    seen[l.row[k].index] = 1;
+            m = menu_layout_move(&in, &l, s_focus, -1, &at);
+            CHECK(m.kind == MENU_MOVE_SCROLL || m.kind == MENU_MOVE_RAIL);
+            if (m.kind == MENU_MOVE_RAIL)
+                rail = 1;
+            else
+                apply(&in, &l, m);
+        }
+        CHECK(rail && l.scroll == 0 && in.sel == first);
+        for (int i = 0; i < first; i++)
+            CHECK(seen[i]);
+        /* Down reads back and lands on the first setting, no further (at
+         * once when the rail took Up with it in view). */
+        for (int k = 0; k < l.nvrow; k++)
+            if (l.row[k].index == first && !l.row[k].clipped)
+                return;
+        for (int step = 0; step < 4 * NROW; step++) {
+            struct menu_move m = menu_layout_move(&in, &l, s_focus, 1, &at);
+            CHECK(m.kind == MENU_MOVE_SCROLL || m.kind == MENU_MOVE_SELECT);
+            if (m.kind == MENU_MOVE_SELECT) {
+                CHECK(m.sel == first);
+                break;
+            }
+            CHECK(m.kind != MENU_MOVE_SCROLL || in.sel == first);
+            apply(&in, &l, m);
+        }
+        return;
+    }
+    for (int step = 0; step < 4 * NROW && !foot; step++) {
+        struct menu_move m;
+        for (int k = 0; k < l.nvrow; k++)
+            if (!l.row[k].clipped)
+                seen[l.row[k].index] = 1;
+        m = menu_layout_move(&in, &l, s_focus, 1, &at);
+        CHECK(m.kind == MENU_MOVE_SCROLL || m.kind == MENU_MOVE_FOOTER);
+        if (m.kind == MENU_MOVE_FOOTER)
+            foot = 1;
+        else
+            apply(&in, &l, m);
+    }
+    CHECK(foot && l.scroll == l.max_scroll);
+    for (int i = 0; i < n; i++)
+        CHECK(seen[i]);
+    for (int step = 0; step < 4 * NROW && !rail; step++) {
+        struct menu_move m = menu_layout_move(&in, &l, s_focus, -1, &at);
+        CHECK(m.kind == MENU_MOVE_SCROLL || m.kind == MENU_MOVE_RAIL);
+        if (m.kind == MENU_MOVE_RAIL)
+            rail = 1;
+        else
+            apply(&in, &l, m);
+    }
+    CHECK(rail && l.scroll == 0);
+}
+
+/* LT and RT (D7): a page of vis - 1 rows, the selection on the paged
+ * view's first (LT) or last (RT) focusable row, whole in view; RT to the
+ * end reaches the last focusable row, LT back the first. */
+static void lt_rt(int w, int h, float base, float ui, int size, int hints)
+{
+    static struct menu_layout l, at;
+    struct menu_layout_in in;
+    int last = -1, firstf = -1;
+    snprintf(g_what, sizeof g_what, "lt/rt %dx%d base %.3f ui %.2f %s hints %d", w, h, base, ui,
+             size ? "expanded" : "compact", hints);
+    input(&in, w, h, base, ui, size, hints, 0);
+    focus_of(NROW, NULL);
+    for (int i = 0; i < NROW; i++)
+        if (s_focus[i]) {
+            last = i;
+            if (firstf < 0)
+                firstf = i;
+        }
+    in.sel = firstf;
+    in.scroll = 0;
+    menu_layout_compute(&in, &l);
+    for (int d = 1; d >= -1; d -= 2) {
+        int guard = 0;
+        for (;;) {
+            int was = l.scroll, want = menu_layout_page_scroll(&l, d);
+            struct menu_move m = menu_layout_page(&in, &l, s_focus, d, &at);
+            int step = l.vis > 1 ? l.vis - 1 : 1;
+            CHECK(want == (d > 0 ? (was + step > l.max_scroll ? l.max_scroll : was + step)
+                                 : (was - step < 0 ? 0 : was - step)));
+            CHECK(m.scroll == at.scroll && m.scroll == want);
+            CHECK(m.kind == MENU_MOVE_SELECT || m.kind == MENU_MOVE_SCROLL);
+            if (m.kind == MENU_MOVE_SCROLL) {
+                /* Only a view with no focusable row whole in it (a header
+                 * and a paragraph at ui 2 on the Deck): the rows page on,
+                 * the selection held. */
+                for (int k = 0; k < at.nvrow; k++)
+                    CHECK(at.row[k].clipped || !s_focus[at.row[k].index]);
+                apply(&in, &l, m);
+                if (was == l.scroll || ++guard > NROW)
+                    break;
+                continue;
+            }
+            CHECK(s_focus[m.sel]);
+            {
+                int whole = 0;
+                for (int k = 0; k < at.nvrow; k++)
+                    if (at.row[k].index == m.sel)
+                        whole = !at.row[k].clipped;
+                CHECK(whole);
+                /* No focusable row past it in the paged view. */
+                for (int k = 0; k < at.nvrow; k++)
+                    if (!at.row[k].clipped && s_focus[at.row[k].index])
+                        CHECK(d > 0 ? at.row[k].index <= m.sel : at.row[k].index >= m.sel);
+            }
+            apply(&in, &l, m);
+            CHECK(in.sel == m.sel && l.scroll == m.scroll);
+            if (was == l.scroll || ++guard > NROW)
+                break;
+        }
+        CHECK(in.sel == (d > 0 ? last : firstf));
+    }
+}
+
+/* The scrollbar's thumb drags (D7): its top at the track's top is scroll
+ * 0, at the room's end the last scroll, and the scroll never falls as the
+ * thumb goes down. */
+static void thumb(int w, int h, float base, float ui)
+{
+    static struct menu_layout l;
+    struct menu_layout_in in;
+    int prev = 0;
+    snprintf(g_what, sizeof g_what, "thumb %dx%d ui %.2f", w, h, ui);
+    input(&in, w, h, base, ui, MENU_SIZE_COMPACT, MENU_HINTS_DETAIL, 0);
+    menu_layout_compute(&in, &l);
+    CHECK(l.scrollbar && l.max_scroll > 0);
+    if (!l.scrollbar)
+        return;
+    CHECK(menu_layout_thumb_scroll(&l, l.sb_track.y) == 0);
+    CHECK(menu_layout_thumb_scroll(&l, l.sb_track.y - 50) == 0);
+    CHECK(menu_layout_thumb_scroll(&l, l.sb_track.y + l.sb_track.h - l.sb_thumb.h) == l.max_scroll);
+    CHECK(menu_layout_thumb_scroll(&l, l.sb_track.y + l.sb_track.h) == l.max_scroll);
+    for (int y = l.sb_track.y; y < l.sb_track.y + l.sb_track.h; y++) {
+        int sc = menu_layout_thumb_scroll(&l, y);
+        CHECK(sc >= prev);
+        prev = sc;
+    }
+    /* Dragged there, the thumb sits within a row's travel of the pointer. */
+    in.scroll = menu_layout_thumb_scroll(&l, l.sb_track.y + (l.sb_track.h - l.sb_thumb.h) / 2);
+    in.free_scroll = 1;
+    menu_layout_compute(&in, &l);
+    CHECK(abs(l.sb_thumb.y - (l.sb_track.y + (l.sb_track.h - l.sb_thumb.h) / 2))
+          <= (l.sb_track.h - l.sb_thumb.h) / l.max_scroll + 1);
+}
+
 static void one(int w, int h, float base, float ui, int size, int hints)
 {
     static struct menu_layout l, lf;
@@ -796,6 +1109,24 @@ int main(void)
                 for (int hn = 0; hn < 3; hn++)
                     para_fit_pin(k_out[o].w, k_out[o].h, k_out[o].base, k_ui[u], m, hn);
     first_sel_top();
+    focus_skip();
+    tall_row();
+    for (int hn = 0; hn < 3; hn++)
+        for (int item = 0; item < 2; item++) {
+            about_reach(1280, 800, 4.0f / 3.0f, 2.0f, hn, 7, item);
+            about_reach(1280, 800, 4.0f / 3.0f, 2.0f, hn, 12, item);
+            about_reach(1280, 800, 4.0f / 3.0f, 1.0f, hn, 30, item);
+            about_reach(1280, 720, 720.0f / 1080.0f, 2.0f, hn, 12, item);
+            about_reach(1920, 1080, 1.0f, 1.0f, hn, 5, item);
+        }
+    for (size_t o = 0; o < sizeof k_out / sizeof k_out[0]; o++)
+        for (size_t u = 0; u < sizeof k_ui / sizeof k_ui[0]; u++)
+            for (int m = 0; m < 2; m++)
+                for (int hn = 0; hn < 3; hn++)
+                    lt_rt(k_out[o].w, k_out[o].h, k_out[o].base, k_ui[u], m, hn);
+    thumb(1920, 1080, 1.0f, 1.0f);
+    thumb(1280, 800, 4.0f / 3.0f, 1.0f);
+    thumb(1280, 800, 4.0f / 3.0f, 2.0f);
     for (size_t o = 0; o < sizeof k_out / sizeof k_out[0]; o++)
         for (size_t u = 0; u < sizeof k_ui / sizeof k_ui[0]; u++)
             for (int m = 0; m < 2; m++)
@@ -1068,6 +1399,24 @@ int main(void)
         {
             struct menu_hit ht = menu_hit(&l, l.hbtn[MENU_HB_CLOSE].x + 1, l.hbtn[MENU_HB_CLOSE].y + 1);
             CHECK(ht.region == MENU_HIT_PANEL);
+        }
+        /* The Files reset asks with two buttons (D7): the third is none,
+         * and the two end at the dialog's right pad as three do. */
+        {
+            static struct menu_layout l2;
+            in.dlg_nbtn = 2;
+            in.dlg_btn_w[0] = text_w(OVL_ROLE_SMALL, in.s, "Reset");
+            in.dlg_btn_w[1] = text_w(OVL_ROLE_SMALL, in.s, "Go Back");
+            menu_layout_compute(&in, &l2);
+            CHECK(l2.dlg_btn[2].w == 0 && l2.dlg_btn[2].h == 0);
+            CHECK(within(l2.dlg_btn[0], l2.dlg) && within(l2.dlg_btn[1], l2.dlg));
+            CHECK(!overlap(l2.dlg_btn[0], l2.dlg_btn[1]));
+            CHECK(l2.dlg_btn[1].x + l2.dlg_btn[1].w == l2.dlg.x + l2.dlg.w - l2.pad);
+            CHECK(l2.dlg_btn[1].x == l2.dlg_btn[0].x + l2.dlg_btn[0].w + l2.gap);
+            for (int b = 0; b < 2; b++) {
+                struct menu_hit ht = menu_hit(&l2, l2.dlg_btn[b].x + 1, l2.dlg_btn[b].y + 1);
+                CHECK(ht.region == MENU_HIT_DIALOG && ht.index == b);
+            }
         }
     }
 

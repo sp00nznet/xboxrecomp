@@ -520,19 +520,21 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
         int lh = l->lh[MENU_ROLE_SMALL], bh = l->ctrl_h;
         int w = P.w * 3 / 4, nl = in->dlg_lines > 0 ? in->dlg_lines : 1, h, x, y;
         int labels = 0, total, bp = l->pad, bw[MENU_LAYOUT_DLG_BTNS];
-        for (int b = 0; b < MENU_LAYOUT_DLG_BTNS; b++)
+        int nb = in->dlg_nbtn > 0 && in->dlg_nbtn < MENU_LAYOUT_DLG_BTNS ? in->dlg_nbtn
+                                                                         : MENU_LAYOUT_DLG_BTNS;
+        for (int b = 0; b < nb; b++)
             labels += in->dlg_btn_w[b];
         /* Wider than three quarters when the buttons need it (a large ui
          * scale), up to the panel; past that the buttons' own pads give. */
-        total = labels + 2 * bp * MENU_LAYOUT_DLG_BTNS + 2 * l->gap;
+        total = labels + 2 * bp * nb + (nb - 1) * l->gap;
         if (total + 2 * l->pad > w)
             w = total + 2 * l->pad < P.w ? total + 2 * l->pad : P.w;
         if (total + 2 * l->pad > w) {
-            bp = (w - 2 * l->pad - 2 * l->gap - labels) / (2 * MENU_LAYOUT_DLG_BTNS);
+            bp = (w - 2 * l->pad - (nb - 1) * l->gap - labels) / (2 * nb);
             bp = bp > 0 ? bp : 0;
         }
-        total = 2 * l->gap;
-        for (int b = 0; b < MENU_LAYOUT_DLG_BTNS; b++) {
+        total = (nb - 1) * l->gap;
+        for (int b = 0; b < nb; b++) {
             bw[b] = in->dlg_btn_w[b] + 2 * bp;
             /* On the grid when there is room for it. */
             if (bp == l->pad)
@@ -550,7 +552,7 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
         l->dlg_line_h = lh;
         l->dlg_btn_pad = bp;
         bx = x + w - l->pad - total;
-        for (int b = 0; b < MENU_LAYOUT_DLG_BTNS; b++) {
+        for (int b = 0; b < nb; b++) {
             l->dlg_btn[b] = rect(bx, y + h - l->pad - bh, bw[b], bh);
             bx += bw[b] + l->gap;
         }
@@ -654,4 +656,135 @@ struct menu_hit menu_hit(const struct menu_layout *l, int x, int y)
         }
     }
     return h;
+}
+
+/* Row i is in l's view whole (not cut at the viewport's foot). */
+static int in_view(const struct menu_layout *l, int i)
+{
+    for (int k = 0; k < l->nvrow; k++)
+        if (l->row[k].index == i)
+            return !l->row[k].clipped;
+    return 0;
+}
+
+/* The last whole row in view, scroll - 1 for none. */
+static int view_foot(const struct menu_layout *l)
+{
+    int foot = l->scroll - 1;
+    for (int k = 0; k < l->nvrow; k++)
+        if (!l->row[k].clipped && l->row[k].index > foot)
+            foot = l->row[k].index;
+    return foot;
+}
+
+/* Selecting cand from l shows every row between lo and hi (exclusive)
+ * whole: the layout from in with cand selected, the scroll l's (the
+ * first focusable row's scroll to the top as the menu asks for it). */
+static int jump_shows(const struct menu_layout_in *in, const struct menu_layout *l,
+                      const unsigned char *focus, int cand, int lo, int hi,
+                      struct menu_layout *at)
+{
+    struct menu_layout_in pin = *in;
+    int first = -1;
+    for (int i = 0; i < in->nrow && first < 0; i++)
+        if (focus[i])
+            first = i;
+    pin.sel = cand;
+    pin.scroll = l->scroll;
+    pin.free_scroll = 0;
+    pin.first_sel = cand == first ? cand : -1;
+    menu_layout_compute(&pin, at);
+    for (int i = lo + 1; i < hi; i++)
+        if (!in_view(at, i))
+            return 0;
+    return 1;
+}
+
+struct menu_move menu_layout_move(const struct menu_layout_in *in, const struct menu_layout *l,
+                                  const unsigned char *focus, int d, struct menu_layout *at)
+{
+    int nrow = in->nrow, sel = in->sel;
+    struct menu_move m = {MENU_MOVE_SELECT, sel, l->scroll};
+    int top = l->scroll, foot = view_foot(l), cand = -1;
+    /* A selected row taller than the view is never whole: at the view's
+     * top it is still where the move starts, or Down would pick it again
+     * for ever. */
+    int anchored = sel >= 0 && sel < nrow && focus[sel] && (in_view(l, sel) || sel == top);
+    if (d < 0) {
+        /* From the selection, or with it out of view (the wheel moved the
+         * rows, or the rows read past it) from the view's foot. */
+        for (int i = anchored ? sel - 1 : (foot < nrow ? foot : nrow - 1); i >= 0; i--)
+            if (focus[i]) {
+                cand = i;
+                break;
+            }
+        if (cand >= 0 && (in_view(l, cand) || jump_shows(in, l, focus, cand, cand, top, at))) {
+            m.sel = cand;
+        } else if (top > 0) {
+            /* Rows nothing can select lie hidden between the view and the
+             * next focusable row (an About over a mod's first setting),
+             * and the jump would pass them unseen: read them a row at a
+             * time first, so a pad reaches every line. */
+            m.kind = MENU_MOVE_SCROLL;
+            m.scroll = top - 1;
+        } else {
+            m.kind = MENU_MOVE_RAIL;
+        }
+    } else {
+        for (int i = anchored ? sel + 1 : top; i < nrow; i++)
+            if (focus[i]) {
+                cand = i;
+                break;
+            }
+        if (cand >= 0 && (in_view(l, cand) || jump_shows(in, l, focus, cand, foot, cand, at))) {
+            m.sel = cand;
+        } else if (foot < nrow - 1 && top < l->max_scroll) {
+            m.kind = MENU_MOVE_SCROLL;
+            m.scroll = top + 1;
+        } else if (cand >= 0) {
+            m.sel = cand;
+        } else {
+            m.kind = MENU_MOVE_FOOTER;
+        }
+    }
+    return m;
+}
+
+int menu_layout_page_scroll(const struct menu_layout *l, int d)
+{
+    int step = l->vis > 1 ? l->vis - 1 : 1, sc = l->scroll + (d < 0 ? -step : step);
+    return sc > l->max_scroll ? l->max_scroll : sc < 0 ? 0 : sc;
+}
+
+struct menu_move menu_layout_page(const struct menu_layout_in *in, const struct menu_layout *l,
+                                  const unsigned char *focus, int d, struct menu_layout *at)
+{
+    struct menu_layout_in pin = *in;
+    struct menu_move m = {MENU_MOVE_SCROLL, in->sel, 0};
+    pin.scroll = menu_layout_page_scroll(l, d);
+    pin.free_scroll = 1;
+    pin.first_sel = -1;
+    menu_layout_compute(&pin, at);
+    m.scroll = at->scroll;
+    /* The first focusable row in view going up, the last going down. */
+    for (int k = 0; k < at->nvrow; k++) {
+        int i = at->row[d < 0 ? k : at->nvrow - 1 - k].index;
+        if (!at->row[d < 0 ? k : at->nvrow - 1 - k].clipped && i < in->nrow && focus[i]) {
+            m.kind = MENU_MOVE_SELECT;
+            m.sel = i;
+            break;
+        }
+    }
+    return m;
+}
+
+int menu_layout_thumb_scroll(const struct menu_layout *l, int thumb_y)
+{
+    int room = l->sb_track.h - l->sb_thumb.h, sc;
+    if (!l->scrollbar || room <= 0 || l->max_scroll <= 0)
+        return l->scroll;
+    /* The thumb's top runs the track's room as the scroll runs 0..max:
+     * the nearest scroll to where it was dragged. */
+    sc = ((thumb_y - l->sb_track.y) * l->max_scroll + room / 2) / room;
+    return sc > l->max_scroll ? l->max_scroll : sc < 0 ? 0 : sc;
 }

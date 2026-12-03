@@ -21,6 +21,7 @@ static unsigned s_lock;
 static int s_x = -1, s_y = -1;
 static unsigned s_buttons;
 static uint32_t s_seq;
+static uint32_t s_placed;
 static int s_wheel;
 static uint32_t s_presses[XBOX_POINTER_BUTTONS];
 static int s_press_x[XBOX_POINTER_BUTTONS], s_press_y[XBOX_POINTER_BUTTONS];
@@ -48,6 +49,15 @@ void xbox_InputPointerMove(int x, int y)
     write_begin();
     STORE(&s_x, x);
     STORE(&s_y, y);
+    write_end();
+}
+
+void xbox_InputPointerPlace(int x, int y)
+{
+    write_begin();
+    STORE(&s_x, x);
+    STORE(&s_y, y);
+    STORE(&s_placed, LOAD(&s_placed) + 1);
     write_end();
 }
 
@@ -183,6 +193,7 @@ void xbox_InputPointerTake(struct xbox_pointer *out)
         out->y = LOAD(&s_y);
         out->buttons = LOAD(&s_buttons);
         out->seq = LOAD(&s_seq);
+        out->placed = LOAD(&s_placed);
         for (int i = 0; i < XBOX_POINTER_BUTTONS; i++) {
             n[i] = LOAD(&s_presses[i]);
             out->press[i].x = LOAD(&s_press_x[i]);
@@ -207,6 +218,7 @@ void xbox_InputPointerReset(void)
     STORE(&s_y, -1);
     STORE(&s_buttons, 0u);
     STORE(&s_seq, 0u);
+    STORE(&s_placed, 0u);
     STORE(&s_wheel, 0);
     for (int i = 0; i < XBOX_POINTER_BUTTONS; i++) {
         STORE(&s_presses[i], 0u);

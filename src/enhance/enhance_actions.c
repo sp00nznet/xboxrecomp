@@ -26,9 +26,12 @@
  *      a longer binding on its port fires at its release, and not at all
  *      once the longer one was held whole, fired or not (guide, then
  *      guide+a, fires only guide+a);
- *  10. nothing fires during the menu's capture (enhance_actions_quiet),
- *      nor on port 0's next step after it, which the key a capture ended
- *      on may reach first.
+ *  10. nothing fires during the menu's capture or name entry
+ *      (enhance_actions_quiet), nor on port 0's next step after it, which
+ *      the key a capture ended on may reach first;
+ *  11. a key binding on a key the open menu reads (menu.open's excepted,
+ *      enhance_actions_set_menu_keys) does not fire, and that press stays
+ *      spent until the key is let go.
  *
  * Bindings name host sources (input_map.h's names; a guest control's name
  * means the source the identity gives it), read from the raw host pad
@@ -263,6 +266,9 @@ static int s_padrec_req;
 /* The menu (enhance_menu.c): its hook runs after each step, outside the
  * step lock, and a menu.open fire is a request it takes there. */
 static enhance_menu_hook_fn s_menu_hook;
+/* The open menu's keys (enhance_actions_set_menu_keys): read on the poll
+ * thread at each key step. */
+static int (*s_menu_keys)(int vk);
 static void (*s_panel_hook)(int stop);
 
 /* The flip tick stopped (disarmed): a panel shown must not stay on the
@@ -770,7 +776,7 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, int pa
         return;
     for (int i = 0; i < t->n; i++) {
         struct binding *b = &t->b[i];
-        int cond = 0;
+        int cond = 0, sw = 0;
 
         b->want = 0;
         if (b->kind == B_OFF || b->dormant || (b->kind == B_KEY ? port != 0 : b->port != port))
@@ -778,9 +784,14 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, int pa
         if ((tick && b->kind == B_CHORD && b->guest) || (!pad && b->kind != B_KEY))
             continue;
         switch (b->kind) {
-        case B_KEY:
+        case B_KEY: {
+            int (*reads)(int) = __atomic_load_n(&s_menu_keys, __ATOMIC_ACQUIRE);
+            /* The open menu takes its own keys: Home pages the menu and
+             * must not freeze the free camera under it. */
             cond = key_cond(b);
+            sw = b->action != s_menu_act && reads && reads(b->key);
             break;
+        }
         case B_HOST:
         case B_CHORD:
             cond = (held & b->bits) == b->bits;
@@ -810,9 +821,12 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, int pa
             b->fired = 0;
             b->since = now;
         }
-        /* Held during a capture: the capture's, and it stays spent until
-         * released, as a binding held when its table was built. */
-        if (quiet && b->active)
+        /* Held during a capture, or a key the open menu reads: the
+         * capture's or the menu's, and it stays spent until released, as
+         * a binding held when its table was built. Per press, not per
+         * frame: a key still held as the menu closes (Home through F10,
+         * G through Go Back) is no fresh press then. */
+        if ((quiet || sw) && b->active)
             b->fired = b->held_over = 1;
         if (b->active && !b->fired && now - b->since >= (uint64_t)b->hold_ms) {
             if (b->shadowed)
@@ -2247,6 +2261,11 @@ void enhance_actions_set_menu_hook(enhance_menu_hook_fn fn)
     __atomic_store_n(&s_menu_hook, fn, __ATOMIC_RELEASE);
 }
 
+void enhance_actions_set_menu_keys(int (*reads)(int vk))
+{
+    __atomic_store_n(&s_menu_keys, reads, __ATOMIC_RELEASE);
+}
+
 void enhance_actions_set_panel_hook(void (*fn)(int stop))
 {
     void (*old)(int) = __atomic_exchange_n(&s_panel_hook, fn, __ATOMIC_ACQ_REL);
@@ -2335,6 +2354,7 @@ void enhance_actions_reset(void)
 #endif
     panel_stop();
     enhance_actions_set_menu_hook(NULL);
+    enhance_actions_set_menu_keys(NULL);
     enhance_actions_set_panel_hook(NULL);
     spin_lock(&s_reg_lock);
     s_nact = 0;

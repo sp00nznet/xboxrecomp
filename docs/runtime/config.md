@@ -1352,11 +1352,18 @@ gets one line and the rest of the action's bindings stand:
    before `back+start+left_thumb@400`'s hold fires neither: one press,
    one action. Such a binding never reads as held down. A binding with no
    longer one beside it fires on its press as before.
-10. Nothing fires while the menu captures a binding, nor on the first
-    keyboard step after it ends, which the key that ended it may reach
-    first. The keys
-    and buttons held during a capture stay spent until they are let go,
-    so the press being captured never fires its old action.
+10. Nothing fires while the menu captures a binding or while a name is
+    being typed (a rename field, the on-screen keyboard), nor on the
+    first keyboard step after either ends, which the key that ended it
+    may reach first. The keys and buttons held during a capture stay
+    spent until they are let go, so the press being captured never fires
+    its old action.
+11. While the menu is open, a key binding on a key the menu reads (the
+    arrows, Enter, Space, Esc, Backspace, Tab, Q, E, PgUp, PgDn, Home,
+    End, Delete, F1, F2, F5, S with Ctrl, and the dialog's access keys
+    while it is up) does not fire; `menu.open`'s own bindings are the
+    exception. Such a press stays spent until the key is let go, so Home
+    held as the menu closes does not reset the free camera then.
 
 The game may stop polling the pad (a loading screen). The flip then reads
 the host pad itself when a port has not been polled for 100 ms, so keys,
@@ -1459,21 +1466,28 @@ a second after the close.
 
 | Pad | Keyboard | Does |
 |---|---|---|
-| D-pad, left stick | arrows | move; left and right change the value. Held: a repeat after 150 ms, then every 60 ms. Down past the last row moves to the footer's buttons (on Save when something is unsaved, else Cancel); Up from the first row stays |
+| D-pad, left stick | arrows | move by the rows that can be acted on (headers, paragraphs and info rows are passed over, but a paragraph taller than the view is read a row at a time first); left and right change the value. Held: a repeat after 150 ms, then every 60 ms. Down past the last row moves to the footer's buttons (on Save when something is unsaved, else Cancel); Up from the first row moves to the rail, and so does Left at a section's root on a row with no value (in a list or a mod's page Left is no way back; B is) |
 | A | Enter, Space | toggle, enter a list, start a capture, run an action, press the focused footer button |
-| B | Esc, Backspace | leave a list or a capture. At a section's top it moves to the section's entry in the toolbar and a second press closes (asking first when something is unsaved) |
-| | Tab, Shift+Tab | the focus round the toolbar, the rows and the footer |
-| LB, RB | Q, E, PgUp, PgDn | the previous or next page |
+| B | Esc, Backspace | leave a list, a mod's page or a capture; at a section's top, to the rail; in the rail, back to the rows. B never closes the menu |
+| | Tab, Shift+Tab | the focus round the rail, the rows and the footer |
+| LB, RB | Q / Ctrl+Shift+Tab, E / Ctrl+Tab | the previous or next section, each where it was left (a mod's page, a folder, a sub-list) |
+| LT, RT | PgUp, PgDn | a view of rows up or down, onto the first or last row in view |
+| | Home, End | the first or last row |
+| right stick | the wheel over the help pane | scroll the help pane (the rows when there is none) |
 | Y | F5, Ctrl+S, Cmd+S | Save |
 | X | Delete | clear an action's bindings |
+| Start (on release) | F10 (`menu.open`) | Close: asking first when something is unsaved |
 | View (on release) | Shift+Esc | Cancel: close, asking first when something is unsaved |
 | L3 (on release) | F1 | the hints: detail, inline or off (`overlay.menu_hints`) |
-| R3 (on release) | | the size: compact or expanded (`overlay.menu_size`) |
+| R3 (on release) | F2 | the size: compact or expanded (`overlay.menu_size`) |
 
-In the toolbar, Up and Down (or LB and RB) walk the sections and A or
-Right enters one; in the footer, Left and Right pick Cancel or Save and
-Up or B goes back to the row. The global buttons (Y, View, L3, R3, LB,
-RB) do the same everywhere; no page binds them.
+The rail has its own cursor: Up and Down (LT and RT, Home and End to the
+ends) move it and the help pane describes that section while the shown
+page stays; A or Right opens it, B goes back to the rows. In the footer,
+Left and Right pick Cancel or Save, Up or B goes back to the row, and LB
+and RB change section. The global buttons (Y, Start, View, L3, R3, LB,
+RB, the right stick) do the same everywhere; no page binds them. Files'
+Reset to defaults asks in a dialog (Reset or Go Back, R or G on keys).
 
 The mouse works the menu while it is open: the cursor is freed for it
 (a mod holding the mouse gets no motion until the menu closes) and hides
@@ -1482,11 +1496,15 @@ over a row selects it, but only real motion does: a mouse resting on the
 panel never takes the selection from the pad or the keys. A click acts
 on what it hits: a switch flips, the arrows step a choice, a slider
 jumps to the point and follows a drag, a row's label is its A, and the
-header buttons, the footer buttons, the toolbar's entries and the
-dialog's buttons press. The wheel over a slider or a choice steps its
-value, one step a notch, applied as the arrows apply it; anywhere else
-it scrolls the rows without moving the selection, and the next key or
-pad press brings the selection back into view. The right button is B
+footer buttons, the rail's entries and the dialog's buttons press. The
+header buttons light under the pointer and act when the button is let
+go over them. Hovering the rail moves its cursor there (the help pane
+previews that section) without opening it. The scrollbar's thumb drags
+the rows, and a click on its track pages them. The wheel over a slider
+or a choice steps its value, one step a notch, applied as the arrows
+apply it; over the help pane it scrolls the pane; anywhere else it
+scrolls the rows without moving the selection, and the next key or pad
+press brings the selection back into view. The right button is B
 (Go Back in the dialog). Clicks on the dimmed game or outside the panel
 do nothing. Under `present.surface = internal` the pointer maps through
 the presenter's scaling (Metal's letterbox, D3D11's stretch to the

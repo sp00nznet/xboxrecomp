@@ -1,9 +1,10 @@
 /*
  * enhance_menu_input.h - the in-game menu's input rules that need no menu
- * state (overlay-revamp D3, D9, D11): which pad button belongs to whom, the
- * pointer's motion threshold, the focus regions' Tab order, the tooltip's
- * timers and how many footer hint pairs fit. enhance_menu.c holds the
- * state and calls these; tests/enhance_menu checks them on their own.
+ * state (overlay-revamp D3, D9; overlay-menu-rework D6, D7): which pad
+ * button belongs to whom, the pointer's motion threshold, the focus
+ * regions' Tab order and how many footer hint pairs fit. enhance_menu.c
+ * holds the state and calls these; tests/enhance_menu checks them on
+ * their own.
  *
  * Pure C11: no overlay, clock or input reads.
  */
@@ -18,31 +19,36 @@
 extern "C" {
 #endif
 
-/* The focus regions (D3). HEADER is the mouse's only: the pad has L3 and R3
- * for its buttons, and Tab skips it. */
-enum menu_focus { MENU_FOCUS_CONTENT, MENU_FOCUS_TOOLBAR, MENU_FOCUS_FOOTER, MENU_FOCUS_HEADER };
+/* The focus regions (D6): the rows, the section rail (TOOLBAR) and the
+ * footer's buttons; the dialog and the OSK are modal over them. The
+ * header has no focus: it is the mouse's, and the pad has L3, R3 and
+ * Start for its buttons. */
+enum menu_focus { MENU_FOCUS_CONTENT, MENU_FOCUS_TOOLBAR, MENU_FOCUS_FOOTER };
 
 /* Tab (dir 1) and Shift+Tab (-1): TOOLBAR, CONTENT, FOOTER, round. */
 int menu_focus_cycle(int focus, int dir);
 
 /* Who a pad button (INPUT_SRC_*) belongs to. GLOBAL buttons do the same on
- * every section (Y Save, View Cancel, L3 hints, R3 size, LB/RB section), so
- * no section, row or mod page binds one; SECTION buttons (A, B, X, the
- * d-pad, the left stick) are the focused region's. A captured-control row
- * takes every button only while it captures, which is no binding. */
+ * every section (Y Save, View Cancel, Start Close, L3 hints, R3 size, LB/RB
+ * section, the right stick's pane scroll), so no section, row or mod page
+ * binds one; SECTION buttons (A, B, X, the d-pad, the left stick, LT/RT)
+ * are the focused region's. A captured-control row takes every button
+ * only while it captures, which is no binding. */
 enum menu_owner { MENU_OWN_NONE, MENU_OWN_GLOBAL, MENU_OWN_SECTION };
 int      menu_button_owner(int src);
 uint32_t menu_owner_mask(int owner);    /* bit 1 << src per button */
 
-/* The pad's menu events: each button, the event it sends (ENHANCE_EV_*) and
- * whether on release (View, L3, R3: a game's menu chord may use them,
- * A.6). input_step reads this table, and the ctest checks every event a
- * section owns sits on a SECTION button and every global one on a GLOBAL
+/* The pad's menu events: each button, the event it sends (ENHANCE_EV_*),
+ * whether on release (View, Start, L3, R3: a game's menu chord may use
+ * them, A.6) and whether it repeats while held (the d-pad, the sticks).
+ * input_step reads this table, and the ctest checks every event a section
+ * owns sits on a SECTION button and every global one on a GLOBAL
  * button. */
 struct menu_pad_event {
     int src;
     int ev;
     int on_release;
+    int repeat;
 };
 const struct menu_pad_event *menu_pad_events(int *n);
 
@@ -51,12 +57,6 @@ const struct menu_pad_event *menu_pad_events(int *n);
  * press. */
 int menu_pointer_threshold(float s);
 int menu_pointer_moved(int ax, int ay, int x, int y, float s);
-
-/* D11's tooltip: due MENU_TIP_SETTLE_MS after a pad or key selection
- * settles, MENU_TIP_HOVER_MS after the pointer rests on a row. */
-#define MENU_TIP_SETTLE_MS 350u
-#define MENU_TIP_HOVER_MS  500u
-int menu_tip_due(int device, uint64_t since, uint64_t now);
 
 /* The footer's hint pairs (D9): of n pairs with widths w[], how many from
  * the left fit in avail with sep between two; the rest drop from the

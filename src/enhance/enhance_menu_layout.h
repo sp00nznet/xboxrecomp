@@ -151,8 +151,10 @@ struct menu_layout_in {
     int cancel_bare_w, save_bare_w;
     /* The detail pane's overflow cue (an ellipsis and the RS glyph). */
     int cue_w;
-    /* The dialog: on, its body's line count and its buttons' label widths. */
-    int dlg_on, dlg_lines;
+    /* The dialog: on, its body's line count and its buttons' label widths;
+     * dlg_nbtn of them, 0 for all MENU_LAYOUT_DLG_BTNS (the Files reset
+     * asks with two). */
+    int dlg_on, dlg_lines, dlg_nbtn;
     int dlg_btn_w[MENU_LAYOUT_DLG_BTNS];
 };
 
@@ -251,6 +253,48 @@ int menu_layout_para_fit(const struct menu_layout *l, int more);
 
 /* What is under x, y (the placement's pixels). */
 struct menu_hit menu_hit(const struct menu_layout *l, int x, int y);
+
+/* ---- the content's pad moves (D6, D7), on a computed layout ----------
+ * focus[i] is 1 for a row Up and Down can select: info rows, section
+ * headers and paragraphs are 0. */
+
+enum menu_move_kind {
+    MENU_MOVE_SELECT,  /* select sel; the layout scrolls to it */
+    MENU_MOVE_SCROLL,  /* scroll to scroll, the selection kept (a free scroll) */
+    MENU_MOVE_RAIL,    /* Up from the top: to the rail */
+    MENU_MOVE_FOOTER,  /* Down past the end: to the footer */
+};
+struct menu_move {
+    int kind;          /* enum menu_move_kind */
+    int sel, scroll;
+};
+
+/* Up (d -1) or Down (1) from in's selection in l (computed from in): the
+ * next focusable row; but while that jump would pass rows nothing can
+ * select without showing each whole (an About over a mod's first
+ * setting, taller than the view; a page with no focusable row, the
+ * virtual page item), a scroll of one row first, so a pad reads every
+ * line. Past the first row, the rail; past the last, the footer. A
+ * selection out of view (the wheel, or the rows read past it) counts
+ * from the view's edge. at is scratch for the trial layout (kilobytes:
+ * the caller's). */
+struct menu_move menu_layout_move(const struct menu_layout_in *in, const struct menu_layout *l,
+                                  const unsigned char *focus, int d, struct menu_layout *at);
+
+/* LT (d -1) and RT (1): the scroll a page of vis - 1 rows (at least one)
+ * away, held to 0..max_scroll. */
+int menu_layout_page_scroll(const struct menu_layout *l, int d);
+
+/* LT and RT in the content (D7): l (computed from in) paged by
+ * menu_layout_page_scroll, the selection on the first focusable row in
+ * view going up, the last going down; MENU_MOVE_SCROLL with no focusable
+ * row in view. at holds the paged layout (kilobytes: the caller's). */
+struct menu_move menu_layout_page(const struct menu_layout_in *in, const struct menu_layout *l,
+                                  const unsigned char *focus, int d, struct menu_layout *at);
+
+/* The scroll whose scrollbar thumb sits nearest a top at thumb_y: the
+ * thumb's drag (D7). l's scroll when there is no scrollbar. */
+int menu_layout_thumb_scroll(const struct menu_layout *l, int thumb_y);
 
 #ifdef __cplusplus
 }

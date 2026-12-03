@@ -479,6 +479,7 @@ static LONG s_abs_x, s_abs_y;
 static int  s_have_abs;
 static int  s_wheel_rem;
 static int  s_cur_hidden;       /* window thread: hidden for the menu, uncaptured */
+static int  s_place_x = -1, s_place_y = -1;   /* the warp's place last told the pointer */
 
 static void log_path(const char *path)
 {
@@ -739,8 +740,14 @@ void xbox_InputMouseWin32Sync(void *hwnd)
             atexit(release_at_exit);
         }
     } else if (!want && s_applied) {
+        POINT at;
         unapply();
         s_cur_hidden = 0;   /* unapply showed it */
+        /* Where the capture left the cursor, told the menu's pointer as a
+         * place, not the player's motion (see the warp below). */
+        if (GetCursorPos(&at) && ScreenToClient(h, &at))
+            xbox_InputPointerPlace(at.x, at.y);
+        s_place_x = s_place_y = -1;
         return;
     }
     if (!want) {
@@ -761,8 +768,20 @@ void xbox_InputMouseWin32Sync(void *hwnd)
         return;
     s_warp_stuck = 0;
     if (client_centre(h, &c)) {
-        ClientToScreen(h, &c);
-        SetCursorPos(c.x, c.y);
+        POINT sc = c;
+        ClientToScreen(h, &sc);
+        SetCursorPos(sc.x, sc.y);
+        /* The menu's pointer is told where the warp put the cursor. Under
+         * Wine the move a warp posts can arrive pumps later: the window grew
+         * from 640x480 and the menu's pointer still said 320,240 when F10
+         * opened it, then the move to the new centre came in that frame and
+         * read as the player's, so the resting cursor's hover took a row or
+         * the rail (D3). */
+        if (c.x != s_place_x || c.y != s_place_y) {
+            s_place_x = c.x;
+            s_place_y = c.y;
+            xbox_InputPointerPlace(c.x, c.y);
+        }
     }
 }
 

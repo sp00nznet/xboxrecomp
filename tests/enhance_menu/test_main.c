@@ -311,13 +311,25 @@ static void tap(int vk)
     flip();
 }
 
-/* Esc as the pad's B (D9a): from a section's top level the first goes to
- * the toolbar, and the one there leaves, asking first when unsaved. */
+/* Shift+Esc is Cancel (D7): the leave from any region, asking first when
+ * unsaved. Esc alone is B, which goes to the rail and back, never out. */
 static void esc_leave(void)
 {
-    if (enhance_menu_focus() != MENU_FOCUS_TOOLBAR)
-        tap(0x1B);
+    xbox_InputKeyEvent(0x10, 1);
     tap(0x1B);
+    xbox_InputKeyEvent(0x10, 0);
+}
+
+/* The Files page's Reset asks in the modal dialog (D7), Go Back focused:
+ * past its swallow, Left to Reset and Enter. */
+static void reset_yes(void)
+{
+    CHECK(enhance_menu_dialog() == 1 && strstr(enhance_menu_dialog_text(), "stock") != NULL);
+    advance(160);
+    tap(0x25);
+    CHECK(enhance_menu_dialog() == 0);
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() < 0);
 }
 
 /* ---- stderr capture ---------------------------------------------------- */
@@ -576,12 +588,15 @@ static void test_navigate(void)
     xbox_InputKeyEvent(0x28, 0);
     advance(16);
     poll0();
-    /* Q11: no wrap. Up from the first row stays; Down past the last goes
-     * to the footer, on Cancel with nothing to save, and Up comes back. */
+    /* Q11: no wrap. Up from the first row goes to the rail (D7), Esc
+     * back; Down past the last goes to the footer, on Cancel with nothing
+     * to save, and Up comes back. */
     CHECK(enhance_menu_select_row("Render scale"));
     tap(0x26);
     CHECK(!strcmp(selected_label(), "Render scale"));
-    CHECK(enhance_menu_focus() == 0);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    tap(0x1B);
+    CHECK(enhance_menu_focus() == 0 && !strcmp(selected_label(), "Render scale"));
     CHECK(enhance_menu_select_row("AO radius"));
     tap(0x28);
     CHECK(enhance_menu_focus() == 2 && enhance_menu_footer_selected() == 0);
@@ -610,17 +625,22 @@ static void test_navigate(void)
     tap(0x27);
     CHECK(!strcmp(row_value("Scaling filter"), "nearest"));
 
-    /* Esc is B (D9a): the first goes to the toolbar, the one there asks
-     * first. The A held here stepped the filter, so the dialog comes up
-     * and N leaves without saving. The title gets nothing while the keys
-     * are down, and the pad button held through the close stays the
-     * host's to its release. */
+    /* Esc is B (D6): the first goes to the rail, the one there back to
+     * the rows, never out. Shift+Esc (Cancel) asks first: the A held
+     * here stepped the filter, so the dialog comes up and N leaves
+     * without saving. The title gets nothing while the keys are down, and
+     * the pad button held through the close stays the host's to its
+     * release. */
     hold_a(1);
     advance(16);
     poll0();
     tap(0x1B);
     CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
     CHECK(enhance_menu_dialog() < 0);
+    tap(0x1B);
+    CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_dialog() < 0);
+    xbox_InputKeyEvent(0x10, 1);
     xbox_InputKeyEvent(0x1B, 1);
     advance(16);
     st = poll0();
@@ -628,6 +648,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_dialog() == 2);
     CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_A] == 0);
     xbox_InputKeyEvent(0x1B, 0);
+    xbox_InputKeyEvent(0x10, 0);
     advance(160);
     poll0();
     xbox_InputKeyEvent('N', 1);
@@ -998,8 +1019,7 @@ static void test_capture_and_save(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(strstr(enhance_menu_status(), "Reset to defaults") != NULL);
     tap(VK_F5);
     f = read_file("config/config.toml");
@@ -2215,8 +2235,7 @@ static void test_shaders(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     tap(VK_F5);
     f = read_file("config/config.toml");
     CHECK(strstr(f, "FSR_SHARPENING") == NULL);
@@ -2674,8 +2693,7 @@ static void test_profiles(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(enhance_menu_set_page("Shaders"));
     CHECK(!strcmp(row_value("Profile"), "Off"));
     CHECK(read_file(PROFILES "/later.toml")[0] != 0);
@@ -2997,8 +3015,8 @@ static void test_pages(void)
      * Render's AO rows say they do nothing, Pack says ignored, Debug names
      * cpu. */
     static const uint32_t k_sum[12] = {
-        0x5E1B5C7Au, 0xE8953EC3u, 0x689B92BBu, 0xFCECEA4Eu, 0x71BD4F76u, 0x5B90932Au,
-        0x6532915Du, 0x0CC455A0u, 0xB762934Eu, 0x4FA05825u, 0xBF7BA1F6u, 0x63F5723Fu };
+        0x808C7DD2u, 0x1430CD9Eu, 0x8C6AD420u, 0xC3810F08u, 0x39F45AA4u, 0xBA89D4EDu,
+        0xBA6D7A2Cu, 0xF664E97Bu, 0x854397C1u, 0x8A1F2352u, 0x16126AC4u, 0x1B5E44C5u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -3408,8 +3426,7 @@ static void test_code_default(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(enhance_menu_set_page("Render"));
     CHECK(!strcmp(row_value("Frame pacing"), "spin"));
     CHECK(s_pacing == 0);
@@ -3440,8 +3457,7 @@ static void test_code_default_bool(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(enhance_menu_set_page("Render"));
     CHECK(!strcmp(row_value("Fullscreen"), "true"));
     tap(VK_F5);
@@ -3805,9 +3821,11 @@ static void test_dialog(void)
     shift_esc();
     CHECK(!enhance_menu_is_open());
     open_menu();
-    pad_b();                                    /* to the toolbar (C.2b) */
+    pad_b();                                    /* to the rail (D6) */
     CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    pad_b();                                    /* there: the leave */
+    pad_b();                                    /* there: back, never out */
+    CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    pad_tap(XBOX_GAMEPAD_START);                /* Start (Menu): Close, on its release */
     CHECK(!enhance_menu_is_open());
     open_menu();
     pad_tap(XBOX_GAMEPAD_BACK);                 /* View, on its release */
@@ -3832,18 +3850,22 @@ static void test_dialog(void)
     CHECK(!strcmp(enhance_menu_page_name(enhance_menu_page()), "Render"));
     CHECK(enhance_menu_selected() == sel);
     CHECK(enhance_menu_unsaved() == 1);
-    /* Go Back leaves the focus where the leave came from: the toolbar. */
-    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    tap(0x27);
+    /* Go Back leaves the focus where the leave came from: the rows. */
     CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
 
     pad_b();
     CHECK(enhance_menu_dialog() < 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    pad_b();
+    pad_tap(XBOX_GAMEPAD_START);                /* from the rail too */
     CHECK(enhance_menu_dialog() == 2);
     advance(160);
     pad_b();
     CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    pad_tap(XBOX_GAMEPAD_START);                /* Start in the dialog: Go Back */
+    advance(160);
+    pad_tap(XBOX_GAMEPAD_START);
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    pad_b();
 
     pad_tap(XBOX_GAMEPAD_BACK);
     CHECK(enhance_menu_dialog() == 2);
@@ -4646,8 +4668,10 @@ static void test_owner_table(void)
     CHECK(g && sec && !(g & sec));
     for (int i = 0; i < n; i++) {
         int global = ev[i].ev == ENHANCE_EV_SAVE || ev[i].ev == ENHANCE_EV_CANCEL
+                     || ev[i].ev == ENHANCE_EV_CLOSE
                      || ev[i].ev == ENHANCE_EV_HINTS || ev[i].ev == ENHANCE_EV_SIZE
-                     || ev[i].ev == ENHANCE_EV_PAGE_PREV || ev[i].ev == ENHANCE_EV_PAGE_NEXT;
+                     || ev[i].ev == ENHANCE_EV_PAGE_PREV || ev[i].ev == ENHANCE_EV_PAGE_NEXT
+                     || ev[i].ev == ENHANCE_EV_SCROLL_UP || ev[i].ev == ENHANCE_EV_SCROLL_DOWN;
         int own = menu_button_owner(ev[i].src);
         if (own != (global ? MENU_OWN_GLOBAL : MENU_OWN_SECTION)) {
             fprintf(stderr, "pad event %d on src %d: owner %d\n", ev[i].ev, ev[i].src, own);
@@ -4661,11 +4685,27 @@ static void test_owner_table(void)
     CHECK(menu_focus_cycle(MENU_FOCUS_CONTENT, 1) == MENU_FOCUS_FOOTER);
     CHECK(menu_focus_cycle(MENU_FOCUS_FOOTER, 1) == MENU_FOCUS_TOOLBAR);
     CHECK(menu_focus_cycle(MENU_FOCUS_TOOLBAR, -1) == MENU_FOCUS_FOOTER);
-    CHECK(menu_focus_cycle(MENU_FOCUS_HEADER, 1) == MENU_FOCUS_FOOTER);
+    /* D7's new buttons: LT/RT the focused region's, Start global on its
+     * release, RS global and repeating; only directions repeat. */
+    for (int i = 0; i < n; i++) {
+        if (ev[i].src == INPUT_SRC_LEFT_TRIGGER)
+            CHECK(ev[i].ev == ENHANCE_EV_PAGE_UP && !ev[i].on_release);
+        if (ev[i].src == INPUT_SRC_RIGHT_TRIGGER)
+            CHECK(ev[i].ev == ENHANCE_EV_PAGE_DOWN && !ev[i].on_release);
+        if (ev[i].src == INPUT_SRC_START)
+            CHECK(ev[i].ev == ENHANCE_EV_CLOSE && ev[i].on_release);
+        if (ev[i].src == INPUT_SRC_RSTICK_UP)
+            CHECK(ev[i].ev == ENHANCE_EV_SCROLL_UP && ev[i].repeat);
+        CHECK(!ev[i].repeat
+              || (ev[i].ev >= ENHANCE_EV_UP && ev[i].ev <= ENHANCE_EV_RIGHT)
+              || ev[i].ev == ENHANCE_EV_SCROLL_UP || ev[i].ev == ENHANCE_EV_SCROLL_DOWN);
+    }
 }
 
+static const struct menu_layout *lay_now(void);
+
 /* Q11 and Q12 on the pad: Down past the last row is the footer, B at the
- * top is the toolbar, and a B there leaves. */
+ * top is the rail, and a B there comes back (D6). */
 static void test_pad_regions(void)
 {
     int last;
@@ -4699,44 +4739,84 @@ static void test_pad_regions(void)
     CHECK(enhance_menu_unsaved() == 0);
     CHECK(enhance_menu_is_open());
 
-    /* The toolbar: B at the top, Up and Down walk the sections, A or Right
-     * enters. */
+    /* The rail (D6): B at a section's root goes there, on the shown
+     * section. Up and Down move its cursor and only preview: the page and
+     * the header stay, the pane names the cursor's section. A or Right
+     * commits; B goes back to the rows with the page unchanged. */
     press(XBOX_GAMEPAD_DPAD_UP);
     CHECK(enhance_menu_set_page("Render"));
     pad_b();
     CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
     press(XBOX_GAMEPAD_DPAD_DOWN);
-    CHECK(enhance_menu_page() == 1 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    press(XBOX_GAMEPAD_DPAD_UP);
-    CHECK(enhance_menu_page() == 0);
-    press(XBOX_GAMEPAD_DPAD_RIGHT);
-    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    {
+        char all[2048], shown[2048];
+        int cue;
+        lay_now();
+        CHECK(enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue) > 0);
+        CHECK(!strncmp(all, enhance_menu_page_name(1), strlen(enhance_menu_page_name(1))));
+        CHECK(strstr(all, "preview only") != NULL);
+    }
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    pad_b();                                   /* the preview drops */
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_CONTENT);
     pad_b();
+    press(XBOX_GAMEPAD_DPAD_UP);               /* wraps: the last section */
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    CHECK(enhance_menu_page() == 0);
+    press(XBOX_GAMEPAD_DPAD_RIGHT);            /* commits the cursor's: the next */
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT && enhance_menu_page() == 1);
+    pad_b();
+    press(XBOX_GAMEPAD_DPAD_UP);
     press_a();
     CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT && enhance_menu_page() == 0);
+    /* LT and RT in the rail: the first and last section, still a
+     * preview; LB and RB commit and stay in the rail. */
+    pad_b();
+    press_analog(XBOX_BUTTON_RTRIGGER);
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    press_a();
+    CHECK(enhance_menu_page() == enhance_menu_page_count() - 1);
+    pad_b();
+    press_analog(XBOX_BUTTON_BLACK);        /* wraps to the first */
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    pad_b();
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
     /* Tab from the content goes to the footer, Shift+Tab back. */
     tap(0x09);
     CHECK(enhance_menu_focus() == MENU_FOCUS_FOOTER);
     shift_tap_vk(0x09);
     CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    /* LB/RB from the footer: the section, and the focus to its rows. */
+    tap(0x28);
+    for (int i = 0; i < 60 && enhance_menu_focus() == MENU_FOCUS_CONTENT; i++)
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_FOOTER);
+    press_analog(XBOX_BUTTON_BLACK);
+    CHECK(enhance_menu_page() == 1 && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    press_analog(XBOX_BUTTON_WHITE);
     pad_b();
     pad_b();
+    CHECK(enhance_menu_is_open());             /* B, B never leaves (D6) */
+    pad_tap(XBOX_GAMEPAD_START);
     CHECK(!enhance_menu_is_open());
 
-    /* B, B with a change: the dialog, and its B is Go Back to the toolbar. */
+    /* Start with a change: the dialog, and its B is Go Back to the rows. */
     open_menu();
     change_scale();
     pad_b();
-    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
     pad_b();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    pad_tap(XBOX_GAMEPAD_START);
     CHECK(enhance_menu_dialog() == 2);
     advance(160);
     pad_b();
     CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
-    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
     CHECK(enhance_menu_unsaved() == 1);
     enhance_menu_revert();
-    pad_b();
+    pad_tap(XBOX_GAMEPAD_START);
     CHECK(!enhance_menu_is_open());
 }
 
@@ -4860,6 +4940,67 @@ static void test_pointer_motion(void)
     open_menu();
     CHECK(xbox_InputMouseTakeCounts(&dx, &dy) == 1);
     enhance_input_capture(0);
+}
+
+/* D3 under Proton: the game holds the mouse, and Wine sends the
+ * window no move while it does, so the pointer still holds a stale place
+ * when F10 opens the menu. The release that follows leaves the cursor at
+ * the window's centre and Wine posts a move there: the resting cursor, not
+ * the player's motion. Neither takes the selection or the device; a real
+ * move after it does. */
+static void test_pointer_placed_on_open(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r3;
+    int thr, x, y, sel;
+    start_with(ARMED, k_mods);
+    xbox_InputPointerMove(3, 4);            /* the place before the capture */
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    l = lay_now();
+    r3 = l ? vrow(l, 3) : NULL;
+    CHECK(r3 != NULL);
+    if (!l || !r3)
+        return;
+    thr = menu_pointer_threshold(l->s);
+    x = CX(r3->r);
+    y = CY(r3->r);
+    sel = enhance_menu_selected();
+    CHECK(sel != 3);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    xbox_InputPointerPlace(x, y);           /* the host's release */
+    ptr_step();
+    xbox_InputPointerMove(x, y);            /* Wine's move after it */
+    ptr_step();
+    CHECK(enhance_menu_selected() == sel);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    /* Placed and echoed between two steps, then a still mouse. */
+    xbox_InputPointerPlace(x, y + 1);
+    xbox_InputPointerMove(x, y + 1);
+    ptr_step();
+    ptr_step();
+    CHECK(enhance_menu_selected() == sel);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    /* The player's motion counts from there. */
+    ptr_move(x + thr, y + 1);
+    CHECK(enhance_menu_selected() == 3);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_MOUSE);
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+    /* The warp's place told before the open, its move late after it (the
+     * Deck: the window grew, the move to the new centre came with F10). */
+    xbox_InputPointerMove(320, 240);
+    xbox_InputPointerPlace(x, y);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    tap(0x24);                              /* Home: the first row, by key */
+    sel = enhance_menu_selected();
+    CHECK(sel != 3);
+    xbox_InputPointerMove(x, y);
+    ptr_step();
+    CHECK(enhance_menu_selected() == sel);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    open_menu();
 }
 
 /* Binding rows carry a glyph form next to the plain text (F.2). */
@@ -5096,7 +5237,7 @@ static void test_pointer_clicks(void)
     ptr_click(XBOX_POINTER_LEFT, CX(l->dlg_btn[0]), CY(l->dlg_btn[0]));   /* Exit without saving */
     CHECK(!enhance_menu_is_open());
 
-    /* The right button is the pad's B: the toolbar, then out. */
+    /* The right button is the pad's B: the rail, then back (D6). */
     open_menu();
     l = lay_now();
     r = vrow(l, 1);
@@ -5105,7 +5246,10 @@ static void test_pointer_clicks(void)
         ptr_click(XBOX_POINTER_RIGHT, CX(r->r), CY(r->r));
         CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
         ptr_click(XBOX_POINTER_RIGHT, CX(r->r), CY(r->r));
+        CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
     }
+    CHECK(enhance_menu_is_open());
+    open_menu();
     CHECK(!enhance_menu_is_open());
 }
 
@@ -5412,9 +5556,9 @@ static void test_hints_key(void)
 }
 
 /* The on-screen keyboard's model, geometry and hit test (D4). */
-/* Esc and Backspace are B (D9a): from a section's rows they go up to the
- * toolbar; on the toolbar they leave, through the dialog when a change is
- * unsaved. */
+/* Esc and Backspace are B (D6): from a section's rows they go up to the
+ * rail and from the rail back, never out; with Shift, Esc is Cancel,
+ * through the dialog when a change is unsaved. */
 static void test_back_keys(void)
 {
     static const unsigned keys[] = { 0x1B, 0x08 };
@@ -5429,6 +5573,8 @@ static void test_back_keys(void)
         tap(keys[k]);
         CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
         tap(keys[k]);
+        CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+        esc_leave();
         CHECK(!enhance_menu_is_open());
 
         open_menu();
@@ -5441,6 +5587,8 @@ static void test_back_keys(void)
         tap(keys[k]);
         CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR && enhance_menu_dialog() < 0);
         tap(keys[k]);
+        CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT && enhance_menu_dialog() < 0);
+        esc_leave();
         CHECK(enhance_menu_is_open() && enhance_menu_dialog() == 2);
         advance(160);
         tap('N');
@@ -5554,14 +5702,105 @@ static void deck_start(const char *toml, const struct xbox_mod *const *mods)
     nv2a_overlay_set_placement(0, 0, 1280, 800);
 }
 
+/* The Files reset's dialog at ui 2 on the Deck's 4:3 (the game's
+ * 1067x800 inside 1280x800). Its two sentences were drawn one line each,
+ * cut at the dialog's edge ("Every setting, binding and sh..."): the body
+ * wraps to the dialog's width, as the leave dialog's would, and the box
+ * grows to its lines. */
+static void test_dialog_body_wraps(void)
+{
+    const struct menu_layout *l;
+    const char *shown, *body;
+    char joined[1024];
+    size_t n = 0;
+    int lines = 1;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    nv2a_overlay_set_placement(106, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() == 1);
+    l = lay_now();
+    CHECK(l != NULL && l->dlg_on);
+    shown = enhance_menu_dialog_shown();
+    body = enhance_menu_dialog_text();
+    CHECK(strstr(shown, "\xE2\x80\xA6") == NULL);         /* no line cut */
+    for (const char *c = shown; *c && n + 1 < sizeof joined; c++) {
+        lines += *c == '\n';
+        joined[n++] = *c == '\n' ? ' ' : *c;
+    }
+    joined[n] = 0;
+    {
+        char want[1024];
+        size_t m = 0;
+        for (const char *c = body; *c && m + 1 < sizeof want; c++)
+            want[m++] = *c == '\n' ? ' ' : *c;
+        want[m] = 0;
+        CHECK(!strcmp(joined, want));                      /* every word drawn */
+    }
+    CHECK(lines > 2);                                      /* it wrapped */
+    /* The box holds every line, the hint and the buttons inside it. */
+    if (l && l->dlg_on) {
+        CHECK(l->dlg_line_y + (lines + 1) * l->dlg_line_h <= l->dlg_btn[0].y);
+        CHECK(l->dlg.y >= l->panel.y && l->dlg.y + l->dlg.h <= l->panel.y + l->panel.h);
+    }
+    esc_leave();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
 /* A paragraph taller than the viewport goes on in rows that each fit it,
  * so the wheel reaches every line: at ui 2 on the Deck an About is two
  * lines a row; as one row its tail was out of reach (one row is the
  * scroll's step). */
+/* A paragraph row's lines are drawn lh[PARA] apart. The glyph
+ * quads inside the row's text box, grouped into lines by their tops (a gap
+ * over half a line starts the next); each line's highest top is its
+ * tallest glyph's (a capital's or an ascender's, a few pixels apart), so
+ * line to line they step by the pitch within a quarter unit; at the body's
+ * pitch they would step a unit short. Returns the lines seen,
+ * -1 off the pitch. */
+static int para_pitch_ok(const struct menu_layout *l, const struct menu_layout_row *vr)
+{
+    const struct nv2a_ovl_list *ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    float tops[512], line[16];
+    int nt = 0, nl = 0, lh = l->lh[MENU_ROLE_PARA];
+    for (uint32_t i = 0; ol && i + 3 < ol->nvtx && nt < 512; i += 4) {
+        float y0 = ol->vtx[i].y, y1 = y0, x0 = ol->vtx[i].x;
+        for (int k = 1; k < 4; k++) {
+            float y = ol->vtx[i + k].y;
+            y0 = y < y0 ? y : y0;
+            y1 = y > y1 ? y : y1;
+            x0 = ol->vtx[i + k].x < x0 ? ol->vtx[i + k].x : x0;
+        }
+        if (y1 - y0 >= lh || x0 < vr->text.x || x0 >= vr->text.x + vr->text.w
+            || y0 < vr->text.y - 1 || y1 > vr->text.y + vr->text.h + 1)
+            continue;
+        tops[nt++] = y0;
+    }
+    for (int i = 1; i < nt; i++)   /* insertion sort: a few hundred tops */
+        for (int k = i; k > 0 && tops[k] < tops[k - 1]; k--) {
+            float t = tops[k];
+            tops[k] = tops[k - 1];
+            tops[k - 1] = t;
+        }
+    for (int i = 0; i < nt && nl < 16; i++)
+        if (!nl || tops[i] - line[nl - 1] > lh / 2)
+            line[nl++] = tops[i];
+    for (int i = 1; i < nl; i++) {
+        float d = line[i] - line[i - 1];
+        if (d < lh - l->u / 4.0f || d > lh + l->u / 4.0f) {
+            printf("para line %d at %.1f, %.1f under the last; want %d\n", i, line[i], d, lh);
+            return -1;
+        }
+    }
+    return nl;
+}
+
 static void test_para_reach(void)
 {
     const struct menu_layout *l;
-    int about, last, seen[64] = {0}, off = 0;
+    int about, last, seen[64] = {0}, off = 0, pitched = 0;
     deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_bmods);
     open_menu();
     open_detail("B mod");
@@ -5605,8 +5844,12 @@ static void test_para_reach(void)
             const struct menu_layout_row *vr = &l->row[i];
             if (vr->index >= about && vr->index <= last) {
                 CHECK(vr->r.h <= l->viewport.h);
-                if (!vr->clipped)
+                if (!vr->clipped) {
+                    int nl = para_pitch_ok(l, vr);
                     seen[vr->index] = 1;
+                    CHECK(nl == enhance_menu_row_lines(vr->index));
+                    pitched += nl > 1;
+                }
             }
         }
         if (l->scroll >= l->max_scroll)
@@ -5616,6 +5859,7 @@ static void test_para_reach(void)
     }
     for (int i = about; i <= last; i++)
         CHECK(seen[i]);
+    CHECK(pitched > 0);
     open_menu();
     nv2a_overlay_reset_for_test();
 }
@@ -6016,7 +6260,11 @@ static int next_focusable(int i)
 /* Deck runs: one Down moved two rows on a mod's
  * page under a split About, the selection showing on the right row for a
  * frame and then moving on by itself. Each Down, key or pad, moves one
- * focusable row and stays there over the frames after it. */
+ * focusable row and stays there over the frames after it; or, where the
+ * jump would pass a row nothing selects without showing it (a section
+ * header over a tall inline-hint row at ui 2), it first scrolls a row
+ * and keeps the selection (D6, menu_layout_move), and the next Down
+ * moves the one row. */
 static void one_step_at(float ui, const char *hints, int pad)
 {
     char toml[160];
@@ -6033,14 +6281,21 @@ static void one_step_at(float ui, const char *hints, int pad)
         char a[96], b[96];
         if (want < 0)
             break;
-        if (pad)
-            press(XBOX_GAMEPAD_DPAD_DOWN);
-        else
-            tap(0x28);
-        for (int f = 0; f < 4; f++) {
-            lay_now();
-            advance(16);
-            poll0();
+        for (int k = 0; k < 4; k++) {
+            int sc = lay_now()->scroll;
+            if (pad)
+                press(XBOX_GAMEPAD_DPAD_DOWN);
+            else
+                tap(0x28);
+            for (int f = 0; f < 4; f++) {
+                lay_now();
+                advance(16);
+                poll0();
+            }
+            if (enhance_menu_selected() != from)
+                break;
+            /* A read-scroll: the rows moved by one, the selection held. */
+            CHECK(lay_now()->scroll == sc + 1);
         }
         enhance_menu_row(want, a, sizeof a, NULL, 0, NULL);
         enhance_menu_row(enhance_menu_selected(), b, sizeof b, NULL, 0, NULL);
@@ -6137,6 +6392,602 @@ static int glyph_quads_in(const struct nv2a_ovl_list *ol, mu_Font f, uint32_t c,
  * owner was the mod whose page is open, none on the list. The row's own
  * mod owns it now: no brace is drawn, and the text is as wide as with
  * the token expanded. */
+/* ---- P2: the pad-first moves ---- */
+
+/* The last focusable row before i, -1 for none. */
+static int prev_focusable(int i)
+{
+    for (int k = i - 1; k >= 0; k--) {
+        int sel = 0;
+        enhance_menu_row(k, NULL, 0, NULL, 0, &sel);
+        if (sel)
+            return k;
+    }
+    return -1;
+}
+
+/* LT and RT page onto the paged view's first and last focusable rows,
+ * each whole in view; Home and End (and the rail's LT and RT) go to the
+ * ends (D7). */
+static void test_page_moves(void)
+{
+    const struct menu_layout *l;
+    int first, last, prev = -1, guard = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    first = next_focusable(-1);
+    last = prev_focusable(enhance_menu_rows());
+    CHECK(first >= 0 && last > first);
+    l = lay_now();
+    CHECK(l->max_scroll > 0);
+    tap(0x23);                                  /* End */
+    l = lay_now();
+    CHECK(enhance_menu_selected() == last && vrow(l, last) && l->scroll == l->max_scroll);
+    tap(0x24);                                  /* Home */
+    l = lay_now();
+    CHECK(enhance_menu_selected() == first && vrow(l, first) && l->scroll == 0);
+    /* RT a page at a time: forward, the selection whole each time, to the
+     * last row. */
+    while (enhance_menu_selected() != prev && guard++ < 40) {
+        int sc = lay_now()->scroll;
+        prev = enhance_menu_selected();
+        press_analog(XBOX_BUTTON_RTRIGGER);
+        l = lay_now();
+        CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+        CHECK(vrow(l, enhance_menu_selected()) != NULL);
+        CHECK(l->scroll >= sc && enhance_menu_selected() >= prev);
+    }
+    CHECK(enhance_menu_selected() == last);
+    tap(0x21);                                  /* PgUp: LT's key */
+    CHECK(enhance_menu_selected() < last && vrow(lay_now(), enhance_menu_selected()));
+    for (int k = 0; k < 40 && enhance_menu_selected() != first; k++)
+        press_analog(XBOX_BUTTON_LTRIGGER);
+    CHECK(enhance_menu_selected() == first && lay_now()->scroll == 0);
+    /* On the rail LT and RT go to the first and last sections, the page
+     * kept until A. */
+    press(XBOX_GAMEPAD_DPAD_UP);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    press_analog(XBOX_BUTTON_RTRIGGER);
+    CHECK(enhance_menu_rail_cursor() != enhance_menu_page());
+    {
+        int cur = enhance_menu_rail_cursor();
+        press_a();
+        CHECK(enhance_menu_page() == cur && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* RS scrolls the detail pane: a long help at ui 2 on the Deck reads to
+ * its end and back, the selection kept (D5, D7). */
+static void test_rs_pane(void)
+{
+    char all[2048], shown[2048], top[2048];
+    int cue = 0, sel, n;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Character detail"));
+    enhance_menu_set_toolbar_focus(0);
+    sel = enhance_menu_selected();
+    lay_now();
+    n = enhance_menu_detail_drawn(all, sizeof all, top, sizeof top, &cue);
+    CHECK(n >= 2 && cue);
+    f_pad[0].Gamepad.sThumbRY = -30000;         /* down */
+    for (int f = 0; f < 120 && cue; f++) {
+        advance(16);
+        poll0();
+        flip();
+        lay_now();
+        enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    }
+    f_pad[0].Gamepad.sThumbRY = 0;
+    advance(16);
+    poll0();
+    flip();
+    lay_now();
+    enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    CHECK(!cue && strcmp(shown, top) != 0);
+    /* The pane's foot is the text's: the last shown line is the last (at
+     * ui 2 the pane holds one line). */
+    {
+        const char *e = strrchr(all, '\n'), *f = strrchr(shown, '\n');
+        e = e ? e + 1 : all;
+        f = f ? f + 1 : shown;
+        CHECK(!strcmp(e, f));
+    }
+    CHECK(enhance_menu_selected() == sel && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    f_pad[0].Gamepad.sThumbRY = 30000;          /* up */
+    for (int f = 0; f < 120; f++) {
+        advance(16);
+        poll0();
+        flip();
+    }
+    f_pad[0].Gamepad.sThumbRY = 0;
+    advance(16);
+    poll0();
+    flip();
+    lay_now();
+    enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    CHECK(!strcmp(shown, top) && cue);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* LB and RB keep each page's place (D6): a mod's page and its selection
+ * come back as left, and B from it then lands on the mod in the list. */
+static void test_page_state(void)
+{
+    int on, mods_page, bm;
+    start_with(ARMED, k_bmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    mods_page = enhance_menu_page();
+    bm = row_index("B mod");
+    CHECK(bm >= 0 && enhance_menu_select_row("B mod"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Enabled"));
+    on = enhance_menu_selected();
+    press_analog(XBOX_BUTTON_BLACK);            /* RB */
+    CHECK(enhance_menu_page() != mods_page);
+    press_analog(XBOX_BUTTON_WHITE);            /* LB */
+    CHECK(enhance_menu_page() == mods_page);
+    CHECK(enhance_menu_selected() == on && row_index("Enabled") == on);
+    pad_b();
+    CHECK(enhance_menu_page() == mods_page && enhance_menu_selected() == bm);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    pad_b();
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    open_menu();
+}
+
+/* The Files reset's dialog: G and B are Go Back, R is Reset (D7). */
+static void test_reset_dialog(void)
+{
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() == 1);
+    CHECK(enhance_menu_unsaved() == 0);
+    advance(160);
+    tap('G');
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0 && enhance_menu_unsaved() == 0);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    tap(0x0D);
+    advance(160);
+    pad_b();
+    CHECK(enhance_menu_dialog() < 0 && enhance_menu_unsaved() == 0);
+    tap(0x0D);
+    advance(160);
+    tap('R');
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    esc_leave();
+    if (enhance_menu_dialog() >= 0) {
+        advance(160);
+        tap('N');
+    }
+    CHECK(!enhance_menu_is_open());
+}
+
+/* D7's footer: the verb first, then the way back as pair 2 on every row
+ * (Sections at a section's root, Back below it), the rail's own set. */
+static void test_footer_pairs(void)
+{
+    char h[512];
+    int n;
+    start_with(ARMED, k_bmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("Scaling filter"));
+    enhance_menu_set_toolbar_focus(0);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_UP);
+    lay_now();
+    n = enhance_menu_footer_hints(h, sizeof h);
+    CHECK(n >= 2);
+    {
+        char *nl = strchr(h, '\n'), *p2 = nl ? nl + 1 : h;
+        CHECK(nl && strstr(p2, "{pad:east}") == p2 && strstr(p2, "Sections") != NULL);
+    }
+    open_detail("B mod");
+    CHECK(enhance_menu_select_row("Enabled"));
+    lay_now();
+    n = enhance_menu_footer_hints(h, sizeof h);
+    {
+        char *nl = strchr(h, '\n'), *p2 = nl ? nl + 1 : h;
+        CHECK(n >= 2 && nl && strstr(p2, "Back") != NULL && strstr(p2, "Sections") == NULL);
+    }
+    enhance_menu_set_toolbar_focus(1);
+    lay_now();
+    n = enhance_menu_footer_hints(h, sizeof h);
+    CHECK(n >= 2 && strstr(h, "Open") != NULL && strstr(h, "Preview") != NULL);
+    open_menu();
+
+    /* A root row with no value control: Left goes to the rail too, its
+     * glyph and B's apart (D7's "◀ Ⓑ Sections"). */
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    enhance_menu_set_toolbar_focus(0);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_UP);
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    lay_now();
+    enhance_menu_footer_hints(h, sizeof h);
+    if (!strstr(h, "{pad:dpad_left} {pad:east} Sections"))
+        printf("footer pairs: %s\n", h);
+    CHECK(strstr(h, "{pad:dpad_left} {pad:east} Sections") != NULL);
+    open_menu();
+
+    /* The rail's cursor is the shown page while the rows have the focus,
+     * after RB as well. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    press_analog(XBOX_BUTTON_BLACK);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_rail_cursor() == enhance_menu_page());
+    open_menu();
+}
+
+/* The pointer's P2 pieces (D7): a header button acts on its release over
+ * it, so a press dragged off does nothing; the scrollbar's thumb drags and
+ * its track pages; a hover on the rail previews its section. */
+static void test_pointer_p2(void)
+{
+    const struct menu_layout *l;
+    struct menu_rect c, th;
+    int sc, page;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    l = lay_now();
+    c = l->hbtn[MENU_HB_CLOSE];
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(c), CY(c));
+    ptr_step();
+    CHECK(enhance_menu_is_open());
+    xbox_InputPointerMove(l->viewport.x + 4, l->viewport.y + 4);
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, l->viewport.x + 4, l->viewport.y + 4);
+    ptr_step();
+    CHECK(enhance_menu_is_open());
+
+    /* The thumb dragged to the track's foot: the last scroll; a click on
+     * the track over it pages up by vis - 1. */
+    l = lay_now();
+    CHECK(l->scrollbar && l->max_scroll > 0);
+    th = l->sb_thumb;
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(th), CY(th));
+    ptr_step();
+    xbox_InputPointerMove(CX(th), l->sb_track.y + l->sb_track.h + 40);
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(th), l->sb_track.y + l->sb_track.h + 40);
+    ptr_step();
+    l = lay_now();
+    CHECK(l->scroll == l->max_scroll);
+    sc = l->scroll;
+    ptr_click(XBOX_POINTER_LEFT, CX(l->sb_track), l->sb_track.y + 1);
+    l = lay_now();
+    CHECK(l->scroll == (sc - (l->vis > 1 ? l->vis - 1 : 1) > 0 ? sc - (l->vis - 1) : 0));
+
+    /* Hover on another section: the rail's cursor, the page kept. */
+    page = enhance_menu_page();
+    for (int i = 0; i < l->nsec; i++) {
+        if (l->sec[i].h <= 0)
+            continue;
+        ptr_move(CX(l->sec[i]), CY(l->sec[i]));
+        if (enhance_menu_rail_cursor() == page)
+            continue;
+        CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR && enhance_menu_page() == page);
+        {
+            int cur = enhance_menu_rail_cursor();
+            ptr_click(XBOX_POINTER_LEFT, CX(l->sec[i]), CY(l->sec[i]));
+            CHECK(enhance_menu_page() == cur);
+        }
+        break;
+    }
+    CHECK(enhance_menu_page() != page);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* Review of P2: the open menu's keys are its own. Home and End page the
+ * menu and must not also fire a game's binding on them (the free camera's
+ * camera.free.reset and .freeze), nor PgUp, PgDn or Tab; closed, they do. */
+static void test_menu_keys_swallow(void)
+{
+    static const char *const k_home[] = { "Home", NULL }, *const k_end[] = { "End", NULL };
+    static const char *const k_pgup[] = { "PageUp", NULL }, *const k_pgdn[] = { "PageDown", NULL };
+    static const char *const k_tab[] = { "Tab", NULL };
+    static const int vks[] = { 0x24, 0x23, 0x21, 0x22, 0x09 };
+    int id[5];
+    start_with(ARMED, k_bmods);
+    id[0] = enhance_action_register("game.home", "Home", k_home);
+    id[1] = enhance_action_register("game.end", "End", k_end);
+    id[2] = enhance_action_register("game.pgup", "PgUp", k_pgup);
+    id[3] = enhance_action_register("game.pgdn", "PgDn", k_pgdn);
+    id[4] = enhance_action_register("game.tab", "Tab", k_tab);
+    advance(16);
+    poll0();                                         /* the table rebuilt */
+    for (int i = 0; i < 5; i++) {
+        CHECK(id[i] >= 0);
+        enhance_action_pressed(id[i]);
+        tap(vks[i]);
+        CHECK(enhance_action_pressed(id[i]) == 1);   /* closed: the game's */
+    }
+    open_menu();
+    CHECK(enhance_menu_is_open());
+    for (int i = 0; i < 5; i++) {
+        tap(vks[i]);
+        CHECK(!enhance_action_pressed(id[i]));
+    }
+    CHECK(enhance_menu_is_open());
+    open_menu();                                     /* F10 still closes */
+    CHECK(!enhance_menu_is_open());
+    tap(0x24);
+    CHECK(enhance_action_pressed(id[0]) == 1);
+}
+
+/* Review of P2: the pointer off the window's top edge mid-drag (the host
+ * captures it while the button is held). The thumb follows it clamped to
+ * the edge, to the top; the release out there ends the grab and the
+ * header press, so a later press never steers the scroll or clicks Close.
+ * The grab and Close cases cover the off-window release and click()'s
+ * clears together: either one alone keeps them passing, so they fail only
+ * with both reverted. The clamp case is the off-window path's alone. */
+static void test_pointer_off_window(void)
+{
+    const struct menu_layout *l;
+    struct menu_rect th;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    tap(0x23);                                   /* End: the last scroll */
+    l = lay_now();
+    CHECK(l->scrollbar && l->scroll == l->max_scroll && l->max_scroll > 0);
+    th = l->sb_thumb;
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(th), CY(th));
+    ptr_step();
+    xbox_InputPointerMove(CX(th), -40);
+    ptr_step();
+    CHECK(lay_now()->scroll == 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(th), -40);
+    ptr_step();
+    /* At the top, a press on the header's empty band (no control under
+     * it), the pointer's first event back in the window, dragged down to
+     * the rows' foot: with the grab left over, the rows followed it as
+     * the thumb. (Any motion with the button up between clears it.) */
+    tap(0x24);
+    l = lay_now();
+    CHECK(l->scroll == 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, l->crumb.x + 2, CY(l->crumb));
+    ptr_step();
+    xbox_InputPointerMove(l->crumb.x + 2, l->viewport.y + l->viewport.h - 4);
+    ptr_step();
+    CHECK(lay_now()->scroll == 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, l->crumb.x + 2, l->viewport.y + l->viewport.h - 4);
+    ptr_step();
+    /* A header press released off the window does nothing, and leaves no
+     * press behind: a later press on the empty band let go over Close is
+     * not Close's click. */
+    l = lay_now();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(l->hbtn[MENU_HB_CLOSE]),
+                            CY(l->hbtn[MENU_HB_CLOSE]));
+    ptr_step();
+    xbox_InputPointerMove(CX(l->hbtn[MENU_HB_CLOSE]), -10);
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(l->hbtn[MENU_HB_CLOSE]), -10);
+    ptr_step();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    /* The next press straight on a row (a header row: no action of its
+     * own), dragged and let go over Close. */
+    CHECK(l->nvrow > 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, l->row[0].r.x + 4, CY(l->row[0].r));
+    ptr_step();
+    xbox_InputPointerMove(CX(l->hbtn[MENU_HB_CLOSE]), CY(l->hbtn[MENU_HB_CLOSE]));
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(l->hbtn[MENU_HB_CLOSE]),
+                            CY(l->hbtn[MENU_HB_CLOSE]));
+    ptr_step();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* Review of P2: a rail hover is a preview that never lingers (D6). The
+ * pointer leaving the rail for the rows' column gives the rows the focus
+ * back and the cursor goes home; a pad press first makes the rail the
+ * user's, and then leaving it with the pointer keeps it. */
+static void test_rail_hover_ends(void)
+{
+    const struct menu_layout *l;
+    int page, i, other = -1;
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    page = enhance_menu_page();
+    l = lay_now();
+    for (i = 0; i < l->nsec && other < 0; i++)
+        if (l->sec[i].h > 0 && i != 0) {
+            ptr_move(CX(l->sec[i]), CY(l->sec[i]));
+            if (enhance_menu_rail_cursor() != page)
+                other = i;
+        }
+    CHECK(other >= 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    /* Into the panel's empty header band: not the rail, not a row. */
+    ptr_move(l->crumb.x + 2, CY(l->crumb));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_rail_cursor() == page && enhance_menu_page() == page);
+    /* Hover again, then a pad Down on the rail: the rail is the user's. */
+    ptr_move(CX(l->sec[other]), CY(l->sec[other]));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    ptr_move(l->crumb.x + 4, CY(l->crumb));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    open_menu();
+}
+
+/* Review of P2: the toggle's frame skips the menu's input step, so a
+ * release button going down in that frame (Start with F10, or a bare
+ * menu.open on such a button where the game leaves it unmapped) was a
+ * fresh press at the next, armed, and its release was Close: Go Back in
+ * the leave dialog the toggle had just opened. What is held at the toggle
+ * is spent. */
+static void test_start_toggle(void)
+{
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_is_open());
+    change_scale();
+    CHECK(enhance_menu_unsaved() == 1);
+    xbox_InputKeyEvent(VK_F10, 1);
+    hold_btn(XBOX_GAMEPAD_START, 1);
+    advance(16);
+    poll0();
+    flip();
+    xbox_InputKeyEvent(VK_F10, 0);
+    for (int i = 0; i < 12; i++) {
+        advance(20);
+        poll0();
+    }
+    CHECK(enhance_menu_dialog() == 2);
+    hold_btn(XBOX_GAMEPAD_START, 0);
+    for (int i = 0; i < 4; i++) {
+        advance(16);
+        poll0();
+    }
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() == 2);
+    tap('N');
+    CHECK(!enhance_menu_is_open());
+}
+
+/* Re-review of P2: a swallowed key press is spent until its release, not
+ * just while the menu reads it. Home held through F10's close, G held
+ * through the dialog's Go Back, and F5 (padrec.stop) held while the pad
+ * closes the menu fire nothing after; let go and pressed again, they
+ * fire. */
+static void key_frames(int n)
+{
+    for (int i = 0; i < n; i++) {
+        advance(16);
+        poll0();
+        flip();
+    }
+}
+
+static void test_menu_keys_held(void)
+{
+    static const char *const k_home[] = { "Home", NULL }, *const k_g[] = { "G", NULL };
+    const char *out;
+    int home, g;
+    start_with(ARMED, k_mods);
+    home = enhance_action_register("game.home", "Home", k_home);
+    g = enhance_action_register("game.g", "G", k_g);
+    CHECK(home >= 0 && g >= 0);
+    key_frames(1);
+
+    /* Home held through F10. */
+    open_menu();
+    xbox_InputKeyEvent(0x24, 1);
+    key_frames(2);
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+    key_frames(30);
+    CHECK(!enhance_action_pressed(home));
+    xbox_InputKeyEvent(0x24, 0);
+    key_frames(2);
+    CHECK(!enhance_action_pressed(home));
+    tap(0x24);
+    CHECK(enhance_action_pressed(home) == 1);
+
+    /* G held through Go Back: the menu reads G only in the dialog. */
+    open_menu();
+    change_scale();
+    esc_leave();
+    CHECK(enhance_menu_dialog() == 2);
+    advance(160);
+    xbox_InputKeyEvent('G', 1);
+    key_frames(2);
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    key_frames(30);
+    CHECK(!enhance_action_pressed(g));
+    xbox_InputKeyEvent('G', 0);
+    key_frames(2);
+    tap('G');
+    CHECK(enhance_action_pressed(g) == 1);
+    enhance_menu_revert();
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+
+    /* F5 held while the pad's Start closes the menu: no padrec.stop. */
+    open_menu();
+    xbox_InputKeyEvent(0x74, 1);
+    key_frames(2);
+    capture_begin();
+    press(XBOX_GAMEPAD_START);
+    key_frames(30);
+    out = capture_end();
+    CHECK(!enhance_menu_is_open());
+    CHECK(strstr(out, "padrec.stop") == NULL);
+    xbox_InputKeyEvent(0x74, 0);
+    key_frames(2);
+    capture_begin();
+    tap(0x74);
+    key_frames(2);
+    out = capture_end();
+    CHECK(strstr(out, "padrec.stop") != NULL);
+}
+
+/* The menu reads S only with Ctrl, or in the leave dialog: a bare S
+ * binding (here with the left stick's S moved off it) fires with the menu
+ * open. An S that went down with Ctrl stays the menu's when Ctrl goes
+ * first. Files' reset dialog reads R and G, not N and S. */
+static void test_menu_bare_s(void)
+{
+    static const char *const k_s[] = { "S", NULL }, *const k_n[] = { "N", NULL };
+    int s, n;
+    start_with(ARMED "[input.bindings]\nleft_stick_down = \"F11\"\n", k_mods);
+    s = enhance_action_register("game.s", "S", k_s);
+    n = enhance_action_register("game.n", "N", k_n);
+    CHECK(s >= 0 && n >= 0);
+    key_frames(1);
+    open_menu();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    tap('S');
+    CHECK(enhance_action_pressed(s) == 1);
+
+    xbox_InputKeyEvent(XBOX_VK_CONTROL, 1);
+    xbox_InputKeyEvent('S', 1);
+    key_frames(2);
+    xbox_InputKeyEvent(XBOX_VK_CONTROL, 0);
+    key_frames(10);
+    CHECK(!enhance_action_pressed(s));
+    xbox_InputKeyEvent('S', 0);
+    key_frames(2);
+    tap('S');
+    CHECK(enhance_action_pressed(s) == 1);
+
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() == 1);
+    advance(160);
+    tap('N');
+    CHECK(enhance_action_pressed(n) == 1 && enhance_menu_dialog() == 1);
+    tap('S');
+    CHECK(enhance_action_pressed(s) == 1 && enhance_menu_dialog() == 1);
+    tap('G');
+    CHECK(enhance_menu_dialog() < 0);
+    open_menu();
+}
+
 static void test_mods_list_ctl(void)
 {
     for (int inl = 0; inl < 2; inl++) {
@@ -6790,10 +7641,6 @@ static void test_input_rules(void)
     CHECK(!menu_pointer_moved(10, 10, 11, 9, 1.0f));
     CHECK(menu_pointer_moved(10, 10, 12, 10, 1.0f));
     CHECK(menu_pointer_moved(10, 10, 10, 8, 1.0f));
-    CHECK(!menu_tip_due(ENHANCE_DEV_PAD, 0, 5000));
-    CHECK(menu_tip_due(ENHANCE_DEV_PAD, 1000, 1350));
-    CHECK(!menu_tip_due(ENHANCE_DEV_MOUSE, 1000, 1350));
-    CHECK(menu_tip_due(ENHANCE_DEV_MOUSE, 1000, 1500));
 }
 
 /* ---- Files: import and export (design D6) ------------------------------ */
@@ -6865,6 +7712,47 @@ static void files_unit(void)
         CHECK(strstr(x, "scale = 2\r\n") != NULL);
         free(x);
     }
+}
+
+/* While a name is being typed (the rename field, the on-screen keys)
+ * every key is the text's: name_begin quiets the actions layer, so a
+ * game's key binding, a letter or not, stays quiet, and fires again once
+ * the edit ends ('1' is the guest's left trigger, so only P and F12
+ * bind). */
+static void test_name_keys_swallow(void)
+{
+    static const char *const k_p[] = { "P", NULL }, *const k_f12[] = { "F12", NULL };
+    static const int vks[] = { 'P', 0x7B };
+    int id[2];
+    files_unit();
+    start_with(ARMED, k_mods);
+    id[0] = enhance_action_register("game.p", "P", k_p);
+    id[1] = enhance_action_register("game.f12", "F12", k_f12);
+    advance(16);
+    poll0();                                         /* the table rebuilt */
+    for (int i = 0; i < 2; i++) {
+        CHECK(id[i] >= 0);
+        enhance_action_pressed(id[i]);
+        tap(vks[i]);
+        CHECK(enhance_action_pressed(id[i]) == 1);
+    }
+    open_menu();
+    files_open("Export settings");
+    CHECK(enhance_menu_select_row("Export here as"));
+    tap(0x0D);
+    CHECK(xbox_InputTextActive());
+    for (int i = 0; i < 2; i++) {
+        tap(vks[i]);
+        CHECK(!enhance_action_pressed(id[i]));
+    }
+    tap(0x1B);                                       /* the edit ends */
+    CHECK(!xbox_InputTextActive() && enhance_menu_is_open());
+    for (int i = 0; i < 2; i++) {
+        tap(vks[i]);
+        CHECK(enhance_action_pressed(id[i]) == 1);
+    }
+    open_menu();
+    CHECK(!enhance_menu_is_open());
 }
 
 static void test_files_export(void)
@@ -8543,6 +9431,8 @@ int main(int argc, char **argv)
     test_owner_table();
     test_pad_regions();
     test_pointer_motion();
+    test_pointer_placed_on_open();
+    test_dialog_body_wraps();
     test_pointer_clicks();
     test_ctl_glyphs();
     test_ctl_reset();
@@ -8561,6 +9451,18 @@ int main(int argc, char **argv)
     test_wrap_mid_word();
     test_one_step();
     test_held_down();
+    test_page_moves();
+    test_rs_pane();
+    test_page_state();
+    test_reset_dialog();
+    test_footer_pairs();
+    test_pointer_p2();
+    test_menu_keys_swallow();
+    test_menu_keys_held();
+    test_menu_bare_s();
+    test_pointer_off_window();
+    test_rail_hover_ends();
+    test_start_toggle();
     test_mods_list_ctl();
     test_label_room();
     test_first_row_pointer();
@@ -8577,6 +9479,7 @@ int main(int argc, char **argv)
     test_hints_key();
     test_osk();
     test_input_rules();
+    test_name_keys_swallow();
     test_files_export();
     test_files_import();
     test_files_folders();

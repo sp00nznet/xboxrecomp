@@ -255,9 +255,29 @@ static void test_threads(void)
     CHECK(wheel > 0, "wheel steps arrived");
 }
 
+/* A host placement (the capture's end) moves the pointer and says so. */
+static void test_place(void)
+{
+    struct xbox_pointer p;
+    xbox_InputPointerReset();
+    xbox_InputPointerTake(&p);
+    CHECK(p.placed == 0, "no placement at the start (%u)", (unsigned)p.placed);
+    xbox_InputPointerMove(10, 20);
+    xbox_InputPointerTake(&p);
+    CHECK(p.placed == 0 && p.seq == 1, "a move is no placement (%u)", (unsigned)p.placed);
+    xbox_InputPointerPlace(320, 200);
+    xbox_InputPointerTake(&p);
+    CHECK(p.x == 320 && p.y == 200 && p.placed == 1 && p.seq == 2, "placed %d,%d %u seq %u",
+          p.x, p.y, (unsigned)p.placed, (unsigned)p.seq);
+    xbox_InputPointerReset();
+    xbox_InputPointerTake(&p);
+    CHECK(p.placed == 0, "reset clears placements (%u)", (unsigned)p.placed);
+}
+
 int main(void)
 {
     test_win32();
+    test_place();
     test_presses();
     test_sdl();
     test_threads();

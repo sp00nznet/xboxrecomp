@@ -1483,13 +1483,29 @@ static void shaders_check(void)
 }
 static int s_scroll[PAGE_COUNT];
 static int s_mod_sub = -1;          /* the mod whose items the Mods page lists */
-static int s_confirm;               /* the Reset row asks again */
-/* D9a: the unsaved-changes dialog; while on it takes every event. */
+/* The Mods list's selection and scroll while a mod's page is open: the
+ * page uses s_sel[PAGE_MODS] for its own rows, and B gives the list back
+ * its row (D6's per-page state; it took the mod's index for a row). */
+static int s_mods_list_sel, s_mods_list_scroll;
+/* D9a: the modal dialog; while on it takes every event. DLG_LEAVE asks
+ * before leaving with unsaved changes (its buttons DLG_DISCARD, DLG_SAVE,
+ * DLG_BACK); DLG_RESET is the Files page's "Reset everything?" (D7; its
+ * buttons DLG_RESET_YES and DLG_RESET_BACK). */
+enum { DLG_LEAVE, DLG_RESET };
 enum { DLG_DISCARD, DLG_SAVE, DLG_BACK, DLG_BUTTONS };
+enum { DLG_RESET_YES, DLG_RESET_BACK, DLG_RESET_BUTTONS };
 #define DLG_SWALLOW_MS 150u  /* = REPEAT_FIRST: the key that opened it waits */
+/* The dialog's glyph hints in the latest device's family (D7). */
+static char s_dlg_hint[96];
+/* The dialog's body as drawn: wrapped to its width, lines joined by
+ * newlines (lay_compute). */
+static char s_dlg_shown[1024];
+/* The most body lines the dialog shows; past them the last one ends in an
+ * ellipsis (D11.7). */
+#define DLG_LINES_MAX 8
 
 static struct {
-    int on, focus;
+    int on, focus, kind;
     int failed;             /* Exit and Save failed: inert until reopened */
     uint64_t t0;
     char err[160];          /* a failed Exit and Save's reason */
@@ -1498,8 +1514,28 @@ static struct {
 
 static int s_hints;                 /* enum menu_hints (D11), overlay.menu_hints */
 static int s_size;                  /* enum menu_size (D2), overlay.menu_size */
-static int s_focus;                 /* enum menu_focus (D3): where the pad and keys act */
+static int s_focus;                 /* enum menu_focus (D6): where the pad and keys act */
+/* The rail's cursor (D6): the section Up and Down preview in the rail, the
+ * pane naming it; A, Right or a click opens it. Apart from s_page, which
+ * the header and the rows always show; reset to it whenever the focus
+ * enters or leaves the rail, so an idle preview never lingers. */
+static int s_rail_cur;
 static int s_foot_sel;              /* MENU_FB_* while the footer has the focus */
+/* The detail pane's scroll (D5): its first line shown. RS and the wheel
+ * over it move it a line; a new subject (another row, section or focus)
+ * starts it at the top. The last draw's line count and subject. */
+static int s_pane_top, s_pane_nl, s_pane_vis;
+static int s_pane_key[6];
+/* The header button under the pointer, and the one the left button went
+ * down on (D7: hover and pressed states); -1 for none. */
+static int s_hb_hover = -1, s_hb_press = -1;
+/* The scrollbar thumb's drag (D7): the pointer's offset into the thumb,
+ * -1 while none. */
+static int s_sb_grab = -1;
+/* The pointer's hover moved the focus to the rail (a preview, D6): leaving
+ * the rail gives it back, an idle preview never lingers. A key or pad
+ * press makes the rail the user's (dev_set clears it). */
+static int s_rail_hover;
 static int s_need_draw;
 static char s_status[320];
 static uint64_t s_status_t, s_now;
@@ -1552,6 +1588,8 @@ static int s_kbd_seen;
  * wheel's own scroll (the selection stays; the next key re-anchors it). */
 static uint32_t s_ptr_seq;
 static int s_ptr_ax, s_ptr_ay, s_ptr_x = -1, s_ptr_y = -1;
+/* The host's cursor placements seen (pointer.h). */
+static uint32_t s_ptr_placed;
 static unsigned s_ptr_btn;
 static int s_drag_row = -1;
 static int s_free_scroll;
@@ -1570,7 +1608,7 @@ static int s_lay_ok;
     } while (0)
 
 static const char *const k_dev_name[] = {"pad", "keyboard", "mouse"};
-static const char *const k_focus_name[] = {"content", "toolbar", "footer", "header"};
+static const char *const k_focus_name[] = {"content", "toolbar", "footer"};
 
 static int menu_device(void)
 {
@@ -1587,6 +1625,10 @@ static void dev_set(int kbd)
     if (kbd)
         s_kbd_seen = 1;
     xbox_InputMouseCursorHide(1);
+    /* The header's hover goes with the pointer (the pane said its text). */
+    s_hb_hover = -1;
+    s_hb_press = -1;
+    s_rail_hover = 0;
     if (menu_device() != was) {
         MTRACE("device %s\n", k_dev_name[menu_device()]);
         s_need_draw = 1;
@@ -1611,9 +1653,13 @@ static void focus_to(int f)
         return;
     MTRACE("focus %s -> %s\n", k_focus_name[s_focus], k_focus_name[f]);
     s_focus = f;
+    /* Into the rail on the shown section; out of it, the preview drops. */
+    s_rail_cur = s_page;
     s_need_draw = 1;
 }
 static uint64_t s_dir_next, s_close_t, s_draw_t;
+static int s_rs_dir;                /* the right stick's held scroll event, 0 none */
+static uint64_t s_rs_next;
 static uint64_t s_extra_t[INPUT_SRC_COUNT];
 static int s_snap_on, s_stats_on;
 static int s_draw_w, s_draw_h;
@@ -3224,9 +3270,8 @@ static void build_rows(void)
         if (s_nrow)
             snprintf(s_row[s_nrow - 1].help, sizeof s_row[s_nrow - 1].help,
                      "Save (the footer, Y or F5) writes the changes here");
-        r = row_add(R_RESET, -1, 1, s_confirm ? "Reset everything? A / Enter: yes" : "Reset to defaults");
+        r = row_add(R_RESET, -1, 1, "Reset to defaults");
         if (r) {
-            snprintf(r->value, sizeof r->value, "%s", s_confirm ? "B / Esc: no" : "");
             snprintf(r->help, sizeof r->help,
                      "Every setting, binding and shader back to stock; Save keeps it");
         }
@@ -6456,13 +6501,19 @@ int enhance_menu_open(uint64_t now_ms)
     /* D3: the focus starts in the content, as before; the pointer's place
      * now is no motion, so a resting mouse takes nothing. */
     focus_to(MENU_FOCUS_CONTENT);
+    s_rail_cur = s_page;
     s_free_scroll = 0;
     s_drag_row = -1;
     s_hover_row = -1;
+    s_hb_hover = s_hb_press = -1;
+    s_rail_hover = 0;
+    s_sb_grab = -1;
+    s_pane_top = 0;
     {
         struct xbox_pointer pt;
         xbox_InputPointerTake(&pt);
         s_ptr_seq = pt.seq;
+        s_ptr_placed = pt.placed;
         s_ptr_ax = s_ptr_x = pt.x;
         s_ptr_ay = s_ptr_y = pt.y;
         s_ptr_btn = pt.buttons;
@@ -6480,7 +6531,6 @@ int enhance_menu_open(uint64_t now_ms)
         MTRACE("open device %s\n", k_dev_name[menu_device()]);
     }
     xbox_InputMouseCursorHide(1);
-    s_confirm = 0;
     s_dlg.on = 0;
     s_rel_armed = s_rel_taint = 0;
     cap_phase(CAP_OFF);
@@ -6517,7 +6567,6 @@ void enhance_menu_close(void)
     s_dlg.on = 0;
     cap_phase(CAP_OFF);
     name_end();
-    s_confirm = 0;
     snapshot_use(0);
     stats_page_use();
     nv2a_overlay_hide(NV2A_OVL_MENU);
@@ -6528,6 +6577,12 @@ int enhance_menu_is_open(void)
     return __atomic_load_n(&s_state, __ATOMIC_RELAXED) == ST_OPEN;
 }
 
+/* A section, from the rail or LB/RB (D6). Each page keeps its own state
+ * across the switch, as it was left: the selected row and the scroll
+ * (s_sel, s_scroll), a mod's page, the Shaders sub-list, the browser's
+ * folder and a recording's page, so LB then RB comes back to the same
+ * place. Only what waits on an answer drops: a confirm reads as No, and
+ * a name being typed is dropped. */
 static void page_to(int p)
 {
     /* A hidden page is stepped over in the direction of travel. */
@@ -6536,31 +6591,32 @@ static void page_to(int p)
     for (int k = 0; k < PAGE_COUNT && !page_shown(p); k++)
         p = (p + d + PAGE_COUNT) % PAGE_COUNT;
     s_page = p;
-    s_mod_sub = -1;
-    s_confirm = 0;
     s_free_scroll = 0;
     name_end();
-    sh_reset_state();
-    files_close();
+    s_sh_conf = 0;
+    s_sh_want = 0;
+    if (s_fb_view == FBV_ASK) {
+        fb_export_answer(&s_fbx, 0);
+        s_fb_view = FBV_BROWSE;
+    }
+    s_pr_del = 0;
+    s_pr_confirm = 0;
     if (p == PAGE_SHADERS)
         shader_edit_refresh();
-    padrec_sub_close();
     if (p == PAGE_RECORDINGS)
         padrec_relist();
     stats_page_use();
 }
 
-/* The next selectable row in direction d; 0 at either end (Q11: no wrap,
- * Down past the last row goes to the footer instead). */
-static int move_sel(int d)
+/* The rail's cursor d shown sections from p, round. */
+static int rail_step(int p, int d)
 {
-    int *sel = &s_sel[s_page];
-    for (int i = *sel + d; i >= 0 && i < s_nrow; i += d)
-        if (s_row[i].sel) {
-            *sel = i;
-            return 1;
-        }
-    return 0;
+    for (int k = 0; k < PAGE_COUNT; k++) {
+        p = (p + d + PAGE_COUNT) % PAGE_COUNT;
+        if (page_shown(p))
+            break;
+    }
+    return p;
 }
 
 static void change_slot(struct slot *s, int dir, int ok)
@@ -6858,7 +6914,6 @@ void enhance_menu_revert(void)
     sh_reset_state();
     /* An import's kept keys were never written: dropped with the rest. */
     s_nkept = 0;
-    s_confirm = 0;
     s_need_draw = 1;
 }
 
@@ -6972,6 +7027,14 @@ static int page_unsaved(int p)
 static const char *const k_dlg_button[DLG_BUTTONS] = {
     "Exit without saving", "Exit and Save", "Go Back"
 };
+static const char *const k_dlg_reset_button[DLG_RESET_BUTTONS] = { "Reset", "Go Back" };
+
+static int dlg_buttons(void);
+
+static const char *dlg_button(int b)
+{
+    return s_dlg.kind == DLG_RESET ? k_dlg_reset_button[b] : k_dlg_button[b];
+}
 
 /* Exit and Save does nothing where nothing can be written. */
 static int dlg_save_off(void)
@@ -7043,9 +7106,32 @@ static void dlg_open(void)
     s_dlg.t0 = s_now;
     s_dlg.failed = 0;
     s_dlg.err[0] = 0;
-    s_confirm = 0;
+    s_dlg.kind = DLG_LEAVE;
     dlg_compose();
     s_need_draw = 1;
+}
+
+/* The Files page's Reset to defaults (D7): the modal dialog, Go Back
+ * focused, so a reflex A never resets; it replaced a row whose label
+ * turned into the question with "A / Enter" and "B / Esc" spelled out. */
+static void dlg_open_reset(void)
+{
+    s_dlg.on = 1;
+    s_dlg.kind = DLG_RESET;
+    s_dlg.focus = DLG_RESET_BACK;
+    s_dlg.t0 = s_now;
+    s_dlg.failed = 0;
+    s_dlg.err[0] = 0;
+    snprintf(s_dlg.body, sizeof s_dlg.body,
+             "Every setting, binding and shader goes back to stock.\n"
+             "Save keeps it; leaving without saving drops it.");
+    s_need_draw = 1;
+}
+
+/* The dialog's buttons: three to leave, two to reset. */
+static int dlg_buttons(void)
+{
+    return s_dlg.kind == DLG_RESET ? DLG_RESET_BUTTONS : DLG_BUTTONS;
 }
 
 /* Every way out of the menu but a host quit: ask while anything is
@@ -7060,6 +7146,13 @@ static void leave_request(void)
 
 static void dlg_activate(int b)
 {
+    if (s_dlg.kind == DLG_RESET) {
+        s_dlg.on = 0;
+        if (b == DLG_RESET_YES)
+            reset_all();
+        s_need_draw = 1;
+        return;
+    }
     switch (b) {
     case DLG_DISCARD:
         enhance_menu_revert();
@@ -7106,7 +7199,7 @@ static int dlg_event(enum enhance_menu_event ev)
         break;
     case ENHANCE_EV_RIGHT:
     case ENHANCE_EV_DOWN:
-        if (s_dlg.focus < DLG_BUTTONS - 1)
+        if (s_dlg.focus < dlg_buttons() - 1)
             s_dlg.focus++;
         break;
     case ENHANCE_EV_OK:
@@ -7116,7 +7209,7 @@ static int dlg_event(enum enhance_menu_event ev)
     case ENHANCE_EV_CANCEL:
     case ENHANCE_EV_CLOSE:
         /* Asking to leave again never picks for the player. */
-        dlg_activate(DLG_BACK);
+        dlg_activate(s_dlg.kind == DLG_RESET ? DLG_RESET_BACK : DLG_BACK);
         break;
     default:
         /* Y (Save) is no shortcut here: a reflex Y never closes the menu. */
@@ -7127,19 +7220,34 @@ static int dlg_event(enum enhance_menu_event ev)
 }
 
 /* The keyboard's own dialog keys: Tab and Shift+Tab move focus, N, S and
- * G are the buttons' access keys. 1 when the key was the dialog's. */
+ * G (R and G to reset) are the buttons' access keys. 1 when the key was
+ * the dialog's. */
 static int dlg_key(int vk, int shift)
 {
+    int reset = s_dlg.kind == DLG_RESET;
     if (!dlg_ready())
         return 0;
     switch (vk) {
     case 0x09:
-        if (shift ? s_dlg.focus > 0 : s_dlg.focus < DLG_BUTTONS - 1)
+        if (shift ? s_dlg.focus > 0 : s_dlg.focus < dlg_buttons() - 1)
             s_dlg.focus += shift ? -1 : 1;
         break;
-    case 'N': dlg_activate(DLG_DISCARD); break;
-    case 'S': dlg_activate(DLG_SAVE); break;
-    case 'G': dlg_activate(DLG_BACK); break;
+    case 'N':
+        if (reset)
+            return 0;
+        dlg_activate(DLG_DISCARD);
+        break;
+    case 'S':
+        if (reset)
+            return 0;
+        dlg_activate(DLG_SAVE);
+        break;
+    case 'R':
+        if (!reset)
+            return 0;
+        dlg_activate(DLG_RESET_YES);
+        break;
+    case 'G': dlg_activate(reset ? DLG_RESET_BACK : DLG_BACK); break;
     default: return 0;
     }
     s_need_draw = 1;
@@ -7200,6 +7308,137 @@ static int first_focusable(void)
     return -1;
 }
 
+static const struct enhance_item *row_item(const struct row *rw, const struct slot **sl);
+
+/* Left and Right act on the row (D7): a value control (a toggle, a range,
+ * a choice, the Mods list's switch) or a stage's move. Left on any other
+ * row at a section's root goes to the rail. */
+static int row_steps(const struct row *r)
+{
+    const struct slot *sl;
+    const struct enhance_item *it;
+    if (!r)
+        return 0;
+    if (r->type == R_MOD || r->type == R_STAGE)
+        return 1;
+    it = row_item(r, &sl);
+    return it && (it->kind == ENHANCE_ITEM_TOGGLE || it->kind == ENHANCE_ITEM_RANGE
+                  || it->kind == ENHANCE_ITEM_CHOICE);
+}
+
+/* B backs out of something on this page (D6): a mod's page, a Shaders
+ * sub-list or ask, the browser, a recording's page or ask. Else the page
+ * is at its root, where B goes to the rail. */
+static int sub_level(void)
+{
+    return (s_page == s_fb_page && s_fb_view != FBV_OFF)
+        || (s_page == PAGE_SHADERS && (s_sh_sub != SH_MAIN || s_sh_conf))
+        || (s_page == PAGE_MODS && s_mod_sub >= 0)
+        || (s_page == PAGE_RECORDINGS && (s_pr_sub[0] || s_pr_del || s_pr_confirm));
+}
+
+/* The layout of the rows as they stand, as the next draw would lay them
+ * out: the pad's moves read the view from it (enhance_menu_draw). */
+static void lay_compute(void);
+static unsigned char s_rfoc[ROWS_MAX];    /* the rows Up and Down can select */
+static struct menu_layout_in s_lay_in;
+
+static void content_apply(struct menu_move m)
+{
+    switch (m.kind) {
+    case MENU_MOVE_SELECT:
+        /* The scroll the move names (a page's), which the row then holds
+         * in view. */
+        s_sel[s_page] = m.sel;
+        s_scroll[s_page] = m.scroll;
+        s_free_scroll = 0;
+        break;
+    case MENU_MOVE_SCROLL:
+        /* The selection stays; the next move counts from the view. */
+        s_scroll[s_page] = m.scroll;
+        s_free_scroll = 1;
+        break;
+    case MENU_MOVE_RAIL:
+        s_free_scroll = 0;
+        focus_to(MENU_FOCUS_TOOLBAR);
+        break;
+    default:
+        /* Q11: past the last row, the footer, on Save when there is
+         * something to save. */
+        s_free_scroll = 0;
+        s_foot_sel = enhance_menu_unsaved() > 0 ? MENU_FB_SAVE : MENU_FB_CANCEL;
+        focus_to(MENU_FOCUS_FOOTER);
+        break;
+    }
+    MTRACE("move %d sel %d scroll %d\n", m.kind, s_sel[s_page], s_scroll[s_page]);
+}
+
+/* Up (-1) and Down (1) in the rows (D6, D7): menu_layout_move. */
+static void content_move(int d)
+{
+    static struct menu_layout at;   /* kilobytes: off the stack */
+    lay_compute();
+    content_apply(menu_layout_move(&s_lay_in, &s_lay, s_rfoc, d, &at));
+}
+
+/* The page LT (-1) and RT (1) go: a view's worth (D7), onto its first or
+ * last focusable row. One function per page could take its own way here
+ * (the Controls page's group headers); every page now pages by
+ * the view. */
+static void content_page(int d)
+{
+    static struct menu_layout at;   /* kilobytes: off the stack */
+    lay_compute();
+    switch (s_page) {
+    default:
+        content_apply(menu_layout_page(&s_lay_in, &s_lay, s_rfoc, d, &at));
+        break;
+    }
+}
+
+/* Home (-1) and End (1): the first or last focusable row; on a page with
+ * none (the page item) the top or the foot of the rows. */
+static void content_end(int d)
+{
+    int i = -1;
+    for (int k = 0; k < s_nrow; k++)
+        if (s_row[d < 0 ? k : s_nrow - 1 - k].sel) {
+            i = d < 0 ? k : s_nrow - 1 - k;
+            break;
+        }
+    if (i >= 0) {
+        s_sel[s_page] = i;
+        s_free_scroll = 0;
+        return;
+    }
+    lay_compute();
+    s_scroll[s_page] = d < 0 ? 0 : s_lay.max_scroll;
+    s_free_scroll = 1;
+}
+
+/* RS (D5, D7): the detail pane a line up (-1) or down (1), as far as its
+ * last line. Without a pane (hints inline or off) the rows scroll, as
+ * the wheel does: RS is the pad's only way to scroll them freely. */
+static void pane_scroll(int d)
+{
+    if (s_hints == MENU_HINTS_DETAIL && s_lay_ok && s_lay.detail_lines > 0) {
+        int max = s_pane_nl - s_pane_vis;
+        s_pane_top += d;
+        if (s_pane_top > max)
+            s_pane_top = max;
+        if (s_pane_top < 0)
+            s_pane_top = 0;
+        return;
+    }
+    lay_compute();
+    s_scroll[s_page] += d;
+    if (s_scroll[s_page] > s_lay.max_scroll)
+        s_scroll[s_page] = s_lay.max_scroll;
+    if (s_scroll[s_page] < 0)
+        s_scroll[s_page] = 0;
+    s_free_scroll = 1;
+}
+
 /* D3's focusable rows: when a key or pad move lands the selection on the
  * page's first focusable row (Up to it, a page or a mod's page opened on
  * it), the next layout scrolls to the top once, so the header and the
@@ -7233,26 +7472,42 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
     if (s_dlg.on)
         return dlg_event(ev);
     build_rows();
-    /* D3's regions: the toolbar and the footer take the section buttons;
-     * the global ones (Save, Cancel, the size and hints, LB/RB) fall
+    /* D6's regions: the rail and the footer take the section buttons; the
+     * global ones (Save, Cancel, Close, the size and hints, RS) fall
      * through to the switch below, the same on every region. */
     if (s_focus == MENU_FOCUS_TOOLBAR) {
         switch (ev) {
         case ENHANCE_EV_UP:
-        case ENHANCE_EV_PAGE_PREV:
-            page_to(s_page - 1);
-            return 1;
         case ENHANCE_EV_DOWN:
-        case ENHANCE_EV_PAGE_NEXT:
-            page_to(s_page + 1);
+            /* A preview: the pane names the section, the rows stay. */
+            s_rail_cur = rail_step(s_rail_cur, ev == ENHANCE_EV_UP ? -1 : 1);
+            return 1;
+        case ENHANCE_EV_PAGE_UP:
+        case ENHANCE_EV_HOME:
+            s_rail_cur = rail_step(PAGE_COUNT - 1, 1);
+            return 1;
+        case ENHANCE_EV_PAGE_DOWN:
+        case ENHANCE_EV_END:
+            s_rail_cur = rail_step(0, -1);
             return 1;
         case ENHANCE_EV_OK:
         case ENHANCE_EV_RIGHT:
-            /* Into the section on the row it remembers. */
+            /* The commit: into the cursor's section on the row it
+             * remembers. */
+            if (s_rail_cur != s_page)
+                page_to(s_rail_cur);
             focus_to(MENU_FOCUS_CONTENT);
             return 1;
         case ENHANCE_EV_BACK:
-            leave_request();
+            /* Back to the rows of the page shown; never a leave (D6: a
+             * reflex second B used to close the menu from here). */
+            focus_to(MENU_FOCUS_CONTENT);
+            return 1;
+        case ENHANCE_EV_PAGE_PREV:
+        case ENHANCE_EV_PAGE_NEXT:
+            /* A commit that stays in the rail. */
+            page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
+            s_rail_cur = s_page;
             return 1;
         case ENHANCE_EV_LEFT:
         case ENHANCE_EV_CLEAR:
@@ -7275,44 +7530,57 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
         case ENHANCE_EV_BACK:
             focus_to(MENU_FOCUS_CONTENT);
             return 1;
+        case ENHANCE_EV_PAGE_PREV:
+        case ENHANCE_EV_PAGE_NEXT:
+            page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
+            focus_to(MENU_FOCUS_CONTENT);
+            return 1;
         case ENHANCE_EV_DOWN:
         case ENHANCE_EV_CLEAR:
+        case ENHANCE_EV_PAGE_UP:
+        case ENHANCE_EV_PAGE_DOWN:
+        case ENHANCE_EV_HOME:
+        case ENHANCE_EV_END:
             return 1;
         default:
             break;
         }
-    } else if (ev == ENHANCE_EV_UP || ev == ENHANCE_EV_DOWN || ev == ENHANCE_EV_LEFT
-               || ev == ENHANCE_EV_RIGHT || ev == ENHANCE_EV_OK || ev == ENHANCE_EV_CLEAR) {
+    } else if (ev == ENHANCE_EV_LEFT || ev == ENHANCE_EV_RIGHT || ev == ENHANCE_EV_OK
+               || ev == ENHANCE_EV_CLEAR) {
         if (re_anchor())
             return 1;
     }
     r = s_nrow ? &s_row[s_sel[s_page]] : NULL;
     if (r && !r->sel)
         r = NULL;
-    /* Leaving the Reset row or answering anything but OK cancels the ask. */
-    if (s_confirm && !(r && r->type == R_RESET && ev == ENHANCE_EV_OK)) {
-        s_confirm = 0;
-        if (ev == ENHANCE_EV_BACK)
-            return 1;
-    }
-    if (s_sh_conf && !(r && sh_confirming(r->type, r->ref) && ev == ENHANCE_EV_OK)) {
+    /* Leaving a remove's row or answering anything but OK cancels the ask. */
+    if (s_sh_conf && !(r && sh_confirming(r->type, r->ref) && ev == ENHANCE_EV_OK)
+        && ev != ENHANCE_EV_SCROLL_UP && ev != ENHANCE_EV_SCROLL_DOWN) {
         s_sh_conf = 0;
         if (ev == ENHANCE_EV_BACK)
             return 1;
     }
     switch (ev) {
-    case ENHANCE_EV_UP: move_sel(-1); break;
+    case ENHANCE_EV_UP:
     case ENHANCE_EV_DOWN:
-        if (!move_sel(1)) {
-            /* Q11: past the last row, the footer, on Save when there is
-             * something to save. */
-            s_foot_sel = enhance_menu_unsaved() > 0 ? MENU_FB_SAVE : MENU_FB_CANCEL;
-            focus_to(MENU_FOCUS_FOOTER);
-        }
+        content_move(ev == ENHANCE_EV_UP ? -1 : 1);
+        break;
+    case ENHANCE_EV_PAGE_UP:
+    case ENHANCE_EV_PAGE_DOWN:
+        content_page(ev == ENHANCE_EV_PAGE_UP ? -1 : 1);
+        break;
+    case ENHANCE_EV_HOME:
+    case ENHANCE_EV_END:
+        content_end(ev == ENHANCE_EV_HOME ? -1 : 1);
+        break;
+    case ENHANCE_EV_SCROLL_UP:
+    case ENHANCE_EV_SCROLL_DOWN:
+        pane_scroll(ev == ENHANCE_EV_SCROLL_UP ? -1 : 1);
         break;
     case ENHANCE_EV_PAGE_PREV:
     case ENHANCE_EV_PAGE_NEXT:
-        /* The header's breadcrumb names where LB/RB went (D1). */
+        /* The header's breadcrumb names where LB/RB went (D1); the page
+         * comes back as it was left (page_to). */
         page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
         break;
     case ENHANCE_EV_SIZE: size_toggle(); break;
@@ -7332,15 +7600,15 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             else
                 sh_select(R_STAGE, s_sh_sub);
             s_sh_sub = SH_MAIN;
-        } else if (s_mod_sub >= 0) {
-            s_sel[PAGE_MODS] = s_mod_sub;
+        } else if (s_page == PAGE_MODS && s_mod_sub >= 0) {
+            s_sel[PAGE_MODS] = s_mods_list_sel;
+            s_scroll[PAGE_MODS] = s_mods_list_scroll;
             s_mod_sub = -1;
         } else if (s_page == PAGE_RECORDINGS && padrec_back()) {
             /* A recording's page back to the list. */
         } else {
-            /* Q12: B, Esc, Backspace and the right button go up a level,
-             * to the section's entry in the toolbar; a second one there
-             * leaves (the toolbar's BACK, asking first when unsaved). */
+            /* D6: at a section's root B goes to the rail, on the shown
+             * section; the leave is View or Start, never a second B. */
             focus_to(MENU_FOCUS_TOOLBAR);
         }
         break;
@@ -7368,6 +7636,12 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
     case ENHANCE_EV_RIGHT:
     case ENHANCE_EV_OK: {
         int dir = ev == ENHANCE_EV_LEFT ? -1 : 1, ok = ev == ENHANCE_EV_OK;
+        /* D7's convenience: Left on a row with no value to step, at a
+         * section's root, goes to the rail (the page item's too). */
+        if (ev == ENHANCE_EV_LEFT && !row_steps(r) && !sub_level()) {
+            focus_to(MENU_FOCUS_TOOLBAR);
+            break;
+        }
         if (!r)
             break;
         if (sh_event(r, dir, ok) || files_event(r, ok) || padrec_event(r, ok))
@@ -7381,6 +7655,8 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
              * from the list. */
             int t;
             if (ok) {
+                s_mods_list_sel = s_sel[PAGE_MODS];
+                s_mods_list_scroll = s_scroll[PAGE_MODS];
                 s_mod_sub = r->ref;
                 s_sel[PAGE_MODS] = 0;
                 s_scroll[PAGE_MODS] = 0;
@@ -7436,14 +7712,9 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             }
             break;
         case R_RESET:
-            if (!ok)
-                break;
-            if (s_confirm) {
-                s_confirm = 0;
-                reset_all();
-            } else {
-                s_confirm = 1;
-            }
+            /* D7: the modal dialog asks, Go Back focused. */
+            if (ok)
+                dlg_open_reset();
             break;
         default:
             break;
@@ -7829,12 +8100,13 @@ static void keys_latch(void)
 }
 
 /* ---- View and L3: on release, never as part of the menu's chord (A.6) ----
- * Cancel, the hints toggle and the size (R3) sit on buttons a menu.open
- * chord may use (the default back+left_thumb@400). They fire when let go,
+ * Cancel, Close (Start), the hints toggle and the size (R3) sit on buttons
+ * a menu.open chord may use (the default back+left_thumb@400). They fire when let go,
  * and not at all once a chord mate was held with them or the toggle fired
  * while they were down: that hold was the chord, not a press. */
 
-static const uint32_t k_rel_buttons = (1u << INPUT_SRC_BACK) | (1u << INPUT_SRC_LEFT_STICK_CLICK)
+static const uint32_t k_rel_buttons = (1u << INPUT_SRC_BACK) | (1u << INPUT_SRC_START)
+                                   | (1u << INPUT_SRC_LEFT_STICK_CLICK)
                                    | (1u << INPUT_SRC_RIGHT_STICK_CLICK);
 
 /* A binding's name as the pad source it means, 0 for a key or a mouse
@@ -8176,9 +8448,8 @@ static void drag_to(int ri, int x)
         want = it->hi;
     if (fabs(want - atof(r->value)) < step * 1e-3)
         return;
-    /* A value change answers a pending Reset or remove ask with "no", as
-     * the pad's step does in enhance_menu_event. */
-    s_confirm = 0;
+    /* A value change answers a pending remove ask with "no", as the pad's
+     * step does in enhance_menu_event. */
     s_sh_conf = 0;
     s_sel[s_page] = ri;
     if (r->type == R_PARAM) {
@@ -8202,10 +8473,38 @@ static void drag_to(int ri, int x)
     build_rows();
 }
 
-/* A left click at a hit. */
-static void click(struct menu_hit h, int x)
+/* The left button let go: a header button acts when it is let go over
+ * the button it went down on (D7), so a press dragged off it does
+ * nothing. */
+static void hb_release(int x, int y)
+{
+    int b = s_hb_press;
+    struct menu_hit h;
+    s_hb_press = -1;
+    if (b < 0 || !s_lay_ok)
+        return;
+    s_need_draw = 1;
+    h = menu_hit(&s_lay, x, y);
+    if (h.region != MENU_HIT_HEADER || h.index != b)
+        return;
+    MTRACE("header button %d\n", b);
+    if (b == MENU_HB_HINTS)
+        hints_toggle();
+    else if (b == MENU_HB_SIZE)
+        size_toggle();
+    else if (b == MENU_HB_CLOSE)
+        leave_request();
+}
+
+/* A left click at a hit, x and y where it went down. */
+static void click(struct menu_hit h, int x, int y)
 {
     MTRACE("click region %d index %d part %d\n", h.region, h.index, h.part);
+    /* A new press starts afresh: a grab or a header press whose release
+     * went unseen never steers this one. */
+    s_sb_grab = -1;
+    s_drag_row = -1;
+    s_hb_press = -1;
     switch (h.region) {
     case MENU_HIT_DIALOG:
         if (h.index >= 0 && dlg_ready()) {
@@ -8214,12 +8513,19 @@ static void click(struct menu_hit h, int x)
         }
         break;
     case MENU_HIT_HEADER:
-        if (h.index == MENU_HB_HINTS)
-            hints_toggle();
-        else if (h.index == MENU_HB_SIZE)
-            size_toggle();
-        else if (h.index == MENU_HB_CLOSE)
-            leave_request();
+        /* Pressed now, acted on at the release over the same button
+         * (D7's pressed state; pointer_step). */
+        s_hb_press = h.index;
+        break;
+    case MENU_HIT_SCROLL:
+        if (h.part == MENU_PART_THUMB) {
+            /* The thumb drags (pointer_step), from where it was taken. */
+            s_sb_grab = y - s_lay.sb_thumb.y;
+        } else {
+            /* The track pages by a view, toward the click (D7). */
+            s_scroll[s_page] = menu_layout_page_scroll(&s_lay, y < s_lay.sb_thumb.y ? -1 : 1);
+            s_free_scroll = 1;
+        }
         break;
     case MENU_HIT_FOOTER:
         if (h.index >= 0) {
@@ -8228,6 +8534,7 @@ static void click(struct menu_hit h, int x)
         }
         break;
     case MENU_HIT_TOOLBAR:
+        /* A click commits, as A does on the rail's cursor (D6). */
         if (h.index >= 0 && h.index < s_lay.nsec) {
             int p = s_lay_pages[h.index];
             if (p != s_page)
@@ -8263,7 +8570,34 @@ static void click(struct menu_hit h, int x)
 /* Real motion over a hit: the pointer selects what it rests on. */
 static void hover(struct menu_hit h)
 {
+    int hb = h.region == MENU_HIT_HEADER ? h.index : -1;
+    if (h.region != MENU_HIT_TOOLBAR && s_rail_hover) {
+        /* Off the rail: the preview ends, the rows have the focus back
+         * (focus_to puts the cursor back on the shown page). */
+        s_rail_hover = 0;
+        if (s_focus == MENU_FOCUS_TOOLBAR)
+            focus_to(MENU_FOCUS_CONTENT);
+        s_rail_cur = s_page;
+        s_need_draw = 1;
+    }
+    if (hb != s_hb_hover) {
+        s_hb_hover = hb;
+        s_need_draw = 1;
+    }
     switch (h.region) {
+    case MENU_HIT_TOOLBAR:
+        /* A preview (D7): the ring and the pane on the section under the
+         * pointer, the rows still the shown page's; a click opens it. */
+        if (h.index >= 0 && h.index < s_lay.nsec
+            && (s_focus != MENU_FOCUS_TOOLBAR || s_rail_cur != s_lay_pages[h.index])) {
+            if (s_focus != MENU_FOCUS_TOOLBAR)
+                s_rail_hover = 1;
+            focus_to(MENU_FOCUS_TOOLBAR);
+            s_rail_cur = s_lay_pages[h.index];
+            s_need_draw = 1;
+        }
+        s_hover_row = -1;
+        return;
     case MENU_HIT_DIALOG:
         if (h.index >= 0 && h.index != s_dlg.focus) {
             s_dlg.focus = h.index;
@@ -8275,7 +8609,6 @@ static void hover(struct menu_hit h)
         if (h.index >= 0 && h.index < s_nrow && s_row[h.index].sel
             && (h.index != s_sel[s_page] || s_focus != MENU_FOCUS_CONTENT)) {
             s_sel[s_page] = h.index;
-            s_confirm = 0;
             focus_to(MENU_FOCUS_CONTENT);
             s_need_draw = 1;
         }
@@ -8328,8 +8661,24 @@ static void pointer_step(int modal)
     down = (p.buttons & ~s_ptr_btn) | p.pressed;
     up = s_ptr_btn & ~p.buttons;
     s_ptr_btn = p.buttons;
-    if (p.x < 0 || p.y < 0)
-        return;
+    if (p.x < 0 || p.y < 0) {
+        /* Off the window's top or left edge (the host captures the mouse
+         * while a button is held). A release there still ends a drag, a
+         * thumb's grab and a header press, or they stay stuck on; a live
+         * drag follows the pointer clamped to the edge. */
+        int dragging = (p.buttons & XBOX_POINTER_LEFT) && (s_drag_row >= 0 || s_sb_grab >= 0);
+        if (up & XBOX_POINTER_LEFT) {
+            s_drag_row = -1;
+            s_sb_grab = -1;
+            if (s_hb_press >= 0)
+                s_need_draw = 1;
+            s_hb_press = -1;
+        }
+        if (!dragging)
+            return;
+        p.x = p.x < 0 ? 0 : p.x;
+        p.y = p.y < 0 ? 0 : p.y;
+    }
     nv2a_overlay_placement(&px, &py, &w, &h);
     /* Window pixels to the output's (present.surface=internal scales the
      * output into the window after the present), then to the placement's. */
@@ -8347,15 +8696,32 @@ static void pointer_step(int modal)
         lx -= px;
         ly -= py;
     }
-    moved = menu_pointer_moved(s_ptr_ax, s_ptr_ay, p.x, p.y, s);
+    if (p.placed != s_ptr_placed) {
+        /* D3: the host put the cursor here (the capture's warp, or its end
+         * as the menu opened). That is where the resting cursor is, not
+         * motion, so its hover takes nothing; the move Wine posts for it,
+         * at the same place, is under the threshold from here. */
+        MTRACE("pointer placed %d,%d (was %d,%d)\n", p.x, p.y, s_ptr_ax, s_ptr_ay);
+        s_ptr_placed = p.placed;
+        s_ptr_ax = p.x;
+        s_ptr_ay = p.y;
+        moved = 0;
+    } else {
+        moved = menu_pointer_moved(s_ptr_ax, s_ptr_ay, p.x, p.y, s);
+        if (moved && !s_mouse)
+            MTRACE("pointer moved %d,%d from %d,%d\n", p.x, p.y, s_ptr_ax, s_ptr_ay);
+    }
     if (moved) {
         s_ptr_ax = p.x;
         s_ptr_ay = p.y;
     }
     s_ptr_x = x;
     s_ptr_y = y;
-    if (up & XBOX_POINTER_LEFT)
+    if (up & XBOX_POINTER_LEFT) {
         s_drag_row = -1;
+        s_sb_grab = -1;
+        hb_release(x, y);
+    }
     any = moved || down || p.wheel;
     if (!any)
         return;
@@ -8385,14 +8751,24 @@ static void pointer_step(int modal)
         if (moved && s_drag_row >= 0 && (p.buttons & XBOX_POINTER_LEFT)) {
             drag_to(s_drag_row, x);
             s_need_draw = 1;
+        } else if (moved && s_sb_grab >= 0 && (p.buttons & XBOX_POINTER_LEFT)) {
+            /* The thumb follows the pointer; the selection stays (re_anchor). */
+            s_scroll[s_page] = menu_layout_thumb_scroll(&s_lay, y - s_sb_grab);
+            s_free_scroll = 1;
+            s_need_draw = 1;
         } else if (moved && !p.buttons) {
             hover(ht);
         }
         if (down & XBOX_POINTER_LEFT)
-            click(lx == x && ly == y ? ht : menu_hit(&s_lay, lx, ly), lx);
-        /* A tap's drag ended in the same step it began. */
-        if (!(p.buttons & XBOX_POINTER_LEFT))
+            click(lx == x && ly == y ? ht : menu_hit(&s_lay, lx, ly), lx, ly);
+        /* A tap's drag ended in the same step it began, and a tap on a
+         * header button is its press and its release. */
+        if (!(p.buttons & XBOX_POINTER_LEFT)) {
             s_drag_row = -1;
+            s_sb_grab = -1;
+            if (down & XBOX_POINTER_LEFT)
+                hb_release(x, y);
+        }
         if (down & XBOX_POINTER_RIGHT) {
             /* The pad's B: up a level, then out; in the dialog, Go Back. */
             MTRACE("right click\n");
@@ -8422,8 +8798,15 @@ static void pointer_step(int modal)
                     break;
             }
             s_need_draw = 1;
+        } else if (p.wheel && !s_dlg.on && ht.region == MENU_HIT_DETAIL) {
+            /* Over the pane, the help scrolls a line a notch (D5). */
+            int n = p.wheel < 0 ? -p.wheel : p.wheel;
+            for (int i = 0; i < n; i++)
+                enhance_menu_event(p.wheel > 0 ? ENHANCE_EV_SCROLL_UP : ENHANCE_EV_SCROLL_DOWN,
+                                   s_now);
+            s_need_draw = 1;
         } else if (p.wheel && !s_dlg.on && ht.region != MENU_HIT_NONE
-                   && ht.region != MENU_HIT_BACKDROP && ht.region != MENU_HIT_DETAIL) {
+                   && ht.region != MENU_HIT_BACKDROP) {
             /* Away from the player scrolls up; the selection stays where it
              * is until a key or the pad moves it (re_anchor). The rows'
              * heights differ (D3): the layout says how far a scroll goes. */
@@ -8438,6 +8821,56 @@ static void pointer_step(int modal)
             s_need_draw = 1;
         }
     }
+}
+
+/* The menu's keys (D7). enhance_menu_reads_key names them to the actions
+ * layer, so a game binding on one (the free camera's Home and End) never
+ * fires while the open menu takes it. */
+static const struct { int vk; enum enhance_menu_event ev; } k_keys[] = {
+    { 0x0D, ENHANCE_EV_OK }, { 0x20, ENHANCE_EV_OK },
+    { 0x1B, ENHANCE_EV_BACK }, { 0x08, ENHANCE_EV_BACK },
+    { 'Q', ENHANCE_EV_PAGE_PREV }, { 'E', ENHANCE_EV_PAGE_NEXT },
+    { 0x21, ENHANCE_EV_PAGE_UP }, { 0x22, ENHANCE_EV_PAGE_DOWN },
+    { 0x24, ENHANCE_EV_HOME }, { 0x23, ENHANCE_EV_END },
+    { 0x74, ENHANCE_EV_SAVE }, { 0x2E, ENHANCE_EV_CLEAR },
+    { 0x70, ENHANCE_EV_HINTS }, { 0x71, ENHANCE_EV_SIZE },
+};
+/* The dialog's Tab and access keys. */
+static const int k_dlg_keys[] = { 0x09, 'N', 'S', 'R', 'G' };
+/* An S that went down as the menu's (with Ctrl, or under the leave
+ * dialog): the actions layer's to skip until it is let go. Poll thread. */
+static int s_s_claim;
+
+/* 1 when the open menu reads vk: k_keys, the arrows, Tab (Ctrl+Tab too)
+ * and S with Ctrl; the dialog's access keys while it is up. Called from the
+ * poll thread's action step: state reads only. */
+static int enhance_menu_reads_key(int vk)
+{
+    int dlg, reset;
+    if (__atomic_load_n(&s_state, __ATOMIC_RELAXED) != ST_OPEN)
+        return 0;
+    if ((vk >= 0x25 && vk <= 0x28) || vk == 0x09)
+        return 1;
+    for (unsigned i = 0; i < sizeof k_keys / sizeof k_keys[0]; i++)
+        if (k_keys[i].vk == vk)
+            return 1;
+    dlg = __atomic_load_n(&s_dlg.on, __ATOMIC_RELAXED);
+    reset = __atomic_load_n(&s_dlg.kind, __ATOMIC_RELAXED) == DLG_RESET;
+    if (vk == 'S') {
+        /* S is Ctrl+S's or the leave dialog's Save; a bare S is the
+         * game's. Claimed per press: an S that went down as the menu's
+         * stays the menu's until let go, though Ctrl goes first. */
+        if (!xbox_FramebufferKeyDown('S'))
+            s_s_claim = 0;
+        else if ((dlg && !reset) || xbox_FramebufferKeyDown(XBOX_VK_CONTROL))
+            s_s_claim = 1;
+        return s_s_claim;
+    }
+    /* The dialog's access keys, the kind's own: N for the leave dialog,
+     * R for Files' reset, G for both (dlg_key). */
+    if (dlg)
+        return vk == 'G' || (vk == 'N' && !reset) || (vk == 'R' && reset);
+    return 0;
 }
 
 static void input_step(uint64_t now)
@@ -8475,25 +8908,16 @@ static void input_step(uint64_t now)
         uint32_t rel = release_step(held, press);
         for (int i = 0; i < n_pad; i++) {
             uint32_t b = 1u << pad_ev[i].src;
-            if (pad_ev[i].ev >= ENHANCE_EV_UP && pad_ev[i].ev <= ENHANCE_EV_RIGHT)
+            if (pad_ev[i].repeat)
                 continue;
             if (pad_ev[i].on_release ? (rel & b) : (press & b))
                 EV((enum enhance_menu_event)pad_ev[i].ev);
         }
     }
     {
-        static const struct { int vk; enum enhance_menu_event ev; } k_keys[] = {
-            { 0x0D, ENHANCE_EV_OK }, { 0x20, ENHANCE_EV_OK },
-            { 0x1B, ENHANCE_EV_BACK }, { 0x08, ENHANCE_EV_BACK },
-            { 'Q', ENHANCE_EV_PAGE_PREV }, { 0x21, ENHANCE_EV_PAGE_PREV },
-            { 'E', ENHANCE_EV_PAGE_NEXT }, { 0x22, ENHANCE_EV_PAGE_NEXT },
-            { 0x74, ENHANCE_EV_SAVE }, { 0x2E, ENHANCE_EV_CLEAR },
-            { 0x70, ENHANCE_EV_HINTS },
-        };
         int shift = xbox_FramebufferKeyDown(XBOX_VK_SHIFT) != 0;
         int ctrl = xbox_FramebufferKeyDown(XBOX_VK_CONTROL) != 0;
         /* The dialog's Tab and access keys first: N, S and G are its own. */
-        static const int k_dlg_keys[] = { 0x09, 'N', 'S', 'G' };
         int cmd_s = xbox_InputShortcutTake('S');
         for (unsigned i = 0; i < sizeof k_dlg_keys / sizeof k_dlg_keys[0]; i++)
             if (key_edge(k_dlg_keys[i]) && !(ctrl && k_dlg_keys[i] == 'S')
@@ -8501,9 +8925,13 @@ static void input_step(uint64_t now)
                 dev_set(1);
                 redraw = 1;
             }
-        /* Tab and Shift+Tab: the toolbar, the content and the footer, round
-         * (D3); the dialog took it first when it is up. */
-        if (s_state == ST_OPEN && !s_dlg.on && key_edge(0x09)) {
+        /* Tab and Shift+Tab: the rail, the content and the footer, round
+         * (D7); the dialog took it first when it is up. Ctrl+Tab and
+         * Ctrl+Shift+Tab are LB and RB. */
+        if (s_state == ST_OPEN && !s_dlg.on && ctrl && key_edge(0x09)) {
+            dev_set(1);
+            EV(shift ? ENHANCE_EV_PAGE_PREV : ENHANCE_EV_PAGE_NEXT);
+        } else if (s_state == ST_OPEN && !s_dlg.on && key_edge(0x09)) {
             int f = menu_focus_cycle(s_focus, shift ? -1 : 1);
             dev_set(1);
             if (f == MENU_FOCUS_FOOTER && s_focus != MENU_FOCUS_FOOTER)
@@ -8547,6 +8975,21 @@ static void input_step(uint64_t now)
         s_dir_next = now + REPEAT_NEXT;
         if (s_state == ST_OPEN)
             EV((enum enhance_menu_event)dir);
+    }
+    {
+        /* The right stick scrolls the pane, repeating as the d-pad does. */
+        int rs = (held & (1u << INPUT_SRC_RSTICK_UP)) ? ENHANCE_EV_SCROLL_UP
+               : (held & (1u << INPUT_SRC_RSTICK_DOWN)) ? ENHANCE_EV_SCROLL_DOWN : 0;
+        if (rs != s_rs_dir) {
+            s_rs_dir = rs;
+            s_rs_next = now + REPEAT_FIRST;
+            if (rs && s_state == ST_OPEN)
+                EV((enum enhance_menu_event)rs);
+        } else if (rs && now >= s_rs_next) {
+            s_rs_next = now + REPEAT_NEXT;
+            if (s_state == ST_OPEN)
+                EV((enum enhance_menu_event)rs);
+        }
     }
 #undef EV
     if (redraw)
@@ -8770,7 +9213,8 @@ static void row_lead(const struct row *rw, const char **cls, const char **note, 
 }
 
 /* The label and the words after it, with their gaps (draw_row's x before
- * the value): a choice's arrows stop there. */
+ * the value): a choice's arrows stop there while the row holds both
+ * (enhance_menu_layout.h, row_lead_w). */
 static int row_lead_w(const struct row *rw, mu_Font fb, mu_Font fs, int u)
 {
     char forced[96];
@@ -9027,15 +9471,17 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
      * room the label left. */
     if (rw->type == R_CTL && s_cap.phase != CAP_OFF && s_cap.what != CAP_ACTION
         && s_cap.id == rw->ref) {
-        v = fit(fb, s_cap.what == CAP_CTL_STICK ? "push a stick\xE2\x80\xA6"
-                                               : "press a key, a click or a button\xE2\x80\xA6",
-                right - x, cut, sizeof cut);
+        /* fit_some: a narrow row shows the prompt's start, never a bare
+         * ellipsis in the warn colour. */
+        v = fit_some(fb, s_cap.what == CAP_CTL_STICK ? "push a stick\xE2\x80\xA6"
+                                                    : "press a key, a click or a button\xE2\x80\xA6",
+                     right - x, cut, sizeof cut);
         text_on(ctx, fb, v, right - text_w(fb, v), base, t->warn);
         return;
     }
     if (rw->type == R_BIND && s_cap.phase != CAP_OFF && s_cap.what == CAP_ACTION
         && s_cap.id == rw->ref) {
-        v = fit(fb, "press a key or a chord\xE2\x80\xA6", right - x, cut, sizeof cut);
+        v = fit_some(fb, "press a key or a chord\xE2\x80\xA6", right - x, cut, sizeof cut);
         text_on(ctx, fb, v, right - text_w(fb, v), base, t->warn);
         return;
     }
@@ -9064,12 +9510,14 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
     int pad = l->pad, ly = l->dlg_line_y, ul = u / 4 > 0 ? u / 4 : 1;
     struct menu_rect d = l->dlg;
     static const char k_access[DLG_BUTTONS] = {'N', 'S', 'G'};
-    const char *c = s_dlg.body;
+    static const char k_reset_access[DLG_RESET_BUTTONS] = {'R', 'G'};
+    int reset = s_dlg.kind == DLG_RESET;
+    const char *c = s_dlg_shown;
     nv2a_ovl_ui_rrect(ctx, mr(l->panel), 2 * u, 1.0f, with_alpha(t->bg, 170));
     nv2a_ovl_ui_shadow(ctx, mr(d), 2 * u, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
     nv2a_ovl_ui_rrect(ctx, mr(d), 2 * u, 1.0f, t->bg_row);
-    text_on(ctx, ft, "Unsaved changes", l->dlg_title.x, l->dlg_title.y + l->base[MENU_ROLE_BODY],
-            t->text);
+    text_on(ctx, ft, reset ? "Reset everything?" : "Unsaved changes", l->dlg_title.x,
+            l->dlg_title.y + l->base[MENU_ROLE_BODY], t->text);
     while (*c) {
         const char *e = strchr(c, '\n');
         char line[256], cut[300];
@@ -9078,17 +9526,23 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
             n = sizeof line - 1;
         memcpy(line, c, n);
         line[n] = 0;
-        /* One small line box for the dialog, the pane and the hints (D11.4). */
+        /* One small line box for the dialog, the pane and the hints (D11.4).
+         * The lines are wrapped to fit; a failed save's reason, wrapped
+         * too, keeps its colour on each of its lines. */
         mu_draw_text(ctx, fs, fit(fs, line, d.w - 2 * pad, cut, sizeof cut), -1,
                      mu_vec2(d.x + pad, ly),
-                     s_dlg.err[0] && !strcmp(line, s_dlg.err) ? t->bad : t->text_dim);
+                     s_dlg.err[0] && line[0] && strstr(s_dlg.err, line) ? t->bad : t->text_dim);
         ly += l->dlg_line_h;
         c = e ? e + 1 : c + n;
     }
-    for (int b = 0; b < DLG_BUTTONS; b++) {
+    /* The glyph hints (D7), in the latest device's family: no "A / Enter"
+     * spelled out. */
+    enhance_text_draw(ctx, fs, s_dlg_hint, d.x + pad, ly, t->text_dim, XBOX_PAD_FAMILY_AUTO,
+                      menu_device());
+    for (int b = 0; b < dlg_buttons(); b++) {
         struct menu_rect br = l->dlg_btn[b];
-        int off = b == DLG_SAVE && dlg_save_dead(), foc = b == s_dlg.focus;
-        const char *lab = k_dlg_button[b], *a = strchr(lab, k_access[b]);
+        int off = !reset && b == DLG_SAVE && dlg_save_dead(), foc = b == s_dlg.focus;
+        const char *lab = dlg_button(b), *a = strchr(lab, reset ? k_reset_access[b] : k_access[b]);
         mu_Color tc = off ? t->text_dim : t->text;
         int tx = br.x + l->dlg_btn_pad;
         int base = br.y + (br.h - l->lh[MENU_ROLE_SMALL]) / 2 + l->base[MENU_ROLE_SMALL];
@@ -9132,8 +9586,9 @@ static void draw_graph(mu_Context *ctx, mu_Rect g, int u)
 
 /* The section rail (D1, D6): icons, and their labels in the expanded mode,
  * at a width the focus never changes. The shown page has a 1u accent bar
- * at its left and an accent icon; with the rail focused the ring marks it
- * too. A dot marks a section Save has not written (D10). */
+ * at its left and an accent icon; with the rail focused the ring marks
+ * the cursor, which may be another section (the preview). A dot marks a
+ * section Save has not written (D10). */
 static void draw_rail(mu_Context *ctx, const struct menu_layout *l, const int *pages)
 {
     const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
@@ -9146,13 +9601,12 @@ static void draw_rail(mu_Context *ctx, const struct menu_layout *l, const int *p
         struct menu_rect e = l->sec[i], ic = l->sec_icon[i];
         if (e.h <= 0)
             continue; /* scrolled out of a short rail */
-        if (on) {
-            if (s_focus == MENU_FOCUS_TOOLBAR)
-                draw_ring(ctx, mr(e), l->ring, u, t->accent, t->bg_hover);
-            else
-                nv2a_ovl_ui_rrect(ctx, mr(e), u, 1.0f, t->bg_hover);
+        if (s_focus == MENU_FOCUS_TOOLBAR && p == s_rail_cur)
+            draw_ring(ctx, mr(e), l->ring, u, t->accent, t->bg_hover);
+        else if (on)
+            nv2a_ovl_ui_rrect(ctx, mr(e), u, 1.0f, t->bg_hover);
+        if (on)
             mu_draw_rect(ctx, mu_rect(e.x, e.y + u, u, e.h - 2 * u), t->accent);
-        }
         nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(k_page_icon[p]), mr(ic),
                           on ? t->accent : t->text_dim);
         if (page_unsaved(p))
@@ -9205,33 +9659,148 @@ static void draw_header(mu_Context *ctx, const struct menu_layout *l)
         struct menu_rect br = l->hbtn[b];
         uint32_t cp = b == MENU_HB_SIZE && s_size == MENU_SIZE_EXPANDED ? NV2A_OVL_ICON_MINIMIZE
                                                                          : k_hb[b];
-        /* The hints button is lit while they show inline. */
-        mu_Color col = b == MENU_HB_HINTS && s_hints == MENU_HINTS_INLINE ? t->accent : t->text_dim;
+        /* The hints button is lit while they show inline; the pointer's
+         * button is lit too, and filled while the left button is down on
+         * it (D7). */
+        int hov = b == s_hb_hover, prs = hov && b == s_hb_press;
+        mu_Color col = (b == MENU_HB_HINTS && s_hints == MENU_HINTS_INLINE) || hov ? t->accent
+                                                                                 : t->text_dim;
         if (br.w <= 0)
             continue;
+        if (prs)
+            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f, with_alpha(t->accent, 110));
+        else if (hov)
+            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f, t->bg_hover);
         nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(cp),
                           mu_rect(br.x + (br.w - 6 * u) / 2, br.y + (br.h - 6 * u) / 2, 6 * u, 6 * u),
                           col);
     }
 }
 
-/* The footer's control pairs per device (D9): the first ones matter most,
- * as the narrow footer keeps them and drops from the right. */
-#define FOOT_PAIRS_MAX 8
-static const char *const k_hint_pad[FOOT_PAIRS_MAX] = {
-    "{pad:south} Select", "{pad:east} Back", "{pad:lb}{pad:rb} Section", "{pad:west} Clear",
-    "{pad:l3} Hints", NULL,
-};
-static const char *const k_hint_key[FOOT_PAIRS_MAX] = {
-    "{key:enter} Select", "{key:esc} Back", "{key:tab} Focus", "{key:q}{key:e} Section",
-    "{key:F1} Hints", NULL,
-};
-static const char *const k_hint_mouse[FOOT_PAIRS_MAX] = {
-    "{mouse:left} Select", "{mouse:right} Back", "{mouse:wheel_up} Scroll", "{key:F1} Hints", NULL,
-};
+/* The footer's control pairs (D7): what the focused thing's buttons do,
+ * at most four, the first ones mattering most, as a narrow footer keeps
+ * them and drops from the right. */
+#define FOOT_PAIRS_MAX 4
 static const char *const k_hint_name[] = {
     "Type a name", "{key:enter} Keep", "{key:esc} Cancel",
 };
+
+/* The buttons each device names in the pairs: A, B, X, LB/RB, Left,
+ * Left/Right, Up/Down. The mouse's player has the keys at hand. */
+enum { FK_A, FK_B, FK_X, FK_LR, FK_LEFT, FK_STEP, FK_UD, FK_COUNT };
+static const char *const k_foot_keys[3][FK_COUNT] = {
+    [ENHANCE_DEV_PAD] = { "{pad:south}", "{pad:east}", "{pad:west}", "{pad:lb}{pad:rb}",
+                          "{pad:dpad_left}", "{pad:dpad_left}{pad:dpad_right}",
+                          "{pad:dpad_up}{pad:dpad_down}" },
+    [ENHANCE_DEV_KEYBOARD] = { "{key:enter}", "{key:esc}", "{key:delete}", "{key:q}{key:e}",
+                               "{key:left}", "{key:left}{key:right}", "{key:up}{key:down}" },
+    [ENHANCE_DEV_MOUSE] = { "{mouse:left}", "{mouse:right}", "{key:delete}", "{key:q}{key:e}",
+                            "{key:left}", "{mouse:wheel_up}", "{mouse:wheel_up}" },
+};
+
+/* A row's value control as the layout draws it (row_kind without the
+ * measures). */
+static int row_kind_of(const struct row *r)
+{
+    const struct slot *sl;
+    const struct enhance_item *it = row_item(r, &sl);
+    if (r->type == R_MOD || (it && it->kind == ENHANCE_ITEM_TOGGLE))
+        return MENU_ROW_TOGGLE;
+    if (it && it->kind == ENHANCE_ITEM_RANGE)
+        return MENU_ROW_RANGE;
+    if (it && it->kind == ENHANCE_ITEM_CHOICE)
+        return MENU_ROW_CHOICE;
+    return MENU_ROW_PLAIN;
+}
+
+/* What A does on a row, for its pair. */
+static const char *row_verb(const struct row *r)
+{
+    switch (r->type) {
+    case R_MOD:
+    case R_STAGE:
+    case R_ADD:
+        return "Open";
+    case R_BIND:
+    case R_CTL:
+        return "Bind";
+    case R_NAME:
+    case R_FBNAME:
+        return "Edit";
+    default:
+        return "Select";
+    }
+}
+
+/* What X does on a row (D7), NULL for nothing. */
+static const char *row_clear(const struct row *r)
+{
+    const struct slot *sl;
+    const struct enhance_item *it = row_item(r, &sl);
+    if (r->type == R_BIND || r->type == R_CTL)
+        return "Clear";
+    if (r->type == R_STAGE)
+        return "Remove";
+    if (sl && it && it->kind != ENHANCE_ITEM_INFO && it->kind != ENHANCE_ITEM_ACTION)
+        return "Default";
+    return NULL;
+}
+
+/* D7's pairs for the focus and the device into buf, pointed at by out;
+ * returns how many. The rail's way back (B: Sections, with Left where
+ * Left goes there too) is the second pair on every row, so it is the
+ * last one but the first to drop. */
+static int foot_hints(int dev, const char **out, char (*buf)[96])
+{
+    const char *const *k = k_foot_keys[dev >= 0 && dev < 3 ? dev : 0];
+    const struct row *r = s_nrow ? &s_row[s_sel[s_page]] : NULL;
+    int n = 0;
+#define PAIR(...) do { snprintf(buf[n], sizeof buf[n], __VA_ARGS__); out[n] = buf[n]; n++; } while (0)
+    if (s_focus == MENU_FOCUS_TOOLBAR) {
+        PAIR("%s Open", k[FK_A]);
+        PAIR("%s Back", k[FK_B]);
+        if (dev != ENHANCE_DEV_MOUSE)
+            PAIR("%s Preview", k[FK_UD]);
+        PAIR("%s Section", k[FK_LR]);
+        return n;
+    }
+    if (s_focus == MENU_FOCUS_FOOTER) {
+        PAIR("%s Press", k[FK_A]);
+        PAIR("%s Back", k[FK_B]);
+        return n;
+    }
+    if (r && !r->sel)
+        r = NULL;
+    {
+        int sub = sub_level(), kind = r ? row_kind_of(r) : -1, step = row_steps(r);
+        const char *x = r ? row_clear(r) : NULL;
+        char back[64];
+        if (sub)
+            snprintf(back, sizeof back, "%s Back", k[FK_B]);
+        else if (!step && dev != ENHANCE_DEV_MOUSE)
+            snprintf(back, sizeof back, "%s %s Sections", k[FK_LEFT], k[FK_B]);
+        else
+            snprintf(back, sizeof back, "%s Sections", k[FK_B]);
+        if (!r)
+            PAIR("%s Scroll", k[FK_UD]);
+        else if (r->type == R_MOD)
+            PAIR("%s Open", k[FK_A]);
+        else if (kind == MENU_ROW_TOGGLE)
+            PAIR("%s Toggle", k[FK_A]);
+        else if ((kind == MENU_ROW_RANGE || kind == MENU_ROW_CHOICE) && dev != ENHANCE_DEV_MOUSE)
+            PAIR("%s Adjust", k[FK_STEP]);
+        else
+            PAIR("%s %s", k[FK_A], row_verb(r));
+        PAIR("%s", back);
+        if (x)
+            PAIR("%s %s", k[FK_X], x);
+        else if (r && r->type == R_MOD && dev != ENHANCE_DEV_MOUSE)
+            PAIR("%s Switch", k[FK_STEP]);
+        PAIR("%s Section", k[FK_LR]);
+    }
+#undef PAIR
+    return n;
+}
 
 /* Steam runs the game (Steam + X raises its keyboard, D4). */
 static int steam_present(void)
@@ -9247,12 +9816,33 @@ static void detail_of(char *txt, size_t tn, char *meta, size_t mn, int *page)
 {
     const struct row *r = s_nrow ? &s_row[s_sel[s_page]] : NULL;
     const char *intro = enhance_menu_page_intro_text(s_page);
-    int n = enhance_menu_unsaved();
+    int n = enhance_menu_unsaved(), dev = menu_device();
     txt[0] = meta[0] = 0;
     *page = -1;
+    if (s_hb_hover >= 0 && s_hb_hover < MENU_HB_COUNT) {
+        /* The header's buttons are the mouse's (D6): the pane says what
+         * each does and the pad's and keys' way to it. */
+        static const char *const k_what[MENU_HB_COUNT] = {
+            "Hints: the detail pane, under each row, or none",
+            "Size: compact or expanded",
+            "Close: leaves the menu, asking first when something is unsaved",
+        };
+        static const char *const k_how[MENU_HB_COUNT] = {
+            "{pad:l3} \xC2\xB7 {key:F1}", "{pad:r3} \xC2\xB7 {key:F2}",
+            "{pad:menu} \xC2\xB7 {key:F10}",
+        };
+        snprintf(txt, tn, "%s", k_what[s_hb_hover]);
+        snprintf(meta, mn, "%s", k_how[s_hb_hover]);
+        return;
+    }
     if (s_focus == MENU_FOCUS_TOOLBAR) {
-        *page = s_page;
-        snprintf(txt, tn, "%s", intro ? intro : "");
+        /* The cursor's section, not the one shown (D6): the preview. */
+        const char *ci = enhance_menu_page_intro_text(s_rail_cur);
+        *page = s_rail_cur;
+        snprintf(txt, tn, "%s", ci ? ci : "");
+        snprintf(meta, mn, "%s Open \xC2\xB7 preview only",
+                 dev == ENHANCE_DEV_PAD ? "{pad:south}"
+                 : dev == ENHANCE_DEV_MOUSE ? "{mouse:left}" : "{key:enter}");
         return;
     }
     if (s_focus == MENU_FOCUS_FOOTER) {
@@ -9289,6 +9879,18 @@ static void detail_of(char *txt, size_t tn, char *meta, size_t mn, int *page)
         return;
     }
     snprintf(txt, tn, "%s", intro ? intro : "");
+    if (!r || !r->sel) {
+        /* The page item (D6): a page with nothing to select, its count
+         * of settings and of those unsaved. */
+        int k = 0, un = 0;
+        for (int i = 0; i < s_nrow; i++)
+            if (s_row[i].type == R_SLOT) {
+                k++;
+                un += (row_state(&s_row[i]) & ENHANCE_ROW_UNSAVED) != 0;
+            }
+        if (k)
+            snprintf(meta, mn, "%d setting%s \xC2\xB7 %d unsaved", k, k == 1 ? "" : "s", un);
+    }
 }
 
 /* A line of the detail pane: a run of the text it was wrapped from, the
@@ -9337,11 +9939,11 @@ static int detail_plan(const struct menu_layout *l, char *txt, size_t tn, char *
  * on it: the last line shown, when there are more, keeps as much as fits
  * before the cue. */
 static size_t detail_shown(const struct menu_layout *l, const struct detail_ln *ln, int i, int nl,
-                           int *cue)
+                           int top, int *cue)
 {
     int cut_w = l->detail_text.w - l->detail_cue.w - l->gap;
     mu_Font f = role_font(ln[i].body ? OVL_ROLE_BODY : OVL_ROLE_SMALL, l->s);
-    *cue = i == l->detail_lines - 1 && nl > l->detail_lines;
+    *cue = i == top + l->detail_lines - 1 && nl > top + l->detail_lines;
     if (!*cue)
         return ln[i].n;
     return cut_w > 0 ? wrap_take(f, ln[i].p, cut_w, ln[i].n) : 0;
@@ -9365,12 +9967,19 @@ static void draw_detail(mu_Context *ctx, const struct menu_layout *l)
     else
         mu_draw_rect(ctx, mu_rect(d.x, d.y, d.w, 1), t->bg_row);
     nl = detail_plan(l, txt, sizeof txt, meta, sizeof meta, ln);
+    /* RS scrolled it (D5): from s_pane_top, held to the last full view. */
+    s_pane_nl = nl;
+    s_pane_vis = avail;
+    if (s_pane_top > nl - avail)
+        s_pane_top = nl - avail;
+    if (s_pane_top < 0)
+        s_pane_top = 0;
     /* detail_plan left the selected row's owner set for its help. */
-    for (int i = 0; i < nl && i < avail; i++) {
+    for (int i = s_pane_top; i < nl && i < s_pane_top + avail; i++) {
         char line[PARA_LEN];
         mu_Font f = ln[i].body ? fb : fs;
-        int cue, base = tr.y + i * lh + l->base[MENU_ROLE_SMALL];
-        size_t n = detail_shown(l, ln, i, nl, &cue);
+        int cue, base = tr.y + (i - s_pane_top) * lh + l->base[MENU_ROLE_SMALL];
+        size_t n = detail_shown(l, ln, i, nl, s_pane_top, &cue);
         if (cue)
             enhance_text_draw_owned(ctx, fs, k_detail_cue, l->detail_cue.x,
                                     top_for(fs, l->detail_cue.y + l->base[MENU_ROLE_SMALL]),
@@ -9421,34 +10030,35 @@ static void draw_osk(mu_Context *ctx, const struct menu_layout *l)
         }
 }
 
-void enhance_menu_draw(uint64_t now_ms)
+/* The rows' measures the last layout was computed from (s_lay_in points
+ * at them), and its footer: the hint pairs and the summary. */
+static unsigned char s_rkind[ROWS_MAX], s_rlines[ROWS_MAX];
+static int s_rvw[ROWS_MAX], s_rvmax[ROWS_MAX], s_rlead[ROWS_MAX], s_rlmin[ROWS_MAX],
+    s_rvmin[ROWS_MAX];
+static struct {
+    const char *pair[FOOT_PAIRS_MAX];
+    char buf[FOOT_PAIRS_MAX][96];
+    int n;
+    char right[160];
+    int news, un;
+} s_foot;
+
+/* The layout of the rows as they stand (D1-D4), into s_lay: the draw, the
+ * wrap (text_rows), the hit test and the pad's moves share it, so two
+ * copies cannot drift and clip or overlap a wrapped row, or page by rows
+ * the player does not see. */
+static void lay_compute(void)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    static unsigned char kinds[ROWS_MAX], lines[ROWS_MAX];
-    static int vw[ROWS_MAX], vmax[ROWS_MAX], lead[ROWS_MAX], lmin[ROWS_MAX], vmin[ROWS_MAX];
+    struct menu_layout_in *in = &s_lay_in;
     const struct menu_layout *l = &s_lay;
-    struct menu_layout_in in;
-    mu_Context *ctx;
-    int pages[PAGE_COUNT], sel, un, news, nl = 1, u, hint_w = 0;
+    int pages[PAGE_COUNT], nl = 1, u, hint_w = 0, dev = menu_device();
     float s;
     mu_Font fb, fs, fv;
-    char right[160];
-    const char *const *pairs;
     const char *one[1];
-    int np, dev = menu_device();
 
-    s_now = now_ms;
-    if (s_state != ST_OPEN)
-        return;
-    ctx = nv2a_overlay_ui_begin(NV2A_OVL_MENU);
-    if (!ctx)
-        return;
-    rates(now_ms);
     build_rows();
-    /* One layout for the draw, the wrap (text_rows) and the hit test: two
-     * copies could drift and clip or overlap a wrapped row. */
-    layout_base(&in, pages);
-    s = in.s;
+    layout_base(in, pages);
+    s = in->s;
     u = menu_layout_unit(s);
     fb = role_font(OVL_ROLE_BODY, s);
     fs = role_font(OVL_ROLE_SMALL, s);
@@ -9458,89 +10068,142 @@ void enhance_menu_draw(uint64_t now_ms)
         hint_w = row_text_w(&hs);
     }
     for (int i = 0; i < s_nrow; i++) {
-        kinds[i] = (unsigned char)row_kind(&s_row[i], fv, &vw[i], &vmax[i]);
-        lead[i] = kinds[i] == MENU_ROW_HEADER || kinds[i] == MENU_ROW_PARA
-                       || kinds[i] == MENU_ROW_PARA_MORE
-                   ? 0 : row_lead_w(&s_row[i], fb, fs, u);
-        lmin[i] = lead[i] ? cut_min_w(fb, s_row[i].label) : 0;
-        vmin[i] = 0;
-        if (kinds[i] == MENU_ROW_CHOICE || kinds[i] == MENU_ROW_RANGE) {
+        s_rkind[i] = (unsigned char)row_kind(&s_row[i], fv, &s_rvw[i], &s_rvmax[i]);
+        s_rfoc[i] = s_row[i].sel != 0;
+        s_rlead[i] = s_rkind[i] == MENU_ROW_HEADER || s_rkind[i] == MENU_ROW_PARA
+                          || s_rkind[i] == MENU_ROW_PARA_MORE
+                      ? 0 : row_lead_w(&s_row[i], fb, fs, u);
+        s_rlmin[i] = s_rlead[i] ? cut_min_w(fb, s_row[i].label) : 0;
+        /* Only a choice gives its value a minimum before the label any
+         * (enhance_menu_layout.h, row_value_min_w); a range's track
+         * narrows instead. */
+        s_rvmin[i] = 0;
+        if (s_rkind[i] == MENU_ROW_CHOICE) {
             char uv[VAL_MAX + 32];
             row_uv(&s_row[i], uv, sizeof uv);
-            vmin[i] = cut_min_w(fv, uv);
+            s_rvmin[i] = cut_min_w(fv, uv);
         }
         /* A paragraph's lines; under inline hints a row's hint, wrapped to
          * two lines at most (D11.5). */
         s_tok_row = row_owner(&s_row[i]);
-        lines[i] = s_row[i].type == R_TEXT ? (unsigned char)(s_row[i].lines > 255 ? 255 : s_row[i].lines)
-                 : hint_w > 0 && s_row[i].sel && s_row[i].help[0]
-                     ? (unsigned char)wrap_count(fs, s_row[i].help, hint_w, 2) : 0;
+        s_rlines[i] = s_row[i].type == R_TEXT
+                        ? (unsigned char)(s_row[i].lines > 255 ? 255 : s_row[i].lines)
+                    : hint_w > 0 && s_row[i].sel && s_row[i].help[0]
+                        ? (unsigned char)wrap_count(fs, s_row[i].help, hint_w, 2) : 0;
         s_tok_row = -2;
     }
-    in.nrow = s_nrow;
-    in.scroll = s_scroll[s_page];
-    in.sel = s_sel[s_page];
-    in.free_scroll = s_free_scroll;
+    in->nrow = s_nrow;
+    in->scroll = s_scroll[s_page];
+    in->sel = s_sel[s_page];
+    in->free_scroll = s_free_scroll;
     if (s_top_once)
-        in.first_sel = first_focusable();
-    in.row_kind = kinds;
-    in.row_value_w = vw;
-    in.row_value_max_w = vmax;
-    in.row_lead_w = lead;
-    in.row_label_min_w = lmin;
-    in.row_value_min_w = vmin;
-    in.row_lines = lines;
-    in.extra_h = s_page == PAGE_STATS ? nv2a_ovl_px(s, 110) : 0;
-    un = enhance_menu_unsaved();
+        in->first_sel = first_focusable();
+    in->row_kind = s_rkind;
+    in->row_value_w = s_rvw;
+    in->row_value_max_w = s_rvmax;
+    in->row_lead_w = s_rlead;
+    in->row_label_min_w = s_rlmin;
+    in->row_value_min_w = s_rvmin;
+    in->row_lines = s_rlines;
+    in->extra_h = s_page == PAGE_STATS ? nv2a_ovl_px(s, 110) : 0;
+    s_foot.un = enhance_menu_unsaved();
     /* Transient status (Saved, a failed write) goes only to the footer's
      * summary slot, never over the rows or into the pane (D5). */
-    news = s_status[0] && s_status_t && now_ms - s_status_t < STATUS_MS;
-    if (news)
-        snprintf(right, sizeof right, "%s", s_status);
-    else if (un)
-        snprintf(right, sizeof right, "%d unsaved", un);
+    s_foot.news = s_status[0] && s_status_t && s_now - s_status_t < STATUS_MS;
+    if (s_foot.news)
+        snprintf(s_foot.right, sizeof s_foot.right, "%s", s_status);
+    else if (s_foot.un)
+        snprintf(s_foot.right, sizeof s_foot.right, "%d unsaved", s_foot.un);
     else
-        snprintf(right, sizeof right, "All saved");
-    in.summary_w = text_w(fs, right);
-    /* The footer's pairs for the device (or the name's), dropped from the
-     * right by the layout. */
+        snprintf(s_foot.right, sizeof s_foot.right, "All saved");
+    in->summary_w = text_w(fs, s_foot.right);
+    /* The footer's pairs for the focus and the device (or the name's),
+     * dropped from the right by the layout. */
     if (s_name_on && s_osk.on) {
-        one[0] = enhance_osk_hint(steam_present());
-        pairs = one;
-        np = 1;
+        s_foot.pair[0] = enhance_osk_hint(steam_present());
+        s_foot.n = 1;
     } else if (s_name_on) {
-        pairs = k_hint_name;
-        np = (int)(sizeof k_hint_name / sizeof k_hint_name[0]);
+        s_foot.n = (int)(sizeof k_hint_name / sizeof k_hint_name[0]);
+        for (int i = 0; i < s_foot.n; i++)
+            s_foot.pair[i] = k_hint_name[i];
     } else {
-        pairs = dev == ENHANCE_DEV_PAD ? k_hint_pad : dev == ENHANCE_DEV_MOUSE ? k_hint_mouse
-                                                                             : k_hint_key;
-        for (np = 0; np < FOOT_PAIRS_MAX && pairs[np]; np++)
-            ;
+        s_foot.n = foot_hints(dev, s_foot.pair, s_foot.buf);
     }
-    in.nhint = np < MENU_LAYOUT_HINTS ? np : MENU_LAYOUT_HINTS;
-    for (int i = 0; i < in.nhint; i++)
-        in.hint_w[i] = enhance_text_width(fs, pairs[i], XBOX_PAD_FAMILY_AUTO, dev);
-    in.dlg_on = s_dlg.on;
+    in->nhint = s_foot.n < MENU_LAYOUT_HINTS ? s_foot.n : MENU_LAYOUT_HINTS;
+    for (int i = 0; i < in->nhint; i++)
+        in->hint_w[i] = enhance_text_width(fs, s_foot.pair[i], XBOX_PAD_FAMILY_AUTO, dev);
+    /* The dialog: its body's lines and one of glyph hints (D7). */
+    in->dlg_on = s_dlg.on;
     for (const char *c = s_dlg.body; *c; c++)
         nl += *c == '\n';
-    in.dlg_lines = nl;
-    for (int b = 0; b < DLG_BUTTONS; b++)
-        in.dlg_btn_w[b] = text_w(fs, k_dlg_button[b]);
-    menu_layout_compute(&in, &s_lay);
+    snprintf(s_dlg_hint, sizeof s_dlg_hint, "%s Choose \xC2\xB7 %s Go Back",
+             k_foot_keys[dev][FK_A], k_foot_keys[dev][FK_B]);
+    in->dlg_lines = nl + 1;
+    in->dlg_nbtn = dlg_buttons();
+    for (int b = 0; b < dlg_buttons(); b++)
+        in->dlg_btn_w[b] = text_w(fs, dlg_button(b));
+    menu_layout_compute(in, &s_lay);
+    if (s_dlg.on) {
+        /* The body wraps to the dialog's width, as a paragraph does: one
+         * line a sentence cut the reset's warning in half at ui 2 on the
+         * Deck's 4:3. The width comes from the panel and the
+         * buttons, never the lines, so a second pass only grows it down. */
+        int n = wrap_lines(fs, s_dlg.body, s_lay.dlg.w - 2 * s_lay.pad, DLG_LINES_MAX, 1,
+                           s_dlg_shown, sizeof s_dlg_shown);
+        if (n + 1 != in->dlg_lines) {
+            in->dlg_lines = n + 1;
+            menu_layout_compute(in, &s_lay);
+        }
+    }
     s_top_once = 0;
     if (!l->nhint && s_name_on && s_osk.on) {
         /* No room for Steam's own keyboard too: the keys alone. */
         one[0] = enhance_osk_hint(0);
-        in.hint_w[0] = enhance_text_width(fs, one[0], XBOX_PAD_FAMILY_AUTO, dev);
-        menu_layout_compute(&in, &s_lay);
+        s_foot.pair[0] = one[0];
+        in->hint_w[0] = enhance_text_width(fs, one[0], XBOX_PAD_FAMILY_AUTO, dev);
+        menu_layout_compute(in, &s_lay);
     }
     s_lay_ok = 1;
     memcpy(s_lay_pages, pages, sizeof s_lay_pages);
     s_scroll[s_page] = l->scroll;
-    s_draw_w = in.w;
-    s_draw_h = in.h;
+}
+
+void enhance_menu_draw(uint64_t now_ms)
+{
+    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct menu_layout *l = &s_lay;
+    mu_Context *ctx;
+    int sel, u, dev = menu_device(), un, news;
+    float s;
+    mu_Font fs;
+
+    s_now = now_ms;
+    if (s_state != ST_OPEN)
+        return;
+    ctx = nv2a_overlay_ui_begin(NV2A_OVL_MENU);
+    if (!ctx)
+        return;
+    rates(now_ms);
+    lay_compute();
+    s = l->s;
+    u = l->u;
+    fs = role_font(OVL_ROLE_SMALL, s);
+    un = s_foot.un;
+    news = s_foot.news;
+    s_draw_w = s_lay_in.w;
+    s_draw_h = s_lay_in.h;
     s_draw_atlas = nv2a_overlay_atlas_gen();
     sel = s_sel[s_page];
+    {
+        /* A new subject for the pane starts it at its top (D5). */
+        int key[6] = { s_focus, s_page, s_focus == MENU_FOCUS_CONTENT ? sel : -1,
+                       s_focus == MENU_FOCUS_TOOLBAR ? s_rail_cur : -1,
+                       s_focus == MENU_FOCUS_FOOTER ? s_foot_sel : -1, s_hb_hover };
+        if (memcmp(key, s_pane_key, sizeof key)) {
+            memcpy(s_pane_key, key, sizeof key);
+            s_pane_top = 0;
+        }
+    }
 
     /* Expanded (D1) covers the game; compact leaves it beside the panel,
      * so a live setting shows as it changes. */
@@ -9564,7 +10227,7 @@ void enhance_menu_draw(uint64_t now_ms)
         nv2a_ovl_ui_rrect(ctx, mr(l->sb_thumb), l->sb_thumb.w / 2, 1.0f, t->text_dim);
     if (l->extra.h > 0)
         draw_graph(ctx, mr(l->extra), u);
-    draw_rail(ctx, l, pages);
+    draw_rail(ctx, l, s_lay_pages);
     draw_detail(ctx, l);
 
     /* The footer (D9): the device's controls on the left as glyph pairs,
@@ -9579,10 +10242,10 @@ void enhance_menu_draw(uint64_t now_ms)
         int ftop = top_for(fs, fbase);
         int save_off = !un || dlg_save_off();
         for (int i = 0; i < l->nhint; i++)
-            enhance_text_draw(ctx, fs, pairs[i], l->hint[i].x, ftop, t->text_dim,
+            enhance_text_draw(ctx, fs, s_foot.pair[i], l->hint[i].x, ftop, t->text_dim,
                               XBOX_PAD_FAMILY_AUTO, dev);
         if (l->summary.w > 0) {
-            rt = fit(fs, right, l->summary.w, cut, sizeof cut);
+            rt = fit(fs, s_foot.right, l->summary.w, cut, sizeof cut);
             text_on(ctx, fs, rt, l->summary.x + l->summary.w - text_w(fs, rt), fbase,
                     news ? t->text : un ? t->accent : t->text_dim);
         }
@@ -9658,6 +10321,7 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
              * press. */
             s_prev_held = all;
             s_dir = -1;
+            s_rs_dir = -1;
             keys_latch();
         }
         break;
@@ -9667,7 +10331,14 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
         if (enhance_actions_menu_request() && s_cap.phase == CAP_OFF) {
             /* The toggle asks first, as B does; in the dialog it is Go
              * Back. What it held is spent: no Cancel when it lets go. */
+            uint32_t all = 0;
             s_rel_taint |= s_rel_armed;
+            /* input_step is skipped this frame, so what the toggle holds
+             * would be a fresh press at the next: a bare release button
+             * (menu.open = start) would arm and its release be Close. */
+            for (int p = 0; p < PORTS; p++)
+                all |= s_held[p];
+            s_prev_held = all;
             if (s_dlg.on)
                 dlg_event(ENHANCE_EV_CLOSE);
             else
@@ -9751,6 +10422,7 @@ void enhance_menu_start(void)
         return;
     }
     enhance_actions_set_menu_hook(enhance_menu_hook);
+    enhance_actions_set_menu_keys(enhance_menu_reads_key);
     id = enhance_action_find("menu.open");
     n = id >= 0 ? enhance_action_bindings(id, l, ENHANCE_ACTION_BINDS) : 0;
     binds[0] = 0;
@@ -9786,6 +10458,14 @@ int enhance_menu_set_page(const char *name)
     if (p < 0 || !page_shown(p))
         return 0;
     page_to(p);
+    /* At the page's root: what page_to keeps for LB/RB (a mod's page, a
+     * sub-list, the browser, a recording) is closed, as before D6. */
+    s_mod_sub = -1;
+    sh_reset_state();
+    if (s_fb_page == p)
+        files_close();
+    if (p == PAGE_RECORDINGS)
+        padrec_sub_close();
     return 1;
 }
 
@@ -9865,11 +10545,11 @@ int enhance_menu_detail_drawn(char *all, size_t an, char *shown, size_t sn, int 
     for (int i = 0; i < nl; i++) {
         ao += (size_t)snprintf(all + ao, ao < an ? an - ao : 0, "%s%.*s", i ? "\n" : "",
                                (int)ln[i].n, ln[i].p);
-        if (i < s_lay.detail_lines) {
+        if (i >= s_pane_top && i < s_pane_top + s_lay.detail_lines) {
             int c;
-            size_t n = detail_shown(&s_lay, ln, i, nl, &c);
-            so += (size_t)snprintf(shown + so, so < sn ? sn - so : 0, "%s%.*s", i ? "\n" : "",
-                                   (int)n, ln[i].p);
+            size_t n = detail_shown(&s_lay, ln, i, nl, s_pane_top, &c);
+            so += (size_t)snprintf(shown + so, so < sn ? sn - so : 0, "%s%.*s",
+                                   i > s_pane_top ? "\n" : "", (int)n, ln[i].p);
             any |= c;
         }
         if (ao >= an)
@@ -9922,6 +10602,28 @@ int enhance_menu_select_row(const char *label)
 
 const char *enhance_menu_status(void) { return s_status; }
 
+int enhance_menu_footer_hints(char *out, size_t n)
+{
+    size_t at = 0;
+    if (!out || !n)
+        return -1;
+    out[0] = 0;
+    for (int i = 0; i < s_foot.n; i++) {
+        at += (size_t)snprintf(out + at, at < n ? n - at : 0, "%s%s", i ? "\n" : "",
+                               s_foot.pair[i]);
+        if (at >= n)
+            at = n - 1;
+    }
+    return s_foot.n;
+}
+
+int enhance_menu_rail_cursor(void)
+{
+    /* s_rail_cur is the rail's own only while it has the focus: LB and RB
+     * from the rows move the page and leave it behind. */
+    return s_focus == MENU_FOCUS_TOOLBAR ? s_rail_cur : s_page;
+}
+
 int enhance_menu_row_state(int i)
 {
     return i >= 0 && i < s_nrow ? row_state(&s_row[i]) : 0;
@@ -9935,6 +10637,11 @@ int enhance_menu_dialog(void)
 const char *enhance_menu_dialog_text(void)
 {
     return s_dlg.on ? s_dlg.body : "";
+}
+
+const char *enhance_menu_dialog_shown(void)
+{
+    return s_dlg.on ? s_dlg_shown : "";
 }
 
 int enhance_menu_page_intro(const char *page, const char *text)
@@ -10013,7 +10720,12 @@ void enhance_menu_reset_for_test(void)
     memset(s_sel, 0, sizeof s_sel);
     memset(s_scroll, 0, sizeof s_scroll);
     s_mod_sub = -1;
-    s_confirm = 0;
+    s_mods_list_sel = s_mods_list_scroll = 0;
+    s_rail_cur = 0;
+    s_pane_top = s_pane_nl = s_pane_vis = 0;
+    s_hb_hover = s_hb_press = -1;
+    s_rail_hover = 0;
+    s_sb_grab = -1;
     shader_edit_reset_for_test();
     sh_reset_state();
     s_name_on = 0;
@@ -10044,6 +10756,7 @@ void enhance_menu_reset_for_test(void)
     s_mouse = 0;
     s_kbd_seen = 0;
     s_ptr_seq = 0;
+    s_ptr_placed = 0;
     s_ptr_ax = s_ptr_ay = 0;
     s_ptr_x = s_ptr_y = -1;
     s_ptr_btn = 0;
