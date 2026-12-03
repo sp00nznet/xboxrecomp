@@ -15,7 +15,7 @@ int menu_layout_px(float s, int token)
 
 int menu_layout_unit(float s)
 {
-    int u = menu_layout_px(s, 4);
+    int u = menu_layout_px(s, MENU_U_PX);
     return u < 1 ? 1 : u;
 }
 
@@ -61,10 +61,10 @@ static void panel_of(const struct menu_layout_in *in, struct menu_layout *l, int
         l->panel = rect((w - pw) / 2, m, pw, (h - 2 * m) / l->u * l->u);
         l->backdrop = 1;
     } else {
-        int pw = (int)((float)w * 0.40f), lo = menu_layout_px(l->s, 500);
+        int pw = (int)((float)w * 0.40f), lo = menu_layout_px(l->s, MENU_PANEL_ROWS_W);
         float base = in->base > 0 ? in->base : (float)h / 1080.0f;
-        if (pw > menu_layout_px(l->s, 720))
-            pw = menu_layout_px(l->s, 720);
+        if (pw > menu_layout_px(l->s, MENU_PANEL_W))
+            pw = menu_layout_px(l->s, MENU_PANEL_W);
         /* A scale over the output height's own (the display's floor on a
          * handheld, or a large ui_scale) grows the text past what
          * 40% of the width holds: the panel keeps 500 token columns for
@@ -89,14 +89,14 @@ static int row_height(const struct menu_layout_in *in, const struct menu_layout 
     int kind = in->row_kind ? in->row_kind[i] : MENU_ROW_PLAIN;
     int n = in->row_lines ? in->row_lines[i] : 0, u = l->u;
     if (kind == MENU_ROW_HEADER)
-        return 4 * u + l->lh[MENU_ROLE_HEADER] + u;
+        return MENU_U_HEAD_AIR * u + l->lh[MENU_ROLE_HEADER] + MENU_U_RGAP * u;
     if (kind == MENU_ROW_PARA)
-        return 2 * u + l->lh[MENU_ROLE_CAPTION] + u + (n > 0 ? n : 1) * l->lh[MENU_ROLE_PARA]
-             + 2 * u;
+        return MENU_U_GAP * u + l->lh[MENU_ROLE_CAPTION] + MENU_U_RGAP * u
+             + (n > 0 ? n : 1) * l->lh[MENU_ROLE_PARA] + MENU_U_GAP * u;
     if (kind == MENU_ROW_PARA_MORE)
-        return (n > 0 ? n : 1) * l->lh[MENU_ROLE_PARA] + 2 * u;
+        return (n > 0 ? n : 1) * l->lh[MENU_ROLE_PARA] + MENU_U_GAP * u;
     if (in->hints == MENU_HINTS_INLINE && n > 0)
-        return l->rowh + u + (n > 2 ? 2 : n) * l->lh[MENU_ROLE_SMALL];
+        return l->rowh + MENU_U_RGAP * u + (n > 2 ? 2 : n) * l->lh[MENU_ROLE_SMALL];
     return l->rowh;
 }
 
@@ -106,24 +106,25 @@ static void row_controls(const struct menu_layout_in *in, struct menu_layout *l,
     struct menu_rect r = vr->r, ln = vr->line;
     int kind = in->row_kind ? in->row_kind[vr->index] : MENU_ROW_PLAIN;
     int vw = in->row_value_w ? in->row_value_w[vr->index] : 0;
-    int u = l->u, right = r.x + r.w - l->pad, cl = right + 2 * u;
+    int u = l->u, right = r.x + r.w - l->pad, cl = right + MENU_U_GAP * u;
     int lead = in->row_lead_w ? in->row_lead_w[vr->index] : 0;
     /* Controls centre on the main line, on whole units from the row's top
      * (a 6u control in a 6u line sits at 3u). */
-    int cy6 = ln.y + (ln.h - 6 * u) / 2 / u * u;
+    int cy6 = ln.y + (ln.h - MENU_U_CTRL * u) / 2 / u * u;
     if (kind == MENU_ROW_TOGGLE) {
-        vr->pill = rect(right - 11 * u, cy6, 11 * u, 6 * u);
+        vr->pill = rect(right - MENU_U_PILL_W * u, cy6, MENU_U_PILL_W * u, MENU_U_CTRL * u);
         cl = vr->pill.x;
     } else if (kind == MENU_ROW_RANGE) {
-        int ty = ln.y + (ln.h / u - 1) / 2 * u;
+        int ty = ln.y + (ln.h / u - MENU_U_TRACK_H) / 2 * u;
         /* The track gives way to the label first (ui 2 on the Deck drew
          * it, its value and its knob across "Render scale"), in whole
          * units down to its minimum; past that the label gives way. */
         int vmax = in->row_value_max_w ? in->row_value_max_w[vr->index] : vw;
-        int tw = (right - (ln.x + lead) - (vmax > vw ? vmax : vw) - 3 * u) / u * u;
-        tw = tw > 40 * u ? 40 * u : tw < MENU_TRACK_MIN_U * u ? MENU_TRACK_MIN_U * u : tw;
-        vr->track = rect(right - tw, ty, tw, u);
-        vr->value = rect(vr->track.x - 3 * u - vw, ln.y, vw, ln.h);
+        int tw = (right - (ln.x + lead) - (vmax > vw ? vmax : vw) - MENU_U_AIR * u) / u * u;
+        tw = tw > MENU_U_TRACK_W * u ? MENU_U_TRACK_W * u
+           : tw < MENU_TRACK_MIN_U * u ? MENU_TRACK_MIN_U * u : tw;
+        vr->track = rect(right - tw, ty, tw, MENU_U_TRACK_H * u);
+        vr->value = rect(vr->track.x - MENU_U_AIR * u - vw, ln.y, vw, ln.h);
         /* A long value on a cramped row stops at the row's pad. */
         if (vr->value.x < r.x + l->pad) {
             vr->value.w -= r.x + l->pad - vr->value.x;
@@ -132,15 +133,15 @@ static void row_controls(const struct menu_layout_in *in, struct menu_layout *l,
         /* The label's room ends at the widest value's place: it too holds
          * still while the value changes. */
         cl = vr->value.w > 0 ? vr->value.x : vr->track.x;
-        if (vmax > vw && vr->track.x - 3 * u - vmax < cl)
-            cl = vr->track.x - 3 * u - vmax;
+        if (vmax > vw && vr->track.x - MENU_U_AIR * u - vmax < cl)
+            cl = vr->track.x - MENU_U_AIR * u - vmax;
     } else if (kind == MENU_ROW_CHOICE) {
-        int aw = 6 * u, sp = 2 * u;
+        int aw = MENU_U_CTRL * u, sp = MENU_U_GAP * u;
         int lo = r.x + l->pad + (in->row_lead_w ? in->row_lead_w[vr->index] : 0);
         int room, keep, vmin = in->row_value_min_w ? in->row_value_min_w[vr->index] : 0;
-        vr->next = rect(right - aw, cy6, aw, 6 * u);
+        vr->next = rect(right - aw, cy6, aw, MENU_U_CTRL * u);
         vr->value = rect(vr->next.x - sp - vw, ln.y, vw, ln.h);
-        vr->prev = rect(vr->value.x - sp - aw, cy6, aw, 6 * u);
+        vr->prev = rect(vr->value.x - sp - aw, cy6, aw, MENU_U_CTRL * u);
         /* The prev arrow stops after the label (a pack's path
          * was drawn over it, and a tap on the label stepped back) and the
          * value takes what is left between the arrows. A label wider than
@@ -167,7 +168,8 @@ static void row_controls(const struct menu_layout_in *in, struct menu_layout *l,
         }
         cl = vr->prev.x;
     }
-    vr->label = rect(ln.x, ln.y, cl - 2 * u > ln.x ? cl - 2 * u - ln.x : 0, ln.h);
+    vr->label = rect(ln.x, ln.y, cl - MENU_U_GAP * u > ln.x ? cl - MENU_U_GAP * u - ln.x : 0,
+                     ln.h);
     if (vr->label.x + vr->label.w > ln.x + ln.w)
         vr->label.w = ln.w;
     /* Less room than the label's first character and an ellipsis: none,
@@ -176,8 +178,8 @@ static void row_controls(const struct menu_layout_in *in, struct menu_layout *l,
         vr->label.w = 0;
         if (kind == MENU_ROW_CHOICE && vr->prev.x > r.x + l->pad) {
             vr->prev.x = r.x + l->pad;
-            vr->value.x = vr->prev.x + 6 * u + 2 * u;
-            vr->value.w = vr->next.x - 2 * u - vr->value.x;
+            vr->value.x = vr->prev.x + (MENU_U_CTRL + MENU_U_GAP) * u;
+            vr->value.w = vr->next.x - MENU_U_GAP * u - vr->value.x;
             if (vr->value.w < 0)
                 vr->value.w = 0;
         }
@@ -190,10 +192,11 @@ static void row_controls(const struct menu_layout_in *in, struct menu_layout *l,
 static int body_rows(const struct menu_layout *l, int lines, int tight, int band,
                      const struct menu_layout_in *in)
 {
-    int u = l->u, hh = tight ? 12 * u : 16 * u, fh = tight ? 12 * u : 16 * u;
+    int u = l->u, hh = (tight ? MENU_U_HEADER_TIGHT : MENU_U_HEADER) * u;
+    int fh = (tight ? MENU_U_HEADER_TIGHT : MENU_U_HEADER) * u;
     int vh = l->panel.h - hh - fh - l->gap, step = l->rowh + l->rgap;
     if (band && lines > 0)
-        vh -= 6 * u + lines * l->lh[MENU_ROLE_SMALL];
+        vh -= 2 * MENU_U_AIR * u + lines * l->lh[MENU_ROLE_SMALL];
     if (in->extra_h > 0)
         vh -= up_u(in->extra_h, u) + l->gap;
     return vh + l->rgap >= step ? (vh + l->rgap) / step : 0;
@@ -207,8 +210,9 @@ static int body_rows(const struct menu_layout *l, int lines, int tight, int band
 static void footer(const struct menu_layout_in *in, struct menu_layout *l)
 {
     struct menu_rect P = l->panel;
-    int u = l->u, bpad = 3 * u, minw = 22 * u, inner = P.w - 2 * l->pad;
-    int fx = P.x + P.w - l->pad, by = l->footer.y + (l->tight ? u : 3 * u), cw, vw, cx, avail;
+    int u = l->u, bpad = MENU_U_AIR * u, minw = MENU_U_BTN_MIN * u, inner = P.w - 2 * l->pad;
+    int fx = P.x + P.w - l->pad, by = l->footer.y + (l->tight ? MENU_U_RGAP : MENU_U_AIR) * u, cw, vw, cx;
+    int avail;
     int n, sw, sep = l->pad, used, x;
     l->foot_glyph = 1;
     l->fbtn_pad = bpad;
@@ -279,35 +283,38 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
     memset(l, 0, sizeof *l);
     l->s = s;
     l->u = u = menu_layout_unit(s);
-    l->pad = 4 * u;
-    l->gap = 2 * u;
-    l->rgap = u;
-    l->ctrl_h = 10 * u;
+    l->pad = MENU_U_PAD * u;
+    l->gap = MENU_U_GAP * u;
+    l->rgap = MENU_U_RGAP * u;
+    l->ctrl_h = MENU_U_CTRL_H * u;
     l->ring = u > 2 ? u : 2;
     for (int r = 0; r < MENU_ROLES; r++) {
         l->lh[r] = in->lh[r] > 0 ? up_u(in->lh[r], u) : k_lh_u[r] * u;
         l->base[r] = in->bl[r] > 0 ? in->bl[r] : l->lh[r] * 3 / 4;
     }
-    l->rowh = 3 * u + l->lh[MENU_ROLE_BODY] + 3 * u;
+    l->rowh = MENU_U_AIR * u + l->lh[MENU_ROLE_BODY] + MENU_U_AIR * u;
     l->place = rect(0, 0, in->w, in->h);
-    panel_of(in, l, 8 * u);
+    panel_of(in, l, MENU_U_MARGIN * u);
     P = l->panel;
 
     /* The rail's width is the mode's (D1): icons alone in 14u, and in the
      * expanded mode the labels beside them. Never the focus's: a rail
      * that unfolded over the rows covered them on the Deck. */
-    rail_w = 14 * u;
+    rail_w = MENU_U_RAIL * u;
     l->labels = in->size == MENU_SIZE_EXPANDED && !l->narrow;
     if (l->labels)
-        rail_w += up_u(in->label_w > 32 * u ? in->label_w : 32 * u, u) + 4 * u;
+        rail_w += up_u(in->label_w > MENU_U_RAIL_LABEL * u ? in->label_w : MENU_U_RAIL_LABEL * u, u)
+                + MENU_U_PAD * u;
 
     /* The detail pane and the ladder (D4): a band of 3 lines (2 when
      * narrow) gives lines while the rows are short of R_PREF, then of
      * R_MIN; then the header and footer go tight. Never under a line. */
     if (in->hints == MENU_HINTS_DETAIL) {
         int cw = P.x + P.w - (P.x + rail_w), col = cw / 3 / u * u;
-        col = col < 90 * u ? 90 * u : col > 120 * u ? 120 * u : col;
-        l->detail_col = l->labels && cw - col >= 120 * u;
+        col = col < MENU_U_DETAIL_MIN * u   ? MENU_U_DETAIL_MIN * u
+            : col > MENU_U_DETAIL_MAX * u ? MENU_U_DETAIL_MAX * u : col;
+        /* The rows keep at least the column's widest beside it. */
+        l->detail_col = l->labels && cw - col >= MENU_U_DETAIL_MAX * u;
         band = !l->detail_col;
         lines = l->narrow ? 2 : 3;
     }
@@ -328,7 +335,7 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
      * control_h squares at the right. Narrow, the breadcrumb is the
      * section's name and Size goes; a panel too narrow for a button keeps
      * Close first (the close keys need no button). */
-    l->header = rect(P.x, P.y, P.w, l->tight ? 12 * u : 16 * u);
+    l->header = rect(P.x, P.y, P.w, (l->tight ? MENU_U_HEADER_TIGHT : MENU_U_HEADER) * u);
     bx = P.x + P.w - l->pad;
     for (int b = MENU_HB_COUNT - 1; b >= 0; b--) {
         if ((b == MENU_HB_SIZE && l->narrow) || bx - l->ctrl_h < P.x + l->pad)
@@ -341,7 +348,7 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
 
     /* Footer (D11.9): control_h with 3u above and below. */
     {
-        int fh = l->tight ? 12 * u : 16 * u;
+        int fh = (l->tight ? MENU_U_HEADER_TIGHT : MENU_U_HEADER) * u;
         l->footer = rect(P.x, P.y + P.h - fh, P.w, fh);
     }
     footer(in, l);
@@ -360,8 +367,8 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
         int eh = l->rowh, fit, first = 0;
         if (nsec && nsec * eh > l->bar.h)
             eh = l->bar.h / nsec / u * u;
-        if (eh < 8 * u)
-            eh = 8 * u;
+        if (eh < MENU_U_RAIL_ENTRY * u)
+            eh = MENU_U_RAIL_ENTRY * u;
         fit = l->bar.h / eh;
         if (fit < 1)
             fit = 1;
@@ -373,10 +380,12 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
             int y = body_y + (i - first) * eh;
             if (i < first || i >= first + fit)
                 continue;
-            l->sec[i] = rect(P.x + u, y, rail_w - 2 * u, eh);
-            l->sec_icon[i] = rect(P.x + 4 * u, y + (eh / u - 6) / 2 * u, 6 * u, 6 * u);
+            l->sec[i] = rect(P.x + MENU_U_RGAP * u, y, rail_w - 2 * MENU_U_RGAP * u, eh);
+            l->sec_icon[i] = rect(P.x + MENU_U_PAD * u, y + (eh / u - MENU_U_CTRL) / 2 * u,
+                                  MENU_U_CTRL * u, MENU_U_CTRL * u);
             if (l->labels)
-                l->sec_label[i] = rect(P.x + 14 * u, y, rail_w - 18 * u, eh);
+                l->sec_label[i] = rect(P.x + MENU_U_RAIL * u, y,
+                                       rail_w - (MENU_U_RAIL + MENU_U_PAD) * u, eh);
         }
     }
 
@@ -386,13 +395,14 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
     vh = body_b - l->gap - vy;
     if (l->detail_col) {
         int cw = l->content.w / 3 / u * u;
-        cw = cw < 90 * u ? 90 * u : cw > 120 * u ? 120 * u : cw;
+        cw = cw < MENU_U_DETAIL_MIN * u   ? MENU_U_DETAIL_MIN * u
+           : cw > MENU_U_DETAIL_MAX * u ? MENU_U_DETAIL_MAX * u : cw;
         l->detail = rect(l->content.x + l->content.w - cw, body_y, cw, body_b - body_y);
-        l->detail_lines = (l->detail.h - 6 * u) / l->lh[MENU_ROLE_SMALL];
+        l->detail_lines = (l->detail.h - 2 * MENU_U_AIR * u) / l->lh[MENU_ROLE_SMALL];
         l->viewport = rect(l->content.x, vy, l->content.w - cw, vh);
     } else {
         if (band) {
-            int dh = 6 * u + lines * l->lh[MENU_ROLE_SMALL];
+            int dh = 2 * MENU_U_AIR * u + lines * l->lh[MENU_ROLE_SMALL];
             l->detail = rect(l->content.x, body_b - dh, l->content.w, dh);
             l->detail_lines = lines;
             vh = l->detail.y - l->gap - vy;
@@ -402,7 +412,7 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
     if (l->detail.h > 0) {
         /* The lines inside 3u and 4u insets; the cue (an ellipsis and the
          * RS glyph) at the last line's end, inside the pane. */
-        struct menu_rect t = rect(l->detail.x + l->pad, l->detail.y + 3 * u,
+        struct menu_rect t = rect(l->detail.x + l->pad, l->detail.y + MENU_U_AIR * u,
                                   l->detail.w - 2 * l->pad, l->detail_lines * l->lh[MENU_ROLE_SMALL]);
         int cw = in->cue_w < t.w ? in->cue_w : t.w;
         l->detail_text = t;
@@ -469,14 +479,14 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
             if (y >= vy + vh)
                 break;
             vr->index = i;
-            vr->r = rect(l->viewport.x, y, l->viewport.w - 2 * u, h);
+            vr->r = rect(l->viewport.x, y, l->viewport.w - MENU_U_SCROLL * u, h);
             vr->clipped = y + h > vy + vh;
             if (kind == MENU_ROW_HEADER) {
-                vr->line = rect(vr->r.x + l->pad, y + 4 * u, vr->r.w - 2 * l->pad,
+                vr->line = rect(vr->r.x + l->pad, y + MENU_U_HEAD_AIR * u, vr->r.w - 2 * l->pad,
                                 l->lh[MENU_ROLE_HEADER]);
                 vr->base = vr->line.y + l->base[MENU_ROLE_HEADER];
             } else if (kind == MENU_ROW_PARA) {
-                vr->line = rect(vr->r.x + l->pad, y + 2 * u, vr->r.w - 2 * l->pad,
+                vr->line = rect(vr->r.x + l->pad, y + MENU_U_GAP * u, vr->r.w - 2 * l->pad,
                                 l->lh[MENU_ROLE_CAPTION]);
                 vr->base = vr->line.y + l->base[MENU_ROLE_CAPTION];
                 vr->text = rect(vr->line.x, vr->line.y + vr->line.h + u, vr->line.w,
@@ -486,7 +496,7 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
                 vr->base = y;
                 vr->text = rect(vr->line.x, y, vr->line.w, (k > 0 ? k : 1) * l->lh[MENU_ROLE_PARA]);
             } else {
-                vr->line = rect(vr->r.x + l->pad, y + 3 * u, vr->r.w - 2 * l->pad,
+                vr->line = rect(vr->r.x + l->pad, y + MENU_U_AIR * u, vr->r.w - 2 * l->pad,
                                 l->lh[MENU_ROLE_BODY]);
                 vr->base = vr->line.y + l->base[MENU_ROLE_BODY];
                 if (in->hints == MENU_HINTS_INLINE && k > 0)
@@ -503,12 +513,13 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
             total += row_height(in, l, i) + (i ? l->rgap : 0);
         if (total > vh) {
             int th = vh * vh / total, ty;
-            if (th < 2 * u)
-                th = 2 * u;
+            if (th < MENU_U_SCROLL * u)
+                th = MENU_U_SCROLL * u;
             ty = l->max_scroll > 0 ? vy + (vh - th) * l->scroll / l->max_scroll : vy;
             l->scrollbar = 1;
-            l->sb_track = rect(l->viewport.x + l->viewport.w - 2 * u, vy, 2 * u, vh);
-            l->sb_thumb = rect(l->sb_track.x, ty, 2 * u, th);
+            l->sb_track = rect(l->viewport.x + l->viewport.w - MENU_U_SCROLL * u, vy,
+                               MENU_U_SCROLL * u, vh);
+            l->sb_thumb = rect(l->sb_track.x, ty, MENU_U_SCROLL * u, th);
         }
     }
 
@@ -561,9 +572,9 @@ void menu_layout_compute(const struct menu_layout_in *in, struct menu_layout *l)
 
 int menu_layout_para_fit(const struct menu_layout *l, int more)
 {
-    int u = l->u, room = l->viewport.h - 2 * u, n;
+    int u = l->u, room = l->viewport.h - MENU_U_GAP * u, n;
     if (!more)
-        room -= 2 * u + l->lh[MENU_ROLE_CAPTION] + u;
+        room -= MENU_U_GAP * u + l->lh[MENU_ROLE_CAPTION] + MENU_U_RGAP * u;
     n = l->lh[MENU_ROLE_PARA] > 0 ? room / l->lh[MENU_ROLE_PARA] : 1;
     return n > 0 ? n : 1;
 }
@@ -622,8 +633,8 @@ struct menu_hit menu_hit(const struct menu_layout *l, int x, int y)
     if (l->scrollbar) {
         /* A 4u band round the 2u track, so a pointer can find it. */
         struct menu_rect t = l->sb_track;
-        t.x -= l->u;
-        t.w += 2 * l->u;
+        t.x -= (MENU_U_SCROLL_HIT - MENU_U_SCROLL) / 2 * l->u;
+        t.w += (MENU_U_SCROLL_HIT - MENU_U_SCROLL) * l->u;
         if (inside(t, x, y) && inside(l->viewport, x, y)) {
             h.region = MENU_HIT_SCROLL;
             if (y >= l->sb_thumb.y && y < l->sb_thumb.y + l->sb_thumb.h)

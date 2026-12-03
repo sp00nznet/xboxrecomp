@@ -126,7 +126,7 @@ static int cap_width(const char *label, int h)
 
 int nv2a_ovl_glyph_box(nv2a_ovl_glyph g, mu_Font font)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     int h = nv2a_ovl_text_height(font), inset = OVL_FONT_INSET(font);
     /* A role's font (D2): the line less a half unit each side, so a glyph
      * never stands taller than the line it sits in, and a row's glyph,
@@ -173,7 +173,7 @@ void nv2a_ovl_ui_glyph(mu_Context *ctx, nv2a_ovl_glyph g, mu_Rect r, mu_Color co
         char buf[64];
         const char *label = key_label((int)NV2A_OVL_GLYPH_CODE(g), buf, sizeof buf);
         mu_Font f = cap_font(r.h);
-        mu_Color ink = nv2a_ovl_theme_default.bg;
+        mu_Color ink = nv2a_ovl_theme()->keycap_ink;
         int tw = nv2a_ovl_text_width(f, label, -1), th = nv2a_ovl_text_height(f);
         ink.a = color.a;
         nv2a_ovl_ui_rrect(ctx, r, r.h / 4, 1.0f, color);

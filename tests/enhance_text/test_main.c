@@ -376,7 +376,7 @@ static void test_text(void)
 
 int main(void)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s;
     nv2a_overlay_reset_for_test();
     CHECK(nv2a_overlay_arm(1u << NV2A_OVL_STATS | 1u << NV2A_OVL_STATUS | 1u << NV2A_OVL_TOAST

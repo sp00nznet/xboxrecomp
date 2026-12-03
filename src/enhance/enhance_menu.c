@@ -1861,7 +1861,7 @@ static int row_text_w(float *s)
 {
     const struct menu_layout *l = base_layout();
     *s = l->s;
-    return l->viewport.w - 2 * l->u - 2 * l->pad;
+    return l->viewport.w - MENU_U_SCROLL * l->u - 2 * l->pad;
 }
 
 /* ---- text with tokens (D8) ---- */
@@ -2006,7 +2006,7 @@ static void text_rows(const char *label, const char *text, int tint)
         r->para = r->value;
     }
     l = base_layout();
-    w = l->viewport.w - 2 * l->u - 2 * l->pad;
+    w = l->viewport.w - MENU_U_SCROLL * l->u - 2 * l->pad;
     f = role_font(OVL_ROLE_PARA, l->s);
     total = wrap_count(f, r->para, w, 255);
     if (total < 1)
@@ -9000,10 +9000,29 @@ static void input_step(uint64_t now)
 
 /* ---- drawing -------------------------------------------------------------- */
 
-static mu_Color with_alpha(mu_Color c, int a)
+/* s as the theme cases the header role (D2: upper in the stock display
+ * face), into out. Basic Latin and the Latin-1 letters, each the same
+ * number of bytes cased, so the label's room holds it; anything else is
+ * left as written. */
+static const char *header_cased(const char *s, char *out, size_t n)
 {
-    c.a = (unsigned char)a;
-    return c;
+    size_t i;
+    if (nv2a_ovl_theme()->header_case != OVL_CASE_UPPER || !n)
+        return s;
+    for (i = 0; s[i] && i + 1 < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'a' && c <= 'z')
+            c = (unsigned char)(c - 'a' + 'A');
+        /* U+00E0..U+00FE less U+00F7 (the division sign): C3 A0..BE. */
+        else if (c >= 0xA0 && c <= 0xBE && c != 0xB7 && i > 0 && (unsigned char)s[i - 1] == 0xC3)
+            c = (unsigned char)(c - 0x20);
+        out[i] = (char)c;
+    }
+    /* Cut short by the buffer: back to a character's first byte. */
+    while (s[i] && i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80)
+        i--;
+    out[i] = 0;
+    return out;
 }
 
 static int text_w(mu_Font f, const char *s)
@@ -9080,13 +9099,26 @@ static const char *tok_fit(mu_Font f, const char *s, int w, char *out, size_t n)
     return out;
 }
 
-/* The pill (11u x 6u): its knob inset three quarters of a unit. */
-static void draw_pill(mu_Context *ctx, mu_Rect r, int on, int dim, int u)
+/* The pill (11u x 6u): its knob inset three quarters of a unit. On, an
+ * accent fill and an on_accent knob; off, a 2 px line outline around the
+ * row's own colour (under) and a text_dim knob (D8). The white knob on
+ * the accent was 1.93:1, and the off state's fill all but vanished into
+ * the panel. */
+#define PILL_OUTLINE_PX 2
+static void draw_pill(mu_Context *ctx, mu_Rect r, int on, int dim, int u, mu_Color under)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     int in = (3 * u + 2) / 4, k = r.h - 2 * in, kx = on ? r.x + r.w - k - in : r.x + in;
-    nv2a_ovl_ui_rrect(ctx, r, r.h / 2, 1.0f, on ? (dim ? t->text_dim : t->accent) : t->bg_row);
-    nv2a_ovl_ui_rrect(ctx, mu_rect(kx, r.y + in, k, k), k / 2, 1.0f, on ? t->text : t->text_dim);
+    int o = PILL_OUTLINE_PX;
+    if (on) {
+        nv2a_ovl_ui_rrect(ctx, r, r.h / 2, 1.0f, dim ? t->text_dim : t->accent);
+    } else {
+        nv2a_ovl_ui_rrect(ctx, r, r.h / 2, 1.0f, t->line);
+        nv2a_ovl_ui_rrect(ctx, mu_rect(r.x + o, r.y + o, r.w - 2 * o, r.h - 2 * o), r.h / 2 - o,
+                          1.0f, under);
+    }
+    nv2a_ovl_ui_rrect(ctx, mu_rect(kx, r.y + in, k, k), k / 2, 1.0f,
+                      on ? t->on_accent : t->text_dim);
 }
 
 static mu_Rect mr(struct menu_rect r)
@@ -9219,12 +9251,12 @@ static int row_lead_w(const struct row *rw, mu_Font fb, mu_Font fs, int u)
 {
     char forced[96];
     const char *cls, *note;
-    int w = text_w(fb, rw->label) + 2 * u;
+    int w = text_w(fb, rw->label) + MENU_U_GAP * u;
     row_lead(rw, &cls, &note, forced, sizeof forced);
     if (cls)
-        w += text_w(fs, cls) + 2 * u;
+        w += text_w(fs, cls) + MENU_U_GAP * u;
     if (note)
-        w += text_w(fs, note) + 2 * u;
+        w += text_w(fs, note) + MENU_U_GAP * u;
     return w;
 }
 
@@ -9300,7 +9332,7 @@ static void draw_lines(mu_Context *ctx, mu_Font f, const char *p, int x, int top
 static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_layout_row *vr,
                      int selected, const struct menu_layout *l)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = l->s;
     int u = l->u;
     mu_Font fb = role_font(OVL_ROLE_BODY, s);
@@ -9329,15 +9361,21 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
 
     if (rw->type == R_HEADER) {
         /* D11.11: 4u of air, the header line, 1u. */
+        /* The display face, cased by the theme (D2, D8); the value after
+         * it is small text on the same baseline. */
         mu_Font fh = role_font(OVL_ROLE_HEADER, s);
-        text_on(ctx, fh, rw->label, x, base, t->accent);
+        char hcut[sizeof lab_cut + 4];
+        /* Fitted to the line (D11.7): a mod's name, cased, ran under the
+         * scrollbar and out of the panel. */
+        const char *hl = fit_some(fh, header_cased(rw->label, lab_cut, sizeof lab_cut), right - x,
+                                  hcut, sizeof hcut);
+        text_on(ctx, fh, hl, x, base, t->header_text);
         /* Cut to the room the label leaves: the Chain header's error holds
          * a path, and drawn whole it ran over the label and out of the
          * panel. */
         if (rw->value[0]) {
-            v = fit_some(fh, rw->value, right - x - text_w(fh, rw->label) - 3 * u, cut,
-                         sizeof cut);
-            text_on(ctx, fh, v, right - text_w(fh, v), base, tint);
+            v = fit_some(fs, rw->value, right - x - text_w(fh, hl) - MENU_U_AIR * u, cut, sizeof cut);
+            text_on(ctx, fs, v, right - text_w(fs, v), base, tint);
         }
         return;
     }
@@ -9359,10 +9397,10 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
          * remembered: an accent on it read as a second focus. Its inline
          * hint is the row's too. */
         if (s_focus == MENU_FOCUS_CONTENT) {
-            draw_ring(ctx, r, l->ring, u, t->accent, t->bg_hover);
-            mu_draw_rect(ctx, mu_rect(r.x, r.y + u, u, r.h - 2 * u), t->accent);
+            draw_ring(ctx, r, l->ring, u, t->focus_ring, t->sel_fill);
+            mu_draw_rect(ctx, mu_rect(r.x, r.y + u, MENU_U_RGAP * u, r.h - 2 * u), t->accent);
         } else {
-            nv2a_ovl_ui_rrect(ctx, r, u, 1.0f, t->bg_hover);
+            nv2a_ovl_ui_rrect(ctx, r, u, 1.0f, t->sel_fill);
         }
     }
     if (vr->hint.h > 0 && rw->help[0]) {
@@ -9372,10 +9410,10 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         s_tok_row = -2;
     }
     if (st & ENHANCE_ROW_UNSAVED) {
-        /* A 2u dot in the 4u gutter left of the label. */
-        int d = 2 * u;
-        nv2a_ovl_ui_rrect(ctx, mu_rect(x - 3 * u, vr->line.y + (vr->line.h - d) / 2, d, d), d / 2,
-                          1.0f, t->accent);
+        /* A 2u dot centred in the 4u gutter left of the label. */
+        int d = MENU_U_DOT * u, dx = x - (MENU_U_PAD + MENU_U_DOT) / 2 * u;
+        nv2a_ovl_ui_rrect(ctx, mu_rect(dx, vr->line.y + (vr->line.h - d) / 2, d, d), d / 2, 1.0f,
+                          t->accent);
     }
     /* The label, then its class: nothing for a change that shows now (the
      * common case), words for one that waits. Small runs take the row's
@@ -9384,7 +9422,7 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
      * controls (a Mods row's ">" too): the note goes first, then the
      * class, then the label is cut. */
     row_lead(rw, &cls, &note, forced, sizeof forced);
-    room = vr->label.w - (rw->type == R_MOD ? text_w(fb, ">") + 2 * u : 0);
+    room = vr->label.w - (rw->type == R_MOD ? text_w(fb, ">") + MENU_U_GAP * u : 0);
     /* A text value (a binding's names, an info line) has no rect of its
      * own: it takes what the lead leaves. It keeps its width, up to a
      * third of the line, so the note and then the label give way first
@@ -9398,35 +9436,35 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         /* Its first character and an ellipsis before the third. */
         lo = lo > room / 3 ? lo : room / 3;
         keep = keep < lo ? keep : lo;
-        room -= keep + 2 * u;
+        room -= keep + MENU_U_GAP * u;
     }
     /* No room for a letter of it: no label, not a bare "…" (fit_some). */
     lab = text_w(fb, rw->label) <= room ? rw->label
         : fit_some(fb, rw->label, room, lab_cut, sizeof lab_cut);
     if (*lab)
         text_on(ctx, fb, lab, x, base, ro || rw->dim ? t->text_dim : t->text);
-    room -= text_w(fb, lab) + 2 * u;
-    x += text_w(fb, lab) + 2 * u;
+    room -= text_w(fb, lab) + MENU_U_GAP * u;
+    x += text_w(fb, lab) + MENU_U_GAP * u;
     if (cls && text_w(fs, cls) > room)
         cls = note = NULL;
     if (cls) {
         text_on(ctx, fs, cls, x, base,
                 !ro && it && it->live == ENHANCE_LIVE_RESTART ? t->warn : t->text_dim);
-        room -= text_w(fs, cls) + 2 * u;
-        x += text_w(fs, cls) + 2 * u;
+        room -= text_w(fs, cls) + MENU_U_GAP * u;
+        x += text_w(fs, cls) + MENU_U_GAP * u;
     }
     if (note && text_w(fs, note) > room)
         note = NULL;
     if (note) {
         text_on(ctx, fs, note, x, base, t->text_dim);
-        room -= text_w(fs, note) + 2 * u;
-        x += text_w(fs, note) + 2 * u;
+        room -= text_w(fs, note) + MENU_U_GAP * u;
+        x += text_w(fs, note) + MENU_U_GAP * u;
     }
     row_uv(rw, uv, sizeof uv);
 
     if (rw->type == R_MOD || (it && it->kind == ENHANCE_ITEM_TOGGLE)) {
         int on = rw->type == R_MOD ? xbox_mod_enabled(rw->ref) : on_text(rw->value);
-        draw_pill(ctx, mr(vr->pill), on, ro, u);
+        draw_pill(ctx, mr(vr->pill), on, ro, u, selected ? t->sel_fill : t->popup);
         if (rw->type == R_MOD) {
             enum xbox_mod_state st = xbox_mod_state(rw->ref);
             const char *w = st == XBOX_MOD_FAILED ? "failed"
@@ -9435,19 +9473,19 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
             if (w && text_w(fs, w) <= room)
                 text_on(ctx, fs, w, x, base, st == XBOX_MOD_FAILED ? t->bad : t->warn);
             /* Every mod has a page (D5). */
-            text_on(ctx, fb, ">", vr->pill.x - 3 * u - text_w(fb, ">"), base, t->text_dim);
+            text_on(ctx, fb, ">", vr->pill.x - MENU_U_AIR * u - text_w(fb, ">"), base, t->text_dim);
         }
         return;
     }
     if (it && it->kind == ENHANCE_ITEM_RANGE) {
         struct menu_rect tr = vr->track;
         /* D3's knob: 3.5u rounded to a whole unit. */
-        int kn = 4 * u, cy = tr.y + tr.h / 2;
+        int kn = MENU_U_KNOB * u, cy = tr.y + tr.h / 2;
         double f = it->hi > it->lo ? (atof(rw->value) - it->lo) / (it->hi - it->lo) : 0;
         int fx;
         f = f < 0 ? 0 : f > 1 ? 1 : f;
         fx = tr.x + (int)(f * tr.w + 0.5);
-        nv2a_ovl_ui_rrect(ctx, mr(tr), tr.h / 2, 1.0f, t->bg_row);
+        nv2a_ovl_ui_rrect(ctx, mr(tr), tr.h / 2, 1.0f, t->line);
         nv2a_ovl_ui_rrect(ctx, mu_rect(tr.x, tr.y, fx - tr.x, tr.h), tr.h / 2, 1.0f,
                           ro ? t->text_dim : t->accent);
         nv2a_ovl_ui_rrect(ctx, mu_rect(fx - kn / 2, cy - kn / 2, kn, kn), kn / 2, 1.0f, t->text);
@@ -9502,7 +9540,7 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
  * focus when it opens; the access letter of each button is underlined. */
 static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = l->s;
     int u = l->u;
     mu_Font ft = role_font(OVL_ROLE_BODY, s);
@@ -9513,9 +9551,9 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
     static const char k_reset_access[DLG_RESET_BUTTONS] = {'R', 'G'};
     int reset = s_dlg.kind == DLG_RESET;
     const char *c = s_dlg_shown;
-    nv2a_ovl_ui_rrect(ctx, mr(l->panel), 2 * u, 1.0f, with_alpha(t->bg, 170));
-    nv2a_ovl_ui_shadow(ctx, mr(d), 2 * u, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
-    nv2a_ovl_ui_rrect(ctx, mr(d), 2 * u, 1.0f, t->bg_row);
+    nv2a_ovl_ui_rrect(ctx, mr(l->panel), MENU_U_RADIUS * u, 1.0f, t->scrim);
+    nv2a_ovl_ui_shadow(ctx, mr(d), MENU_U_RADIUS * u, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
+    nv2a_ovl_ui_rrect(ctx, mr(d), MENU_U_RADIUS * u, 1.0f, t->surface_2);
     text_on(ctx, ft, reset ? "Reset everything?" : "Unsaved changes", l->dlg_title.x,
             l->dlg_title.y + l->base[MENU_ROLE_BODY], t->text);
     while (*c) {
@@ -9547,7 +9585,7 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
         int tx = br.x + l->dlg_btn_pad;
         int base = br.y + (br.h - l->lh[MENU_ROLE_SMALL]) / 2 + l->base[MENU_ROLE_SMALL];
         nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f,
-                          foc ? with_alpha(t->accent, off ? 60 : 110) : t->bg_hover);
+                          foc ? off ? t->accent_soft : t->accent_wash : t->hover);
         if (foc)
             mu_draw_rect(ctx, mu_rect(br.x, br.y + br.h - u, br.w, u), t->accent);
         text_on(ctx, fs, lab, tx, base, tc);
@@ -9564,11 +9602,12 @@ static void draw_dialog(mu_Context *ctx, const struct menu_layout *l)
 
 static void draw_graph(mu_Context *ctx, mu_Rect g, int u)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float ms[120], top = 33.4f;
     unsigned n = nv2a_stats_frames(ms, 120);
-    int bw;
-    nv2a_ovl_ui_rrect(ctx, g, u, 1.0f, t->bg_row);
+    /* The bars stand a half unit in from the graph's top and foot. */
+    int bw, in = u / 2 > 0 ? u / 2 : 1;
+    nv2a_ovl_ui_rrect(ctx, g, MENU_U_RADIUS_CTL * u, 1.0f, t->surface_2);
     if (!n)
         return;
     for (unsigned i = 0; i < n; i++)
@@ -9576,11 +9615,12 @@ static void draw_graph(mu_Context *ctx, mu_Rect g, int u)
             top = ms[i];
     bw = g.w / 120 > 0 ? g.w / 120 : 1;
     for (unsigned i = 0; i < n; i++) {
-        int h = (int)(ms[i] / top * (float)(g.h - 4) + 0.5f);
+        int h = (int)(ms[i] / top * (float)(g.h - 2 * in) + 0.5f);
         mu_Color c = ms[i] < 17.5f ? t->good : ms[i] < 34.0f ? t->warn : t->bad;
         if (h < 1)
             h = 1;
-        mu_draw_rect(ctx, mu_rect(g.x + g.w - (int)(n - i) * bw, g.y + g.h - 2 - h, bw - (bw > 2), h), c);
+        mu_draw_rect(ctx, mu_rect(g.x + g.w - (int)(n - i) * bw, g.y + g.h - in - h, bw - (bw > 2), h),
+                     c);
     }
 }
 
@@ -9591,22 +9631,22 @@ static void draw_graph(mu_Context *ctx, mu_Rect g, int u)
  * section Save has not written (D10). */
 static void draw_rail(mu_Context *ctx, const struct menu_layout *l, const int *pages)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
-    int u = l->u, d = 2 * u;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
+    int u = l->u, d = MENU_U_DOT * u;
     mu_Font fb = role_font(OVL_ROLE_BODY, l->s);
     /* The rule between the rail and the section, inside the rail's edge. */
-    mu_draw_rect(ctx, mu_rect(l->bar.x + l->bar.w - 1, l->bar.y, 1, l->bar.h), t->bg_row);
+    mu_draw_rect(ctx, mu_rect(l->bar.x + l->bar.w - 1, l->bar.y, 1, l->bar.h), t->rule);
     for (int i = 0; i < l->nsec; i++) {
         int p = pages[i], on = p == s_page;
         struct menu_rect e = l->sec[i], ic = l->sec_icon[i];
         if (e.h <= 0)
             continue; /* scrolled out of a short rail */
         if (s_focus == MENU_FOCUS_TOOLBAR && p == s_rail_cur)
-            draw_ring(ctx, mr(e), l->ring, u, t->accent, t->bg_hover);
+            draw_ring(ctx, mr(e), l->ring, u, t->focus_ring, t->sel_fill);
         else if (on)
-            nv2a_ovl_ui_rrect(ctx, mr(e), u, 1.0f, t->bg_hover);
+            nv2a_ovl_ui_rrect(ctx, mr(e), u, 1.0f, t->sel_fill);
         if (on)
-            mu_draw_rect(ctx, mu_rect(e.x, e.y + u, u, e.h - 2 * u), t->accent);
+            mu_draw_rect(ctx, mu_rect(e.x, e.y + u, MENU_U_RGAP * u, e.h - 2 * u), t->accent);
         nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(k_page_icon[p]), mr(ic),
                           on ? t->accent : t->text_dim);
         if (page_unsaved(p))
@@ -9629,7 +9669,7 @@ static void draw_rail(mu_Context *ctx, const struct menu_layout *l, const int *p
  * (hints), the size and close as icons in control_h squares. */
 static void draw_header(mu_Context *ctx, const struct menu_layout *l)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     mu_Font ft = role_font(OVL_ROLE_TITLE, l->s), fs = role_font(OVL_ROLE_SMALL, l->s);
     struct menu_rect c = l->crumb;
     int u = l->u, base = c.y + (c.h - l->lh[MENU_ROLE_TITLE]) / 2 + l->base[MENU_ROLE_TITLE];
@@ -9668,11 +9708,13 @@ static void draw_header(mu_Context *ctx, const struct menu_layout *l)
         if (br.w <= 0)
             continue;
         if (prs)
-            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f, with_alpha(t->accent, 110));
+            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f, t->accent_wash);
         else if (hov)
-            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f, t->bg_hover);
+            nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f, t->hover);
         nv2a_ovl_ui_glyph(ctx, nv2a_ovl_glyph_icon(cp),
-                          mu_rect(br.x + (br.w - 6 * u) / 2, br.y + (br.h - 6 * u) / 2, 6 * u, 6 * u),
+                          mu_rect(br.x + (br.w - MENU_U_CTRL * u) / 2,
+                                  br.y + (br.h - MENU_U_CTRL * u) / 2, MENU_U_CTRL * u,
+                                  MENU_U_CTRL * u),
                           col);
     }
 }
@@ -9954,7 +9996,7 @@ static size_t detail_shown(const struct menu_layout *l, const struct detail_ln *
  * never cut silently (D11.7), and nothing of it covers a row (D1). */
 static void draw_detail(mu_Context *ctx, const struct menu_layout *l)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     mu_Font fs = role_font(OVL_ROLE_SMALL, l->s), fb = role_font(OVL_ROLE_BODY, l->s);
     struct menu_rect d = l->detail, tr = l->detail_text;
     int lh = l->lh[MENU_ROLE_SMALL], nl, avail = l->detail_lines;
@@ -9963,9 +10005,9 @@ static void draw_detail(mu_Context *ctx, const struct menu_layout *l)
     if (d.h <= 0 || avail <= 0)
         return;
     if (l->detail_col)
-        mu_draw_rect(ctx, mu_rect(d.x, d.y, 1, d.h), t->bg_row);
+        mu_draw_rect(ctx, mu_rect(d.x, d.y, 1, d.h), t->rule);
     else
-        mu_draw_rect(ctx, mu_rect(d.x, d.y, d.w, 1), t->bg_row);
+        mu_draw_rect(ctx, mu_rect(d.x, d.y, d.w, 1), t->rule);
     nl = detail_plan(l, txt, sizeof txt, meta, sizeof meta, ln);
     /* RS scrolled it (D5): from s_pane_top, held to the last full view. */
     s_pane_nl = nl;
@@ -9993,19 +10035,21 @@ static void draw_detail(mu_Context *ctx, const struct menu_layout *l)
 /* D4's keyboard, docked under the name's row (above it near the foot). */
 static void draw_osk(mu_Context *ctx, const struct menu_layout *l)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = l->s;
     mu_Font fs = role_font(OVL_ROLE_SMALL, s);
     struct menu_rect f = sel_row_rect();
-    int lh = nv2a_ovl_text_height(fs), rad = nv2a_ovl_px(s, 6);
-    enhance_osk_layout(f.x, f.y, f.w, f.h, l->place.w, l->place.h, nv2a_ovl_px(s, 44),
-                       nv2a_ovl_px(s, 6), &s_osk_lay);
+    int u = l->u, lh = nv2a_ovl_text_height(fs), rad = MENU_U_RADIUS_CTL * u;
+    /* On the grid like the footer's buttons (D8): 11u keys a gap apart,
+     * the control radius and the 1u focus bar. */
+    enhance_osk_layout(f.x, f.y, f.w, f.h, l->place.w, l->place.h, MENU_U_OSK_KEY * u,
+                       MENU_U_GAP * u, &s_osk_lay);
     s_osk_lay_ok = 1;
     {
         mu_Rect pr = mu_rect(s_osk_lay.panel.x, s_osk_lay.panel.y, s_osk_lay.panel.w,
                              s_osk_lay.panel.h);
         nv2a_ovl_ui_shadow(ctx, pr, rad, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
-        nv2a_ovl_ui_rrect(ctx, pr, rad, 1.0f, with_alpha(t->bg, 255));
+        nv2a_ovl_ui_rrect(ctx, pr, rad, 1.0f, t->popup);
     }
     for (int r = 0; r < OSK_ROWS; r++)
         for (int c = 0; c < OSK_COLS; c++) {
@@ -10016,12 +10060,12 @@ static void draw_osk(mu_Context *ctx, const struct menu_layout *l)
                 continue;
             kind = enhance_osk_key(r, c, s_osk.shift, &first, &lab);
             nv2a_ovl_ui_rrect(ctx, mu_rect(k->x, k->y, k->w, k->h), rad, 1.0f,
-                              foc ? with_alpha(t->accent, 110)
-                              : kind == OSK_KEY_SHIFT && s_osk.shift ? with_alpha(t->accent, 60)
-                              : t->bg_row);
+                              foc ? t->accent_wash
+                              : kind == OSK_KEY_SHIFT && s_osk.shift ? t->accent_soft
+                              : t->surface_2);
             if (foc)
-                mu_draw_rect(ctx, mu_rect(k->x, k->y + k->h - nv2a_ovl_px(s, 3), k->w,
-                                          nv2a_ovl_px(s, 3)), t->accent);
+                mu_draw_rect(ctx, mu_rect(k->x, k->y + k->h - MENU_U_RGAP * u, k->w,
+                                          MENU_U_RGAP * u), t->accent);
             if (!lab)
                 continue;
             lw = text_w(fs, lab);
@@ -10105,7 +10149,7 @@ static void lay_compute(void)
     in->row_label_min_w = s_rlmin;
     in->row_value_min_w = s_rvmin;
     in->row_lines = s_rlines;
-    in->extra_h = s_page == PAGE_STATS ? nv2a_ovl_px(s, 110) : 0;
+    in->extra_h = s_page == PAGE_STATS ? MENU_U_GRAPH * menu_layout_unit(s) : 0;
     s_foot.un = enhance_menu_unsaved();
     /* Transient status (Saved, a failed write) goes only to the footer's
      * summary slot, never over the rows or into the pane (D5). */
@@ -10170,7 +10214,7 @@ static void lay_compute(void)
 
 void enhance_menu_draw(uint64_t now_ms)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     const struct menu_layout *l = &s_lay;
     mu_Context *ctx;
     int sel, u, dev = menu_device(), un, news;
@@ -10208,14 +10252,15 @@ void enhance_menu_draw(uint64_t now_ms)
     /* Expanded (D1) covers the game; compact leaves it beside the panel,
      * so a live setting shows as it changes. */
     if (l->backdrop)
-        mu_draw_rect(ctx, mr(l->place), with_alpha(t->bg, 217));
-    nv2a_ovl_ui_shadow(ctx, mr(l->panel), 2 * u, nv2a_ovl_px(s, t->shadow), t->shadow_alpha);
-    nv2a_ovl_ui_rrect(ctx, mr(l->panel), 2 * u, 1.0f, t->bg);
+        mu_draw_rect(ctx, mr(l->place), t->backdrop);
+    nv2a_ovl_ui_shadow(ctx, mr(l->panel), MENU_U_RADIUS * u, nv2a_ovl_px(s, t->shadow),
+                       t->shadow_alpha);
+    nv2a_ovl_ui_rrect(ctx, mr(l->panel), MENU_U_RADIUS * u, 1.0f, t->surface);
     draw_header(ctx, l);
     /* The rules: the header's foot and the footer's top, inside their
      * boxes (D2: rules are not boxes). */
-    mu_draw_rect(ctx, mu_rect(l->panel.x, l->header.y + l->header.h - 1, l->panel.w, 1), t->bg_row);
-    mu_draw_rect(ctx, mu_rect(l->panel.x, l->footer.y, l->panel.w, 1), t->bg_row);
+    mu_draw_rect(ctx, mu_rect(l->panel.x, l->header.y + l->header.h - 1, l->panel.w, 1), t->rule);
+    mu_draw_rect(ctx, mu_rect(l->panel.x, l->footer.y, l->panel.w, 1), t->rule);
 
     mu_push_clip_rect(ctx, mr(l->viewport));
     for (int i = 0; i < l->nvrow; i++) {
@@ -10258,8 +10303,8 @@ void enhance_menu_draw(uint64_t now_ms)
             if (br.w <= 0)
                 continue;
             nv2a_ovl_ui_rrect(ctx, mr(br), u, 1.0f,
-                              foc ? with_alpha(t->accent, off ? 60 : 110)
-                              : b == MENU_FB_SAVE && !off ? with_alpha(t->accent, 60) : t->bg_row);
+                              foc ? off ? t->accent_soft : t->accent_wash
+                              : b == MENU_FB_SAVE && !off ? t->accent_soft : t->surface_2);
             if (foc)
                 mu_draw_rect(ctx, mu_rect(br.x, br.y + br.h - u, br.w, u), t->accent);
             if (!l->foot_glyph) {

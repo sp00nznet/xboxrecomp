@@ -1019,7 +1019,7 @@ void enhance_padrec_strip_text(const PadrecStatus *st, char *head, size_t hn, ch
 int enhance_padrec_strip_compose(mu_Context *ctx, const PadrecStatus *st, uint32_t out_w,
                                  uint32_t out_h, int top)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(out_h);
     mu_Font ft = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
     mu_Font fl = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 0);
@@ -1062,7 +1062,7 @@ int enhance_padrec_strip_compose(mu_Context *ctx, const PadrecStatus *st, uint32
         mu_Rect r = mu_rect(x, y, w, h);
         int ly = y + pad * 3 / 4;
         nv2a_ovl_ui_shadow(ctx, r, radius, shadow, t->shadow_alpha);
-        nv2a_ovl_ui_rrect(ctx, r, radius, 1.0f, t->bg);
+        nv2a_ovl_ui_rrect(ctx, r, radius, 1.0f, t->surface);
         dc = st->state == PADREC_REC ? t->bad
              : st->state == PADREC_WAIT || st->state == PADREC_ARMED_REC
                      || st->state == PADREC_ARMED_PLAY ? t->warn
@@ -1086,7 +1086,7 @@ int enhance_padrec_strip_compose(mu_Context *ctx, const PadrecStatus *st, uint32
             int bw = w - 2 * pad, bh = gap / 2 > 2 ? gap / 2 : 2;
             uint32_t c = st->count < st->total ? st->count : st->total;
             int fw = (int)((uint64_t)bw * c / st->total);
-            nv2a_ovl_ui_rrect(ctx, mu_rect(x + pad, ly, bw, bh), bh / 2, 1.0f, t->bg_row);
+            nv2a_ovl_ui_rrect(ctx, mu_rect(x + pad, ly, bw, bh), bh / 2, 1.0f, t->line);
             if (fw > 0)
                 nv2a_ovl_ui_rrect(ctx, mu_rect(x + pad, ly, fw, bh), bh / 2, 1.0f, t->accent);
         }

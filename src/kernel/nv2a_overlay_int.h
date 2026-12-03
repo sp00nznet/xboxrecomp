@@ -21,18 +21,58 @@
 
 #define OVL_LOGP "[OVERLAY] "
 
-/* ── Theme (R8): code defaults, sizes at 1080 output lines ── */
+/* ── Theme (R8; overlay-menu-rework D8): code defaults, sizes at 1080
+ * output lines. Read only through nv2a_ovl_theme(), so a game theme (P4)
+ * can stand in for the stock one without a site changing. ── */
+
+/* How the header role's text is cased (D2: the display face's section
+ * headers are upper case). */
+enum { OVL_CASE_AS_IS, OVL_CASE_UPPER };
 
 struct nv2a_ovl_theme {
-    mu_Color bg, bg_row, bg_hover, accent, text, text_dim, warn, bad, good;
+    /* Colours (D8). Each one's guard is pinned by the overlay ctest over a
+     * white and a black frame (test_contrast). */
+    mu_Color surface;      /* the panels; alpha at least OVL_SURFACE_ALPHA_MIN */
+    mu_Color surface_2;    /* raised fills: the dialog, idle buttons, the graph */
+    mu_Color hover;        /* the pointer's hover */
+    mu_Color rule;         /* 1 px separators only */
+    mu_Color line;         /* the toggle-off outline, an empty track: >= 3:1 on surface */
+    mu_Color sel_fill;     /* the selection: text and text_dim >= 4.5:1 on it */
+    mu_Color focus_ring;   /* >= 3:1 on surface and sel_fill */
+    mu_Color accent;       /* >= 4.5:1 on surface where drawn as text */
+    mu_Color accent_wash;  /* a focused or pressed button: accent over surface_2 */
+    mu_Color accent_soft;  /* a latched button (Save armed, Shift) */
+    mu_Color on_accent;    /* on an accent fill (the pill's knob): >= 4.5:1 */
+    mu_Color text;         /* >= 7:1 on surface */
+    mu_Color text_dim;     /* >= 4.5:1 on sel_fill */
+    mu_Color header_text;  /* section headers: accent, or text where accent is under 4.5:1 */
+    mu_Color warn, bad, good;  /* >= 4.5:1 on surface, pairwise OKLab dL >= 0.08 */
+    mu_Color scrim;        /* under a modal: surface at OVL_ALPHA_SCRIM */
+    mu_Color backdrop;     /* the expanded menu over the game */
+    mu_Color popup;        /* the on-screen keyboard: surface, opaque */
+    mu_Color keycap_ink;   /* a key cap's label: stays dark on the light cap */
+    /* Sizes at 1080 lines (the stats strip, toasts, cards; the menu's own
+     * are units of nv2a_ovl_unit). */
     int radius, pad, gap, row_h;
     /* The text slots' em sizes (nv2a_overlay_role.h has the roles drawn
      * from them, the menu's grid and line boxes). */
     int font_title, font_body, font_small, font_caption;
     float shadow_alpha;
     int shadow;
+    int header_case;       /* OVL_CASE_* */
 };
-extern const struct nv2a_ovl_theme nv2a_ovl_theme_default;
+
+/* D8's alphas: the panels never go under OVL_SURFACE_ALPHA_MIN, so a
+ * bright frame behind them cannot pull text under its guard. */
+#define OVL_SURFACE_ALPHA_MIN 235
+#define OVL_ALPHA_SCRIM       170
+#define OVL_ALPHA_BACKDROP    217
+#define OVL_ALPHA_WASH        110
+#define OVL_ALPHA_SOFT        60
+#define OVL_ALPHA_OPAQUE      255
+
+/* The theme in force: the stock one until a game theme lands (P4). */
+const struct nv2a_ovl_theme *nv2a_ovl_theme(void);
 
 /* The most any scale reaches: the bound the atlas is proven to fit at
  * (the overlay ctest's test_fit bakes 2048x2048 at it, symbols in). */

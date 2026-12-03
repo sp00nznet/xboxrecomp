@@ -2954,7 +2954,7 @@ static uint32_t premul_of(mu_Color c)
 
 static void test_profiles_long_error(void)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     const struct nv2a_ovl_list *l;
     uint32_t bad = premul_of(t->bad), accent = premul_of(t->accent);
     float bad_y = 1e9f, bad_x = 1e9f, label_x = -1e9f;
@@ -3015,8 +3015,8 @@ static void test_pages(void)
      * Render's AO rows say they do nothing, Pack says ignored, Debug names
      * cpu. */
     static const uint32_t k_sum[12] = {
-        0x808C7DD2u, 0x1430CD9Eu, 0x8C6AD420u, 0xC3810F08u, 0x39F45AA4u, 0xBA89D4EDu,
-        0xBA6D7A2Cu, 0xF664E97Bu, 0x854397C1u, 0x8A1F2352u, 0x16126AC4u, 0x1B5E44C5u };
+        0x551438A8u, 0x06666EC1u, 0xFDDBD811u, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
+        0xA245D296u, 0x6C8FE4B8u, 0x2D146920u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -5702,6 +5702,47 @@ static void deck_start(const char *toml, const struct xbox_mod *const *mods)
     nv2a_overlay_set_placement(0, 0, 1280, 800);
 }
 
+/* A mod's name as its page's header is fitted (D11.7): cased and drawn
+ * whole it ran under the scrollbar and out of the panel, with no
+ * ellipsis. On the Deck at ui 2, as the player has it. */
+static const struct xbox_mod_desc k_hfm_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "Wide Mod Name Running Well Past The Header Edge Of Its Own Page",
+    "Long.", NULL, "1.0", NULL, 0, NULL, 0
+};
+static const struct xbox_mod k_hfm = { "hfmod", bm_init, NULL, &k_hfm_desc };
+static const struct xbox_mod *const k_hfmods[] = { &k_hfm, NULL };
+
+static void test_header_fit(void)
+{
+    const struct nv2a_ovl_list *l;
+    const struct menu_layout *ly;
+    const struct menu_layout_row *r;
+    uint32_t accent = premul_of(nv2a_ovl_theme()->header_text);
+    float right = -1e9f;
+    int n = 0;
+
+    deck_start(ARMED, k_hfmods);
+    open_menu();
+    open_detail("Wide Mod Name Running Well Past The Header Edge Of Its Own Page");
+    enhance_menu_draw(100000);
+    l = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    ly = enhance_menu_last_layout();
+    r = vrow(ly, 0);
+    CHECK(l != NULL && r != NULL);
+    for (uint32_t i = 0; l && r && i < l->nvtx; i++) {
+        const struct nv2a_ovl_vtx *v = &l->vtx[i];
+        if (v->rgba != accent || v->y < (float)r->line.y || v->y > (float)(r->line.y + r->line.h))
+            continue;
+        n++;
+        if (v->x > right)
+            right = v->x;
+    }
+    CHECK(n > 0);
+    CHECK(r && right <= (float)(r->line.x + r->line.w) + 0.5f);
+    open_menu();
+}
+
 /* The Files reset's dialog at ui 2 on the Deck's 4:3 (the game's
  * 1067x800 inside 1280x800). Its two sentences were drawn one line each,
  * cut at the dialog's edge ("Every setting, binding and sh..."): the body
@@ -6065,7 +6106,7 @@ static int px_near(uint32_t c, uint32_t want_rgb, int d)
  * selection fill alone marks the remembered row. */
 static void test_sel_row_marks(void)
 {
-    static const uint32_t k_accent = 0x4FB3FF, k_hover = 0x2A3440;
+    static const uint32_t k_accent = 0x4FB3FF, k_sel = 0x243A4E;
     start_with(ARMED, k_mods);
     nv2a_overlay_set_placement(0, 0, 1920, 1080);
     open_menu();
@@ -6095,8 +6136,8 @@ static void test_sel_row_marks(void)
         if (f == 0) {
             CHECK(px_near(bar, k_accent, 8));
         } else {
-            CHECK(!px_near(bar, k_accent, 40) && px_near(bar, k_hover, 8));
-            CHECK(px_near(mid, k_hover, 8));
+            CHECK(!px_near(bar, k_accent, 40) && px_near(bar, k_sel, 8));
+            CHECK(px_near(mid, k_sel, 8));
         }
     }
     open_menu();
@@ -9405,6 +9446,7 @@ int main(int argc, char **argv)
     test_profiles_delete_layers();
     test_profiles_early();
     test_profiles_long_error();
+    test_header_fit();
     test_pages();
     /* After the pinned pages: it moves the host options gen they show. */
     test_code_default_bool();

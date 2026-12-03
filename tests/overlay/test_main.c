@@ -17,8 +17,11 @@
  *   glyphs    the input glyph per family and source against glyphs.txt,
  *             the mouse and key glyphs, every icon present; a page of pad
  *             glyphs, icons and key caps through the reference raster
- *   fit       the atlas at effective scale 3.0 (3240 lines) with the text
- *             and both symbol faces fits 2048x2048
+ *   fit       the atlas at effective scale 3.0 (3240 lines) with the text,
+ *             Atkinson Bold's display slots and both symbol faces fits
+ *             2048x2048
+ *   contrast  every guard of the stock theme (overlay-menu-rework D8)
+ *             holds with the panel over a white frame and a black one
  *
  * A checksum of 0 below means "not pinned yet": the run prints the value.
  * A change to the converter, the font or the theme moves them: look at the
@@ -170,7 +173,7 @@ static const struct nv2a_ovl_list *frame_toasts(uint32_t w, uint32_t h)
  * a check mark), clips, rounded rects, a shadow, an image, both cursors. */
 static const struct nv2a_ovl_list *frame_menu(uint32_t w, uint32_t h)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(h);
     int pad = nv2a_ovl_px(s, t->pad), check = 1;
     mu_Rect panel = mu_rect(pad, pad, (int)w * 2 / 5, (int)h - 2 * pad);
@@ -184,9 +187,9 @@ static const struct nv2a_ovl_list *frame_menu(uint32_t w, uint32_t h)
     ctx = nv2a_overlay_ui_begin(NV2A_OVL_MENU);
     nv2a_ovl_ui_shadow(ctx, panel, nv2a_ovl_px(s, t->radius), nv2a_ovl_px(s, t->shadow),
                        t->shadow_alpha);
-    nv2a_ovl_ui_rrect(ctx, panel, nv2a_ovl_px(s, t->radius), 1.0f, t->bg);
+    nv2a_ovl_ui_rrect(ctx, panel, nv2a_ovl_px(s, t->radius), 1.0f, t->surface);
     mu_push_clip_rect(ctx, panel);
-    mu_draw_text(ctx, OVL_FONT(OVL_FONT_TITLE, nv2a_ovl_px(s, t->font_title), 0), "Video", -1,
+    mu_draw_text(ctx, OVL_FONT(OVL_FONT_DISPLAY_TITLE, nv2a_ovl_px(s, t->font_title), 0), "Video", -1,
                  mu_vec2(panel.x + pad, panel.y + pad), t->text);
     mu_draw_text(ctx, OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0),
                  "A row whose text runs past the panel's right edge, clipped there", -1,
@@ -208,9 +211,9 @@ static const struct nv2a_ovl_list *frame_menu(uint32_t w, uint32_t h)
 static void test_frames(void)
 {
     static const struct { uint32_t w, h, stats, toasts, menu, r_stats, r_toasts, r_menu; } k[] = {
-        { 1280, 720, 0x197317DE, 0x61408912, 0x5986D26A, 0x3027EE82, 0x467ABAE0, 0xBC861BA7 },
-        { 1920, 1080, 0xC19F6A19, 0x5C099B3A, 0xEBBAFB7E, 0xCDDA0AEE, 0xC8122D02, 0xEB32571E },
-        { 3840, 2160, 0x586126C0, 0xB0720D2E, 0xD53DA0ED, 0xB8A08537, 0xF77098F6, 0x48CE1B57 },
+        { 1280, 720, 0xAAE0EECD, 0x994A6A5D, 0x5AAA8C3D, 0x5F70F828, 0xCA2C0FDD, 0x828E1548 },
+        { 1920, 1080, 0x08B1EC16, 0xA32F5E21, 0x58E84F01, 0xC24425D2, 0x84037AFB, 0x8AB4EADD },
+        { 3840, 2160, 0xB4B73457, 0x3489C0F1, 0x85D6EC1E, 0x4BF4E7CB, 0x483705B0, 0x741E62F5 },
     };
     const struct nv2a_ovl_atlas *a;
     unsigned i;
@@ -298,7 +301,7 @@ static void test_frames(void)
         char what[64];
         const struct nv2a_ovl_list *l;
         float b[4], s = nv2a_ovl_ui_scale(k[i].h);
-        int pad = nv2a_ovl_px(s, nv2a_ovl_theme_default.pad);
+        int pad = nv2a_ovl_px(s, nv2a_ovl_theme()->pad);
 
         l = frame_stats(k[i].w, k[i].h, 1);
         CHECK(l && well_formed(l), "stats at %u: malformed", k[i].h);
@@ -724,7 +727,7 @@ static const struct nv2a_ovl_list *frame_glyphs(uint32_t w, uint32_t h)
                                       NV2A_OVL_ICON_KEYBOARD, NV2A_OVL_ICON_CHECK,
                                       NV2A_OVL_ICON_CLOSE, NV2A_OVL_ICON_FOLDER };
     static const int keys[] = { 0x1B, 0x20, 0x70, 0x41 };
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(h);
     int pad = nv2a_ovl_px(s, t->pad), line = nv2a_ovl_px(s, t->font_body);
     mu_Font body = OVL_FONT(OVL_FONT_BODY, line, 0);
@@ -733,7 +736,7 @@ static const struct nv2a_ovl_list *frame_glyphs(uint32_t w, uint32_t h)
     int fam, i, x, y = panel.y + pad;
     nv2a_overlay_set_placement(0, 0, (int)w, (int)h);
     ctx = nv2a_overlay_ui_begin(NV2A_OVL_MENU);
-    nv2a_ovl_ui_rrect(ctx, panel, nv2a_ovl_px(s, t->radius), 1.0f, t->bg);
+    nv2a_ovl_ui_rrect(ctx, panel, nv2a_ovl_px(s, t->radius), 1.0f, t->surface);
     for (fam = 0; fam < 5; fam++, y += line + pad / 2) {
         x = panel.x + pad;
         for (i = 0; i < (int)(sizeof srcs / sizeof srcs[0]); i++, x += line + pad / 2)
@@ -766,8 +769,8 @@ static const struct nv2a_ovl_list *frame_glyphs(uint32_t w, uint32_t h)
 static void test_glyphs(void)
 {
     static const struct { uint32_t w, h, list, ref; } k[] = {
-        { 1920, 1080, 0xAC7DB570, 0x5CD827EF },
-        { 3840, 2160, 0x44FF01B1, 0x254CAEDB },
+        { 1920, 1080, 0xE94AEBFB, 0xE82B17E2 },
+        { 3840, 2160, 0x5D05E1C2, 0x22999DCD },
     };
     int fam, src, i;
     unsigned j;
@@ -916,6 +919,29 @@ static void test_symbol_texels(void)
     nv2a_overlay_reset_for_test();
 }
 
+/* The rebinding prompt's twice-body input glyph (10u) is packed at its own
+ * size, so it maps texel for texel; the bake's mode 2 leaves it out, and
+ * the prompt then grows the body-sized glyph. At OVL_UI_SCALE_MAX. */
+static void check_prompt_2x(const char *what)
+{
+    const struct nv2a_ovl_atlas *a = nv2a_ovl_font_atlas();
+    float box = (float)(10 * nv2a_ovl_unit(OVL_UI_SCALE_MAX));
+    struct nv2a_ovl_quad q;
+    int j;
+    for (j = 0; j < s_nrows && a; j++) {
+        float tw, th;
+        if (!nv2a_ovl_font_symbol(OVL_FACE_INPUT, s_rows[j], 0, 0, box, &q))
+            continue;
+        tw = (q.u1 - q.u0) * (float)a->w;
+        th = (q.v1 - q.v0) * (float)a->h;
+        CHECK(fabsf((q.x1 - q.x0) - tw) < 0.01f && fabsf((q.y1 - q.y0) - th) < 0.01f,
+              "%s: U+%04X's %.0f px prompt grown from %.2fx%.2f texels to %.2fx%.2f", what,
+              s_rows[j], (double)box, tw, th, q.x1 - q.x0, q.y1 - q.y0);
+        return;
+    }
+    CHECK(0, "%s: no input glyph to check the prompt with", what);
+}
+
 static void test_fit(void)
 {
     const struct nv2a_ovl_atlas *a;
@@ -933,6 +959,41 @@ static void test_fit(void)
                   && q.x1 > q.x0 && q.u1 > q.u0, "U+%04X not packed at 3240", s_rows[i]);
     CHECK(nv2a_ovl_font_symbol(OVL_FACE_ICONS, NV2A_OVL_ICON_GAMEPAD, 0, 0, 96, &q),
           "an icon not packed at 3240");
+    check_prompt_2x("3240 lines");
+    /* Atkinson Bold (D8) at s = 3: the display slots draw every letter the
+     * menu bakes, and their glyphs are Bold's. A single glyph's ink is
+     * compared, since the header's tracking alone widens a word. Latin
+     * Extended-A is not baked in Bold (range_n): its letters come from a
+     * Regular slot, scaled to the slot's px, with ink and an advance. */
+    {
+        static const int k_bold[] = { OVL_FONT_DISPLAY_TITLE, OVL_FONT_DISPLAY_HEADER };
+        static const uint32_t k_cps[] = { 'W', 'g', '0', 0xC9, 0x152, 0x2026 };
+        for (i = 0; i < (int)(sizeof k_bold / sizeof k_bold[0]); i++) {
+            int px = nv2a_ovl_slot_px(k_bold[i], OVL_UI_SCALE_MAX);
+            struct nv2a_ovl_quad r;
+            float x = 0, xr = 0;
+            for (unsigned k = 0; k < sizeof k_cps / sizeof k_cps[0]; k++) {
+                x = 0;
+                CHECK(nv2a_ovl_font_glyph(OVL_FONT(k_bold[i], px, 0), k_cps[k], &x, 0, &q)
+                          && q.x1 > q.x0 && q.u1 > q.u0 && q.v1 > q.v0 && x > 0,
+                      "slot %d: U+%04X not drawn at 3240", k_bold[i], k_cps[k]);
+            }
+            x = 0;
+            nv2a_ovl_font_glyph(OVL_FONT(k_bold[i], px, 0), 'W', &x, 0, &q);
+            nv2a_ovl_font_glyph(OVL_FONT(OVL_FONT_SMALL, px, 0), 'W', &xr, 0, &r);
+            CHECK(q.x1 - q.x0 > r.x1 - r.x0 + 1.0f,
+                  "slot %d is not Bold at 3240: W %.2f px, Regular %.2f px", k_bold[i],
+                  q.x1 - q.x0, r.x1 - r.x0);
+            /* The stand-in: Regular's own glyph at this px, to a pixel. */
+            x = xr = 0;
+            nv2a_ovl_font_glyph(OVL_FONT(k_bold[i], px, 0), 0x152, &x, 0, &q);
+            nv2a_ovl_font_glyph(OVL_FONT(OVL_FONT_SMALL, px, 0), 0x152, &xr, 0, &r);
+            CHECK(fabsf((q.x1 - q.x0) - (r.x1 - r.x0)) <= 1.0f
+                      && fabsf((q.y1 - q.y0) - (r.y1 - r.y0)) <= 1.0f,
+                  "slot %d: U+0152 %.2fx%.2f px, Regular %.2fx%.2f", k_bold[i],
+                  q.x1 - q.x0, q.y1 - q.y0, r.x1 - r.x0, r.y1 - r.y0);
+        }
+    }
     nv2a_ovl_font_free();
 
     /* The largest reachable bakes under ui_fit = display: the
@@ -969,6 +1030,11 @@ static void test_fit(void)
                       s_rows[j], i);
             CHECK(nv2a_ovl_font_symbol(OVL_FACE_ICONS, NV2A_OVL_ICON_GAMEPAD, 0, 0, 96, &q),
                   "an icon not packed in max case %d", i);
+            {
+                char what[32];
+                snprintf(what, sizeof what, "max case %d", i);
+                check_prompt_2x(what);
+            }
             nv2a_ovl_font_free();
         }
     }
@@ -1238,7 +1304,7 @@ static void test_display_scale(void)
     /* A pad glyph in small text is drawn at the body size; an icon keeps
      * the line's. */
     {
-        const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+        const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
         mu_Font sm = OVL_FONT(OVL_FONT_SMALL, 17, 0), body = OVL_FONT(OVL_FONT_BODY, 22, 0);
         nv2a_ovl_glyph a = nv2a_ovl_glyph_src(2, 1);
         int want = (nv2a_ovl_text_height(sm) * t->font_body + t->font_small / 2) / t->font_small;
@@ -1437,6 +1503,121 @@ static void test_hold_output(void)
     CHECK(nv2a_overlay_hold_output(0, 5000.0 + NV2A_OVL_HOLD_MS / 2, &until), "reopen tail");
 }
 
+/* ── contrast (D8) ── */
+
+/* sRGB to linear, and WCAG's relative luminance and contrast ratio. */
+static double lin(int c)
+{
+    double v = c / 255.0;
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+static double lum(mu_Color c)
+{
+    return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+}
+
+static double ratio(mu_Color a, mu_Color b)
+{
+    double x = lum(a), y = lum(b);
+    return x > y ? (x + 0.05) / (y + 0.05) : (y + 0.05) / (x + 0.05);
+}
+
+/* OKLab lightness (Ottosson's matrices). */
+static double ok_l(mu_Color c)
+{
+    double r = lin(c.r), g = lin(c.g), b = lin(c.b);
+    double l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    double m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    double s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+}
+
+/* c drawn over an opaque under, in 8-bit sRGB as the presenters blend. */
+static mu_Color over(mu_Color c, mu_Color under)
+{
+    mu_Color o;
+    o.r = (unsigned char)((c.r * c.a + under.r * (255 - c.a) + 127) / 255);
+    o.g = (unsigned char)((c.g * c.a + under.g * (255 - c.a) + 127) / 255);
+    o.b = (unsigned char)((c.b * c.a + under.b * (255 - c.a) + 127) / 255);
+    o.a = 255;
+    return o;
+}
+
+static void guard(const char *what, const char *frame, mu_Color fg, mu_Color bg, double min)
+{
+    double r = ratio(fg, bg);
+    CHECK(r >= min, "%s over a %s frame: %.2f:1, under %.1f:1", what, frame, r, min);
+}
+
+/* Every D8 guard of the stock theme, with the game's frame behind the
+ * panel at its brightest and darkest: the panel is translucent, so what a
+ * colour stands on is the panel over that frame. */
+static void test_contrast(void)
+{
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
+    static const mu_Color k_frame[2] = { { 255, 255, 255, 255 }, { 0, 0, 0, 255 } };
+    static const char *const k_name[2] = { "white", "black" };
+    const mu_Color st[3] = { t->warn, t->bad, t->good };
+    CHECK(t->surface.a >= OVL_SURFACE_ALPHA_MIN, "surface alpha %d", t->surface.a);
+    for (int i = 0; i < 2; i++) {
+        const char *fr = k_name[i];
+        mu_Color panel = over(t->surface, k_frame[i]);
+        mu_Color raised = over(t->surface_2, panel);
+        mu_Color sel = over(t->sel_fill, panel), hov = over(t->hover, panel);
+        mu_Color wash = over(t->accent_wash, panel), soft = over(t->accent_soft, panel);
+        mu_Color acc = over(t->accent, panel);
+        guard("text on surface", fr, t->text, panel, 7.0);
+        guard("text on surface_2", fr, t->text, raised, 7.0);
+        guard("text on sel_fill", fr, t->text, sel, 4.5);
+        guard("text on hover", fr, t->text, hov, 4.5);
+        guard("text on a focused button", fr, t->text, wash, 4.5);
+        guard("text on a latched button", fr, t->text, soft, 4.5);
+        guard("text_dim on surface", fr, t->text_dim, panel, 4.5);
+        guard("text_dim on surface_2", fr, t->text_dim, raised, 4.5);
+        guard("text_dim on sel_fill", fr, t->text_dim, sel, 4.5);
+        guard("text_dim on hover", fr, t->text_dim, hov, 4.5);
+        guard("accent as text on surface", fr, t->accent, panel, 4.5);
+        guard("accent as text on surface_2", fr, t->accent, raised, 4.5);
+        guard("header_text on surface", fr, t->header_text, panel, 4.5);
+        guard("focus_ring on surface", fr, t->focus_ring, panel, 3.0);
+        guard("focus_ring on sel_fill", fr, t->focus_ring, sel, 3.0);
+        guard("on_accent on accent", fr, t->on_accent, acc, 4.5);
+        guard("line on surface", fr, t->line, panel, 3.0);
+        /* Pinned, not guarded: D8 sets no floor for the off pill's
+         * outline on a selected row (a known gap, left to P4's solver).
+         * The pin makes a token change that moves it a choice. */
+        {
+            double r = ratio(t->line, sel);
+            CHECK(fabs(r - 2.34) < 0.005, "line on sel_fill over a %s frame: %.3f:1, pinned 2.34:1",
+                  fr, r);
+        }
+        guard("keycap_ink on a text cap", fr, over(t->keycap_ink, t->text), t->text, 4.5);
+        guard("keycap_ink on a text_dim cap", fr, over(t->keycap_ink, t->text_dim), t->text_dim,
+              4.5);
+        guard("warn on surface", fr, t->warn, panel, 4.5);
+        guard("bad on surface", fr, t->bad, panel, 4.5);
+        guard("good on surface", fr, t->good, panel, 4.5);
+        guard("good on surface_2", fr, t->good, raised, 4.5);
+        /* A row's warn and bad words stay readable when it is selected. */
+        guard("warn on sel_fill", fr, t->warn, sel, 4.5);
+        guard("bad on sel_fill", fr, t->bad, sel, 4.5);
+    }
+    /* The status colours tell apart without their hue. */
+    for (int a = 0; a < 3; a++)
+        for (int b = a + 1; b < 3; b++)
+            CHECK(fabs(ok_l(st[a]) - ok_l(st[b])) >= 0.08, "status %d and %d: OKLab dL %.3f", a,
+                  b, fabs(ok_l(st[a]) - ok_l(st[b])));
+    /* The header falls back to text where the accent is too weak; stock's
+     * accent passes, so its header is the accent. */
+    CHECK(!memcmp(&t->header_text, &t->accent, sizeof t->accent), "stock header is not the accent");
+    CHECK(!memcmp(&t->focus_ring, &t->accent, sizeof t->accent), "stock ring is not the accent");
+    CHECK(t->scrim.a == OVL_ALPHA_SCRIM && t->scrim.r == t->surface.r && t->scrim.g == t->surface.g
+              && t->scrim.b == t->surface.b,
+          "scrim is not the surface at %d", OVL_ALPHA_SCRIM);
+    CHECK(nv2a_ovl_theme() == t, "the theme moved between reads");
+}
+
 int main(void)
 {
     s_ref_out = getenv("OVERLAY_REF_OUT");
@@ -1451,6 +1632,7 @@ int main(void)
     test_stats();
     test_glyphs();
     test_fit();
+    test_contrast();
     test_symbol_texels();
     test_ui_scale();
     test_view();

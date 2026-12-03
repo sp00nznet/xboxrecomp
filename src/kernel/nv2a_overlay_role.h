@@ -13,9 +13,37 @@
 
 /* The baked text sizes, one atlas slot each (nv2a_overlay_font.c). Roles
  * that share a face and an em band share a slot and are drawn from it
- * scaled: header from SMALL, para from BODY. CAPTION has its own so a key
- * cap's label is baked at its own size, not shrunk from the small text. */
-enum { OVL_FONT_SMALL, OVL_FONT_BODY, OVL_FONT_TITLE, OVL_FONT_CAPTION, OVL_FONT_SLOTS };
+ * scaled: para from BODY. CAPTION has its own so a key cap's label is
+ * baked at its own size, not shrunk from the small text. The two display
+ * slots (D8, D10) hold the title's and the section headers' face: stock,
+ * Atkinson Hyperlegible Bold. Three bits of a font handle name a slot. */
+enum {
+    OVL_FONT_SMALL,
+    OVL_FONT_BODY,
+    OVL_FONT_DISPLAY_TITLE,
+    OVL_FONT_CAPTION,
+    OVL_FONT_DISPLAY_HEADER,
+    OVL_FONT_SLOTS
+};
+
+/* The text faces a slot is baked from. */
+enum { OVL_TEXT_REGULAR, OVL_TEXT_BOLD, OVL_TEXT_FACES };
+static const int nv2a_ovl_slot_face[OVL_FONT_SLOTS] = {
+    [OVL_FONT_SMALL] = OVL_TEXT_REGULAR,
+    [OVL_FONT_BODY] = OVL_TEXT_REGULAR,
+    [OVL_FONT_DISPLAY_TITLE] = OVL_TEXT_BOLD,
+    /* D2's table has the caption in Bold. Its key caps measured wider
+     * and the Deck's keyboard footer kept one hint pair, under the two
+     * D12 holds it to: Regular until the footer has the room. */
+    [OVL_FONT_CAPTION] = OVL_TEXT_REGULAR,
+    [OVL_FONT_DISPLAY_HEADER] = OVL_TEXT_BOLD,
+};
+/* Tracking in thousandths of the em, added after every glyph: the
+ * section headers' upper case at +4% (D2), whose capitals set tight read
+ * as one block. */
+static const int nv2a_ovl_slot_track[OVL_FONT_SLOTS] = {
+    [OVL_FONT_DISPLAY_HEADER] = 40,
+};
 
 enum nv2a_ovl_role {
     OVL_ROLE_TITLE,    /* the section name in the header */
@@ -35,12 +63,11 @@ struct nv2a_ovl_role_tok {
 
 /* D2's table. The floors keep the small text and key caps readable at
  * 720p (s .667), where they still fit their line: small 11 em is a
- * 13.6 px box in a 15 px line. The header role is drawn from the small
- * slot until the display face lands (P3), and takes the small floor with
- * it: at 720p its 14 em would otherwise scale to 9 px. */
+ * 13.6 px box in a 15 px line. The header role takes the small floor too:
+ * at 720p its 14 em would otherwise scale to 9 px. */
 static const struct nv2a_ovl_role_tok nv2a_ovl_role_tok[OVL_ROLES] = {
-    [OVL_ROLE_TITLE] = { OVL_FONT_TITLE, 24, 0, 8 },
-    [OVL_ROLE_HEADER] = { OVL_FONT_SMALL, 14, 11, 5 },
+    [OVL_ROLE_TITLE] = { OVL_FONT_DISPLAY_TITLE, 24, 0, 8 },
+    [OVL_ROLE_HEADER] = { OVL_FONT_DISPLAY_HEADER, 14, 11, 5 },
     [OVL_ROLE_BODY] = { OVL_FONT_BODY, 18, 0, 6 },
     [OVL_ROLE_PARA] = { OVL_FONT_BODY, 18, 0, 7 },
     [OVL_ROLE_SMALL] = { OVL_FONT_SMALL, 14, 11, 5 },
@@ -50,10 +77,11 @@ static const struct nv2a_ovl_role_tok nv2a_ovl_role_tok[OVL_ROLES] = {
 /* The em the bake packs each slot at, at 1080 lines (the role that owns
  * it). */
 static const int nv2a_ovl_slot_em[OVL_FONT_SLOTS] = {
-    [OVL_FONT_SMALL] = 14, [OVL_FONT_BODY] = 18, [OVL_FONT_TITLE] = 24, [OVL_FONT_CAPTION] = 12,
+    [OVL_FONT_SMALL] = 14, [OVL_FONT_BODY] = 18, [OVL_FONT_DISPLAY_TITLE] = 24,
+    [OVL_FONT_CAPTION] = 12, [OVL_FONT_DISPLAY_HEADER] = 14,
 };
 static const int nv2a_ovl_slot_floor[OVL_FONT_SLOTS] = {
-    [OVL_FONT_SMALL] = 11, [OVL_FONT_CAPTION] = 10,
+    [OVL_FONT_SMALL] = 11, [OVL_FONT_CAPTION] = 10, [OVL_FONT_DISPLAY_HEADER] = 11,
 };
 
 /* A positive value rounded to the nearest whole, as lroundf, without libm. */

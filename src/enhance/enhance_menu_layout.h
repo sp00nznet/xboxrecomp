@@ -37,6 +37,46 @@ extern "C" {
 #define MENU_LAYOUT_R_PREF   6
 #define MENU_LAYOUT_R_MIN    2
 
+/* D3's size tokens, in grid units (u = menu_layout_unit(s)): every height,
+ * offset and fixed width the layout and the draw use is one of these,
+ * or a line box. */
+enum {
+    MENU_U_PX = 4,            /* the unit's own token: 4 px at 1080 */
+    MENU_U_PAD = 4,           /* the panel's and a row's side pad */
+    MENU_U_GAP = 2,           /* between controls, before a value, round a button */
+    MENU_U_RGAP = 1,          /* between rows; a hint's air; the bar and ring */
+    MENU_U_AIR = 3,           /* a row's air over and under its line; the pane's inset; a button's pad */
+    MENU_U_HEAD_AIR = 4,      /* a section header row's air over its line */
+    MENU_U_CTRL = 6,          /* an icon, a choice's arrow, the pill's height */
+    MENU_U_PILL_W = 11,       /* the pill */
+    MENU_U_TRACK_W = 40,      /* a range's track at its widest */
+    MENU_U_TRACK_H = 1,       /* and its height */
+    MENU_U_KNOB = 4,          /* a range's knob: D3's 3.5u rounded to a unit */
+    MENU_U_DOT = 2,           /* the unsaved dot */
+    MENU_U_CTRL_H = 10,       /* the header's and footer's buttons */
+    MENU_U_BTN_MIN = 22,      /* a footer button at its narrowest */
+    MENU_U_HEADER = 16,       /* the header and the footer */
+    MENU_U_HEADER_TIGHT = 12, /* both on the ladder's tight rung */
+    MENU_U_RAIL = 14,         /* the rail folded to its icons */
+    MENU_U_RAIL_LABEL = 32,   /* the expanded rail's label column at its narrowest */
+    MENU_U_RAIL_ENTRY = 8,    /* a rail entry at its shortest */
+    MENU_U_MARGIN = 8,        /* the expanded panel's margin */
+    MENU_U_DETAIL_MIN = 90,   /* the detail column's width bounds */
+    MENU_U_DETAIL_MAX = 120,
+    MENU_U_SCROLL = 2,        /* the scrollbar */
+    MENU_U_SCROLL_HIT = 4,    /* the band round it a pointer finds it in */
+    MENU_U_RADIUS = 2,        /* the panel's and the dialog's corners */
+    MENU_U_RADIUS_CTL = 1,    /* a control's corners */
+    MENU_U_OSK_KEY = 11,      /* an on-screen keyboard key's height */
+    MENU_U_GRAPH = 28,        /* the Stats page's frame-time graph */
+};
+
+/* The compact panel's width rule (R8), in tokens at 1080: 40% of the
+ * output up to MENU_PANEL_W, and at least MENU_PANEL_ROWS_W when the text
+ * is grown past the output's own scale. Flexible extents, off the grid. */
+#define MENU_PANEL_W      720
+#define MENU_PANEL_ROWS_W 500
+
 enum menu_size { MENU_SIZE_COMPACT, MENU_SIZE_EXPANDED };
 
 /* overlay.menu_hints (D5): the detail pane (the default; the old value
@@ -158,7 +198,8 @@ struct menu_layout_in {
     int dlg_btn_w[MENU_LAYOUT_DLG_BTNS];
 };
 
-/* A range's track: 40u wide, down to this on a row its label crowds. */
+/* A range's track: MENU_U_TRACK_W wide, down to this on a row its label
+ * crowds. */
 #define MENU_TRACK_MIN_U 12
 
 struct menu_layout_row {
