@@ -3013,10 +3013,12 @@ static void test_pages(void)
      * Recordings with no folder yet: no file rows. RECOMP_PB_BACKEND is
      * unset, so the backend is this build's default, cpu (pb_backend.h):
      * Render's AO rows say they do nothing, Pack says ignored, Debug names
-     * cpu. */
+     * cpu. Debug lists every RECOMP_TRACE channel, so a new channel moves
+     * its sum alone (overlay-menu-rework P4's `overlay`). P4's Menu colours
+     * row lengthens Render: its scrollbar's thumb is shorter. */
     static const uint32_t k_sum[12] = {
-        0x551438A8u, 0x06666EC1u, 0xFDDBD811u, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x2D146920u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
+        0xACCF3EE9u, 0x06666EC1u, 0xFDDBD811u, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
+        0xA245D296u, 0x6C8FE4B8u, 0x195B0D10u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -4271,6 +4273,76 @@ static void test_header_game(void)
 
 /* The overlay scale and fit rows: live, quarter steps, a step
  * sets the scale at once and Cancel puts it back. */
+/* overlay.theme (overlay-menu-rework D9): the Render page's "Menu colours"
+ * row. With no source (this build has no preset, no overlay.accent, no
+ * theme.toml) it is unavailable: dimmed, forced, the reason in its help
+ * and in the status when a change is refused, the theme stock. With an
+ * accent it switches live: game puts a theme in force at once, stock and
+ * Cancel put stock back. */
+static void test_theme_row(void)
+{
+    int i;
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("Menu colours") && !strcmp(row_value("Menu colours"), "stock"));
+    i = row_at("Menu colours");
+    CHECK(enhance_menu_row_state(i) & ENHANCE_ROW_FORCED);
+    CHECK(strstr(enhance_menu_row_help(i), "no colour theme") != NULL);
+    CHECK(enhance_menu_select_row("Menu colours"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(!strcmp(row_value("Menu colours"), "stock"));
+    CHECK(strstr(enhance_menu_status(), "no colour theme") != NULL);
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    CHECK(enhance_menu_unsaved() == 0);
+    open_menu();
+
+    /* Unavailable off its default (game in the file, no source): X and
+     * Reset to defaults leave it, refused as a step is. */
+    start_with(ARMED "[overlay]\ntheme = \"game\"\n", k_mods);
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("Menu colours") && !strcmp(row_value("Menu colours"), "game"));
+    CHECK(enhance_menu_select_row("Menu colours"));
+    tap(0x2E);
+    CHECK(!strcmp(row_value("Menu colours"), "game"));
+    CHECK(strstr(enhance_menu_status(), "no colour theme") != NULL);
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(!strcmp(row_value("Menu colours"), "game"));
+    open_menu();
+
+    start_with(ARMED "[overlay]\naccent = \"#E0533A\"\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    i = row_at("Menu colours");
+    CHECK(!(enhance_menu_row_state(i) & ENHANCE_ROW_FORCED));
+    CHECK(enhance_menu_row_live(i) == ENHANCE_LIVE);
+    CHECK(strstr(enhance_menu_row_help(i), "game's") != NULL);
+    CHECK(enhance_menu_select_row("Menu colours"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(!strcmp(row_value("Menu colours"), "game"));
+    CHECK(nv2a_ovl_theme() != nv2a_ovl_theme_stock());
+    {
+        struct nv2a_ovl_theme want;
+        nv2a_ovl_theme_solve(&want, 0xE0533A, 0xE0533A, NULL, NULL);
+        CHECK(!memcmp(nv2a_ovl_theme(), &want, sizeof want));
+    }
+    press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(!strcmp(row_value("Menu colours"), "stock"));
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(nv2a_ovl_theme() != nv2a_ovl_theme_stock());
+    enhance_menu_revert();
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    open_menu();
+    start_with(ARMED, k_mods);
+}
+
 static void test_ui_scale_row(void)
 {
     start_with(ARMED, k_mods);
@@ -9466,6 +9538,7 @@ int main(int argc, char **argv)
     test_toolbar_fold();
     test_header_game();
     test_ui_scale_row();
+    test_theme_row();
     test_volume_row();
     test_vsync_row();
     test_language_row();

@@ -53,6 +53,9 @@ add_executable(mod_status_test
     ${XR_SRC}/enhance/enhance_input.c
     ${XR_SRC}/enhance/enhance_actions.c
     ${XR_SRC}/enhance/enhance_menu.c
+    # The Render page's overlay.theme row resolves and sets the theme.
+    ${XR_SRC}/enhance/enhance_theme.c
+    ${XR_SRC}/kernel/nv2a_overlay_theme.c
     ${XR_SRC}/enhance/enhance_files.c
     ${XR_SRC}/enhance/file_browser.c
     ${XR_SRC}/enhance/saves_zip.c

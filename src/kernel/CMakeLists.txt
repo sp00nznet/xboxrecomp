@@ -111,9 +111,15 @@ if(XBOXRECOMP_ENHANCE)
                       "${CMAKE_CURRENT_SOURCE_DIR}/nv2a_overlay_stb.c")
     set_source_files_properties(${_ovl_vendored} PROPERTIES
         COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
+    # The game theme's solver rounds doubles to bytes that the overlay_theme
+    # ctest and the CLI's Python mirror pin: no fused multiply-adds, which
+    # arm64 clang makes by default and x86 compilers do not.
+    set_source_files_properties(nv2a_overlay_theme.c PROPERTIES
+        COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-ffp-contract=off>")
     list(APPEND KERNEL_SOURCES
         nv2a_overlay.c
         nv2a_overlay_ui.c
+        nv2a_overlay_theme.c
         nv2a_overlay_font.c
         nv2a_overlay_glyph.c
         nv2a_stats.c

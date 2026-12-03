@@ -9,6 +9,7 @@
  */
 #include "enhance_display.h"
 #include "enhance.h"
+#include "enhance_theme.h"
 
 #include "enhance_cfg.h"
 #include "recomp_env.h"
@@ -100,6 +101,9 @@ void enhance_display_start(void)
     nv2a_overlay_set_display_probe(probe);
     if (enhance_cfg_source_of("overlay.ui_fit") != ENHANCE_SRC_DEFAULT)
         fprintf(stderr, "[ENHANCE] overlay.ui_fit=%s\n", k_fit[fit]);
+    /* overlay.theme (D9): the colours every layer draws with, put in force
+     * before the first arm like the scale. */
+    enhance_theme_start();
 }
 
 /* How long the toast stays: two lines to read, not a 2 s "Saved". Two

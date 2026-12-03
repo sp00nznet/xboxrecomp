@@ -204,6 +204,8 @@ the stock settings, `present.pacing = "spin"` included.
 | `overlay.ui_fit` | string | what the automatic scale follows: `"display"` (the larger of the output height over 1080 and the display's floor: the OS's UI scale, and on a Steam Deck's own 1280x800 panel (`SteamDeck=1` or its SMBIOS names) its 216 ppi over 160, held to the output height over 600; [Overlay scale](#overlay-scale)) or `"output"` (the output height over 1080 alone, the rule before the display floor; the height shown, so under gamescope the window's lines after the compositor's fit to the screen). Live from the menu, like `overlay.ui_scale` | `"display"` | `RECOMP_OVERLAY_UI_FIT` |
 | `overlay.menu_size` | string | `"compact"` (a panel at the left, the game beside it) or `"expanded"` (most of the window over a dimmed game, the help in a column beside the rows). R3 and the header's button flip it and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"compact"` | `RECOMP_OVERLAY_MENU_SIZE` |
 | `overlay.menu_hints` | string | where the menu shows the focused row's help: `"detail"` (a pane under the rows, or a column beside them in the expanded size; it never covers a row), `"inline"` (each row's help under it, up to two lines) or `"off"`. `"tooltip"`, the card this pane replaced, is read as `"detail"`. L3 (on release), F1 and the header's `?` cycle detail, inline and off and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"detail"` | `RECOMP_OVERLAY_MENU_HINTS` |
+| `overlay.theme` | string | the overlay's colours: `"stock"` (D8's blue on charcoal) or `"game"`: an accent and a tint from `overlay.accent`, the game's preset or a `theme.toml` (see [Game theme](#game-theme)), every colour held to its contrast guard | `"stock"` | `RECOMP_OVERLAY_THEME` |
+| `overlay.accent` | string | with `overlay.theme = "game"`, the accent as `"#RRGGBB"`, over the game's preset; its tint is the preset's (or the `theme.toml`'s), else its own hue. Ignored under `"stock"` | `""` (the preset's) | `RECOMP_OVERLAY_ACCENT` |
 | `menu.enabled` | bool | the in-game menu, opened by the `menu.open` action ([In-game menu](#in-game-menu-menuenabled)) | `false` | `RECOMP_MENU` |
 | `padrec.clock` | string | the clock an in-game pad record is timed by ([Pad recordings](#pad-recordings)): `"auto"` (the game's `pad_clock`, else `poll` on the game's own pad poll, `flip` on the USB model when flips count, else `poll`), `"poll"` or `"flip"` | `"auto"` | `RECOMP_PADREC_CLOCK` |
 | `padrec.start` | string | when a record or playback started from the menu's Recordings page begins: `"menu_close"` (as the menu closes) or `"now"`; the shortcuts start at once | `"menu_close"` | `RECOMP_PADREC_START` |
@@ -1974,6 +1976,36 @@ game's own pad poll), `tests/enhance_menu` (the page, a bug report out and back)
   `render.scale` becomes `RECOMP_RENDER_SCALE`.
 - A choice is a string from a fixed list, never a number code.
 
+
+## Game theme
+
+`overlay.theme = "game"` (overlay-menu-rework D9; default `"stock"`) draws
+the menu, the stats strip and the toasts in colours made from two seeds, an
+accent and a tint. The first source that gives a theme wins:
+
+1. `overlay.accent`, with the next source's tint (else its own hue);
+2. the game's reviewed preset, `game.toml [overlay.theme]`, built in by
+   the CLI (`XBOXRECOMP_OVERLAY_THEME`);
+3. `enhance/overlay/theme.toml` beside `config/`, then beside the
+   executable: the seeds `xbr enhance overlay` found in the player's own
+   dump (`[overlay.theme] accent` and `tint`).
+
+A contrast solver (`src/kernel/nv2a_overlay_theme.c`) derives every colour
+from them: the panels on the tint's hue at fixed lightness, the accent at
+the lightness nearest its own that meets every accent guard, the status
+colours on their own hues, pushed apart to an OKLab lightness gap of .08.
+Each is held to its D8 guard with the translucent panel over a white frame
+and over a black one. A colour that cannot meet its guard is drawn at its
+stock value (the trace line says "and still breaks" when stock's misses it
+too); a source whose accent or status colours cannot is skipped, so no
+status colour is drawn under its guard. `RECOMP_TRACE=overlay` prints one
+line per such fallback, with the seeds, the guard and its ratio. Stock
+never runs the solver and logs nothing.
+
+The menu's Render page has the switch as **Menu colours** (stock / game),
+applied live. With no source at all the row is unavailable, its help
+saying why. `xbr enhance overlay` writes `theme.toml` under
+`dist/enhance/overlay/`; `package` does not ship it, so copy it by hand.
 ## Environment
 
 The layer's variables belong to the **config** tier of `recomp_env.h`. They

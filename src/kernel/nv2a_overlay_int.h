@@ -71,8 +71,63 @@ struct nv2a_ovl_theme {
 #define OVL_ALPHA_SOFT        60
 #define OVL_ALPHA_OPAQUE      255
 
-/* The theme in force: the stock one until a game theme lands (P4). */
+/* The theme in force: the stock one, or the game theme the enhancements
+ * layer published (nv2a_overlay_set_theme). Read at every compose, so a
+ * change shows on the next frame. */
 const struct nv2a_ovl_theme *nv2a_ovl_theme(void);
+/* D8's stock theme, whatever is in force. */
+const struct nv2a_ovl_theme *nv2a_ovl_theme_stock(void);
+/* Puts t in force (copied); NULL puts stock back. A copy published is
+ * never freed, since a presenter may still be reading it: the player
+ * changes the theme by hand, a few times a session at most. Any thread. */
+void nv2a_overlay_set_theme(const struct nv2a_ovl_theme *t);
+
+/* ── Game theme solver (overlay-menu-rework D9, nv2a_overlay_theme.c) ── */
+
+/* The tokens that can fall back to stock, as bits of the solver's
+ * result. */
+enum {
+    NV2A_OVL_TOK_ACCENT,
+    NV2A_OVL_TOK_TEXT,
+    NV2A_OVL_TOK_TEXT_DIM,
+    NV2A_OVL_TOK_LINE,
+    NV2A_OVL_TOK_WARN,
+    NV2A_OVL_TOK_BAD,
+    NV2A_OVL_TOK_GOOD,
+    NV2A_OVL_TOK_KEYCAP_INK,
+};
+/* The bits that fail the seeds as a whole, so the caller tries its next
+ * source: the accent (the theme's identity) or the status colours (a
+ * status colour under its guard is never shipped, and stock's could be
+ * under it over this panel). */
+#define NV2A_OVL_THEME_REJECT \
+    ((1u << NV2A_OVL_TOK_ACCENT) | (1u << NV2A_OVL_TOK_WARN) | (1u << NV2A_OVL_TOK_BAD) \
+     | (1u << NV2A_OVL_TOK_GOOD))
+/* One line per fallback (no newline): the token, the seeds, and the guard
+ * with its ratio ("and still breaks" when stock's value is under its
+ * guard over this theme too). The enhancements layer prints them under
+ * RECOMP_TRACE=overlay. */
+typedef void (*nv2a_ovl_theme_log)(void *user, const char *line);
+/* Every colour of *out from an accent and a tint (0xRRGGBB; the tint
+ * gives only its hue and caps the panel's chroma), each held to its D8
+ * guard over a white and a black frame behind the panel; the sizes are
+ * stock's. Returns the NV2A_OVL_TOK_* bits of the tokens that fell back
+ * to stock. Pure. */
+unsigned nv2a_ovl_theme_solve(struct nv2a_ovl_theme *out, uint32_t accent, uint32_t tint,
+                              nv2a_ovl_theme_log log, void *user);
+/* fg on bg (bg drawn over t's panel, the panel over a white and then a
+ * black frame): the lower contrast ratio. What every guard measures. */
+double nv2a_ovl_theme_worst(const struct nv2a_ovl_theme *t, mu_Color fg, mu_Color bg);
+/* Tests only (tests/overlay_theme), zero in a game: the tokens whose
+ * guards are taken as failing for this accent seed, to reach fallbacks no
+ * 8-bit seed reaches (D9). */
+struct nv2a_ovl_theme_veto {
+    unsigned tokens;
+    uint32_t accent;
+};
+extern struct nv2a_ovl_theme_veto nv2a_ovl_theme_veto;
+/* "#RRGGBB" to 0xRRGGBB: 1, or 0 for anything else. */
+int nv2a_ovl_theme_hex(const char *s, uint32_t *out);
 
 /* The most any scale reaches: the bound the atlas is proven to fit at
  * (the overlay ctest's test_fit bakes 2048x2048 at it, symbols in). */

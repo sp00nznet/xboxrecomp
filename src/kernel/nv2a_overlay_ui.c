@@ -63,9 +63,27 @@ static const struct nv2a_ovl_theme s_stock = {
     .header_case = OVL_CASE_UPPER,
 };
 
+/* The game theme in force, or NULL for stock (nv2a_overlay_set_theme). */
+static struct nv2a_ovl_theme *s_theme;
+
 const struct nv2a_ovl_theme *nv2a_ovl_theme(void)
 {
-    return &s_stock;
+    const struct nv2a_ovl_theme *t = __atomic_load_n(&s_theme, __ATOMIC_ACQUIRE);
+    return t ? t : &s_stock;
+}
+
+const struct nv2a_ovl_theme *nv2a_ovl_theme_stock(void) { return &s_stock; }
+
+void nv2a_overlay_set_theme(const struct nv2a_ovl_theme *t)
+{
+    struct nv2a_ovl_theme *c = NULL;
+    if (t) {
+        c = malloc(sizeof *c);
+        if (!c)
+            return;
+        *c = *t;
+    }
+    __atomic_store_n(&s_theme, c, __ATOMIC_RELEASE);
 }
 
 static float s_ui_mul = 1.0f;

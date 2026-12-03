@@ -42,6 +42,7 @@
 #include "recomp_exe_dir.h"
 #include "saves_sign.h"
 #include "enhance_text.h"
+#include "enhance_theme.h"
 #include "file_browser.h"
 #include "host_open.h"
 #include "host_pad.h"
@@ -125,6 +126,7 @@ static const char *const k_aspect[] = { "4:3", "16:9", "16:10", "21:9", NULL };
 static const char *const k_movie[] = { "black", "fit", "fill", NULL };
 static const char *const k_surface[] = { "auto", "window", "internal", NULL };
 static const char *const k_ui_fit[] = { "display", "output", NULL };
+static const char *const k_theme[] = { "stock", "game", NULL };
 static const char *const k_onoff[] = { "off", "on", NULL };
 /* input.mouse_capture in the menu's order; the enum's is focus, click, never. */
 static const char *const k_capture[] = { "click", "focus", "never", NULL };
@@ -247,6 +249,21 @@ static void set_ui_fit(const struct enhance_item *it, const char *v)
     (void)it;
     nv2a_overlay_set_ui_fit(strcmp(v, "output") != 0);
     nv2a_overlay_rebake();
+}
+
+/* overlay.theme: live. The theme in force is a published copy the
+ * presenters read each frame (nv2a_overlay_set_theme), so the next draw
+ * is in the new colours; the solve is a few milliseconds, once. */
+static void set_theme(const struct enhance_item *it, const char *v)
+{
+    (void)it;
+    enhance_theme_apply(!strcmp(v, "game"));
+}
+
+static const char *theme_unavailable(const struct enhance_item *it)
+{
+    (void)it;
+    return enhance_theme_unavailable();
 }
 
 static void set_stats(const struct enhance_item *it, const char *v)
@@ -568,6 +585,11 @@ static const struct enhance_item k_items[] = {
       .choices = k_ui_fit, .set = set_ui_fit, .def = "display",
       .help = "What the overlay's size follows: the display (larger on a handheld) or the "
               "picture's height alone" },
+    /* overlay-menu-rework D9: off (stock) by default; live. */
+    { ITEM("overlay.theme", "Menu colours", "Render", ENHANCE_ITEM_CHOICE),
+      .choices = k_theme, .set = set_theme, .def = "stock", .unavailable = theme_unavailable,
+      .help = "The menu in its own colours (stock) or in the game's: its accent, and panels "
+              "on its hue, each kept readable" },
     /* textures.pack (s_pack_pick) names the file; this toggle is the
      * session's only, a quick look at the game without it. Its key is
      * never saved nor read. */
@@ -785,6 +807,7 @@ struct slot {
     int dset;                   /* a descriptor setting's index, else -1 */
     const char *envname;        /* the env row that forces it, or NULL */
     const char *help;           /* the footer's text for its row, or NULL */
+    const char *off;            /* the item's unavailable(): read only, why */
 };
 
 #define MODS_MAX 32
@@ -919,6 +942,7 @@ static struct slot *slot_add(const struct enhance_item *it, int page, int mod)
     s->page = page;
     s->mod = mod;
     s->env = enhance_cfg_source_of(s->key) == ENHANCE_SRC_ENV;
+    s->off = !s->env && it->unavailable ? it->unavailable(it) : NULL;
     slot_read(s);
     memcpy(s->base, s->cur, sizeof s->base);
     return s;
@@ -1744,8 +1768,9 @@ static void slot_rows(int page, int mod)
         if (!r)
             continue;
         snprintf(r->value, sizeof r->value, "%s", s->cur);
-        if (s->help || s->it->help)
-            snprintf(r->help, sizeof r->help, "%s", s->help ? s->help : s->it->help);
+        if (s->off || s->help || s->it->help)
+            snprintf(r->help, sizeof r->help, "%s",
+                     s->off ? s->off : s->help ? s->help : s->it->help);
     }
 }
 
@@ -3766,8 +3791,11 @@ static void reset_parts(int m, int slots)
         char stock[VAL_MAX];
         if (m >= 0 && (s->mod != m || s->toggle))
             continue;
-        if (s->env || s->it->kind == ENHANCE_ITEM_INFO || s->it->kind == ENHANCE_ITEM_ACTION
-            || !slot_stock(s, stock, sizeof stock) || vals_same(s->it, stock, s->cur))
+        /* An unavailable row (s->off) keeps its value, as a change to it is
+         * refused. */
+        if (s->env || s->off || s->it->kind == ENHANCE_ITEM_INFO
+            || s->it->kind == ENHANCE_ITEM_ACTION || !slot_stock(s, stock, sizeof stock)
+            || vals_same(s->it, stock, s->cur))
             continue;
         slot_set(s, stock);
     }
@@ -4373,6 +4401,12 @@ static void imp_walk(int apply)
             if (!slot_saveable(s)) {
                 if (!apply)
                     imp_bad(key, "is not saved by the menu");
+                continue;
+            }
+            /* Unavailable in this run: refused, as a change in the menu is. */
+            if (s->off) {
+                if (!apply)
+                    imp_bad(key, "is unavailable in this run");
                 continue;
             }
             if (!imp_slot_text(c, key, s, v, sizeof v)) {
@@ -6630,6 +6664,10 @@ static void change_slot(struct slot *s, int dir, int ok)
             status("Set by the environment");
         return;
     }
+    if (s->off) {
+        status("%s", s->off);
+        return;
+    }
     switch (it->kind) {
     case ENHANCE_ITEM_TOGGLE:
         slot_set(s, on_text(s->cur) ? "false" : "true");
@@ -6711,6 +6749,10 @@ static void clear_slot(struct slot *s)
         return;
     if (s->env) {
         status("Set by %s", s->envname ? s->envname : "the environment");
+        return;
+    }
+    if (s->off) {
+        status("%s", s->off);
         return;
     }
     if (!slot_stock(s, stock, sizeof stock) || vals_same(s->it, stock, s->cur))
@@ -6923,7 +6965,7 @@ static int slot_state(const struct slot *s)
     int st = 0;
     if (s->it->kind == ENHANCE_ITEM_INFO || s->it->kind == ENHANCE_ITEM_ACTION)
         return 0;
-    if (s->env)
+    if (s->env || s->off)
         st |= ENHANCE_ROW_FORCED;
     else if (slot_saveable(s) && slot_unsaved(s))
         st |= ENHANCE_ROW_UNSAVED;
@@ -8463,6 +8505,10 @@ static void drag_to(int ri, int x)
                 status("Set by the environment");
             return;
         }
+        if (sl->off) {
+            status("%s", sl->off);
+            return;
+        }
         snprintf(v, sizeof v, "%g", want);
         slot_set(sl, v);
         if (it->live == ENHANCE_LIVE_RESTART)
@@ -9225,7 +9271,9 @@ static void row_lead(const struct row *rw, const char **cls, const char **note, 
     int ro = (sl && sl->env) || (rw->type == R_PROFILE && envname);
     *cls = *note = NULL;
     if (it && it->kind != ENHANCE_ITEM_INFO) {
-        if (ro) {
+        if (sl && sl->off) {
+            *cls = "unavailable";
+        } else if (ro) {
             if (envname)
                 snprintf(forced, n, "set by %s", envname);
             else
@@ -9346,7 +9394,7 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
     const struct slot *sl;
     const struct enhance_item *it = row_item(rw, &sl);
     const char *envname = sl ? sl->envname : rw->type == R_PROFILE ? shader_edit_forced() : NULL;
-    int ro = (sl && sl->env) || (rw->type == R_PROFILE && envname);
+    int ro = (sl && (sl->env || sl->off)) || (rw->type == R_PROFILE && envname);
     mu_Color tint = rw->tint == TINT_BAD ? t->bad : rw->tint == TINT_WARN ? t->warn : t->text_dim;
     char cut[VAL_MAX * 2], forced[96], uv[VAL_MAX + 32], lab_cut[sizeof rw->label + 4];
     const char *v, *cls, *note, *lab;

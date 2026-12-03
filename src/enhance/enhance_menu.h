@@ -84,6 +84,11 @@ struct enhance_item {
     /* What the setting does, as the row's hint shows it; NULL: none.
      * Appended, so a table written before it keeps its meaning. */
     const char *help;
+    /* NULL, or why the row cannot be changed in this run (the game theme
+     * with no source): the row is drawn disabled (D6), its help pane says
+     * why and a change is refused with it. Asked once, as the menu is
+     * first built. Appended, as help is. */
+    const char *(*unavailable)(const struct enhance_item *it);
 };
 
 #define ENHANCE_MENU_MAX_ITEMS 128

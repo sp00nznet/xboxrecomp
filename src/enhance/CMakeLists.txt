@@ -17,6 +17,8 @@
 #   enhance_menu.c the in-game menu (menu.enabled): items, pages, Save
 #                  (enhance_menu.h)
 #   enhance_display.c the display probe behind overlay.ui_fit
+#   enhance_theme.c   overlay.theme and overlay.accent: the game colour
+#                  theme's sources through the solver (enhance_theme.h)
 #   enhance_host.c    xbox_host_is_deck, for a game's or host's defaults
 #   shader_profile.c shader profiles: the profile files, the composer (one
 #                  .slangp from a chain of presets; shader_profile.h)
@@ -71,6 +73,22 @@ target_sources(xbox_enhance PRIVATE enhance_text.c enhance_menu_layout.c)
 target_sources(xbox_enhance PRIVATE enhance_mod_status.c enhance_menu_input.c enhance_osk.c)
 target_sources(xbox_enhance PRIVATE saves_zip.c saves_store.c saves_sign.c)
 target_sources(xbox_enhance PRIVATE enhance_display.c enhance_host.c)
+# overlay.theme = game (overlay-menu-rework D9). The game's reviewed
+# preset, game.toml [overlay.theme] through the CLI, is built into this one
+# file, so a new preset recompiles only it. Empty: the game has none.
+target_sources(xbox_enhance PRIVATE enhance_theme.c)
+set(XBOXRECOMP_OVERLAY_THEME "" CACHE STRING
+    "The overlay's game theme preset, accent and tint: #RRGGBB,#RRGGBB (game.toml [overlay.theme])")
+if(XBOXRECOMP_OVERLAY_THEME)
+    if(NOT XBOXRECOMP_OVERLAY_THEME MATCHES "^#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f],#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$")
+        message(FATAL_ERROR "XBOXRECOMP_OVERLAY_THEME=${XBOXRECOMP_OVERLAY_THEME}: "
+            "accent and tint as #RRGGBB,#RRGGBB")
+    endif()
+    # Without the "#": a Makefile generator would read it as a comment.
+    string(REPLACE "#" "" _xr_theme "${XBOXRECOMP_OVERLAY_THEME}")
+    set_source_files_properties(enhance_theme.c PROPERTIES
+        COMPILE_DEFINITIONS "XBOXRECOMP_OVERLAY_THEME=\"${_xr_theme}\"")
+endif()
 target_sources(xbox_enhance PRIVATE enhance_padrec.c)
 # audio.volume sets the APU's master gain (apu_gain.h).
 target_link_libraries(xbox_enhance PUBLIC xbox_apu)

@@ -1119,6 +1119,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_overlay_glyph.c | - | s_namer | file_static | keep | - | glyph namer callback, host UI |
 
+### src/kernel/nv2a_overlay_theme.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_overlay_theme.c | - | nv2a_ovl_theme_veto | global | constant | - | a test hook, zero in a game; never written outside tests/overlay_theme |
+
 ### src/kernel/nv2a_overlay_ui.c
 
 | file | scope | name | kind | class | hook | why |
@@ -1129,6 +1135,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_overlay_ui.c | - | s_probe | file_static | keep | - | UI scale and display probe, host |
 | src/kernel/nv2a_overlay_ui.c | - | s_probed | file_static | keep | - | UI scale and display probe, host |
 | src/kernel/nv2a_overlay_ui.c | - | s_comp | file_static | keep | - | UI scale and display probe, host |
+| src/kernel/nv2a_overlay_ui.c | - | s_theme | file_static | keep | - | the overlay theme in force, host UI; set once at enhance start |
 
 ### src/kernel/nv2a_pb_cost.c
 
@@ -3638,6 +3645,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_osk.c | enhance_osk_key | one | local_static | constant | - | lazily built one-char key labels from fixed rows |
+
+### src/enhance/enhance_theme.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_theme.c | enhance_theme_preset | s_pair | local_static | constant | - | the built-in preset string, built-in data |
 
 ### src/enhance/enhance_text.c
 
