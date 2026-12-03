@@ -136,14 +136,25 @@ int xbox_IosWindowFit(struct SDL_Window *win)
                     root ? root.bounds.size.height : 0.0,
                     want.size.width, want.size.height);
         else if (refits % 600 == 0)
-            fprintf(stderr, "[IOS] window refit: %lu so far, the window keeps"
-                    " leaving the scene's size\n", refits);
-        /* The root view follows the window by autoresizing; its layout pass
-         * is where SDL sends the resize, and SDL's pixel size reads the
-         * view's bounds. */
-        w.frame = want;
-        [root setNeedsLayout];
-        [root layoutIfNeeded];
+            fprintf(stderr, "[IOS] window refit: %lu so far, the window or its"
+                    " view keeps leaving the scene's size\n", refits);
+        /* Both, each time: on the iPad the window came back at the scene's
+         * size with only SDL's root view left in portrait (970x1408 in a
+         * 1408x970 window), and autoresizing moves the view only when the
+         * window's own size changes. SDL's pixel size reads the view's
+         * bounds, and its layout pass sends the resize. */
+        if (!CGRectEqualToRect(w.frame, want))
+            w.frame = want;
+        if (root) {
+            /* The size only: SDL moves the view's origin up for the
+             * on-screen keyboard (updateKeyboard), and that stays. */
+            CGRect f = root.frame;
+
+            f.size = w.bounds.size;
+            root.frame = f;
+            [root setNeedsLayout];
+            [root layoutIfNeeded];
+        }
         return 1;
     }
 }
