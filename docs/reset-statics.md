@@ -745,7 +745,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | - | g_span_base | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_span_size | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_span_whole_window | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
-| src/kernel/xbox_memory_layout.c | - | g_early_window | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
+| src/kernel/xbox_memory_layout.c | - | g_early_window | file_static | keep | - | host reservation of the guest window before layout init; adopted as the span or released by init and shutdown |
 | src/kernel/xbox_memory_layout.c | - | g_span_method | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_tiled_view | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_contig_memory | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
@@ -2214,6 +2214,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_failed | file_static | keep | - | init failed flag, host |
 | src/d3d/nv2a_pb_metal.m | - | s_unified | file_static | constant | - | device has unified memory |
 | src/d3d/nv2a_pb_metal.m | - | s_bc | file_static | constant | - | device samples BC3 |
+| src/d3d/nv2a_pb_metal.m | - | s_border | file_static | constant | - | device takes sampler border colours |
 | src/d3d/nv2a_pb_metal.m | - | s_vb | file_static | keep | - | host vertex ring buffer |
 | src/d3d/nv2a_pb_metal.m | - | s_ib | file_static | keep | - | host index ring buffer |
 | src/d3d/nv2a_pb_metal.m | - | s_vb_size | file_static | keep | - | vertex ring size |
@@ -2923,6 +2924,14 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
+
+### src/platform/ios_host.m
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/ios_host.m | - | s_env_err | file_static | keep | - | iOS entry: the launcher-file error, logged once the log is open |
+| src/platform/ios_host.m | - | s_mem_timer | file_static | keep | - | iOS entry: the memory-figures timer, one per process |
+| src/platform/ios_host.m | - | s_fail_msg | file_static | keep | - | iOS entry: the no-window failure screen's text |
 
 ### src/platform/mem_stats.c
 

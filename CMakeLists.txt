@@ -119,6 +119,12 @@ if(XBOXRECOMP_DXVK_NATIVE)
     target_compile_definitions(recomp_env PUBLIC XBOXRECOMP_DXVK_NATIVE)
 endif()
 
+# iOS and iPadOS: xboxrecomp_ios_app(), which makes a title's executable the
+# app and gives it the toolkit's entry (src/platform/ios_host.m).
+if(IOS)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ios_app.cmake)
+endif()
+
 # Core: Xbox kernel replacement (memory layout, file I/O, threading, sync)
 add_subdirectory(src/kernel)
 

@@ -202,6 +202,7 @@ static id<MTLRenderCommandEncoder> s_enc;      /* open pass, or nil */
 static int                         s_failed;
 static int                         s_unified;  /* shared textures readable */
 static int                         s_bc;       /* BC1 and BC3 textures sample (pack entries) */
+static int                         s_border;   /* samplers take a border colour */
 
 /* Vertex and index rings, reset after every wait (flip or overflow). */
 static id<MTLBuffer> s_vb, s_ib;
@@ -487,7 +488,20 @@ static int init(void)
             fprintf(stderr, LOGP "no Metal device\n");
             return 0;
         }
+#if TARGET_OS_OSX
         s_unified = [s_dev hasUnifiedMemory] ? 1 : 0;
+        s_border = 1;
+#else
+        /* iOS has no Managed storage. Every iPad GPU is unified, and the
+         * Simulator, which reports hasUnifiedMemory = NO, works with Shared. */
+        s_unified = 1;
+        /* Border colours are an Apple7 (A14, M1) feature on iOS; an older
+         * GPU clamps to the edge, as an unsupported colour does on a Mac. */
+        s_border = [s_dev supportsFamily:MTLGPUFamilyApple7] ? 1 : 0;
+        if (!s_border)
+            fprintf(stderr, LOGP "no sampler border colours on this GPU:"
+                    " border address modes clamp to the edge\n");
+#endif
         /* Every Mac GPU samples BC; an iPad before the A-series GPUs that
          * report it does not, and its pack BC3 entries go up from the guest. */
 #if TARGET_OS_OSX
@@ -753,7 +767,11 @@ static id<MTLTexture> rt_texture_new(uint32_t hw, uint32_t hh)
     /* Managed only for a discrete GPU (Intel Macs); deprecated on 27. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#if TARGET_OS_OSX
     td.storageMode = s_unified ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+    td.storageMode = MTLStorageModeShared;
+#endif
 #pragma clang diagnostic pop
     return [s_dev newTextureWithDescriptor:td];
 }
@@ -2223,7 +2241,7 @@ static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t sca
 
     if (point < 0)
         point = recomp_env(RENV_METAL_POINT) != NULL;
-    if (u == NV2A_ADDR_BORDER || v == NV2A_ADDR_BORDER)
+    if (s_border && (u == NV2A_ADDR_BORDER || v == NV2A_ADDR_BORDER))
         bc = border_colour(t->border);
     mn = !point && filter_linear(t->filter, 0);
     mg = !point && filter_linear(t->filter, 1);
@@ -4521,6 +4539,7 @@ static int wb_always(void)
  * contents, which the next wait completes. Nothing on unified memory. */
 static void rt_managed_sync(RenderTarget *rt)
 {
+#if TARGET_OS_OSX
     id<MTLBlitCommandEncoder> b;
 
     if (s_unified)
@@ -4533,6 +4552,9 @@ static void rt_managed_sync(RenderTarget *rt)
     [b synchronizeResource:rt->tex];
 #pragma clang diagnostic pop
     [b endEncoding];
+#else
+    (void)rt;   /* no Managed storage on iOS */
+#endif
 }
 
 static void rt_sync(RenderTarget *rt, uint32_t pitch)

@@ -27,6 +27,7 @@
 #include "xbox_memory_layout.h"
 #include "recomp_env.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -255,6 +256,31 @@ static void darwin_window_cases(const unsigned char *xbe, size_t n,
               && held && held == xbox_GetMemoryBase(),
           what, d);
     if (ok) xbox_MemoryLayoutShutdown();
+
+    /* An early window that init never adopts (init failed or never ran) is
+     * released at shutdown, not held for the rest of the process. msync on
+     * a range with no mapping fails with ENOMEM; on a held one it succeeds,
+     * whatever the protection. */
+    saved = log_begin();
+    early = xbox_MemoryReserveWindowEarly();
+    log_end(saved);
+    held = NULL;
+    at = strstr(s_log, "guest window held at ");
+    if (at) sscanf(at + strlen("guest window held at "), "%p", &held);
+    long pg = sysconf(_SC_PAGESIZE);
+    int was_held = held && msync(held, (size_t)pg, MS_ASYNC) == 0;
+    int last_held = held && msync((char *)held + ((size_t)1 << 32) - (size_t)pg,
+                                  (size_t)pg, MS_ASYNC) == 0;
+    xbox_MemoryLayoutShutdown();
+    errno = 0;
+    int first_gone = held && msync(held, (size_t)pg, MS_ASYNC) != 0 && errno == ENOMEM;
+    errno = 0;
+    int last_gone = held && msync((char *)held + ((size_t)1 << 32) - (size_t)pg,
+                                  (size_t)pg, MS_ASYNC) != 0 && errno == ENOMEM;
+    snprintf(what, sizeof what, "%s an unadopted early window is released", tag);
+    snprintf(d, sizeof d, "early %d at %p, held %d/%d, gone %d/%d", early, held,
+             was_held, last_held, first_gone, last_gone);
+    check(early && was_held && last_held && first_gone && last_gone, what, d);
 
     w32_filemap_force_mach(0);
     xbox_SetMapSize(0);

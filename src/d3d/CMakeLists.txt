@@ -49,7 +49,6 @@ if(WIN32)
                      ${CMAKE_CURRENT_BINARY_DIR}/d3d11_backend_smoke)
 else()
     add_library(xbox_d3d8 STATIC
-        d3d8_gl.c
         d3d8_vsh_parse.c
         d3d8_combiners_parse.c
         d3d8_vsh_hlsl.c
@@ -59,15 +58,22 @@ else()
         shader_cache.c
     )
     find_package(SDL3 3.2 CONFIG REQUIRED)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(EPOXY REQUIRED epoxy)
-    target_include_directories(xbox_d3d8 PRIVATE ${EPOXY_INCLUDE_DIRS})
-    # EPOXY_LINK_LIBRARIES, not EPOXY_LIBRARIES: the latter is the bare name
-    # `epoxy`, which only resolves if EPOXY_LIBRARY_DIRS happens to be on the
-    # link path. That holds for the top-level build and not when this is pulled
-    # in via add_subdirectory from tests/, where the link fails with
-    # "library 'epoxy' not found". The _LINK_LIBRARIES form is absolute paths.
-    target_link_libraries(xbox_d3d8 PUBLIC platform SDL3::SDL3 ${EPOXY_LINK_LIBRARIES})
+    target_link_libraries(xbox_d3d8 PUBLIC platform SDL3::SDL3)
+    # iOS has no OpenGL and no pkg-config: the pushbuffer executor renders
+    # there (Metal), and the HLE GL entry points stay unreferenced.
+    if(NOT IOS)
+        target_sources(xbox_d3d8 PRIVATE d3d8_gl.c)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(EPOXY REQUIRED epoxy)
+        target_include_directories(xbox_d3d8 PRIVATE ${EPOXY_INCLUDE_DIRS})
+        # EPOXY_LINK_LIBRARIES, not EPOXY_LIBRARIES: the latter is the bare
+        # name `epoxy`, which only resolves if EPOXY_LIBRARY_DIRS happens to
+        # be on the link path. That holds for the top-level build and not
+        # when this is pulled in via add_subdirectory from tests/, where the
+        # link fails with "library 'epoxy' not found". The _LINK_LIBRARIES
+        # form is absolute paths.
+        target_link_libraries(xbox_d3d8 PUBLIC ${EPOXY_LINK_LIBRARIES})
+    endif()
     if(APPLE)
         # The pushbuffer executor's Metal backend (RECOMP_PB_BACKEND=metal).
         # Manual retain/release (no -fobjc-arc); shaders are MSL compiled at
@@ -81,9 +87,12 @@ else()
         target_link_libraries(xbox_d3d8 PUBLIC
             "-framework Metal" "-framework QuartzCore" "-framework Foundation")
         # The executor's backend, driven by a synthetic stream: Metal against
-        # the CPU rasteriser, frame by frame.
-        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_backend_smoke
-                         ${CMAKE_CURRENT_BINARY_DIR}/nv2a_backend_smoke)
+        # the CPU rasteriser, frame by frame. A Mac test; iOS builds no
+        # command-line tools.
+        if(NOT IOS)
+            add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_backend_smoke
+                             ${CMAKE_CURRENT_BINARY_DIR}/nv2a_backend_smoke)
+        endif()
     endif()
     if(XBOXRECOMP_DXVK_NATIVE)
         # The D3D11 backend Windows builds, over dxvk-native's D3D11 and DXGI

@@ -181,6 +181,7 @@ extern "C" {
     X(STEAM_APP_ID,      CONFIG, "SteamAppId",               NULL, "set by Steam, read only: with SteamGameId, Steam started the game; on a Steam Deck neither set shows the outside-Steam warning (RECOMP_STEAM_HINT)") \
     X(STEAM_HINT,        CONFIG, "RECOMP_STEAM_HINT",        NULL, "the warning (log line and overlay toast) that a Steam Deck game started outside Steam gets Steam's desktop controller layout (the pad as keys): 0/off/false/no never (the harnesses set 0), 1/on/true/yes always (a test off a Deck); default: on a Deck with neither SteamGameId nor SteamAppId set") \
     X(STDIO_LOG,         CONFIG, "RECOMP_STDIO_LOG",         NULL, "send stdout/stderr to this file") \
+    X(LOG_KEEP,          CONFIG, "LOG_KEEP",                 NULL, "launcher: the game logs (logs/game-*.log) kept, the run's own included (default 10; 1 or less: only the run's own); the shell launchers read it themselves, the iOS entry (ios_host.m) through this row") \
     X(LOG_LEVEL,         CONFIG, "RECOMP_LOG_LEVEL",         "XBOX_LOG_LEVEL", "kernel log level, 0 (error) .. 4 (trace)") \
     X(AUDIO_BUF_SAMPLES, CONFIG, "RECOMP_AUDIO_BUF_SAMPLES", NULL, "audio output buffer size in samples") \
     X(AUDIO_BUF_COUNT,   CONFIG, "RECOMP_AUDIO_BUF_COUNT",   NULL, "audio output buffer count (default 4; XA2_NUM_BUFS_WINE under Wine)") \

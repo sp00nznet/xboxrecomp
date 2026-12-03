@@ -44,7 +44,10 @@
  */
 #if defined(__APPLE__)
 
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -181,7 +184,13 @@ int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
         s_queue = [s_dev newCommandQueue];
         if (!s_queue)
             return fail(err, errn, "no command queue");
+#if TARGET_OS_OSX
         s_unified = [s_dev hasUnifiedMemory] ? 1 : 0;
+#else
+        /* iOS has no Managed storage. Every iPad GPU is unified, and the
+         * Simulator, which reports hasUnifiedMemory = NO, works with Shared. */
+        s_unified = 1;
+#endif
         /* The backend's options (metal_compile.h): one language version and
          * math mode per process, and fs_blit's texture arguments compile in
          * milliseconds at the pin instead of about 100 ms more. */
@@ -242,7 +251,13 @@ int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
             CGColorSpaceRelease(cs);
         }
         s_layer.framebufferOnly = shots ? NO : YES;
+#if TARGET_OS_OSX
         s_layer.displaySyncEnabled = vsync ? YES : NO;
+#else
+        /* iOS always presents on the display's refresh (RECOMP_PRESENT_VSYNC=0
+         * is a no-op there). */
+        (void)vsync;
+#endif
         s_layer.maximumDrawableCount = 3;
         s_layer.allowsNextDrawableTimeout = YES;
         s_internal = nv2a_host_opts()->present_surface == NV2A_PRESENT_SURFACE_INTERNAL;
@@ -283,8 +298,12 @@ static void layer_filter(int filter)
 void fbm_set_vsync(int vsync)
 {
     @autoreleasepool {
+#if TARGET_OS_OSX
         if (s_layer)
             s_layer.displaySyncEnabled = vsync ? YES : NO;
+#else
+        (void)vsync;
+#endif
     }
 }
 
@@ -364,7 +383,11 @@ void *fbm_slot(int k, uint32_t w, uint32_t h)
              * Managed on a discrete GPU, as the backend's targets. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#if TARGET_OS_OSX
             td.storageMode = s_unified ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+            td.storageMode = MTLStorageModeShared;
+#endif
 #pragma clang diagnostic pop
             [s_slot[k] release];
             s_slot[k] = [s_dev newTextureWithDescriptor:td];
@@ -965,6 +988,12 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
 
 int fbm_window_level(SDL_Window *win, int top)
 {
+#if !TARGET_OS_OSX
+    /* A UIKit window has no level to raise: nothing to do. */
+    (void)win;
+    (void)top;
+    return 0;
+#else
     NSWindow *w = (NSWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(win),
                                                      SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
     NSWindowLevel want = top ? kCGMainMenuWindowLevel + 1 : NSNormalWindowLevel;
@@ -973,6 +1002,7 @@ int fbm_window_level(SDL_Window *win, int top)
         return 0;
     [w setLevel:want];
     return 1;
+#endif
 }
 
 #endif /* __APPLE__ */

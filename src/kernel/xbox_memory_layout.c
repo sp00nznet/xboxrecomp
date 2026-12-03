@@ -4137,6 +4137,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             g_early_window = NULL;
             g_span_method = "early window adopted";
         } else {
+            /* A host without the whole window cannot use an early one: give
+             * it back rather than hold 4 GB beside the span. */
+            if (g_early_window) {
+                VirtualFree(g_early_window, (size_t)1 << 32, MEM_RELEASE);
+                g_early_window = NULL;
+            }
             g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE,
                                        PAGE_NOACCESS);
             g_span_method = whole_window ? "held window" : "span";
@@ -4202,6 +4208,12 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     fprintf(stderr, "xbox_MemoryLayoutInit: guest window reservation: %s,"
             " base %p, %zu MB held\n", g_span_method, g_memory_base,
             g_span_base ? g_span_size >> 20 : (size_t)0);
+#endif
+#if defined(__APPLE__)
+    /* The iOS sandbox refuses shm_open, and RAM then lives in a Mach memory
+     * entry (win32_compat.c): say which one this run's views alias. */
+    fprintf(stderr, "xbox_MemoryLayoutInit: RAM backing: %s\n",
+            w32_filemap_is_mach(g_mapping_handle) ? "Mach memory entry" : "shm_open");
 #endif
 
     /* Guest page zero: no access.
@@ -5301,6 +5313,11 @@ void xbox_MemoryLayoutShutdown(void)
         g_span_base = NULL;
         g_span_size = 0;
         g_span_whole_window = 0;
+    }
+    /* An early window that layout init never adopted (init failed first). */
+    if (g_early_window) {
+        VirtualFree(g_early_window, (size_t)1 << 32, MEM_RELEASE);
+        g_early_window = NULL;
     }
 #if defined(_WIN32)
     /* The rest of the Windows guest window: the leftover placeholders and
