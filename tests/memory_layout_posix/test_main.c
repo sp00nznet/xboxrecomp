@@ -28,6 +28,7 @@
 #include "recomp_env.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,6 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #if defined(__APPLE__)
-#include <fcntl.h>
 #include "platform/win32_compat.h"
 #endif
 
@@ -49,8 +49,17 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 
 static int failures = 0;
 
+#if defined(__APPLE__)
+static void err_drain(void);
+#endif
+
 static void check(int ok, const char *what, const char *detail)
 {
+#if defined(__APPLE__)
+    /* What init said before this verdict, ahead of it in a merged log. */
+    fflush(stderr);
+    err_drain();
+#endif
     printf("  %-44s %s%s%s\n", what, ok ? "PASS" : "FAIL",
            detail && !ok ? " -- " : "", detail && !ok ? detail : "");
     if (!ok) failures++;
@@ -103,33 +112,66 @@ static int read_byte_in_child(const unsigned char *addr, unsigned char *out)
 
 static char s_log[16384];
 
-/* Send stderr to a temp file until log_end, which leaves its text in s_log. */
-static int log_begin(void)
+/* stderr goes to one unlinked temp file for the whole run (err_capture_start,
+ * before the first init), and a case's log is the bytes written between
+ * log_begin and log_end. Everything is copied on to the real stderr as it
+ * arrives (err_drain), so a failing run still shows what init said.
+ *
+ * Swapping fd 2 per case with dup2 lost the log when several copies of the
+ * test ran at once. Init starts the NV2A ack thread, whose first
+ * act is an fprintf(stderr); on a loaded host it runs late, sometimes during
+ * the dup2. Darwin's dup2 closes the old file before it installs the new one,
+ * and a write on fd 2 in that gap fails with EBADF. That sets stderr's error
+ * flag, and from then on Darwin's libc drops every formatted write to stderr
+ * (fprintf returns -1 and writes nothing until clearerr) while constant
+ * strings, which the compiler turns into fwrite, still get through. Every
+ * later case then captured just "xbox_MemoryLayoutInit: complete": no
+ * "held window" line and no "guest window held at" address, while the window
+ * itself was held. No dup2 happens here once a thread can exist. */
+static int s_real_err = -1;     /* the original stderr */
+static off_t s_err_shown;       /* bytes of the temp file already copied */
+
+static void err_capture_start(void)
 {
     char path[] = "/tmp/memory_layout_posix.XXXXXX";
     int fd = mkstemp(path);
-    if (fd < 0) return -1;
+    if (fd < 0) return;
     unlink(path);
     fflush(stderr);
-    int saved = dup(2);
+    s_real_err = dup(2);
     dup2(fd, 2);
     close(fd);
-    return saved;
 }
 
-static void log_end(int saved)
+/* Copy what reached the temp file since the last call to the real stderr.
+ * pread leaves fd 2's offset, which the writers advance, alone. */
+static void err_drain(void)
+{
+    char buf[4096];
+    ssize_t got;
+    if (s_real_err < 0) return;
+    while ((got = pread(2, buf, sizeof buf, s_err_shown)) > 0) {
+        if (write(s_real_err, buf, (size_t)got) != got) break;
+        s_err_shown += got;
+    }
+}
+
+static off_t log_begin(void)
+{
+    fflush(stderr);
+    err_drain();
+    return s_real_err < 0 ? -1 : lseek(2, 0, SEEK_CUR);
+}
+
+static void log_end(off_t start)
 {
     s_log[0] = 0;
-    if (saved < 0) return;
+    if (start < 0) return;
     fflush(stderr);
-    off_t len = lseek(2, 0, SEEK_END);
-    lseek(2, 0, SEEK_SET);
-    ssize_t got = read(2, s_log, sizeof s_log - 1);
+    off_t len = lseek(2, 0, SEEK_CUR) - start;
+    ssize_t got = pread(2, s_log, sizeof s_log - 1, start);
     s_log[got > 0 ? got : 0] = 0;
-    dup2(saved, 2);
-    close(saved);
-    /* Echo it, so a failing run still shows what init said. */
-    fputs(s_log, stderr);
+    err_drain();
     if (len >= (off_t)sizeof s_log)
         fprintf(stderr, "[log truncated at %zu bytes]\n", sizeof s_log - 1);
 }
@@ -157,7 +199,7 @@ static void darwin_window_cases(const unsigned char *xbe, size_t n,
     w32_filemap_force_mach(mach);
     xbox_SetMapSize(map);
 
-    int saved = log_begin();
+    off_t saved = log_begin();
     BOOL ok = xbox_MemoryLayoutInit(xbe, n);
     log_end(saved);
     snprintf(what, sizeof what, "%s init succeeds", tag);
@@ -287,6 +329,17 @@ static void darwin_window_cases(const unsigned char *xbe, size_t n,
 }
 #endif
 
+/* Descriptors open in this process. */
+static int open_fds(void)
+{
+    int n = 0;
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 4096) max = 4096;
+    for (int fd = 0; fd < max; fd++)
+        if (fcntl(fd, F_GETFD) != -1) n++;
+    return n;
+}
+
 /* The model parses section layout from an XBE header; the synthetic one from
  * tools/conformance/mkxbe.py is enough to get through init.
  *
@@ -346,6 +399,11 @@ int main(int argc, char **argv)
     long host_page = sysconf(_SC_PAGESIZE);
     printf("host page size %ld, %d mirrors expected\n\n",
            host_page, XBOX_NUM_MIRRORS);
+
+#if defined(__APPLE__)
+    /* Before the first init, so before any thread the layout starts. */
+    err_capture_start();
+#endif
 
     /* 1. The model must come up at all. */
     BOOL ok = xbox_MemoryLayoutInit(xbe, n);
@@ -619,12 +677,43 @@ int main(int argc, char **argv)
         xbox_SetMapSize(0);
     }
 
+    /*
+     * 9. Shutdown closes what init opened.
+     *
+     * The RAM and the contiguous window are file mappings, an shm_open or
+     * memfd descriptor each on POSIX. Shutdown closed the contiguous one on
+     * Windows only, so every init/shutdown cycle here left a 64 MB object
+     * and its descriptor behind.
+     */
+    {
+        int before = open_fds(), cycles = 0;
+        for (int i = 0; i < 3; i++) {
+            if (!xbox_MemoryLayoutInit(xbe, n)) break;
+            xbox_MemoryLayoutShutdown();
+            cycles++;
+        }
+        int after = open_fds();
+        char d[96];
+        snprintf(d, sizeof d, "%d descriptors before, %d after %d cycles",
+                 before, after, cycles);
+        check(cycles == 3 && after == before,
+              "init and shutdown leave no descriptor open", d);
+    }
+
 #if defined(__APPLE__)
-    /* 9. Darwin: the whole window, held, on both backings and both maps. */
+    /* 10. Darwin: the whole window, held, on both backings and both maps. */
     for (int mach = 0; mach <= 1; mach++) {
         darwin_window_cases(xbe, n, 0, mach);
         darwin_window_cases(xbe, n, (size_t)128 << 20, mach);
     }
+
+    /* The capture itself: a write that failed on stderr sets its error flag,
+     * and Darwin's fprintf then writes nothing more, which is how the
+     * captured logs above went empty. */
+    check(!ferror(stderr), "stderr still writes at the end of the run",
+          "a failed write left stderr's error flag set");
+    fflush(stderr);
+    err_drain();
 #endif
 
     printf("\n%d failure(s)\n", failures);

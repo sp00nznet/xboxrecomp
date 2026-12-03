@@ -5281,12 +5281,13 @@ void xbox_MemoryLayoutShutdown(void)
         VirtualFree(g_contig_memory, 0, MEM_RELEASE);
         g_contig_memory = NULL;
     }
-#if defined(_WIN32)
+    /* On every host: the POSIX shim backs it with an shm or memfd descriptor
+     * (a Mach memory entry on iOS), and left open each init/shutdown cycle
+     * kept another 64 MB object and descriptor alive. */
     if (g_contig_mapping) {
         CloseHandle(g_contig_mapping);
         g_contig_mapping = NULL;
     }
-#endif
     if (g_mcpx_memory) {
         VirtualFree(g_mcpx_memory, 0, MEM_RELEASE);
         g_mcpx_memory = NULL;
