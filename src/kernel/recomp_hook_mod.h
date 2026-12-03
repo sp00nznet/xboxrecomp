@@ -50,6 +50,15 @@ struct xbox_mod_call {
     float st0;
     int st0_valid;
     int skip;
+    /* Version 12 (api->version >= 12): the guest registers at entry, for
+     * functions MSVC compiled with a custom convention (an argument in eax,
+     * esi or edi). Read-only: a write reaches neither the guest registers nor
+     * the next hook in the chain, which reads the entry value again. ebp is the frame the
+     * caller last published (g_ebp); a frameless caller that used ebp as a
+     * general register never publishes it, so read ebp only for a caller
+     * known to keep a frame. eax is the entry value; the eax above is the
+     * return. */
+    uint32_t in_eax, in_ebx, in_esi, in_edi, in_ebp;
 };
 
 typedef void (*xbox_mod_hook_fn)(struct xbox_mod_call *c, void *user);

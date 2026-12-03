@@ -10,9 +10,19 @@
 
 #include "xbox_memory_layout.h"
 
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp, g_esp;
 extern RECOMP_TLS double g_fp_stack[8];
 extern RECOMP_TLS int g_fp_top;
+
+/* The v12 entry registers are read-only to the hooks. */
+static void restore_entry(struct xbox_mod_call *c, const struct xbox_mod_call *entry)
+{
+    c->in_eax = entry->in_eax;
+    c->in_ebx = entry->in_ebx;
+    c->in_esi = entry->in_esi;
+    c->in_edi = entry->in_edi;
+    c->in_ebp = entry->in_ebp;
+}
 
 void recomp_hook_run(struct recomp_hook_slot *slot, void (*body)(void))
 {
@@ -31,7 +41,16 @@ void recomp_hook_run(struct recomp_hook_slot *slot, void (*body)(void))
     c.esp = g_esp;
     c.ecx = g_ecx;
     c.edx = g_edx;
+    c.in_eax = g_eax;
+    c.in_ebx = g_ebx;
+    c.in_esi = g_esi;
+    c.in_edi = g_edi;
+    c.in_ebp = g_ebp;
     c.st0_valid = has_st0;
+    /* Every callback shares c, so the entry registers are restored before
+     * each one: a hook's write to in_* never reaches the next hook in the
+     * chain, and two mods on one function both read the real entry. */
+    const struct xbox_mod_call entry = c;
 
     /* A later pre sees the skip and the return the skipper set, and cannot
      * clear it. */
@@ -41,6 +60,7 @@ void recomp_hook_run(struct recomp_hook_slot *slot, void (*body)(void))
         if (!e->pre)
             continue;
         c.skip = skipped;
+        restore_entry(&c, &entry);
         e->pre(&c, e->user);
         if (skipped || !c.skip)
             continue;
@@ -76,6 +96,7 @@ void recomp_hook_run(struct recomp_hook_slot *slot, void (*body)(void))
     for (int i = ch->n - 1; i >= 0; i--) {
         struct hook_ent *e = ch->e[i];
         if (e->post) {
+            restore_entry(&c, &entry);
             e->post(&c, e->user);
             c.skip = skipped;
             c.st0_valid = has_st0;

@@ -248,6 +248,10 @@ if (!api->hook(XBR_VA(hud_draw), on_call, NULL, 0, NULL))
 ```
 
 - A pre runs before the function, a post after. A post can change `c->eax`.
+- `c->ecx` and `c->edx` are the entry values. Since v12, so are `c->in_eax`,
+  `c->in_ebx`, `c->in_esi`, `c->in_edi` and `c->in_ebp`, for a function that
+  takes an argument in one of them. They are read-only: a write reaches
+  neither the guest nor the next hook on the function.
 - `XBOX_MOD_HOOK_MAY_SKIP` lets a pre set `c->skip`, and the slot does the body's
   `ret n`.
 - Several mods can hook one function. Pres run in table order, posts in reverse.

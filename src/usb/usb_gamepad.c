@@ -531,13 +531,17 @@ static void pad_script_compact(unsigned long t)
 }
 
 /* Read whatever has been appended to RECOMP_PAD_LIVE since last time, and
- * schedule each complete line at t. Polled at most every 50 ms. */
+ * schedule each complete line at t. Polled once a flip, and every 50 ms
+ * while no flip comes (a loading screen): a closed-loop driver reading the
+ * title's telemetry (am_drive.py) then acts on the next frame, as it does
+ * in PCSX2; a poll every 50 ms landed its presses 0-3 frames late. */
 static void pad_live_poll(unsigned long t)
 {
     static const char *path;
     static int checked;
     static long consumed;
     static unsigned long last_poll;
+    static uint32_t last_flip;
     static char pending[512];
     static size_t npending;
     static unsigned long next_free[USB_GAMEPAD_MAX];
@@ -552,9 +556,11 @@ static void pad_live_poll(unsigned long t)
             fflush(stderr);
         }
     }
-    if (!path || !*path || !s_script || (t - last_poll < 50 && last_poll))
+    if (!path || !*path || !s_script
+        || (t - last_poll < 50 && last_poll && flip_now() == last_flip))
         return;
     last_poll = t;
+    last_flip = flip_now();
     f = fopen(path, "rb");
     if (!f)
         return;

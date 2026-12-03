@@ -2101,7 +2101,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 11, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 12, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2170,6 +2170,12 @@ callback may be NULL, but not both.
     `XBOX_MOD_ARG32(api, c, n)` and `XBOX_MOD_ARGF(api, c, n)` read stack
     argument `n`, counting from 0.
   - `ecx` and `edx` hold their entry values, for thiscall and fastcall.
+  - v12: `in_eax`, `in_ebx`, `in_esi`, `in_edi` and `in_ebp` hold the
+    entry values of those registers, for functions MSVC compiled with a
+    custom convention (an argument in `eax`, `esi` or `edi`). They are
+    read-only: a hook's write reaches neither the guest registers nor the
+    next pre or post in the chain, which each see the entry values. `in_ebp` is the frame the caller last published, so it is
+    the caller's `ebp` only when the caller keeps a frame.
   - `eax` and `edx_ret` hold the return value. A post callback may change
     them. A function that returns on the x87 stack has `st0_valid` set
     and its value in `st0`. A post's change to `st0` is written back.

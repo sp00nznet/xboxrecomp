@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 11u
+#define XBOX_MOD_API_VERSION 12u
 
 struct xbox_mod_api;
 
@@ -552,6 +552,11 @@ struct xbox_mod_api {
      * when m is turned off or fails. 0, or -1 when m is not in the table
      * (or not on, for on = 1). Any thread. */
     int (*input_watch)(const struct xbox_mod *m, int on);
+
+    /* ---- version 12 ----------------------------------------------------
+     * No new entry here: a hook's struct xbox_mod_call carries the guest
+     * registers at entry (in_eax, in_ebx, in_esi, in_edi, in_ebp;
+     * recomp_hook_mod.h). Read them only when version >= 12. */
 };
 
 /* glyph_name's flags: one of the two. */

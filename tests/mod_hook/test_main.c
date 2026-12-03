@@ -21,7 +21,8 @@
  * a hook writes to st0_valid or st0; a VA without a slot, or an unknown
  * flag, refused; a failed init's hooks dropped; a recursive hooked call;
  * a mod's hooks silent while it is dormant or switched off, and every
- * hook silent after shutdown. Runs in its working directory, where it writes
+ * hook silent after shutdown. v12: the entry eax, ebx, esi, edi and ebp,
+ * read-only. Runs in its working directory, where it writes
  * config/config.toml, and writes config.default.toml beside the
  * executable.
  */
@@ -434,7 +435,7 @@ static void test_token_live(void)
 /* ---- 2. the hook slots (5.4) ------------------------------------------ */
 
 /* The guest registers, as xbox_memory_layout.c defines them. */
-RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp, g_esp;
 RECOMP_TLS double g_fp_stack[8];
 RECOMP_TLS int g_fp_top;
 
@@ -524,6 +525,7 @@ static uint32_t guest_call(void (*fn)(void), const uint32_t *args, int nargs)
 
 static const struct xbox_mod_api *s_hapi;
 static uint32_t s_pre_ecx, s_pre_edx, s_pre_esp, s_post_esp, s_pre_arg1, s_post_arg1;
+static uint32_t s_pre_in[5], s_post_in_eax, s_post_in_esi, s_b_pre_in_esi;
 static int s_post_skip, s_post_st0v;
 
 static void a_pre(struct xbox_mod_call *c, void *u)
@@ -534,6 +536,14 @@ static void a_pre(struct xbox_mod_call *c, void *u)
     s_pre_edx = c->edx;
     s_pre_esp = c->esp;
     s_pre_arg1 = XBOX_MOD_ARG32(s_hapi, c, 1);
+    s_pre_in[0] = c->in_eax;
+    s_pre_in[1] = c->in_ebx;
+    s_pre_in[2] = c->in_esi;
+    s_pre_in[3] = c->in_edi;
+    s_pre_in[4] = c->in_ebp;
+    /* Read-only: the guest registers and the later hooks keep the entry
+     * values. */
+    c->in_esi = 0xBADu;
 }
 static void a_post(struct xbox_mod_call *c, void *u)
 {
@@ -541,11 +551,18 @@ static void a_post(struct xbox_mod_call *c, void *u)
     say("a.post");
     s_post_esp = c->esp;
     s_post_arg1 = XBOX_MOD_ARG32(s_hapi, c, 1);
+    s_post_in_eax = c->in_eax;
+    s_post_in_esi = c->in_esi;
+    c->in_esi = 0xBADu;
     s_post_skip = c->skip;
     s_post_st0v = c->st0_valid;
     c->eax += 100;
 }
-static void b_pre(struct xbox_mod_call *c, void *u) { (void)c; say((const char *)u); }
+static void b_pre(struct xbox_mod_call *c, void *u)
+{
+    s_b_pre_in_esi = c->in_esi;
+    say((const char *)u);
+}
 static void b_post(struct xbox_mod_call *c, void *u)
 {
     (void)c;
@@ -693,11 +710,25 @@ static void test_hooks(void)
     s_log[0] = 0;
     g_ecx = 0xCCCCu;
     g_edx = 0xDDDDu;
+    /* v12: the registers a custom convention passes in (an argument in
+     * eax, as Auto Modellista's vehicle code takes its player). */
+    g_eax = 0xA0A0u;
+    g_ebx = 0xB0B0u;
+    g_esi = 0x5151u;
+    g_edi = 0xD1D1u;
+    g_ebp = 0xBEBEu;
     capture_begin();
     entry = guest_call(sub_plain, args, 2);
     out = capture_end();
     CHECK(strcmp(s_log, "a.pre b.pre rogue.pre body b.post a.post ") == 0);
     CHECK(s_pre_ecx == 0xCCCCu && s_pre_edx == 0xDDDDu);
+    CHECK(s_pre_in[0] == 0xA0A0u && s_pre_in[1] == 0xB0B0u && s_pre_in[2] == 0x5151u
+          && s_pre_in[3] == 0xD1D1u && s_pre_in[4] == 0xBEBEu);
+    /* The post sees the entry eax beside the body's return. */
+    CHECK(s_post_in_eax == 0xA0A0u);
+    /* a.pre wrote in_esi; b.pre and a.post still read the entry value. */
+    CHECK(s_b_pre_in_esi == 0x5151u && s_post_in_esi == 0x5151u);
+    CHECK(g_esi == 0x5151u && g_ebx == 0xB0B0u && g_edi == 0xD1D1u && g_ebp == 0xBEBEu);
     CHECK(s_pre_esp == entry && s_post_esp == entry);
     CHECK(s_pre_arg1 == 0x22222222u && s_post_arg1 == 0x22222222u);
     CHECK(g_eax == 107 && g_esp == entry + 4 && s_post_skip == 0);

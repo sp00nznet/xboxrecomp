@@ -3086,6 +3086,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/usb/usb_gamepad.c | pad_live_poll | checked | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | consumed | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | last_poll | local_static | keep | - | pad automation or host diag |
+| src/usb/usb_gamepad.c | pad_live_poll | last_flip | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | pending | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | npending | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | next_free | local_static | keep | - | pad automation or host diag |
