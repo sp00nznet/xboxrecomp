@@ -9,6 +9,55 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.2] - 2026-12-03
+
+### Added
+- The in-game menu's rework: an icon rail and a help pane, sizes from one
+  unit grid and a table of type roles, a pad-first focus model (the rail
+  previews a section, LT/RT page, Home/End, the right stick scrolls the
+  help, Start closes), a modal reset dialog on the Files page, a refreshed
+  stock theme with an Atkinson Hyperlegible Bold display face (OFL, beside
+  the Regular face), and an opt-in game colour theme with a contrast
+  solver behind the new Render "Menu colours" row. Stock stays the
+  default.
+- On-screen touch controls: a full Xbox pad drawn by the overlay on
+  Metal and D3D11 alike, read as player 1 only while no real pad answers.
+  The `[touch]` keys are `auto` by default, which is on for iOS and
+  Android only, so other hosts are unchanged.
+- iPadOS and iPhone builds: the toolkit builds for iOS with a
+  title-agnostic entry, an app bundle (`cmake/ios_app.cmake`) with the
+  game's XBE icon, pause in the background, a controller notice and a
+  first-run screen. Darwin now holds the whole 4 GB guest window, with
+  Mach memory-entry mappings where `shm_open` is refused. Builds are for
+  owners to make and sign themselves.
+- `textures.edits` (`RECOMP_TEXTURES_EDITS`): a small pack of changed
+  entries layered over the base texture pack at load, so customising the
+  HD pack no longer means repacking all of it.
+- Mod API v12: a hook gets the registers its function was entered with
+  (`in_eax`, `in_ebx`, `in_esi`, `in_edi`, `in_ebp`), read-only across the
+  chain; the struct grows at its end, so v11 mods keep their layout.
+- `XBOX_SET_FOLLOWS_ASPECT`: a mod's enable can follow `display.aspect`,
+  on when wider than 4:3 and off at 4:3.
+- HUD anchor `[[projection]]` and `[[split]]` rows: a screen-space 3D
+  model moves with its camera's projection, and a static mesh widens as
+  a nine-slice, so Auto Modellista's gauge cluster and menu frame sit at
+  the screen edges under Hor+.
+
+### Changed
+- The live pad file (scripted runs only) is read once per frame instead
+  of every 50 ms, so scripted inputs land on the frame they name.
+
+### Fixed
+- A vertex program drawn with lighting, specular and separate specular
+  all on gets the fixed-function lit colours in oD0/oD1, as on hardware,
+  on both GPU backends.
+- Wrapped help text in the menu steps by the normal line height.
+- `xbox_MemoryLayoutShutdown` closes the contiguous RAM mapping on POSIX
+  too; each init and shutdown cycle leaked a 64 MB mapping and its
+  descriptor.
+- The overlay font embed reruns when the font list changes, so an
+  existing Xcode tree picks up a new face.
+
 ## [blinx2-v0.17.1] - 2026-12-02
 
 ### Changed
