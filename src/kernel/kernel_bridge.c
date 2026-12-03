@@ -2926,7 +2926,10 @@ static volatile LONG g_vbl_declined;
  * the ISR has returned and the watch is re-armed. */
 static volatile LONG g_vbl_tick_busy;
 /* When the vblank-ack thread last saw the PCRTC bit acked or down: the low
- * 32 bits of kernel_clock_ms(), compared by unsigned difference. */
+ * 32 bits of GetTickCount(), compared by unsigned difference. Not
+ * kernel_clock_ms(): xbox_VblankAckHeld reads it on every push-buffer ack
+ * pass, and a performance-counter read there was 4-6% of the executor
+ * thread. The tick's 16 ms steps are nothing against VBL_ACK_LATE_MS. */
 static volatile LONG g_vbl_ack_seen_ms;
 
 static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
@@ -2944,7 +2947,7 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
             &BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0),
             &g_vbl_tick_busy, g_vbl_ack_event, &late_ms);
         if (r != XBOX_VBL_ACK_REARMED)
-            InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)(uint32_t)kernel_clock_ms());
+            InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)GetTickCount());
         if (r == XBOX_VBL_ACK_LATE) {
             InterlockedIncrement(&g_vbl_ack_late);
             if (late_ms > g_vbl_ack_late_max)
@@ -2969,7 +2972,7 @@ int xbox_VblankAckHeld(void)
         return 0;
     if (g_vbl_tick_busy)
         return 1;
-    return (uint32_t)kernel_clock_ms() - (uint32_t)g_vbl_ack_seen_ms
+    return (uint32_t)GetTickCount() - (uint32_t)g_vbl_ack_seen_ms
            <= VBL_ACK_LATE_MS;
 }
 
@@ -2994,7 +2997,7 @@ static BOOL CALLBACK kernel_vblank_ack_init(PINIT_ONCE o, PVOID p, PVOID *c)
     g_vbl_ack_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!g_vbl_ack_event)
         return FALSE;
-    InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)(uint32_t)kernel_clock_ms());
+    InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)GetTickCount());
     t = CreateThread(NULL, 0, kernel_vblank_ack_thread, NULL, 0, NULL);
     if (!t) {
         CloseHandle(g_vbl_ack_event);
