@@ -26,7 +26,9 @@ def command(cc, sources, output, *, include_dirs=(), defines=(),
                  *('/I' + str(p) for p in include_dirs),
                  *('/D' + str(d) for d in defines), *sources]
                 + (['/c', '/Fo:' + str(output)] if compile_only
-                   else ['/Fe:' + str(output)]))
+                   # Objects beside the program, not in the shared working
+                   # directory, where tests run side by side would collide.
+                   else ['/Fe:' + str(output), '/Fo:' + str(Path(output).parent) + '\\']))
     return ([cc, '-w', '-O2', *gnu_flags,
              *(arg for p in include_dirs for arg in ('-I', str(p))),
              *('-D' + str(d) for d in defines), *sources,
