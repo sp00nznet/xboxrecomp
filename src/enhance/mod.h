@@ -175,6 +175,13 @@ enum {
     XBOX_SET_LINK
 };
 #define XBOX_SET_ENABLE 0x1u    /* flags: this setting is the mod's switch */
+/* flags, with XBOX_SET_ENABLE only: the switch follows display.aspect, on
+ * when the run's aspect is wider than 4:3 and off at 4:3, for a mod that
+ * only matters on a wide screen. The user files' key and the menu cannot
+ * change it (read-only, "set by display.aspect", source "aspect"); its
+ * env row still can, for A/B runs. A toolkit before it ignores the bit
+ * and reads the switch as any other. */
+#define XBOX_SET_FOLLOWS_ASPECT 0x2u
 
 /* A setting the toolkit owns (all but a LINK): it resolves the value (env
  * row, then the user files' key then aliases, then config.default.toml's
@@ -649,7 +656,11 @@ double xbox_mod_setting_value(int i, uint32_t idx);
  * "defaults", "defaults_alias", "default" (or "menu" once set live);
  * "link" for a LINK setting. */
 const char *xbox_mod_setting_source(int i, uint32_t idx);
-int xbox_mod_setting_forced(int i, uint32_t idx);   /* env-set: read-only */
+int xbox_mod_setting_forced(int i, uint32_t idx);   /* env-set (or aspect): read-only */
+/* What forces setting idx, for the menu's "set by": its env row's name, or
+ * "display.aspect" for an XBOX_SET_FOLLOWS_ASPECT switch; NULL when not
+ * forced. */
+const char *xbox_mod_setting_forced_by(int i, uint32_t idx);
 const char *xbox_mod_setting_key(int i, uint32_t idx);   /* the full key */
 /* The menu's change (any thread): clamped and snapped as at load, stored,
  * and the mod's on_setting queued for the next xbox_mod_frame (a RESTART

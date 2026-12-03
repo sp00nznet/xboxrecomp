@@ -2730,6 +2730,26 @@ Otherwise it is not inited. The menu's change to a setting is clamped and
 snapped the same way, stored at once, and reaches the mod through
 `on_setting` at the next frame. A `restart` setting only records it.
 
+**A switch that follows the aspect.** An enable setting may also carry
+`XBOX_SET_FOLLOWS_ASPECT`, for a mod that only matters on a wide screen
+(BLiNX 1's wide mod). Its value is then the run's
+`display.aspect`: on when wider than 4:3, off at 4:3, with the source name
+`aspect`. The user files' key and its aliases are still read (so they are
+not reported as unknown), but a value that disagrees is ignored with one
+line; the Mods page shows the switch read-only, "set by display.aspect";
+and a mod held off by it is not inited, not even dormant, so a 4:3 run
+registers none of its hooks. Its env row still forces it either way, for
+A/B runs. `mods."<id>" = false` still holds the mod off. The aspect is a
+restart item, so a new one on the menu shows in the mod's State as
+"On at restart" or "Off at restart" until the next start. The flag on a
+setting that is not the enable setting, or on an enum with no second
+choice, refuses the descriptor.
+
+```
+[ENHANCE] mods.wide.enable=on (follows display.aspect)
+[MOD] wide.enable: off ignored: it follows display.aspect (on)
+```
+
 **Link settings (descriptor version 2).** A setting of kind
 `XBOX_SET_LINK` puts a toolkit menu item on the mod's page. Its `key` is
 the item's (`input.pad_square_left`); `label` and `help` NULL take the

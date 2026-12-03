@@ -96,17 +96,18 @@ static char s_key[MOD_MAX][80];             /* "mods.<name>" */
 
 enum {
     SRC_ENV = 0, SRC_USER, SRC_USER_ALIAS, SRC_DEFAULTS, SRC_DEFAULTS_ALIAS,
-    SRC_DEFAULT, SRC_MENU, SRC_LINK
+    SRC_DEFAULT, SRC_MENU, SRC_LINK, SRC_ASPECT
 };
 static const char *const s_src_name[] = {
-    "env", "user", "user_alias", "defaults", "defaults_alias", "default", "menu", "link"
+    "env", "user", "user_alias", "defaults", "defaults_alias", "default", "menu", "link",
+    "aspect"
 };
 
 struct set_rt {
     uint64_t cur;               /* what the mod reads */
     uint64_t want;              /* the menu's value; a RESTART one only moves this */
     int src;                    /* SRC_* */
-    int forced;                 /* an env row set it: read-only */
+    int forced;                 /* an env row or display.aspect set it: read-only */
     int pending;                /* on_setting queued for the next frame */
     int env;                    /* recomp_env id, or -1 */
     char key[KEY_MAX];          /* the full key */
@@ -1015,6 +1016,11 @@ static int desc_check(struct mod_rt *r, const struct xbox_mod *m)
                 REFUSE("enable setting '%s' is not a bool or an enum", s->name);
             r->enable = (int)i;
         }
+        /* The aspect only says on or off: an enum needs an on (index 1). */
+        if ((s->flags & XBOX_SET_FOLLOWS_ASPECT) &&
+            (!(s->flags & XBOX_SET_ENABLE) || (s->kind == XBOX_SET_ENUM && n_choices(s) < 2)))
+            REFUSE("setting '%s' follows display.aspect but is not an on/off enable setting",
+                   s->name);
         switch (s->kind) {
         case XBOX_SET_BOOL:
             if (s->def != 0 && s->def != 1)
@@ -1281,6 +1287,23 @@ static void setting_resolve(int i, uint32_t k)
             literal(s, v, lit, sizeof lit);
             rewrite_add(r->key, lit, hits[h - 1].key);
         }
+    }
+    /* A switch that follows display.aspect: the run's aspect decides (it is
+     * parsed before the mods' init), so a mod that only matters on a wide
+     * screen is on there and off at 4:3, and the menu cannot hold it
+     * otherwise. The rows above were still read, so a key a player wrote
+     * is not reported as unknown, and named once here when it disagrees
+     * (a defaults file's is the game's own, so it is not). Its env row
+     * keeps its say (an A/B run with the mod off at 16:9). */
+    if ((s->flags & XBOX_SET_FOLLOWS_ASPECT) && r->src != SRC_ENV) {
+        const struct nv2a_host_opts *o = nv2a_host_opts();
+        double on = o && o->aspect_w ? 1 : 0;
+        if (done && v != on && (r->src == SRC_USER || r->src == SRC_USER_ALIAS))
+            fprintf(stderr, LOGP "%s.%s: %s ignored: it follows display.aspect (%s)\n", id,
+                    s->name, raw, on ? "on" : "off");
+        v = on;
+        r->src = SRC_ASPECT;
+        r->forced = 1;
     }
     st_val(&r->cur, v);
     st_val(&r->want, v);
@@ -1871,6 +1894,10 @@ static int init_rule(int i)
     if (s_mod[i].enable < 0 || enable_on(i))
         return 1;
     e = &s_mod[i].d.settings[s_mod[i].enable];
+    /* Off by display.aspect: nothing turns it on before a restart, so it
+     * is not inited at all (a 4:3 run stays stock, its hooks unregistered). */
+    if (s_mod[i].set[s_mod[i].enable].src == SRC_ASPECT)
+        return 0;
     /* Off, but the menu can turn it on live: init now, so it can. */
     return s_menu_on && e->live == ENHANCE_LIVE ? 2 : 0;
 }
@@ -2145,7 +2172,8 @@ static int mod_init(int describe)
                 fprintf(stderr, "[ENHANCE] %s=%s (held off by %s)\n", r->set[r->enable].key,
                         e->kind == XBOX_SET_ENUM ? e->choices[0] : "off", s_key[i]);
             } else if (r->enable >= 0) {
-                fprintf(stderr, "[ENHANCE] %s=%s\n", r->set[r->enable].key, enable_text(i));
+                fprintf(stderr, "[ENHANCE] %s=%s%s\n", r->set[r->enable].key, enable_text(i),
+                        r->set[r->enable].src == SRC_ASPECT ? " (follows display.aspect)" : "");
             }
         }
         rule = r->valid ? init_rule(i) : s_want[i];
@@ -2571,6 +2599,16 @@ int xbox_mod_setting_forced(int i, uint32_t idx)
     if (r && r->link)
         return enhance_cfg_source_of(r->key) == ENHANCE_SRC_ENV;
     return r && r->forced;
+}
+
+const char *xbox_mod_setting_forced_by(int i, uint32_t idx)
+{
+    const struct set_rt *r = set_of(i, idx);
+    if (!xbox_mod_setting_forced(i, idx))
+        return NULL;
+    if (r->src == SRC_ASPECT)
+        return "display.aspect";
+    return xbox_mod_setting_env(i, idx);
 }
 
 const char *xbox_mod_setting_key(int i, uint32_t idx)

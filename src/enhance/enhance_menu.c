@@ -1078,7 +1078,7 @@ static void dset_slots(int m)
         s->dset = (int)k;
         s->help = st->help;
         s->env = xbox_mod_setting_forced(m, k);
-        s->envname = s->env ? xbox_mod_setting_env(m, k) : NULL;
+        s->envname = s->env ? xbox_mod_setting_forced_by(m, k) : NULL;
     }
 }
 
@@ -1143,7 +1143,7 @@ static void build_slots(void)
                 ts->help = d->settings[e].help;
             if (e >= 0 && xbox_mod_setting_forced(m, (uint32_t)e)) {
                 ts->env = 1;
-                ts->envname = xbox_mod_setting_env(m, (uint32_t)e);
+                ts->envname = xbox_mod_setting_forced_by(m, (uint32_t)e);
             }
         }
         dset_slots(m);
@@ -2115,11 +2115,39 @@ static const char *mod_title(int m)
     return d && d->title && *d->title ? d->title : xbox_mod_name(m);
 }
 
+/* A switch that follows display.aspect (XBOX_SET_FOLLOWS_ASPECT) is fixed
+ * for the run, but the aspect row is a restart item: once the player picks
+ * an aspect on the other side of 4:3, the state says what the next start
+ * does. 1 with that text in out. */
+static int aspect_flips(int m, char *out, size_t n)
+{
+    const struct nv2a_host_opts *o = nv2a_host_opts();
+    int e = xbox_mod_enable_setting(m), wide;
+    const char *by = e >= 0 ? xbox_mod_setting_forced_by(m, (uint32_t)e) : NULL;
+    if (!by || strcmp(by, "display.aspect"))
+        return 0;
+    for (int i = 0; i < s_nslot; i++) {
+        if (strcmp(s_slot[i].key, "display.aspect"))
+            continue;
+        wide = strcmp(s_slot[i].cur, "4:3") != 0;
+        if (wide == (o && o->aspect_w))
+            return 0;
+        snprintf(out, n, "%s at restart (follows display.aspect)", wide ? "On" : "Off");
+        return 1;
+    }
+    return 0;
+}
+
 static void state_text(int m, char *out, size_t n, int *tint)
 {
     char sw[96];
     const char *why;
     *tint = TINT_NONE;
+    if (aspect_flips(m, sw, sizeof sw)) {
+        snprintf(out, n, "%s", sw);
+        *tint = TINT_WARN;
+        return;
+    }
     switch (xbox_mod_state(m)) {
     case XBOX_MOD_ON:
         snprintf(out, n, "On");

@@ -1018,6 +1018,115 @@ static void test_init_rule(void)
     set_env("RECOMP_EXT_VMA", NULL);
 }
 
+/* ---- 4b. a switch that follows display.aspect ------------------------ */
+
+static const struct xbox_mod_setting k_wide_set[] = {
+    { "enable", NULL, "RECOMP_HEAP_RECLAIM", NULL, NULL, NULL, NULL, XBOX_SET_ENUM,
+      ENHANCE_LIVE, XBOX_SET_ENABLE | XBOX_SET_FOLLOWS_ASPECT, 1, 0, 0, 0, k_offon },
+    { "part", NULL, NULL, NULL, NULL, NULL, NULL, XBOX_SET_BOOL, ENHANCE_LIVE, 0,
+      1, 0, 0, 0, NULL },
+};
+static const struct xbox_mod_desc k_wide_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc), "Wide", NULL, NULL, NULL,
+    k_wide_set, 2, NULL, 0
+};
+static int wide_init(const struct xbox_mod_api *api)
+{
+    say("wide.init");
+    api->on_enable(dorm_enable, NULL);
+    return 0;
+}
+static const struct xbox_mod m_wide = { "wide", wide_init, NULL, &k_wide_desc };
+/* The flag on a setting that is not the switch, and on a one-choice enum. */
+static const char *const k_only_off[] = { "off", NULL };
+static const struct xbox_mod_setting k_bad_follow[] = {
+    { "x", NULL, NULL, NULL, NULL, NULL, NULL, XBOX_SET_BOOL, ENHANCE_LIVE,
+      XBOX_SET_FOLLOWS_ASPECT, 0, 0, 0, 0, NULL },
+};
+static const struct xbox_mod_setting k_bad_follow_enum[] = {
+    { "x", NULL, NULL, NULL, NULL, NULL, NULL, XBOX_SET_ENUM, ENHANCE_LIVE,
+      XBOX_SET_ENABLE | XBOX_SET_FOLLOWS_ASPECT, 0, 0, 0, 0, k_only_off },
+};
+static const struct xbox_mod_desc k_d_follow = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc), NULL, NULL, NULL, NULL,
+    k_bad_follow, 1, NULL, 0
+};
+static const struct xbox_mod_desc k_d_follow_enum = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc), NULL, NULL, NULL, NULL,
+    k_bad_follow_enum, 1, NULL, 0
+};
+
+static void test_follows_aspect(void)
+{
+    static const struct xbox_mod bf1 = { "bf1", bad_init, NULL, &k_d_follow };
+    static const struct xbox_mod bf2 = { "bf2", bad_init, NULL, &k_d_follow_enum };
+    static const struct xbox_mod *const mods[] = { &m_wide, &bf1, &bf2, NULL };
+    const char *out;
+    int w;
+
+    /* 4:3 with the menu on and the key on: off, read-only, not inited at
+     * all (not even dormant), and the key is not reported unknown. */
+    s_log[0] = 0;
+    out = start("[menu]\nenabled = true\n[mods]\n\"wide.enable\" = \"on\"\n", NULL, mods);
+    w = index_of("wide");
+    HAS(out, "[ENHANCE] mods.wide.enable=off (follows display.aspect)\n");
+    HAS(out, "[MOD] wide.enable: on ignored: it follows display.aspect (off)\n");
+    CHECK(!strcmp(xbox_mod_init_outcome(w), "no"));
+    CHECK(xbox_mod_state(w) == XBOX_MOD_OFF);
+    CHECK(strstr(s_log, "wide.init") == NULL);
+    CHECK(xbox_mod_setting_forced(w, 0));
+    CHECK(!strcmp(xbox_mod_setting_forced_by(w, 0), "display.aspect"));
+    CHECK(!strcmp(xbox_mod_setting_source(w, 0), "aspect"));
+    CHECK(!xbox_mod_setting_forced(w, 1) && xbox_mod_setting_forced_by(w, 1) == NULL);
+    /* The menu cannot turn it on. */
+    CHECK(xbox_mod_setting_set(w, 0, 1) == 0);
+    xbox_mod_set_enabled(w, 1);
+    CHECK(xbox_mod_state(w) == XBOX_MOD_OFF && !xbox_mod_enabled(w));
+    CHECK(!strcmp(xbox_mod_fail_reason(index_of("bf1")),
+                  "setting 'x' follows display.aspect but is not an on/off enable setting"));
+    CHECK(!strcmp(xbox_mod_fail_reason(index_of("bf2")),
+                  "setting 'x' follows display.aspect but is not an on/off enable setting"));
+    capture_begin();
+    enhance_cfg_report_unused();
+    out = capture_end();
+    LACKS(out, "mods.wide.enable");
+
+    /* 16:9 with the key off: on, inited, and the menu cannot turn it off. */
+    s_log[0] = 0;
+    out = start("[display]\naspect = \"16:9\"\n[mods]\n\"wide.enable\" = \"off\"\n", NULL, mods);
+    w = index_of("wide");
+    HAS(out, "[ENHANCE] mods.wide.enable=on (follows display.aspect)\n");
+    HAS(out, "[MOD] wide.enable: off ignored: it follows display.aspect (on)\n");
+    CHECK(!strcmp(xbox_mod_init_outcome(w), "yes"));
+    CHECK(xbox_mod_state(w) == XBOX_MOD_ON);
+    CHECK(strstr(s_log, "wide.init") != NULL);
+    CHECK(s_api->setting(&k_wide_desc, 0) == 1);
+    CHECK(xbox_mod_setting_set(w, 0, 0) == 1);
+    CHECK(xbox_mod_state(w) == XBOX_MOD_ON);
+    /* Its other settings stay the player's. */
+    CHECK(xbox_mod_setting_set(w, 1, 0) == 0);
+
+    /* No key at 16:9: on, quietly. */
+    out = start("[display]\naspect = \"21:9\"\n", NULL, mods);
+    HAS(out, "[ENHANCE] mods.wide.enable=on (follows display.aspect)\n");
+    LACKS(out, "ignored: it follows display.aspect");
+
+    /* The env row still wins, for an A/B run: off at 16:9. */
+    set_env("RECOMP_HEAP_RECLAIM", "off");
+    out = start("[display]\naspect = \"16:9\"\n", NULL, mods);
+    set_env("RECOMP_HEAP_RECLAIM", NULL);
+    w = index_of("wide");
+    HAS(out, "[ENHANCE] mods.wide.enable=off\n");
+    CHECK(!strcmp(xbox_mod_setting_source(w, 0), "env"));
+    CHECK(!strcmp(xbox_mod_setting_forced_by(w, 0), "RECOMP_HEAP_RECLAIM"));
+    CHECK(xbox_mod_state(w) == XBOX_MOD_OFF);
+
+    /* mods."<id>" = false still holds it off. */
+    out = start("[display]\naspect = \"16:9\"\n[mods]\nwide = false\n", NULL, mods);
+    HAS(out, "[ENHANCE] mods.wide.enable=off (held off by mods.wide)\n");
+    CHECK(xbox_mod_state(index_of("wide")) == XBOX_MOD_OFF);
+}
+
 /* RECOMP_DEBUG=mod_set_at: the Mods page's switch made from the
  * flip tick once the guest reaches a frame count, each entry once; an
  * entry naming no setting is skipped. */
@@ -1309,6 +1418,7 @@ int main(void)
     test_link();
     test_v1_desc();
     test_init_rule();
+    test_follows_aspect();
     test_set_at();
     test_unknown_keys();
     test_dump();
