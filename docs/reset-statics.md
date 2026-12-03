@@ -745,6 +745,8 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | - | g_span_base | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_span_size | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_span_whole_window | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
+| src/kernel/xbox_memory_layout.c | - | g_early_window | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
+| src/kernel/xbox_memory_layout.c | - | g_span_method | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_tiled_view | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_contig_memory | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_nv2a_memory | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
@@ -3006,6 +3008,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/win32_compat.c | - | t_tid | tls | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_next_tid | file_static | keep | - | monotonic host thread ids |
 | src/platform/win32_compat.c | - | s_process_mask | file_static | constant | - | host CPU affinity mask |
+| src/platform/win32_compat.c | - | s_filemap_force_mach | file_static | keep | - | test switch for the Darwin Mach mapping path; off in a game |
 | src/platform/win32_compat.c | - | s_process_heap | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | exec_dropped | said | local_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_views | file_static | keep | - | host mapping views; guest RAM kept in place |

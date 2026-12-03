@@ -38,7 +38,18 @@
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+/* The iOS SDK refuses <mach/mach_vm.h> outright (#error "unsupported"). On a
+ * 64-bit task vm_map is the same call with vm_address_t, which is 64 bits on
+ * arm64, so VM_FLAGS_FIXED keeps its refuse-rather-than-displace meaning. */
+#include <mach/vm_map.h>
+#define mach_vm_map(task, addr, size, mask, flags, obj, off, copy, cur, max, inh) \
+    vm_map((task), (vm_address_t *)(addr), (vm_size_t)(size), (mask), (flags), \
+           (obj), (vm_offset_t)(off), (copy), (cur), (max), (inh))
+#else
 #include <mach/mach_vm.h>
+#endif
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -319,6 +330,11 @@ typedef struct w32_object {
     int             fd;
     SIZE_T          map_size;
     char           *file_path;
+#if defined(__APPLE__)
+    /* Named memory entry backing a file mapping when shm_open is unavailable
+     * (fd is then -1); MACH_PORT_NULL otherwise. */
+    mach_port_t     mem_entry;
+#endif
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -565,6 +581,10 @@ static void obj_release(w32_object *o)
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
+#if defined(__APPLE__)
+        if (o->mem_entry != MACH_PORT_NULL)
+            mach_port_deallocate(mach_task_self(), o->mem_entry);
+#endif
     } else if (o->kind == K_WAITABLE_TIMER) {
         /* Waitable timers: no special cleanup needed */
     }
@@ -2238,6 +2258,37 @@ static int anon_map_fd(const char *name)
 #endif
 }
 
+#if defined(__APPLE__)
+/* The iOS app sandbox denies shm_open with EPERM (ipados-spike M0, iPad Pro
+ * M4), and without it there is no fd to mmap twice. A Mach named memory entry
+ * is the same thing without a name: every vm_map of the entry shares its
+ * pages, so mirrors and the tiled aperture still alias RAM. */
+static int s_filemap_force_mach;
+
+void w32_filemap_force_mach(int on) { s_filemap_force_mach = on; }
+
+int w32_filemap_is_mach(HANDLE mapping)
+{
+    w32_object *o = obj_from_handle(mapping);
+    return o && o->kind == K_FILEMAP && o->mem_entry != MACH_PORT_NULL;
+}
+
+static HANDLE filemap_mach_create(SIZE_T size)
+{
+    memory_object_size_t len = size;
+    mach_port_t entry = MACH_PORT_NULL;
+    kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &len, 0,
+        MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+
+    w32_object *o = obj_alloc(K_FILEMAP);
+    o->fd        = -1;
+    o->map_size  = size;
+    o->mem_entry = entry;
+    return obj_handle(o);
+}
+#endif
+
 HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name)
 {
@@ -2245,7 +2296,15 @@ HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
     SIZE_T size = ((SIZE_T)maxSizeHigh << 32) | maxSizeLow;
     if (size == 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
 
+#if defined(__APPLE__)
+    if (s_filemap_force_mach)
+        return filemap_mach_create(size);
+#endif
     int fd = anon_map_fd(name);
+#if TARGET_OS_IPHONE
+    if (fd < 0)
+        return filemap_mach_create(size);
+#endif
     if (fd < 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (ftruncate(fd, (off_t)size) != 0) {
         close(fd);
@@ -2277,6 +2336,28 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
     int prot   = PROT_READ | ((access != FILE_MAP_READ) ? PROT_WRITE : 0);
     int flags  = MAP_SHARED;
     int placeholder = 0;
+
+#if defined(__APPLE__)
+    if (o->mem_entry != MACH_PORT_NULL) {
+        /* copy=FALSE shares the entry's pages instead of snapshotting them.
+         * VM_FLAGS_FIXED refuses an occupied range, as Win32 does, so no
+         * placeholder claim is needed. Max protection stays RW: nothing in
+         * the guest window is ever executable. Inherited shared, as a
+         * MAP_SHARED view of the shm_open path is: a forked child (the
+         * layout ctest's fault probe) sees the same pages, not a hole. */
+        mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)baseAddr;
+        vm_prot_t cur = VM_PROT_READ | ((prot & PROT_WRITE) ? VM_PROT_WRITE : 0);
+        kern_return_t kr = mach_vm_map(mach_task_self(), &addr, len, 0,
+            baseAddr ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE, o->mem_entry, off, FALSE,
+            cur, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) {
+            SetLastError(kr == KERN_NO_SPACE ? ERROR_INVALID_ADDRESS : ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+        view_register((void *)(uintptr_t)addr, len);
+        return (void *)(uintptr_t)addr;
+    }
+#endif
 
     /* Win32 MapViewOfFileEx *fails* when the requested address is unavailable.
      * Plain MAP_FIXED does the opposite: it silently unmaps whatever is there

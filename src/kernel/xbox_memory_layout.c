@@ -144,11 +144,16 @@ static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
  * question. */
 static void *g_span_base = NULL;
 static size_t g_span_size = 0;
-/* POSIX, with RECOMP_EXT_VMA and always on Linux: the span holds the whole
- * 4 GB guest window, and every fixed-address window is carved out of it
+/* POSIX: always on Linux and Darwin, elsewhere with RECOMP_EXT_VMA, the span
+ * holds the whole 4 GB guest window, and every fixed-address window is carved out of it
  * (layout_map_view, layout_commit_at). See the span reservation in
  * xbox_MemoryLayoutInit. */
 static int g_span_whole_window = 0;
+/* The window xbox_MemoryReserveWindowEarly held before layout init, waiting
+ * to be adopted as the span. NULL once adopted or when nothing reserved it. */
+static void *g_early_window = NULL;
+/* POSIX: what the span reservation turned out to be, for the method line. */
+static const char *g_span_method = "none (fixed base list, nothing held)";
 
 /* POSIX: whether [addr, addr + size) lies inside our span reservation. Only
  * there is releasing a range safe: outside it the addresses belong to someone
@@ -3954,6 +3959,27 @@ volatile uint64_t g_icall_count = 0;
 
 static void xbox_heap_reset_base(void);
 
+BOOL xbox_MemoryReserveWindowEarly(void)
+{
+#if defined(_WIN32)
+    return FALSE;
+#else
+    if (g_early_window || g_span_base)
+        return TRUE;
+    /* The same reservation layout init makes for itself, only sooner. */
+    g_early_window = VirtualAlloc(NULL, (size_t)1 << 32, MEM_RESERVE,
+                                  PAGE_NOACCESS);
+    if (!g_early_window) {
+        fprintf(stderr, "xbox_MemoryReserveWindowEarly: could not reserve the"
+                " 4096 MB guest window\n");
+        return FALSE;
+    }
+    fprintf(stderr, "xbox_MemoryReserveWindowEarly: 4096 MB guest window held"
+            " at %p\n", g_early_window);
+    return TRUE;
+#endif
+}
+
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     g_force_return = recomp_env(RENV_FORCE_RETURN) != NULL;
@@ -4088,9 +4114,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * Linux always holds the whole window. Its top-down placement puts a
          * fresh 2 GB span directly under other mappings, so the contiguous
          * window right above it (guest 0x80000000) failed with EEXIST and the
-         * first touch of the kernel page faulted. The Mac places bottom-up and
-         * keeps the stock span. */
-#if defined(__linux__)
+         * first touch of the kernel page faulted.
+         *
+         * Darwin holds it too. Claiming each window at base + VA without
+         * holding the range first works only while nothing sits there: Mac
+         * Catalyst lost that race in one of two ipados-spike runs, and on iOS
+         * UIKit, Metal and SDL map memory before the title gets here. One
+         * shape on both also means Mac runs test the layout an iPad runs. */
+#if defined(__linux__) || defined(__APPLE__)
         const int whole_window = 1;
 #else
         const int whole_window = ext_vma_span(g_span_size) != 0;
@@ -4099,7 +4130,17 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             g_span_size = (size_t)1 << 32;
             g_span_whole_window = 1;
         }
-        g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
+        if (whole_window && g_early_window) {
+            /* The host held the window before its frameworks started; a
+             * second 4 GB reservation now could find no gap left. */
+            g_span_base = g_early_window;
+            g_early_window = NULL;
+            g_span_method = "early window adopted";
+        } else {
+            g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE,
+                                       PAGE_NOACCESS);
+            g_span_method = whole_window ? "held window" : "span";
+        }
         if (g_span_base) {
             VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
             g_memory_base = MapViewOfFileEx(g_mapping_handle,
@@ -4110,9 +4151,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                 g_span_base = NULL;
                 g_span_size = 0;
                 g_span_whole_window = 0;
+                g_span_method = "none (fixed base list, nothing held)";
             }
         } else {
             g_span_whole_window = 0;
+            g_span_method = "none (fixed base list, nothing held)";
         }
 #endif
 
@@ -4154,6 +4197,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         fprintf(stderr, ", %zu MB held\n", g_win_window_size >> 20);
     else
         fprintf(stderr, "\n");
+#endif
+#if !defined(_WIN32)
+    fprintf(stderr, "xbox_MemoryLayoutInit: guest window reservation: %s,"
+            " base %p, %zu MB held\n", g_span_method, g_memory_base,
+            g_span_base ? g_span_size >> 20 : (size_t)0);
 #endif
 
     /* Guest page zero: no access.

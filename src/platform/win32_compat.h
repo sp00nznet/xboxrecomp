@@ -555,6 +555,13 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access,
                        DWORD offHigh, DWORD offLow, SIZE_T count, LPVOID baseAddr);
 BOOL   UnmapViewOfFile(LPCVOID baseAddr);
 #define CreateFileMapping CreateFileMappingA
+#if defined(__APPLE__)
+/* The iOS sandbox refuses shm_open (EPERM), so there a mapping falls back to a
+ * Mach named memory entry. Forcing that path on macOS lets it be tested on the
+ * Mac; it is off by default and never changes stock macOS behaviour. */
+void w32_filemap_force_mach(int on);
+int  w32_filemap_is_mach(HANDLE mapping);
+#endif
 
 /* ---- Aligned allocation ---------------------------------------------- */
 void *_aligned_malloc(SIZE_T size, SIZE_T alignment);

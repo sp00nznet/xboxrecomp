@@ -33,6 +33,10 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include "platform/win32_compat.h"
+#endif
 
 
 /* Supplied by recompiled game code in a real build. The memory model links
@@ -90,6 +94,172 @@ static int read_byte_in_child(const unsigned char *addr, unsigned char *out)
     }
     return 0;
 }
+
+#if defined(__APPLE__)
+/* Darwin holds the whole 4 GB guest window (ipados-port D1), with views from
+ * shm_open or, as on iOS where the sandbox refuses it, Mach memory entries
+ * (D2). The layout says which in one stderr line, so these cases read it. */
+
+static char s_log[16384];
+
+/* Send stderr to a temp file until log_end, which leaves its text in s_log. */
+static int log_begin(void)
+{
+    char path[] = "/tmp/memory_layout_posix.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    unlink(path);
+    fflush(stderr);
+    int saved = dup(2);
+    dup2(fd, 2);
+    close(fd);
+    return saved;
+}
+
+static void log_end(int saved)
+{
+    s_log[0] = 0;
+    if (saved < 0) return;
+    fflush(stderr);
+    off_t len = lseek(2, 0, SEEK_END);
+    lseek(2, 0, SEEK_SET);
+    ssize_t got = read(2, s_log, sizeof s_log - 1);
+    s_log[got > 0 ? got : 0] = 0;
+    dup2(saved, 2);
+    close(saved);
+    /* Echo it, so a failing run still shows what init said. */
+    fputs(s_log, stderr);
+    if (len >= (off_t)sizeof s_log)
+        fprintf(stderr, "[log truncated at %zu bytes]\n", sizeof s_log - 1);
+}
+
+/* Guest VAs the layout maps, from xbox_memory_layout.c and kernel.h. */
+#define T_CONTIG_BASE 0x80000000u
+#define T_CONTIG_SIZE (64u << 20)
+#define T_NV2A_BASE   0xFD000000u
+#define T_FLASH_END   (0xFF000000u + (1u << 20))
+
+/* The skip rule of the mirror loop: a mirror that would cover the contiguous
+ * window or the device apertures is not mapped. */
+static int mirror_skipped(uint64_t lo, uint64_t hi)
+{
+    return (lo < (uint64_t)T_CONTIG_BASE + T_CONTIG_SIZE && T_CONTIG_BASE < hi)
+        || (lo < (uint64_t)T_FLASH_END && T_NV2A_BASE < hi);
+}
+
+static void darwin_window_cases(const unsigned char *xbe, size_t n,
+                                size_t map, int mach)
+{
+    char tag[48], what[128], d[160];
+    snprintf(tag, sizeof tag, "darwin %zu MB %s:", (map ? map : 64u << 20) >> 20,
+             mach ? "mach" : "shm");
+    w32_filemap_force_mach(mach);
+    xbox_SetMapSize(map);
+
+    int saved = log_begin();
+    BOOL ok = xbox_MemoryLayoutInit(xbe, n);
+    log_end(saved);
+    snprintf(what, sizeof what, "%s init succeeds", tag);
+    check(ok, what, NULL);
+    if (!ok) { w32_filemap_force_mach(0); xbox_SetMapSize(0); return; }
+
+    unsigned char *b = (unsigned char *)xbox_GetMemoryBase();
+    size_t size = xbox_GetMappedSize();
+
+    snprintf(what, sizeof what, "%s the log names the held 4 GB window", tag);
+    check(strstr(s_log, "guest window reservation: held window") != NULL
+              && strstr(s_log, "4096 MB held") != NULL,
+          what, "no 'held window ... 4096 MB held' line");
+
+    /* Held: a reservation inside the window but outside every view is
+     * refused, because the span still owns it. */
+    {
+        void *probe = VirtualAlloc(b + 0xEC000000u, 0x10000, MEM_RESERVE,
+                                   PAGE_READWRITE);
+        snprintf(what, sizeof what, "%s an unused VA in the window is held", tag);
+        check(probe == NULL, what, "guest 0xEC000000 was free to anyone");
+        if (probe) VirtualFree(probe, 0, MEM_RELEASE);
+    }
+
+    /* The mirrors: every one the skip rule keeps aliases RAM, and the count
+     * matches the layout's own line. */
+    {
+        const size_t probe = 0x70000;
+        int want = 0, aliased = 0, wrong = 0;
+        b[probe] = 0x3C;
+        for (int m = 1; m <= XBOX_NUM_MIRRORS; m++) {
+            uint64_t lo = (uint64_t)m * size, hi = lo + size;
+            int skip = mirror_skipped(lo, hi);
+            unsigned char got = 0;
+            int alias = read_byte_in_child(b + lo + probe, &got) && got == 0x3C;
+            if (!skip) want++;
+            if (alias) aliased++;
+            if (alias == skip) wrong++;
+        }
+        snprintf(d, sizeof d, "%d aliased, %d expected, %d off the skip list",
+                 aliased, want, wrong);
+        snprintf(what, sizeof what, "%s mirrors follow the skip list", tag);
+        check(wrong == 0 && aliased == want, what, d);
+        char line[64];
+        snprintf(line, sizeof line, "RAM mirror: %d/%d views mapped", want,
+                 XBOX_NUM_MIRRORS);
+        snprintf(what, sizeof what, "%s the log reports %d/%d mirrors", tag,
+                 want, XBOX_NUM_MIRRORS);
+        check(strstr(s_log, line) != NULL, what, line);
+    }
+
+    /* The fixed windows at base + VA, and the tiled aperture still a view of
+     * the contiguous window on either backing. */
+    {
+        const struct { uint32_t va; const char *what; } win[] = {
+            { T_CONTIG_BASE, "contiguous window" },
+            { 0xF0000000u,   "tiled aperture" },
+            { T_NV2A_BASE,   "NV2A aperture" },
+            { 0xFE800000u,   "MCPX aperture" },
+            { 0xFF000000u,   "flash aperture" },
+        };
+        for (size_t i = 0; i < sizeof win / sizeof win[0]; i++) {
+            unsigned char got = 0;
+            snprintf(what, sizeof what, "%s the %s is at base + VA", tag,
+                     win[i].what);
+            check(read_byte_in_child(b + win[i].va, &got), what, "not mapped");
+        }
+        unsigned char got = 0;
+        b[T_CONTIG_BASE + 0x1000] = 0xC3;
+        snprintf(what, sizeof what, "%s the tiled aperture aliases contiguous", tag);
+        check(read_byte_in_child(b + 0xF0000000u + 0x1000, &got) && got == 0xC3,
+              what, "a write at 0x80001000 is not seen at 0xF0001000");
+    }
+    xbox_MemoryLayoutShutdown();
+
+    /* A second init after shutdown gets the window back. */
+    saved = log_begin();
+    ok = xbox_MemoryLayoutInit(xbe, n);
+    log_end(saved);
+    snprintf(what, sizeof what, "%s init after shutdown holds the window", tag);
+    check(ok && strstr(s_log, "held window") != NULL, what, NULL);
+    if (ok) xbox_MemoryLayoutShutdown();
+
+    /* An early window, reserved before init, is the one init uses. */
+    saved = log_begin();
+    BOOL early = xbox_MemoryReserveWindowEarly();
+    ok = early && xbox_MemoryLayoutInit(xbe, n);
+    log_end(saved);
+    void *held = NULL;
+    const char *at = strstr(s_log, "guest window held at ");
+    if (at) sscanf(at + strlen("guest window held at "), "%p", &held);
+    snprintf(what, sizeof what, "%s an early window is adopted", tag);
+    snprintf(d, sizeof d, "early %p, base %p", held,
+             ok ? xbox_GetMemoryBase() : NULL);
+    check(ok && strstr(s_log, "early window adopted") != NULL
+              && held && held == xbox_GetMemoryBase(),
+          what, d);
+    if (ok) xbox_MemoryLayoutShutdown();
+
+    w32_filemap_force_mach(0);
+    xbox_SetMapSize(0);
+}
+#endif
 
 /* The model parses section layout from an XBE header; the synthetic one from
  * tools/conformance/mkxbe.py is enough to get through init.
@@ -422,6 +592,14 @@ int main(int argc, char **argv)
         xbox_SetSectionPaging(0);
         xbox_SetMapSize(0);
     }
+
+#if defined(__APPLE__)
+    /* 9. Darwin: the whole window, held, on both backings and both maps. */
+    for (int mach = 0; mach <= 1; mach++) {
+        darwin_window_cases(xbe, n, 0, mach);
+        darwin_window_cases(xbe, n, (size_t)128 << 20, mach);
+    }
+#endif
 
     printf("\n%d failure(s)\n", failures);
     free(xbe);

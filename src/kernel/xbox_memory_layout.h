@@ -140,6 +140,18 @@ void xbox_SetTotalRam(size_t bytes);
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size);
 
 /**
+ * Reserve the whole 4 GB guest window now, before layout init.
+ *
+ * A host whose frameworks map memory before the title reaches layout init
+ * (UIKit, Metal and SDL on iOS) calls this first thing, so the window is held
+ * while the address space still has a 4 GB gap. xbox_MemoryLayoutInit adopts
+ * it instead of reserving its own. POSIX only; FALSE on Windows, whose window
+ * is a placeholder reserved by layout init. Idempotent: a second call keeps
+ * the first window. Returns FALSE when the 4 GB cannot be reserved.
+ */
+BOOL xbox_MemoryReserveWindowEarly(void);
+
+/**
  * Release the reserved Xbox memory layout.
  */
 /**
