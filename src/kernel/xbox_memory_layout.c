@@ -1406,13 +1406,14 @@ static void framebuffer_probe_tick(void)
 static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    int held = -1;  /* xbox_VblankAckHeld(), asked for at most once */
 
     if (!regs)
         return;
     for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
-        uint32_t mask = NV2A_ACK[i].busy_mask;
+        uint32_t mask = NV2A_ACK[i].busy_mask, vbl = 0, v;
         if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
             continue;
         /* Once the vblank is delivered its two bits belong to the
@@ -1420,16 +1421,33 @@ static void nv2a_ack_busy_bits(int flip_held)
          * DPC's ack. Cleared here too, a pass that landed between the
          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
          * from the DPC: no ack, no count, and the title's present at
-         * vblank slipped a frame. */
-        if (xbox_VblankAckHeld()) {
-            if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
-                mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
-            else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
-                mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
+         * vblank slipped a frame.
+         *
+         * Asked only when a vblank bit is up, and once per call: this runs
+         * every 256 push-buffer words and on every kickoff, and the
+         * question reads the performance counter. Asked for each of the
+         * six registers on every call it was 11% of the executor thread
+         * in a JSRF level. */
+        if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+            vbl = NV2A_ACK_PMC_INTR_PCRTC;
+        else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+            vbl = NV2A_ACK_PCRTC_INTR_VBLANK;
+        v = *r;
+        if (!(v & mask))
+            continue;
+        /* A vblank bit not up when read is left alone: if it came up since,
+         * it is a new vblank, and the next call asks about it. */
+        if (!(v & vbl))
+            mask &= ~vbl;
+        else {
+            if (held < 0)
+                held = xbox_VblankAckHeld();
+            if (held)
+                mask &= ~vbl;
         }
         /* Interlocked: the vblank-ack thread and the guest change other
          * bits of the same word meanwhile. */
-        if (*r & mask)
+        if (v & mask)
             InterlockedAnd((volatile LONG *)r, (LONG)~mask);
     }
 }

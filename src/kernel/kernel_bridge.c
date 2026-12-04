@@ -2926,7 +2926,10 @@ static volatile LONG g_vbl_declined;
  * the ISR has returned and the watch is re-armed. */
 static volatile LONG g_vbl_tick_busy;
 /* When the vblank-ack thread last saw the PCRTC bit acked or down: the low
- * 32 bits of kernel_clock_ms(), compared by unsigned difference. */
+ * 32 bits of GetTickCount(), compared by unsigned difference. Not
+ * kernel_clock_ms(): xbox_VblankAckHeld reads it on every push-buffer ack
+ * pass, and a performance-counter read there was 4-6% of the executor
+ * thread. The tick's 16 ms steps are nothing against VBL_ACK_LATE_MS. */
 static volatile LONG g_vbl_ack_seen_ms;
 
 static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
@@ -2944,7 +2947,7 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
             &BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0),
             &g_vbl_tick_busy, g_vbl_ack_event, &late_ms);
         if (r != XBOX_VBL_ACK_REARMED)
-            InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)(uint32_t)kernel_clock_ms());
+            InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)GetTickCount());
         if (r == XBOX_VBL_ACK_LATE) {
             InterlockedIncrement(&g_vbl_ack_late);
             if (late_ms > g_vbl_ack_late_max)
@@ -2969,7 +2972,7 @@ int xbox_VblankAckHeld(void)
         return 0;
     if (g_vbl_tick_busy)
         return 1;
-    return (uint32_t)kernel_clock_ms() - (uint32_t)g_vbl_ack_seen_ms
+    return (uint32_t)GetTickCount() - (uint32_t)g_vbl_ack_seen_ms
            <= VBL_ACK_LATE_MS;
 }
 
@@ -2994,7 +2997,7 @@ static BOOL CALLBACK kernel_vblank_ack_init(PINIT_ONCE o, PVOID p, PVOID *c)
     g_vbl_ack_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!g_vbl_ack_event)
         return FALSE;
-    InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)(uint32_t)kernel_clock_ms());
+    InterlockedExchange(&g_vbl_ack_seen_ms, (LONG)GetTickCount());
     t = CreateThread(NULL, 0, kernel_vblank_ack_thread, NULL, 0, NULL);
     if (!t) {
         CloseHandle(g_vbl_ack_event);
@@ -7563,6 +7566,12 @@ typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use; } KE_SH
 static KE_SHADOW_SLOT g_ke_shadow[KE_SHADOW_SIZE];
 static CRITICAL_SECTION g_ke_shadow_cs;
 static int g_ke_shadow_init;
+/* One past the highest slot ever used. Slots are taken lowest-first, so the
+ * searches stop here instead of walking all 4096: KeSetEvent and
+ * KeWaitForSingleObject look a VA up on every call, and a title that signals
+ * its worker threads every frame (JSRF) spent whole host cores in a scan of
+ * 64 KB of mostly empty slots. Read and written under g_ke_shadow_cs. */
+static uint32_t g_ke_shadow_top;
 
 static void ke_shadow_init(void)
 {
@@ -7588,7 +7597,7 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
     EnterCriticalSection(&g_ke_shadow_cs);
 
     /* Reuse an existing slot for this VA, if present. */
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
+    for (i = 0; i < g_ke_shadow_top; i++) {
         if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
             if (g_ke_shadow[i].host_handle && g_ke_shadow[i].host_handle != host)
                 CloseHandle(g_ke_shadow[i].host_handle);
@@ -7604,6 +7613,8 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
             g_ke_shadow[i].in_use      = 1;
             g_ke_shadow[i].guest_va    = guest_va;
             g_ke_shadow[i].host_handle = host;
+            if (i >= g_ke_shadow_top)
+                g_ke_shadow_top = i + 1;
             LeaveCriticalSection(&g_ke_shadow_cs);
             return;
         }
@@ -7629,7 +7640,7 @@ static HANDLE ke_shadow_lookup(uint32_t guest_va)
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
+    for (i = 0; i < g_ke_shadow_top; i++) {
         if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
             h = g_ke_shadow[i].host_handle;
             break;
@@ -7650,7 +7661,7 @@ static void ke_shadow_remove(uint32_t guest_va)
     ke_shadow_init();
 
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
+    for (i = 0; i < g_ke_shadow_top; i++) {
         if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
             if (g_ke_shadow[i].host_handle)
                 CloseHandle(g_ke_shadow[i].host_handle);
@@ -7706,7 +7717,7 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
 
     ke_shadow_init();
     EnterCriticalSection(&g_ke_shadow_cs);
-    for (i = 0; i < KE_SHADOW_SIZE; i++) {
+    for (i = 0; i < g_ke_shadow_top; i++) {
         if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va) {
             h = g_ke_shadow[i].in_use == 2 ? g_ke_shadow[i].host_handle : NULL;
             LeaveCriticalSection(&g_ke_shadow_cs);
@@ -7720,6 +7731,8 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
                 g_ke_shadow[i].in_use      = 2;
                 g_ke_shadow[i].guest_va    = guest_va;
                 g_ke_shadow[i].host_handle = h;
+                if (i >= g_ke_shadow_top)
+                    g_ke_shadow_top = i + 1;
             }
             break;
         }
