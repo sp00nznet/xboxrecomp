@@ -465,6 +465,9 @@ uint64_t nv2a_rt_own_hash_bytes(void);
 uint64_t nv2a_rt_own_hash_ns(void);
 /* Nonzero while those two are kept (nv2a_pb_cost_init sets it). */
 extern int nv2a_rt_own_cost_on;
+/* RECOMP_TRACE=pb_census: each occlusion count a settle writes
+ * (nv2a_census_occ), NULL when off. */
+extern void (*nv2a_occ_census)(uint32_t count);
 
 /* Whether [a, a + an) and [b, b + bn) share a byte, through the low 27 bits
  * (the backends' rule for "the same memory through either window"). */
@@ -1144,6 +1147,94 @@ static inline int nv2a_vtx_decode(uint32_t type, uint32_t size,
         return 0;
     }
 }
+
+/* ------------------------------------------------------------------------ */
+/* Native vertex streams (the stream planner, gles-backend 5.4)              */
+/* ------------------------------------------------------------------------ */
+
+/* A draw's vertex inputs laid out for a host that reads the guest's own
+ * formats, instead of every input expanded to float4 on the CPU (the
+ * fetch/nv2a_vtx_decode loop the backends share). The values the vertex
+ * shader sees are the same: every host format here converts as
+ * nv2a_vtx_decode does (unsigned bytes c/255, signed shorts max(c/32767,
+ * -1) or as integers, missing components (0,0,0,1)). What a host cannot
+ * read (the packed CMP dword, a D3DCOLOR where BGRA is not a vertex
+ * format) is decoded or swizzled on the CPU, and an input every vertex
+ * reads the same value of (no array, size 0, stride 0, an unknown type)
+ * becomes a constant, with no bytes per vertex.
+ *
+ * One host vertex of `stride` bytes holds every per-vertex input, so a
+ * backend keeps its one vertex buffer binding. When the guest's own
+ * vertex already is that host vertex (one interleaved array whose inputs
+ * all read natively, at offsets that keep their alignment), `block` is
+ * set and the fill is one copy of the vertex range; inputs the host cannot
+ * read follow each copied vertex as float4s. */
+enum nv2a_vfmt {
+    NV2A_VFMT_CONST = 0,   /* no bytes: value[] for every vertex */
+    NV2A_VFMT_F32,         /* size floats */
+    NV2A_VFMT_U8N,         /* size unsigned bytes, normalised */
+    NV2A_VFMT_RGBA8N,      /* a D3DCOLOR as R,G,B,A bytes (swizzled from
+                            * the guest's B,G,R,A by the fill), normalised */
+    NV2A_VFMT_BGRA8N,      /* a D3DCOLOR as the guest's B,G,R,A bytes, for a
+                            * host with a BGRA vertex format */
+    NV2A_VFMT_S16N,        /* size signed shorts, normalised */
+    NV2A_VFMT_S16,         /* size signed shorts, converted as integers */
+    NV2A_VFMT_F32X4        /* decoded on the CPU to float4 (nv2a_vtx_decode) */
+};
+
+/* What a host reads natively, beyond F32, U8N, S16N and S16 (which every
+ * GPU path has). */
+#define NV2A_VSTREAM_BGRA 1u   /* BGRA8N: a D3DCOLOR is copied as it is */
+
+struct nv2a_vstream_in {
+    uint8_t  fmt;          /* enum nv2a_vfmt */
+    uint8_t  size;         /* components the host reads, 1..4 */
+    uint16_t off;          /* byte offset in the host vertex */
+    uint32_t src;          /* the guest attribute (NV_VERTEX_ATTRS index) */
+    float    value[4];     /* CONST's value; F32X4's past ilim */
+    /* the fill's, from the guest attribute */
+    const uint8_t *ptr;    /* element 0 */
+    uint32_t astride;      /* bytes between elements */
+    uint32_t bytes;        /* bytes of one element (nv2a_vtx_bytes) */
+    uint32_t type, asize;  /* NV2A_VTX_* and its size, for F32X4 */
+    uint32_t ilim;         /* last element inside an inline payload */
+};
+
+struct nv2a_vstream_plan {
+    uint32_t n;                         /* inputs, in the caller's order */
+    struct nv2a_vstream_in in[16];
+    uint32_t stride;                    /* host vertex bytes, a multiple of
+                                         * 4; 0 when every input is CONST */
+    const uint8_t *block;               /* non-NULL: the host vertex is the
+                                         * guest's, element 0 here */
+    uint32_t span;                      /* block: the bytes of one guest
+                                         * vertex the inputs read */
+    uint32_t gstride;                   /* block: the guest's stride; the
+                                         * host's is larger by the F32X4
+                                         * inputs placed after it */
+    uint32_t xmask;                     /* block: F32X4 inputs (bit per
+                                         * input), decoded after it */
+    uint32_t swz;                       /* RGBA8N inputs (bit per input):
+                                         * swizzled after a block copy */
+    uint32_t key;                       /* the layout (formats, sizes,
+                                         * offsets, stride; not CONST
+                                         * values) for a backend's cache */
+};
+
+/* Plans the n inputs slot[0..n) of draw d (guest attribute indices; inl
+ * their SET_VERTEX_DATA* values, as fetch falls back to) for vertices up
+ * to hi. mem is guest memory's base (xbox_GetMemoryOffset()), caps the
+ * NV2A_VSTREAM_* the host has. Returns 1; 0 only when n exceeds the plan
+ * (the caller then keeps its float4 path). */
+int nv2a_vstream_plan(const struct nv2a_pb_draw *d, const int *slot, uint32_t n,
+                      const float (*inl)[4], const uint8_t *mem, uint32_t hi,
+                      unsigned caps, struct nv2a_vstream_plan *p);
+
+/* Writes vertices lo..lo+count-1 of the plan to dst (count * stride
+ * bytes; a block's last vertex only its span), vertex 0 first. dst may be
+ * write-combined: it is only written, front to back. */
+void nv2a_vstream_fill(const struct nv2a_vstream_plan *p, uint32_t lo, uint32_t count,
+                       uint8_t *dst);
 
 /* ------------------------------------------------------------------------ */
 /* Primitives and programs                                                   */
@@ -1946,6 +2037,17 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
 #define NV2A_OCC_LAST     64        /* report addresses with a last count */
 #define NV2A_OCC_AGES     8         /* result-age histogram buckets */
 #define NV2A_OCC_SETTLE_US 8000u    /* settle wait budget a frame, default */
+/* The budget a backend starts from when RECOMP_DEBUG=occ_settle_us is unset.
+ * Android waits not at all: on the phone's Mali the
+ * 8 ms went whole into every heavy flip (BLiNX 1's snow stage 25.7 -> 29.9
+ * flips/s without it), and the trade is a late test reading its address's
+ * last count, so a flare reacts about a frame late. Desktop hosts keep the
+ * full budget; deterministic and golden runs name theirs explicitly. */
+#if defined(__ANDROID__)
+#define NV2A_OCC_SETTLE_US_HOST 0u
+#else
+#define NV2A_OCC_SETTLE_US_HOST NV2A_OCC_SETTLE_US
+#endif
 #define NV2A_OCC_NEAR     0x100u    /* "beside": report slots this close */
 #define NV2A_OCC_ORDS     128       /* reports a flip with a count by ordinal */
 
@@ -2043,6 +2145,10 @@ struct nv2a_occ {
     uint64_t delay_us, settle_us;
     /* RECOMP_DEBUG=occ_settle_spin: poll in a loop even with a wait op. */
     int      spin;
+    /* Results are visible or not, never a count: a backend whose queries
+     * answer any-samples-passed, or RECOMP_DEBUG=occ_bool on one that
+     * counts (what such a backend would hand the title). */
+    int      boolean;
     /* RECOMP_TRACE=zpass: print the first 64 settles and, in the summary,
      * the age histogram. */
     int      trace;
@@ -2087,6 +2193,7 @@ void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
 void nv2a_occ_set_spin(struct nv2a_occ *o, int on);
+void nv2a_occ_set_boolean(struct nv2a_occ *o, int on);
 /* The running totals under `tag` ("[D3D11]"), and with trace the age
  * histogram: what a run states of its GPU latency. */
 void nv2a_occ_summary(const struct nv2a_occ *o, const char *tag);
@@ -2470,6 +2577,86 @@ static inline int nv2a_snap_flat2d(int two_d, int place)
 static inline int nv2a_snap_2d_on(unsigned n)
 {
     return n > 1 && nv2a_host_opts()->snap_2d;
+}
+
+/* The combiner pixel shader's key, NV2A_PS_KEY_WORDS words, one builder for
+ * every GPU backend (Metal, D3D11 and GLES each copied it before): the
+ * combiner registers (words 0-34), nv2a_ps_stage_key's modes (35), the
+ * variant bits (36), its stage inputs (37) and nv2a_ps_depth_key (38). Two
+ * batches with equal keys take the same shader, and nv2a_ps_key_state turns
+ * a key into the NV2ACombinerState the generators read. The variant bits:
+ * 1 render scale above 1 (nv2a_snap_uv), 2 hor+ (tex_scale.w), 4
+ * render.snap_2d, 8 W-buffered (the w_depth variant), 16 RECOMP_TRACE=tex_mag,
+ * 32 textures.detile (nv2a_hex), 64 raw YUV stages (nv2a_csc), bits 8-23 the
+ * signed channels (nv2a_ps_signed_key) and bits 24-27 the signed stages read
+ * from the stock bytes. The per-backend inputs are in nv2a_ps_key_var. */
+#define NV2A_PS_KEY_WORDS 39
+struct nv2a_ps_key_var {
+    int      w;      /* W-buffered: the w_depth variant */
+    int      mag;    /* RECOMP_TRACE=tex_mag's variant */
+    int      hex;    /* textures.detile: a stage reads through nv2a_hex */
+    int      yraw;   /* a stage bound as raw YUV under CRYCB_TO_RGB */
+    uint32_t sraw;   /* the signed stages bound as the stock bytes, a bit each */
+};
+
+static inline void nv2a_ps_key_build(uint32_t key[NV2A_PS_KEY_WORDS],
+                                     const struct nv2a_pb_vsh *v,
+                                     const struct nv2a_stage st[4],
+                                     const struct nv2a_ps_key_var *var)
+{
+    uint32_t modes = 0, inputs = 0;
+    nv2a_ps_stage_key(st, v->other_stage_input, v->dot_rgbmapping, &modes, &inputs);
+    memcpy(key, v->rc_cicw, 32);
+    memcpy(key + 8, v->rc_aicw, 32);
+    memcpy(key + 16, v->rc_cocw, 32);
+    memcpy(key + 24, v->rc_aocw, 32);
+    key[32] = v->rc_ctl;
+    key[33] = v->rc_fcw0;
+    key[34] = v->rc_fcw1;
+    key[35] = modes;
+    /* render.scale changes at run time: each scale class has its own text */
+    key[36] = (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
+            | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u)
+            | (var->w ? 8u : 0u)
+            | (var->mag ? 16u : 0u)
+            | (var->hex ? 32u : 0u)
+            | (var->yraw ? 64u : 0u)
+            | nv2a_ps_signed_key(st) << 8    /* SET_TEXTURE_FILTER signed */
+            | var->sraw << 24;
+    key[37] = inputs;
+    key[38] = nv2a_ps_depth_key(st);   /* the shadow-map stages */
+}
+
+/* The combiner state a key (nv2a_ps_key_build) stands for, field for field
+ * as both backends set it: the generators' input, and the bytes the
+ * backends hash for their shader caches. */
+static inline void nv2a_ps_key_state(const uint32_t key[NV2A_PS_KEY_WORDS],
+                                     NV2ACombinerState *st)
+{
+    uint32_t inputs = key[37];
+    int n;
+    d3d8_combiners_from_regs(key, key + 8, key + 16, key + 24, key[32], key[33], key[34],
+                             key[35], st);
+    st->fog_input = 1;   /* FOG.a is the interpolated vertex fog factor */
+    st->rect_snap = (int)(key[36] & 1u);        /* nv2a_snap_uv */
+    st->rt_offset = (int)(key[36] >> 1 & 1u);   /* hor+: tex_scale.w, nv2a_aspect_place */
+    st->snap_2d = (int)(key[36] >> 2 & 1u);     /* render.snap_2d: nv2a_snap_uv2d */
+    st->w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
+    st->tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
+    st->hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
+    st->csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
+    for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
+        st->tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
+        if (st->tex_signed[n] && !(key[36] >> (24 + n) & 1u))
+            st->tex_signed[n] |= NV2A_TEX_SIGNED_BIASED;
+    }
+    for (n = 0; n < 4; n++) {
+        st->tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
+        st->dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
+        st->tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
+        st->tex_depth[n] = (int)((key[38] >> (2 * n)) & 3u) * 8;   /* shadow maps */
+    }
+    st->bump_on = 1;
 }
 
 /* Whether render.snap_2d leaves a stage as it is with the snap off: the

@@ -3089,12 +3089,12 @@ static void test_pages(void)
      * unset, so the backend is this build's default, cpu (pb_backend.h):
      * Render's AO rows say they do nothing, Pack says ignored, Debug names
      * cpu. Debug lists every RECOMP_TRACE channel, so a new channel moves
-     * its sum alone (overlay-menu-rework P4's `overlay`, the glyph
-     * pages' `glyphs`). P4's Menu colours
+     * its sum alone (overlay-menu-rework P4's `overlay`, gles-backend P0's
+     * `pb_census`, the glyph pages' `glyphs`). P4's Menu colours
      * row lengthens Render: its scrollbar's thumb is shorter. */
     static const uint32_t k_sum[12] = {
         0xACCF3EE9u, 0x06666EC1u, 0xFDDBD811u, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x51D1A858u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
+        0xA245D296u, 0x6C8FE4B8u, 0x1C0AFDF0u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */

@@ -1,6 +1,6 @@
 /* The executor backend for a run (pb_backend.h): the variable outranks the
- * build's default, an empty variable is unset, and only a d3d11 run is
- * demoted to cpu, once. */
+ * build's default, an empty variable is unset, and a GPU run (d3d11,
+ * gles) is demoted to cpu, once; cpu and null never are. */
 #include <stdio.h>
 #include <string.h>
 #include "pb_backend.h"
@@ -13,12 +13,15 @@ int main(void)
 {
 #ifdef XBOXRECOMP_DXVK_NATIVE
     const char *dflt = "d3d11";
+#elif defined(__ANDROID__) && defined(XBOXRECOMP_PB_GLES)
+    const char *dflt = "gles";
 #else
     const char *dflt = "cpu";
 #endif
     CHECK(SAME(pb_backend_default(), dflt));
 
-    /* Pure: the variable, else the default; demoted turns d3d11 into cpu. */
+    /* Pure: the variable, else the default; demoted turns a GPU backend
+     * into cpu. */
     CHECK(SAME(pb_backend_resolve(NULL, "d3d11", 0), "d3d11"));
     CHECK(SAME(pb_backend_resolve("", "d3d11", 0), "d3d11"));
     CHECK(SAME(pb_backend_resolve("cpu", "d3d11", 0), "cpu"));
@@ -27,7 +30,10 @@ int main(void)
     CHECK(SAME(pb_backend_resolve("D3D11", "cpu", 1), "cpu"));
     CHECK(SAME(pb_backend_resolve(NULL, "d3d11", 1), "cpu"));
     CHECK(SAME(pb_backend_resolve("null", "d3d11", 1), "null"));
-    CHECK(SAME(pb_backend_resolve("metal", "cpu", 1), "metal"));
+    CHECK(SAME(pb_backend_resolve("metal", "cpu", 1), "cpu"));
+    CHECK(SAME(pb_backend_resolve("GLES", "cpu", 1), "cpu"));
+    CHECK(SAME(pb_backend_resolve(NULL, "gles", 1), "cpu"));
+    CHECK(SAME(pb_backend_resolve("cpu", "gles", 1), "cpu"));
 
     /* Through the variable. */
     recomp_env_set(RENV_PB_BACKEND, NULL);
@@ -35,9 +41,13 @@ int main(void)
     recomp_env_set(RENV_PB_BACKEND, "Null");
     CHECK(pb_backend_is("null"));
     CHECK(!pb_backend_is("d3d11"));
-    /* The backends this binary has: the gles seam is never built yet. */
+    /* The backends this binary has: gles only with XBOXRECOMP_PB_GLES. */
     CHECK(pb_backend_built("cpu") && pb_backend_built("CPU") && pb_backend_built("null"));
+#if defined(XBOXRECOMP_PB_GLES)
+    CHECK(pb_backend_built("gles") && pb_backend_built("GLES"));
+#else
     CHECK(!pb_backend_built("gles"));
+#endif
     CHECK(!pb_backend_built(NULL) && !pb_backend_built("vulkan"));
 #if defined(__APPLE__)
     CHECK(pb_backend_built("metal"));
@@ -52,13 +62,22 @@ int main(void)
     CHECK(pb_backend_known("gles") && pb_backend_known("D3D11") && !pb_backend_known("vulkan"));
     /* A known backend this binary lacks becomes cpu; an unknown name is
      * kept, as before. */
+#if defined(XBOXRECOMP_PB_GLES)
+    CHECK(SAME(pb_backend_resolve_built("gles"), "gles"));
+#else
     CHECK(SAME(pb_backend_resolve_built("gles"), "cpu"));
+#endif
     CHECK(SAME(pb_backend_resolve_built("cpu"), "cpu"));
     CHECK(SAME(pb_backend_resolve_built("vulkan"), "vulkan"));
     recomp_env_set(RENV_PB_BACKEND, "gles");
+#if defined(XBOXRECOMP_PB_GLES)
+    CHECK(pb_backend_is("gles"));
+    CHECK(!pb_backend_is("cpu"));
+#else
     CHECK(pb_backend_is("cpu"));
     CHECK(!pb_backend_is("gles"));
     CHECK(pb_backend_is("cpu"));   /* said once */
+#endif
 
     /* A cpu run is never demoted, and the call leaves no mark. */
     recomp_env_set(RENV_PB_BACKEND, "cpu");
@@ -76,7 +95,22 @@ int main(void)
         CHECK(pb_backend_is("cpu"));
     }
     recomp_env_set(RENV_PB_BACKEND, "metal");
-    CHECK(pb_backend_is(pb_backend_built("metal") ? "metal" : "cpu"));
+    if (!pb_backend_built("d3d11"))
+        CHECK(pb_backend_is(pb_backend_built("metal") ? "metal" : "cpu"));
+    else
+        CHECK(pb_backend_is("cpu"));   /* the d3d11 demotion holds for the run */
+#if defined(XBOXRECOMP_PB_GLES) && !defined(XBOXRECOMP_DXVK_NATIVE)
+    /* A gles run that loses its context for good is a cpu run, and stays
+     * so (nv2a_pb_gles's loss_rebuild and its register failure). */
+    recomp_env_set(RENV_PB_BACKEND, "gles");
+    CHECK(pb_backend_is("gles"));
+    pb_backend_demote("test");
+    CHECK(pb_backend_is("cpu"));
+    CHECK(!pb_backend_is("gles"));
+    pb_backend_demote("again");   /* said once */
+    recomp_env_set(RENV_PB_BACKEND, "metal");
+    CHECK(pb_backend_is("cpu"));
+#endif
 
     printf("pb_backend: ok (default %s)\n", dflt);
     return 0;

@@ -3,7 +3,8 @@
 #   Both   -> d3d8_vsh_parse.c, d3d8_combiners_parse.c (NV2A vertex-program
 #             and register-combiner decoders) and d3d8_vsh_hlsl.c,
 #             d3d8_combiners_hlsl.c (their HLSL emitters), d3d8_vsh_msl.c,
-#             d3d8_combiners_msl.c (their MSL emitters): no graphics API
+#             d3d8_combiners_msl.c (their MSL emitters), d3d8_vsh_glsl.c,
+#             d3d8_combiners_glsl.c (their GLSL ES emitters): no graphics API
 #   POSIX  -> backed by OpenGL 3.3 core via SDL3 + libepoxy (d3d8_gl.c)
 
 if(WIN32)
@@ -21,6 +22,8 @@ if(WIN32)
         d3d8_combiners_hlsl.c
         d3d8_vsh_msl.c
         d3d8_combiners_msl.c
+        d3d8_vsh_glsl.c
+        d3d8_combiners_glsl.c
         nv2a_pb_d3d11.c
         d3d11_host_win32.c
         shader_cache.c
@@ -55,6 +58,8 @@ else()
         d3d8_combiners_hlsl.c
         d3d8_vsh_msl.c
         d3d8_combiners_msl.c
+        d3d8_vsh_glsl.c
+        d3d8_combiners_glsl.c
         shader_cache.c
     )
     find_package(SDL3 3.2 CONFIG REQUIRED)
@@ -94,6 +99,32 @@ else()
         if(NOT IOS)
             add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_backend_smoke
                              ${CMAKE_CURRENT_BINARY_DIR}/nv2a_backend_smoke)
+        endif()
+    endif()
+    if(XBOXRECOMP_PB_GLES)
+        # The pushbuffer executor's OpenGL ES 3 backend (RECOMP_PB_BACKEND=gles)
+        # and its EGL host, over the vendored glad loaders and Khronos
+        # headers; EGL and GLES are dlopen()ed, never linked.
+        set(_glad ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/glad)
+        target_sources(xbox_d3d8 PRIVATE nv2a_pb_gles.c gles_host.c
+            ${_glad}/src/gles2.c ${_glad}/src/egl.c)
+        target_include_directories(xbox_d3d8 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../kernel ${CMAKE_CURRENT_SOURCE_DIR}/..
+            ${_glad}/include ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/khronos)
+        # No X11 or Wayland types in eglplatform.h: the context is surfaceless.
+        target_compile_definitions(xbox_d3d8 PRIVATE EGL_NO_PLATFORM_SPECIFIC_TYPES)
+        set_source_files_properties(${_glad}/src/gles2.c ${_glad}/src/egl.c
+            PROPERTIES COMPILE_OPTIONS "-w")
+        # The executor's backend, driven by a synthetic stream against the CPU
+        # rasteriser (RECOMP_SMOKE_BACKEND=gles); it skips (77) with no EGL.
+        # Android builds it only when asked (--target nv2a_backend_smoke),
+        # for tests/android_device.sh's GAME_BUILD.
+        if(NOT APPLE AND NOT XBOXRECOMP_MOBILE)
+            add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_backend_smoke
+                             ${CMAKE_CURRENT_BINARY_DIR}/nv2a_backend_smoke)
+        elseif(ANDROID)
+            add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/nv2a_backend_smoke
+                             ${CMAKE_CURRENT_BINARY_DIR}/nv2a_backend_smoke EXCLUDE_FROM_ALL)
         endif()
     endif()
     if(XBOXRECOMP_DXVK_NATIVE)
@@ -136,6 +167,9 @@ if(NOT WIN32)
     # And DRAW_ARRAYS runs expanded into indices up to the batch's cap.
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_draw_arrays
                      ${CMAKE_CURRENT_BINARY_DIR}/pb_draw_arrays)
+    # And the stream planner: native vertex formats read as fetch decodes them.
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/vstream_plan
+                     ${CMAKE_CURRENT_BINARY_DIR}/vstream_plan)
     # And INLINE_ARRAY payloads laid out packed, at each attribute's size.
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_inline_layout
                      ${CMAKE_CURRENT_BINARY_DIR}/pb_inline_layout)
@@ -182,3 +216,13 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_msl_split
 # ones locked by checksum, render.snap_2d's compiled with Metal on macOS.
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/basic_shaders
                  ${CMAKE_CURRENT_BINARY_DIR}/basic_shaders)
+# The GLSL ES emitters' (d3d8_glsl.h, nv2a_basic_glsl.h) hash test over the
+# MSL test's programs, and the GLSL corpus through glslangValidator when it
+# is installed (a skip otherwise).
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_glsl_split
+                 ${CMAKE_CURRENT_BINARY_DIR}/d3d8_glsl_split)
+# Every combiner-key bit and vertex-program bit changes the HLSL, MSL and
+# GLSL texts together or none of them: a feature one emitter lacks fails
+# here, not in a golden.
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/shader_key_parity
+                 ${CMAKE_CURRENT_BINARY_DIR}/shader_key_parity)

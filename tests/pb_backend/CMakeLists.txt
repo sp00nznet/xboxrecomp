@@ -1,7 +1,8 @@
 # pb_backend - the executor backend's one selector (src/platform/pb_backend.c):
 # RECOMP_PB_BACKEND when set, else the build's default (d3d11 in the
 # dxvk-native build, cpu otherwise), and a d3d11 run demoted to cpu when it
-# has no window. Built twice, as each build defines it. Pure C,
+# has no window. Built three times, as each build defines it (stock, dxvk,
+# gles). Pure C,
 # cross-platform:
 #   cmake -S tests/pb_backend -B build/pb_backend
 #   cmake --build build/pb_backend && ctest --test-dir build/pb_backend
@@ -12,7 +13,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 set(XR_SRC ${CMAKE_CURRENT_LIST_DIR}/../../src)
 enable_testing()
-foreach(v stock dxvk)
+foreach(v stock dxvk gles)
     add_executable(pb_backend_${v}_test test_main.c
         ${XR_SRC}/platform/pb_backend.c
         ${XR_SRC}/platform/recomp_env.c
@@ -25,3 +26,4 @@ foreach(v stock dxvk)
     add_test(NAME pb_backend_${v} COMMAND pb_backend_${v}_test)
 endforeach()
 target_compile_definitions(pb_backend_dxvk_test PRIVATE XBOXRECOMP_DXVK_NATIVE)
+target_compile_definitions(pb_backend_gles_test PRIVATE XBOXRECOMP_PB_GLES)

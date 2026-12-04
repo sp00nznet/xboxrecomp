@@ -90,6 +90,7 @@
 #include "nv2a_backend_common.h"
 #include "nv2a_bind_shadow.h"
 #include "nv2a_pb_cost.h"
+#include "nv2a_census.h"
 #include "nv2a_stats.h"
 #include "nv2a_tex_pack.h"
 #include "nv2a_host_image.h"
@@ -592,7 +593,7 @@ static int init(void)
 
 /* ---- surfaces --------------------------------------------------------------- */
 
-static void rt_sync(RenderTarget *rt, uint32_t pitch);
+static void rt_sync(RenderTarget *rt, uint32_t pitch, enum nv2a_census_wb why);
 static void rt_free(RenderTarget *rt);
 
 /* ---- render-target ownership (nv2a_backend_common.h) -------------------------
@@ -674,7 +675,7 @@ static void rt_free(RenderTarget *rt)
     if (rt->dirty && rt->presented && rt_drop_if_stale(rt, "evict"))
         return;
     if (rt->dirty && rt->presented)
-        rt_sync(rt, rt->pitch);
+        rt_sync(rt, rt->pitch, NV2A_WB_FREE);
     if (s_enc_rt == rt)
         end_encoder();
     [rt->tex release];
@@ -861,7 +862,7 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), METAL_MAX_DIM, &hw, &hh);
     keep = rt->pad == pad && rt->hw == (rt->w + 2u * pad) * n && rt->hh == rt->h * n;
     if (!keep)
-        rt_sync(rt, rt->pitch);
+        rt_sync(rt, rt->pitch, NV2A_WB_GROW);
     /* An encoder must not outlive its attachment's swap, and the passes
      * below need none open. */
     end_encoder();
@@ -1047,7 +1048,7 @@ static RenderTarget *surface(void)
                 continue;
             if (rt_drop_if_stale(rt, "overlap"))
                 continue;
-            rt_sync(rt, rt->pitch);
+            rt_sync(rt, rt->pitch, NV2A_WB_OVERLAP);
             if (s_retired++ < 20)
                 fprintf(stderr, LOGP "surface 0x%08X: %ux%u render target retired:"
                         " 0x%08X %ux%u overlaps it\n", rt->offset, rt->w, rt->h,
@@ -1069,7 +1070,7 @@ static RenderTarget *surface(void)
          * (tex_bind) or seeds a new target from it. A target the title
          * rewrote is dropped instead (its bytes win). */
         if (!rt_drop_if_stale(free_rt, "evict")) {
-            rt_sync(free_rt, free_rt->pitch);
+            rt_sync(free_rt, free_rt->pitch, NV2A_WB_EVICT);
             if (free_rt->dirty && s_evict_lost++ < 20)
                 fprintf(stderr, LOGP "surface 0x%08X: %ux%u render target evicted for"
                         " 0x%08X with no write-back (pitch %u), its pixels lost\n",
@@ -1162,6 +1163,7 @@ static void metal_on_clear(uint32_t param)
         c[2] = (double)(argb & 0xFF) / 255.0;
         c[3] = (double)(argb >> 24) / 255.0;
         s_clears++;
+        nv2a_census_event(NV2A_EV_CLEAR);
         if (b[0] == 0 && b[1] == 0 && b[2] == rt->w && b[3] == rt->h) {
             rt->squeeze = 0.0f;   /* no squeezed frame left (nv2a_rt_squeeze_mark) */
             begin_encoder(rt, 1, c);
@@ -1235,6 +1237,7 @@ static void metal_on_zclear(uint32_t param)
                    v->zclear & 0xFFu);
         if (param & 1u)
             s_zclears++;
+        nv2a_census_event(NV2A_EV_CLEAR);
     }
 }
 
@@ -1700,11 +1703,13 @@ static int tex_decode_guest(const Stage *t, uint32_t faces)
     if (s_tex_sgn & NV2A_TEX_YUV_RAW) {   /* YUV is linear 2D: one face */
         nv2a_tex_decode_yuv_raw(mem + t->offset, t->color, t->width, t->height, t->pitch,
                                 s_texels);
+        nv2a_census_tex(t->color, (uint64_t)n * 4u);
         return 1;
     }
     for (f = 0; f < faces; f++)
         nv2a_tex_decode(mem + t->offset + f * stride, t->color, t->width, t->height, t->pitch,
                         t->levels, pal, pal ? t->pal_len : 0, s_texels + n * f);
+    nv2a_census_tex(t->color, (uint64_t)n * faces * 4u);
     return 1;
 }
 
@@ -1972,7 +1977,7 @@ static id<MTLTexture> tex_bind_body(const Stage *t, int cube)
                             rt->offset, rt->w, rt->h, rt->pitch * rt->h, t->offset,
                             t->color, t->width, t->height, bytes,
                             (unsigned long long)s_presents);
-                rt_sync(rt, rt->pitch);
+                rt_sync(rt, rt->pitch, NV2A_WB_DECODE);
             }
         }
     }
@@ -2588,6 +2593,10 @@ static unsigned detile_mask(const RenderTarget *const srcs[4], const struct nv2a
 }
 
 static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w);
+/* RECOMP_TRACE=pb_census: the last combiner key fs_select_body built, and
+ * whether the batch takes it (0: the basic shader). */
+static uint32_t s_census_key[39];
+static int      s_census_rc;
 
 /* The fragment function for the batch: its register combiners when they
  * are programmed (v->rc_set and a stage count), else fs_basic. As the D3D11
@@ -2607,59 +2616,29 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
     static char msl[65536];
     static struct { int valid; uint32_t r[39]; id<MTLFunction> fn; } memo;
     NV2ACombinerState st;
-    uint32_t key[39], modes = 0, inputs = 0, hash;
+    uint32_t key[NV2A_PS_KEY_WORDS], hash;
+    struct nv2a_ps_key_var var;
     FsEntry *e = NULL;
     char what[32];
     int n;
 
+    s_census_rc = 0;
     if (!(v->rc_set && (v->rc_ctl & 0xFF)))
         return fs_basic();
-    nv2a_ps_stage_key(s_stage, v->other_stage_input, v->dot_rgbmapping, &modes, &inputs);
-    memcpy(key, v->rc_cicw, 32);
-    memcpy(key + 8, v->rc_aicw, 32);
-    memcpy(key + 16, v->rc_cocw, 32);
-    memcpy(key + 24, v->rc_aocw, 32);
-    key[32] = v->rc_ctl;
-    key[33] = v->rc_fcw0;
-    key[34] = v->rc_fcw1;
-    key[35] = modes;
-    /* render.scale changes at run time: each scale class has its own text */
-    key[36] = (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
-            | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u)
-            | (w ? 8u : 0u)    /* W-buffered: the w_depth variant */
-            | (s_fs_mag ? 16u : 0u)    /* the trace's variant */
-            | (s_fs_hex ? 32u : 0u)   /* textures.detile: nv2a_hex */
-            | (nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt ? 64u : 0u)   /* CRYCB_TO_RGB */
-            | nv2a_ps_signed_key(s_stage) << 8    /* SET_TEXTURE_FILTER signed */
-            | s_fs_sraw << 24;   /* ... read from the stock bytes */
-    key[37] = inputs;
-    key[38] = nv2a_ps_depth_key(s_stage);   /* the shadow-map stages */
+    var.w = w;
+    var.mag = s_fs_mag;
+    var.hex = s_fs_hex != 0;
+    var.yraw = (nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt) != 0;
+    var.sraw = s_fs_sraw;
+    nv2a_ps_key_build(key, v, s_stage, &var);
+    if (nv2a_census_on) {
+        memcpy(s_census_key, key, sizeof key);
+        s_census_rc = 1;
+    }
     if (memo.valid && !memcmp(memo.r, key, sizeof key))
         return memo.fn;
 
-    memset(&st, 0, sizeof st);
-    d3d8_combiners_from_regs(v->rc_cicw, v->rc_aicw, v->rc_cocw, v->rc_aocw,
-                             v->rc_ctl, v->rc_fcw0, v->rc_fcw1, modes, &st);
-    st.fog_input = 1;   /* FOG.a is the interpolated vertex fog factor */
-    st.rect_snap = (int)(key[36] & 1u);   /* nv2a_snap_uv; in the hash via st */
-    st.rt_offset = (int)(key[36] >> 1 & 1u);   /* hor+: tex_scale.w, nv2a_aspect_place */
-    st.snap_2d = (int)(key[36] >> 2 & 1u);     /* render.snap_2d: nv2a_snap_uv2d */
-    st.w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
-    st.tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
-    st.hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
-    st.csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
-    for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
-        st.tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
-        if (st.tex_signed[n] && !(key[36] >> (24 + n) & 1u))
-            st.tex_signed[n] |= NV2A_TEX_SIGNED_BIASED;
-    }
-    for (n = 0; n < 4; n++) {
-        st.tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
-        st.dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
-        st.tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
-        st.tex_depth[n] = (int)((key[38] >> (2 * n)) & 3u) * 8;   /* shadow maps */
-    }
-    st.bump_on = 1;
+    nv2a_ps_key_state(key, &st);
     hash = fnv(&st, sizeof st);
     if (!s_fs && !(s_fs = (FsEntry *)calloc(FS_MAX, sizeof *s_fs)))
         return fs_basic();
@@ -2836,6 +2815,7 @@ static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, uint32_t x
     s_win.copy = pad != 0;
     s_win.copy_flip = (uint32_t)s_presents;
     s_win_copies++;
+    nv2a_census_event(NV2A_EV_WIN_COPY);
     {
         static int said;
         if (!said++)
@@ -2924,6 +2904,7 @@ static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
     s_self.squeeze = self->squeeze;   /* a feedback pass reads it as it reads the target */
     s_self.n = self->n;
     s_self_copies++;
+    nv2a_census_event(NV2A_EV_SELF_COPY);
     {
         static int said;
         if (!said++)
@@ -3984,6 +3965,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                         mpc.b.tex_scale[k][3] = off;
                     }
                     s_rtt_binds++;
+                    nv2a_census_event(NV2A_EV_DEPTH_TEX);
                 } else if ((src = rt_texture(t, rt)) != NULL) {
                     if (sg)
                         s_fs_sraw |= 1u << k;
@@ -3999,6 +3981,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     else
                         padded_rt = 1;
                     s_rtt_binds++;
+                    nv2a_census_event(NV2A_EV_RTT);
                     nv2a_tex_dump_rt(t);
                 } else {
                     s_tex_sgn = sg | (yuk >> k & 1u ? NV2A_TEX_YUV_RAW : 0);
@@ -4394,6 +4377,8 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         else if (nv2a_tex_mag_on() && !d->program && topo == NV2A_TOPO_TRIANGLES)
             mag_pretransformed(vf, nf4, slot, idx, nidx);
         nv2a_pb_cost_mark(&ct, NV2A_COST_PLACE);
+        nv2a_census_draw(d, s_census_rc ? s_census_key : NULL, ve ? ve->hash : 0,
+                         s_occ_q != NULL);
         [s_enc drawIndexedPrimitives:ptype indexCount:nidx indexType:MTLIndexTypeUInt32
                          indexBuffer:s_ib indexBufferOffset:ib_off];
         nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
@@ -4615,7 +4600,7 @@ static void rt_managed_sync(RenderTarget *rt)
 #endif
 }
 
-static void rt_sync(RenderTarget *rt, uint32_t pitch)
+static void rt_sync(RenderTarget *rt, uint32_t pitch, enum nv2a_census_wb why)
 {
     NSUInteger vb = s_vb_pos, ib = s_ib_pos;
     const uint8_t *px;
@@ -4637,6 +4622,7 @@ static void rt_sync(RenderTarget *rt, uint32_t pitch)
             write_back_scaled(rt, px, rt->addr, pitch);
         rt->dirty = 0;
         rt_own_reset(rt);
+        nv2a_census_wb(why, (uint64_t)pitch * rt->h);
     }
 }
 
@@ -4664,7 +4650,7 @@ static void metal_sync_guest(uint32_t offset, uint32_t pitch, uint32_t w, uint32
         }
     }
     if (rt && !rt_drop_if_stale(rt, "sync"))
-        rt_sync(rt, pitch);
+        rt_sync(rt, pitch, NV2A_WB_SYNC);
 }
 
 /* For tests/nv2a_backend_smoke: write-backs so far, and the host pixels
@@ -5128,9 +5114,10 @@ static int occ_ready_on(void)
         nv2a_occ_init(&s_occ, &s_occ_ops, (uint8_t *)xbox_GetMemoryOffset());
         nv2a_occ_set_delay(&s_occ, occ_env_us(RENV_OCC_DELAY_US, 0));
         nv2a_occ_set_settle(&s_occ, occ_env_us(RENV_OCC_SETTLE_US,
-                                               NV2A_OCC_SETTLE_US));
+                                               NV2A_OCC_SETTLE_US_HOST));
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
+        nv2a_occ_set_boolean(&s_occ, recomp_env(RENV_OCC_BOOL) != NULL);
     }
     return 1;
 }
@@ -5612,6 +5599,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                 else if (hpx)
                     write_back_scaled(rt, hpx, addr, pitch);
                 rt->dirty = 0;
+                nv2a_census_wb(NV2A_WB_FLIP, (uint64_t)pitch * rt->h);
                 prof_add(&s_pa.wb, t);
                 if (addr == rt->addr && pitch == rt->pitch)
                     rt_own_reset(rt);
@@ -5733,7 +5721,7 @@ static void scale_drop(void)
             if (!rt->tex)
                 continue;
             if (!rt_drop_if_stale(rt, "scale")) {
-                rt_sync(rt, rt->pitch);
+                rt_sync(rt, rt->pitch, NV2A_WB_SCALE);
                 rt_free(rt);
             }
         }
@@ -5846,7 +5834,7 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
                 || !nv2a_rt_overlap(rt->addr, rt->pitch * rt->h, b->dst, b->dst_pitch * src->h))
             continue;
         if (!rt_drop_if_stale(rt, "overlap")) {
-            rt_sync(rt, rt->pitch);
+            rt_sync(rt, rt->pitch, NV2A_WB_BLIT);
             rt_free(rt);
         }
     }
@@ -5861,7 +5849,7 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
         if (!free_rt) {
             free_rt = lru;
             if (!rt_drop_if_stale(free_rt, "evict")) {
-                rt_sync(free_rt, free_rt->pitch);
+                rt_sync(free_rt, free_rt->pitch, NV2A_WB_BLIT);
                 rt_free(free_rt);
             }
         }
@@ -5920,23 +5908,25 @@ static void metal_on_blit(const struct nv2a_pb_blit *b)
         src = blit_source(b);
         if (src && blit_gpu(b, src)) {
             s_blits_gpu++;
+            nv2a_census_event(NV2A_EV_BLIT_GPU);
             return;
         }
         if (src)
-            rt_sync(src, src->pitch);
+            rt_sync(src, src->pitch, NV2A_WB_BLIT);
         for (i = 0; i < RT_MAX; i++) {
             RenderTarget *rt = &s_rt[i];
             if (rt == src || !rt->tex
                     || !nv2a_rt_overlap(rt->addr, rt->pitch * rt->h, b->dst, (uint32_t)span))
                 continue;
             if (!rt_drop_if_stale(rt, "overlap")) {
-                rt_sync(rt, rt->pitch);   /* a partial blit keeps the rest */
+                rt_sync(rt, rt->pitch, NV2A_WB_BLIT);   /* a partial blit keeps the rest */
                 rt_free(rt);
             }
         }
         nv2a_pb_blit_guest(b);
         tex_cache_stale(b->dst, (uint32_t)span);
         s_blits_guest++;
+        nv2a_census_event(NV2A_EV_BLIT_GUEST);
         {
             static int said;
             if (!said++)

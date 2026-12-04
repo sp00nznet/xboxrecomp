@@ -3912,15 +3912,13 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
     if (v->rc_set && (v->rc_ctl & 0xFF)) {
         NV2ACombinerState st;
         ID3D11PixelShader *ps;
-        uint32_t modes = 0;
-        uint32_t inputs = 0;
-        /* 2D textures, cube maps where a stage binds one, and the
-         * texture shader's dependent reads (BUMPENVMAP and the dot-product
-         * family, OTHER_STAGE_INPUT naming the input stage); other sampling
-         * modes read 2D at (s, t), as the CPU path does. */
-        nv2a_ps_stage_key(s_stage, v->other_stage_input, v->dot_rgbmapping, &modes, &inputs);
+        struct nv2a_ps_key_var var;
         /* The registers and modes that make the state: the same as the last
-         * batch's give the same state and so the same shader. */
+         * batch's give the same state and so the same shader. 2D textures,
+         * cube maps where a stage binds one, and the texture shader's
+         * dependent reads (BUMPENVMAP and the dot-product family,
+         * OTHER_STAGE_INPUT naming the input stage); other sampling modes
+         * read 2D at (s, t), as the CPU path does (nv2a_ps_stage_key). */
         static struct {
             uint32_t r[39];
             int      key_ok, ps_ok;   /* s_last_rc is r's state; ps is its shader */
@@ -3928,59 +3926,22 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
             RcEntry *e;
             uint64_t compiles;
         } memo;
-        uint32_t key[39];
+        uint32_t key[NV2A_PS_KEY_WORDS];
         int hit;
         unsigned hexmask = detile_mask(lm.e, s_stage_rt, flat_mask, &pc);
         if (hexmask && !detile_bind(hexmask))
             hexmask = 0;
-        memcpy(key, v->rc_cicw, 32);
-        memcpy(key + 8, v->rc_aicw, 32);
-        memcpy(key + 16, v->rc_cocw, 32);
-        memcpy(key + 24, v->rc_aocw, 32);
-        key[32] = v->rc_ctl;
-        key[33] = v->rc_fcw0;
-        key[34] = v->rc_fcw1;
-        key[35] = modes;
-        /* render.scale changes at run time: each scale class has its own text */
-        key[36] = (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
-                | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u)
-                | (w ? 8u : 0u)    /* W-buffered: the w_depth variant */
-                | (mag_shader(d) ? 16u : 0u)    /* the trace's variant */
-                | (hexmask ? 32u : 0u)         /* textures.detile: nv2a_hex */
-                | (yraw ? 64u : 0u)            /* raw YUV stages: CRYCB_TO_RGB */
-                | nv2a_ps_signed_key(s_stage) << 8    /* SET_TEXTURE_FILTER signed */
-                | sraw << 24;   /* ... read from the stock bytes */
-        key[37] = inputs;
-        /* The shadow-map stages (depth_texture): the depth bits / 8, two
-         * bits a stage. */
-        key[38] = nv2a_ps_depth_key(s_stage);
+        var.w = w;
+        var.mag = mag_shader(d);
+        var.hex = hexmask != 0;
+        var.yraw = yraw != 0;
+        var.sraw = sraw;
+        nv2a_ps_key_build(key, v, s_stage, &var);
         hit = memo_on() && memo.key_ok && !memcmp(memo.r, key, sizeof key);
         if (!hit) {
-            d3d8_combiners_from_regs(v->rc_cicw, v->rc_aicw, v->rc_cocw,
-                                     v->rc_aocw, v->rc_ctl, v->rc_fcw0,
-                                     v->rc_fcw1, modes, &st);
-            st.fog_input = 1;   /* FOG.a is the interpolated vertex fog factor */
-            st.rect_snap = (int)(key[36] & 1u);   /* nv2a_snap_uv; in rc_hash via st */
-            st.rt_offset = (int)(key[36] >> 1 & 1u);   /* hor+: tex_scale.w, nv2a_aspect_place */
-            st.snap_2d = (int)(key[36] >> 2 & 1u);     /* render.snap_2d: nv2a_snap_uv2d */
-            st.w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
-            st.tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
-            st.hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
-            st.csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
+            nv2a_ps_key_state(key, &st);
             if (st.csc)
                 nv2a_csc_note("d3d11", v->control0, yraw, v->rc_fcw0, v->rc_fcw1);
-            for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
-                st.tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
-                if (st.tex_signed[n] && !(key[36] >> (24 + n) & 1u))
-                    st.tex_signed[n] |= NV2A_TEX_SIGNED_BIASED;
-            }
-            for (n = 0; n < 4; n++) {
-                st.tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
-                st.dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
-                st.tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
-                st.tex_depth[n] = (int)((key[38] >> (2 * n)) & 3u) * 8;   /* shadow maps */
-            }
-            st.bump_on = 1;
             s_last_rc = st;
             memcpy(memo.r, key, sizeof key);
             memo.key_ok = 1;
@@ -8254,9 +8215,10 @@ static int occ_ready_on(void)
         nv2a_occ_init(&s_occ, &s_occ_ops, (uint8_t *)xbox_GetMemoryOffset());
         nv2a_occ_set_delay(&s_occ, occ_env_us(RENV_OCC_DELAY_US, 0));
         nv2a_occ_set_settle(&s_occ, occ_env_us(RENV_OCC_SETTLE_US,
-                                               NV2A_OCC_SETTLE_US));
+                                               NV2A_OCC_SETTLE_US_HOST));
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
+        nv2a_occ_set_boolean(&s_occ, recomp_env(RENV_OCC_BOOL) != NULL);
     }
     return 1;
 }

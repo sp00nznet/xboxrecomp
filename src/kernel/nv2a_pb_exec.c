@@ -34,6 +34,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef XBOXRECOMP_PB_GLES
+#include <strings.h>   /* POSIX only: the GLES backend's lines */
+#endif
 #include <time.h>
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "kernel_pacing.h"
@@ -54,6 +57,7 @@
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
 #include "nv2a_pb_cost.h"
+#include "nv2a_census.h"
 #include "nv2a_opts_at.h"
 #include "nv2a_scene_ao.h"
 #include "nv2a_tex_pack.h"
@@ -7124,6 +7128,15 @@ static uint32_t s_mrg_save_n;
 /* merge_continues flushes before an open batch passes the batch cap, so
  * what merge_flush keeps aside fits here. */
 static uint16_t s_mrg_save[NV2A_MERGE_BATCH_MAX];
+/* Writes held back while a chain is held (merge_defer): applied by
+ * merge_flush after the chain is drawn, or at the next batch's BEGIN when
+ * together they leave the state as it was. */
+#define MERGE_DEFER_MAX 8
+static struct { uint32_t method, param; } s_mrg_defer[MERGE_DEFER_MAX];
+static uint32_t s_mrg_defer_n;
+static int s_mrg_replay;        /* applying them: no count, no merge check */
+static void merge_defer_apply(void);
+void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 
 /* Whether this batch's END may hold it: on a backend that takes merged
  * lists, with pb_merge not 0. Hor+ places each batch from its own
@@ -7182,8 +7195,10 @@ static void merge_flush(void)
     uint32_t prim = s_gpu.prim, n = s_gpu.idx_count, cull, front;
     int cut = s_idx_cut;
 
-    if (!s_mrg.batches)
+    if (!s_mrg.batches) {
+        merge_defer_apply();
         return;
+    }
     if (prim && n) {
         memcpy(s_mrg_save, s_gpu.idx, n * sizeof *s_gpu.idx);
         s_mrg_save_n = n;
@@ -7219,6 +7234,7 @@ static void merge_flush(void)
         s_gpu.idx_count = n;
     }
     s_idx_cut = cut;
+    merge_defer_apply();
 }
 
 /* Whether an enabled texture stage reads the colour surface the batch draws
@@ -7321,6 +7337,80 @@ static int merge_neutral(uint32_t method, uint32_t param)
             && a->stride == ((param >> 8) & 0xFF);
     }
     return 0;
+}
+
+/* A write between held batches that may wait for the next batch (pb_merge
+ * wide): a plain store the draw reads and nothing else acts on, or
+ * BREAK_VERTEX_BUFFER_CACHE, which only empties the GPU's vertex cache (the
+ * backends read guest memory at the draw). BLiNX 1's snow stage turns depth
+ * writes on and straight back off between its flakes (DEPTH_MASK 1 then 0:
+ * 560 chains a flip ended there) and re-sends the blend equation after
+ * BREAK_VERTEX_BUFFER_CACHE (300 more): held back, each pair is found to
+ * change nothing at the next BEGIN and the flakes stay one draw. */
+static int merge_deferrable(uint32_t subch, uint32_t method)
+{
+    if (subch != 0 || s_gpu.prim || merge_mode() < 2)
+        return 0;
+    switch (method) {
+    case NV097_SET_DEPTH_MASK_M:
+    case NV097_SET_BLEND_EQUATION:
+    case 0x1710u:                       /* BREAK_VERTEX_BUFFER_CACHE */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Whether a held-back write would leave its state as it is now. */
+static int merge_defer_same(uint32_t method, uint32_t param)
+{
+    switch (method) {
+    case NV097_SET_DEPTH_MASK_M:  return (param != 0) == s_vsh.depth_mask;
+    case NV097_SET_BLEND_EQUATION: return param == s_gpu.blend_equation;
+    default:                       return 1;
+    }
+}
+
+/* Whether the held-back writes, taken in order, end where the state is now:
+ * the last write to each register is the value it already has. */
+static int merge_defer_neutral(void)
+{
+    uint32_t i, k;
+
+    for (i = 0; i < s_mrg_defer_n; i++) {
+        for (k = i + 1; k < s_mrg_defer_n; k++)
+            if (s_mrg_defer[k].method == s_mrg_defer[i].method)
+                break;
+        if (k == s_mrg_defer_n && !merge_defer_same(s_mrg_defer[i].method,
+                                                    s_mrg_defer[i].param))
+            return 0;
+    }
+    return 1;
+}
+
+/* Hold a write back (1), or leave it to end the chain (0). */
+static int merge_defer(uint32_t subch, uint32_t method, uint32_t param)
+{
+    if (!merge_deferrable(subch, method) || s_mrg_defer_n == MERGE_DEFER_MAX)
+        return 0;
+    s_mrg_defer[s_mrg_defer_n].method = method;
+    s_mrg_defer[s_mrg_defer_n].param = param;
+    s_mrg_defer_n++;
+    return 1;
+}
+
+/* Apply the held-back writes, in their order, as they came. */
+static void merge_defer_apply(void)
+{
+    uint32_t i, n = s_mrg_defer_n;
+
+    if (!n)
+        return;
+    s_mrg_defer_n = 0;
+    s_mrg_replay = 1;
+    for (i = 0; i < n; i++)
+        nv2a_pb_exec_method(0, s_mrg_defer[i].method, s_mrg_defer[i].param);
+    s_mrg_replay = 0;
 }
 
 /* RECOMP_DEBUG=pb_merge_why: per flip, which methods ended held chains, the
@@ -7681,6 +7771,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         for (a = 0; a < NV_VERTEX_ATTRS; a++)
             s_vsh.inl[a][3] = 1.0f;
         nv2a_pb_cost_init();
+        nv2a_census_init();
 #if defined(_WIN32) || defined(XBOXRECOMP_DXVK_NATIVE)
         {   /* RECOMP_PB_BACKEND=d3d11: src/d3d/nv2a_pb_d3d11.c */
             extern void nv2a_pb_d3d11_register_from_env(void);
@@ -7691,6 +7782,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         {   /* RECOMP_PB_BACKEND=metal: src/d3d/nv2a_pb_metal.m */
             extern void nv2a_pb_metal_register_from_env(void);
             nv2a_pb_metal_register_from_env();
+        }
+#endif
+#ifdef XBOXRECOMP_PB_GLES
+        {   /* RECOMP_PB_BACKEND=gles: src/d3d/nv2a_pb_gles.c, which turns off
+             * (and names "ignored on gles") the host options it does not
+             * draw yet: textures.detile, and render.aniso without
+             * EXT_texture_filter_anisotropic. */
+            extern void nv2a_pb_gles_register_from_env(void);
+            nv2a_pb_gles_register_from_env();
         }
 #endif
         {
@@ -7742,6 +7842,31 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
             fprintf(stderr, "[TEXDUMP] the CPU rasteriser does not write the texture"
                     " dump (<hash>.xtd); tex_dump is its image file prefix here\n");
+#ifdef XBOXRECOMP_PB_GLES
+        /* The GLES backend's gaps that are no host option it can turn off
+         * (gles-backend P6): said once, beside the CPU path's. */
+        if (pb_backend_is("gles") && s_backend != &s_cpu_backend
+                && s_backend != &s_null_backend) {
+            if (nv2a_host_opts()->overscan)
+                fprintf(stderr, "[ENHANCE] display.overscan=%u ignored on gles: the whole"
+                        " frame is presented\n", nv2a_host_opts()->overscan);
+            if (nv2a_tex_pack_count())
+                fprintf(stderr, "[ENHANCE] textures.pack ignored on gles: guest texels"
+                        " only\n");
+            if (recomp_env(RENV_TEX_DUMP))
+                fprintf(stderr, "[TEXDUMP] tex_dump ignored on gles: no texture dump\n");
+            if (nv2a_ao_cfg()->on)
+                fprintf(stderr, "[ENHANCE] render.ao ignored on gles: no AO pass\n");
+#ifdef XBOXRECOMP_ENHANCE
+            {
+                const char *ps = recomp_env(RENV_PRESENT_SHADER);
+                if (ps && *ps && strcasecmp(ps, "none"))
+                    fprintf(stderr, "[ENHANCE] present.shader=%s ignored on gles: the stock"
+                            " present\n", ps);
+            }
+#endif
+        }
+#endif
         /* The three bring-up traces below, read here once: when none is
          * set, one branch skips them all on every method. */
         {
@@ -7752,6 +7877,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                        || recomp_env(RENV_PB_EXEC_VERBOSE) != NULL
                        || recomp_env(RENV_SURF_TRACE) != NULL;
     }
+    if (s_mrg_replay)
+        goto replayed;
     s_perf.methods++;
     /* One flip's method stream, to see what a heavy flip spends its batches
      * on (which state changes sit between draws, how big each draw is).
@@ -7761,13 +7888,28 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (s_gpu.prim && method != NV097_SET_BEGIN_END && method != NV097_DRAW_ARRAYS
             && method != NV097_ARRAY_ELEMENT16 && method != NV097_ARRAY_ELEMENT32)
         s_batch_pure = 0;
-    if (s_mrg.batches && !merge_continues(subch, method, param)) {
-        merge_why_note(subch, method);
-        merge_flush();
+    if (s_mrg.batches) {
+        /* The next batch of the chain's primitive: writes held back since
+         * the last one that change nothing are applied, and it may join. */
+        if (s_mrg_defer_n && subch == 0 && method == NV097_SET_BEGIN_END && param
+                && param == s_mrg.prim && !s_gpu.prim && merge_defer_neutral())
+            merge_defer_apply();
+        if (s_mrg_defer_n && subch == 0 && method == NV097_SET_BEGIN_END) {
+            merge_why_note(subch, s_mrg_defer[0].method);
+            merge_flush();
+        } else if (!merge_continues(subch, method, param)) {
+            if (merge_defer(subch, method, param)) {
+                s_fence_ref_next = 0;
+                return;
+            }
+            merge_why_note(subch, s_mrg_defer_n ? s_mrg_defer[0].method : method);
+            merge_flush();
+        }
     }
+replayed:
     fence_paired = s_fence_ref_next;
     s_fence_ref_next = 0;
-    if (s_diag_prologue)
+    if (s_diag_prologue && !s_mrg_replay)
         exec_diag_prologue(subch, method, param);
     if (subch != 0) {          /* Kelvin is on 0; the 2D objects elsewhere */
         if (method == NV_FENCE_REF_METHOD) {
@@ -8286,6 +8428,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 }
             }
         }
+        /* RECOMP_TRACE=pb_census: after the backend's present, so the
+         * flip's write-back is in this flip's figures. */
+        nv2a_census_flip(s_gpu.flips);
         /* The log's one write a flip, where the streams are buffered
          * (recomp_stdio.h): the lines since the last flip, this one's
          * included. Counted with the log lines it writes. */

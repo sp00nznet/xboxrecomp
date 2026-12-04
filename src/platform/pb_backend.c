@@ -15,14 +15,26 @@
 #define pbb_strcasecmp strcasecmp
 #endif
 
-/* Set on the main thread before the guest (and so the ack thread that
- * reads it) starts; never cleared. */
+/* Set once, never cleared: on the main thread before the guest starts (a
+ * d3d11 run with no window), or on the ack thread when a GPU backend gives
+ * up mid-run (a gles context that cannot be made again). Every later
+ * pb_backend() reads cpu. */
 static volatile int s_demoted;
+
+/* A backend that draws on a GPU, so one a demotion turns into cpu. */
+static int pbb_gpu(const char *b)
+{
+    return b && pbb_strcasecmp(b, "cpu") && pbb_strcasecmp(b, "null");
+}
 
 const char *pb_backend_default(void)
 {
 #ifdef XBOXRECOMP_DXVK_NATIVE
     return "d3d11";
+#elif defined(__ANDROID__) && defined(XBOXRECOMP_PB_GLES)
+    /* gles-backend P3 (Open question 9): the phone's GPU path; a device
+     * with no ES 3 context stays on the CPU rasteriser (one [GPU] line). */
+    return "gles";
 #else
     return "cpu";
 #endif
@@ -31,7 +43,7 @@ const char *pb_backend_default(void)
 const char *pb_backend_resolve(const char *env, const char *dflt, int demoted)
 {
     const char *b = env && *env ? env : dflt;
-    if (demoted && b && !pbb_strcasecmp(b, "d3d11"))
+    if (demoted && pbb_gpu(b))
         return "cpu";
     return b;
 }
@@ -51,8 +63,8 @@ int pb_backend_built(const char *name)
         return 1;
 #endif
 #if defined(XBOXRECOMP_PB_GLES)
-    /* Reserved for the OpenGL ES backend (Android, and any GLES host); no
-     * build defines it yet. */
+    /* The OpenGL ES backend (src/d3d/nv2a_pb_gles.c): POSIX builds with
+     * XBOXRECOMP_PB_GLES=ON. */
     if (!pbb_strcasecmp(name, "gles"))
         return 1;
 #endif
@@ -100,9 +112,17 @@ int pb_backend_is(const char *name)
 
 void pb_backend_demote(const char *why)
 {
-    if (s_demoted || !pb_backend_is("d3d11"))
+    const char *b;
+    if (s_demoted)
+        return;
+    b = pb_backend();
+    if (!pbb_gpu(b))
         return;
     s_demoted = 1;
-    fprintf(stderr, "[GPU] d3d11 backend has no window (%s): drawing with the"
-                    " CPU rasteriser instead\n", why ? why : "unknown");
+    if (!pbb_strcasecmp(b, "d3d11"))
+        fprintf(stderr, "[GPU] d3d11 backend has no window (%s): drawing with the"
+                        " CPU rasteriser instead\n", why ? why : "unknown");
+    else
+        fprintf(stderr, "[GPU] %s backend gave up (%s): drawing with the CPU"
+                        " rasteriser instead\n", b, why ? why : "unknown");
 }

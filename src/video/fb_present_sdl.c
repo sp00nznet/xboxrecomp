@@ -1225,7 +1225,10 @@ static bool lifecycle_watch(void *ud, SDL_Event *ev)
 static int run_headless(int (*guest_main)(void), const char *why)
 {
 #ifdef XBOXRECOMP_DXVK_NATIVE
-    pb_backend_demote(why);
+    /* Only d3d11 needs the window: a gles run in a build with both draws
+     * on a surfaceless context. */
+    if (pb_backend_is("d3d11"))
+        pb_backend_demote(why);
 #else
     (void)why;
 #endif
@@ -1455,6 +1458,16 @@ int xbox_HostWindowMain(int (*guest_main)(void))
 
     t_start = t_stat = now_ns(CLOCK_MONOTONIC);
     cpu_start = cpu_stat = now_ns(CLOCK_THREAD_CPUTIME_ID);
+#if XBOX_HOST_ANDROID
+    /* SDL 3.4's wait spins on Android: each pump inside it queues a poll
+     * sentinel, the queueing sends the lifecycle WAKE, and the wait for
+     * the next lifecycle event returns at once. The loop then held a whole
+     * core (on the Mali phone, one of its two big ones, 20% of the app's
+     * cycles in clock_gettime and the event mutex). Without the sentinel
+     * the wait blocks until an event comes (a frame's wake, a touch, a
+     * key) or its 100 ms; nothing here reads the sentinel. */
+    SDL_SetEventEnabled(SDL_EVENT_POLL_SENTINEL, false);
+#endif
 #if XBOX_HOST_MOBILE
     if (!SDL_AddEventWatch(lifecycle_watch, NULL))
         fprintf(stderr, "[PRESENT] lifecycle watch failed (%s): no pause in the"

@@ -63,6 +63,9 @@ static _Atomic uint64_t s_rt_hashes, s_rt_hash_bytes, s_rt_hash_ns;
  * than nv2a_pb_cost_on: the tests that link this file alone have no
  * nv2a_pb_cost.c. Off, a hash reads no clock; only the count (tests) moves. */
 int nv2a_rt_own_cost_on;
+/* Set by nv2a_census_init with RECOMP_TRACE=pb_census; a pointer for the
+ * same reason (no nv2a_census.c in those tests). */
+void (*nv2a_occ_census)(uint32_t count);
 
 static uint64_t rt_own_now_ns(void)
 {
@@ -680,6 +683,11 @@ void nv2a_occ_set_spin(struct nv2a_occ *o, int on)
     o->spin = on;
 }
 
+void nv2a_occ_set_boolean(struct nv2a_occ *o, int on)
+{
+    o->boolean = on;
+}
+
 uint32_t nv2a_occ_scale_count(uint64_t samples, unsigned scale)
 {
     if (scale > 1 && samples) {
@@ -731,6 +739,10 @@ static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
         sum += v;
     }
     *count = nv2a_occ_scale_count(sum, o->scale);
+    /* A boolean query (GLES's ANY_SAMPLES_PASSED) or its preview on a
+     * counting backend: visible reads as NV2A_OCC_VISIBLE, as a fallback. */
+    if (o->boolean && *count)
+        *count = NV2A_OCC_VISIBLE;
     return 1;
 }
 
@@ -786,6 +798,8 @@ static void occ_finish(struct nv2a_occ *o, struct nv2a_occ_report *p,
                        uint32_t count)
 {
     nv2a_report_write(o->mem, p->va, count);
+    if (nv2a_occ_census)
+        nv2a_occ_census(count);
     o->vis += count != 0;
     occ_put_all(o, p);
 }
@@ -972,6 +986,8 @@ void nv2a_occ_settle(struct nv2a_occ *o)
             }
         }
         nv2a_report_write(o->mem, p->va, count);
+        if (nv2a_occ_census)
+            nv2a_occ_census(count);
         o->vis += count != 0;
         o->settled++;
         if (have == 1)
@@ -2140,4 +2156,244 @@ int nv2a_aspect_uv_tracks(const float (*xy)[2], const float (*uv)[2], uint32_t n
             return 0;
     }
     return 1;
+}
+
+/* ---- native vertex streams (the stream planner) ------------------------ */
+
+static uint32_t vs_swz(uint32_t c)
+{
+    return (c & 0xFF00FF00u) | (c >> 16 & 0xFFu) | (c & 0xFFu) << 16;
+}
+
+int nv2a_vstream_plan(const struct nv2a_pb_draw *d, const int *slot, uint32_t n,
+                      const float (*inl)[4], const uint8_t *mem, uint32_t hi,
+                      unsigned caps, struct nv2a_vstream_plan *p)
+{
+    uint32_t i, at = 0, key = 2166136261u, nlive = 0, nnat = 0, s = 0;
+    uintptr_t base = UINTPTR_MAX;
+    int block = 1;
+
+    if (n > sizeof p->in / sizeof p->in[0])
+        return 0;
+    p->n = n;
+    p->block = NULL;
+    p->span = 0;
+    p->gstride = 0;
+    p->swz = 0;
+    p->xmask = 0;
+    for (i = 0; i < n; i++) {
+        struct nv2a_vstream_in *q = &p->in[i];
+        const VertexAttr *a = &d->attr[slot[i]];
+        uint32_t comp = 4, bytes = 0, off = a->offset;
+        int typed = a->type == NV2A_VTX_D3DCOLOR || a->type == NV2A_VTX_FLOAT
+                    || a->type == NV2A_VTX_UBYTE || a->type == NV2A_VTX_S1
+                    || a->type == NV2A_VTX_S32K || a->type == NV2A_VTX_CMP;
+
+        memset(q, 0, sizeof *q);
+        q->src = (uint32_t)slot[i];
+        memcpy(q->value, inl[slot[i]], sizeof q->value);
+        q->ilim = UINT32_MAX;
+        /* fetch's "no value": the inline one for every vertex */
+        if (!a->size || !typed || (!d->inline_data && !off))
+            continue;
+        bytes = nv2a_vtx_bytes(a->type, a->size, &comp);
+        q->ptr = d->inline_data ? (const uint8_t *)d->inline_buf + off : mem + off;
+        q->astride = a->stride;
+        q->bytes = bytes;
+        q->type = a->type;
+        q->asize = a->size;
+        if (d->inline_data) {
+            if ((size_t)off + bytes > d->inline_bytes)
+                continue;
+            if (a->stride)
+                q->ilim = (uint32_t)((d->inline_bytes - off - bytes) / a->stride);
+        }
+        if (!a->stride) {
+            /* one element for every vertex (pb_stride0) */
+            float f[4];
+            if (nv2a_vtx_decode(a->type, a->size, q->ptr, f))
+                memcpy(q->value, f, sizeof f);
+            continue;
+        }
+        q->size = (uint8_t)(a->size < 4 ? a->size : 4);
+        switch (a->type) {
+        case NV2A_VTX_D3DCOLOR:
+            q->fmt = caps & NV2A_VSTREAM_BGRA ? NV2A_VFMT_BGRA8N : NV2A_VFMT_RGBA8N;
+            q->size = 4;
+            break;
+        case NV2A_VTX_FLOAT: q->fmt = NV2A_VFMT_F32; break;
+        case NV2A_VTX_UBYTE: q->fmt = NV2A_VFMT_U8N; break;
+        case NV2A_VTX_S1:    q->fmt = NV2A_VFMT_S16N; break;
+        case NV2A_VTX_S32K:  q->fmt = NV2A_VFMT_S16; break;
+        default:             q->fmt = NV2A_VFMT_F32X4; q->size = 4; break;
+        }
+        /* an inline payload shorter than the vertex range: per vertex, as
+         * fetch, the inline value past its end */
+        if (hi > q->ilim) {
+            q->fmt = NV2A_VFMT_F32X4;
+            q->size = 4;
+        }
+        nlive++;
+        if (q->fmt == NV2A_VFMT_F32X4)
+            continue;   /* decoded beside the block, not read from it */
+        nnat++;
+        if ((s && a->stride != s) || a->stride % 4u || a->stride > 2048u)
+            block = 0;
+        s = a->stride;
+        if ((uintptr_t)q->ptr < base)
+            base = (uintptr_t)q->ptr;
+    }
+    if (!nlive) {
+        p->stride = 0;
+        p->key = key ^ n;
+        return 1;
+    }
+    /* One interleaved guest array: its vertex starts the host's when every
+     * input the host reads lies inside one stride from the lowest and keeps
+     * its own alignment there (the host vertex starts at a multiple of 4).
+     * What the host cannot read (BLiNX 1's CMP normals inside its 28- and
+     * 108-byte vertices) follows it as float4s. */
+    if (!nnat)
+        block = 0;
+    for (i = 0; block && i < n; i++) {
+        const struct nv2a_vstream_in *q = &p->in[i];
+        uintptr_t rel;
+        uint32_t al;
+        if (q->fmt == NV2A_VFMT_CONST || q->fmt == NV2A_VFMT_F32X4)
+            continue;
+        rel = (uintptr_t)q->ptr - base;
+        al = q->fmt == NV2A_VFMT_F32 ? 4u
+           : (q->fmt == NV2A_VFMT_S16N || q->fmt == NV2A_VFMT_S16) ? 2u : 1u;
+        if (rel + q->bytes > s || rel % al)
+            block = 0;
+        else if (rel + q->bytes > p->span)
+            p->span = (uint32_t)(rel + q->bytes);
+    }
+    if (block)
+        at = s;
+    for (i = 0; i < n; i++) {
+        struct nv2a_vstream_in *q = &p->in[i];
+        if (q->fmt == NV2A_VFMT_CONST)
+            continue;
+        if (block && q->fmt != NV2A_VFMT_F32X4) {
+            q->off = (uint16_t)((uintptr_t)q->ptr - base);
+        } else {
+            q->off = (uint16_t)at;
+            switch (q->fmt) {
+            case NV2A_VFMT_F32:   at += 4u * q->size; break;
+            case NV2A_VFMT_S16N:
+            case NV2A_VFMT_S16:   at += (2u * q->size + 3u) & ~3u; break;
+            case NV2A_VFMT_F32X4: at += 16u; p->xmask |= 1u << i; break;
+            default:              at += 4u; break;   /* U8N, RGBA8N, BGRA8N */
+            }
+        }
+        if (q->fmt == NV2A_VFMT_RGBA8N)
+            p->swz |= 1u << i;
+    }
+    if (block) {
+        p->block = (const uint8_t *)base;
+        p->gstride = s;
+    } else {
+        p->span = 0;
+        p->xmask = 0;
+    }
+    p->stride = at;
+    for (i = 0; i < n; i++) {
+        const struct nv2a_vstream_in *q = &p->in[i];
+        uint32_t w = (uint32_t)q->fmt | (uint32_t)q->size << 8 | (uint32_t)q->off << 16;
+        key = (key ^ w) * 16777619u;
+    }
+    p->key = (key ^ p->stride) * 16777619u;
+    return 1;
+}
+
+static void vs_x4(const struct nv2a_vstream_in *q, uint32_t idx, uint8_t *o)
+{
+    float f[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (idx > q->ilim || !nv2a_vtx_decode(q->type, q->asize, q->ptr + (size_t)idx * q->astride, f))
+        memcpy(f, q->value, sizeof f);
+    memcpy(o, f, sizeof f);
+}
+
+void nv2a_vstream_fill(const struct nv2a_vstream_plan *p, uint32_t lo, uint32_t count,
+                       uint8_t *dst)
+{
+    uint32_t v, i;
+
+    if (!p->stride || !count)
+        return;
+    if (p->block && p->stride == p->gstride) {
+        const uint8_t *src = p->block + (size_t)lo * p->stride;
+        memcpy(dst, src, (size_t)(count - 1u) * p->stride + p->span);
+        if (p->swz)
+            for (v = 0; v < count; v++)
+                for (i = 0; i < p->n; i++)
+                    if (p->swz >> i & 1u) {
+                        uint32_t c;
+                        size_t o = (size_t)v * p->stride + p->in[i].off;
+                        memcpy(&c, src + o, 4);
+                        c = vs_swz(c);
+                        memcpy(dst + o, &c, 4);
+                    }
+        return;
+    }
+    if (p->block) {
+        /* the guest vertex, then the float4s decoded after it */
+        for (v = 0; v < count; v++) {
+            const uint8_t *src = p->block + (size_t)(lo + v) * p->gstride;
+            uint8_t *o = dst + (size_t)v * p->stride;
+            memcpy(o, src, v + 1u < count ? p->gstride : p->span);
+            for (i = 0; i < p->n; i++) {
+                if (p->swz >> i & 1u) {
+                    uint32_t c;
+                    memcpy(&c, src + p->in[i].off, 4);
+                    c = vs_swz(c);
+                    memcpy(o + p->in[i].off, &c, 4);
+                } else if (p->xmask >> i & 1u) {
+                    vs_x4(&p->in[i], lo + v, o + p->in[i].off);
+                }
+            }
+        }
+        return;
+    }
+    /* Vertex by vertex, built on the stack and stored whole: dst may be
+     * write-combined memory, where scattered stores cost. */
+    for (v = 0; v < count; v++) {
+        uint8_t t[16 * 16];
+        uint32_t idx = lo + v;
+        for (i = 0; i < p->n; i++) {
+            const struct nv2a_vstream_in *q = &p->in[i];
+            const uint8_t *s;
+            uint8_t *o = t + q->off;
+            if (q->fmt == NV2A_VFMT_CONST)
+                continue;
+            s = q->ptr + (size_t)idx * q->astride;
+            switch (q->fmt) {
+            case NV2A_VFMT_F32:
+                memcpy(o, s, 4u * q->size);
+                break;
+            case NV2A_VFMT_U8N:
+                memcpy(o, s, q->size);
+                break;
+            case NV2A_VFMT_BGRA8N:
+                memcpy(o, s, 4);
+                break;
+            case NV2A_VFMT_RGBA8N: {
+                uint32_t c;
+                memcpy(&c, s, 4);
+                c = vs_swz(c);
+                memcpy(o, &c, 4);
+                break;
+            }
+            case NV2A_VFMT_S16N:
+            case NV2A_VFMT_S16:
+                memcpy(o, s, 2u * q->size);
+                break;
+            default:   /* F32X4 */
+                vs_x4(q, idx, o);
+                break;
+            }
+        }
+        memcpy(dst + (size_t)v * p->stride, t, p->stride);
+    }
 }

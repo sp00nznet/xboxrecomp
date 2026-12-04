@@ -1408,6 +1408,36 @@ int GetThreadPriority(HANDLE h)
     return (o && o->kind == K_THREAD) ? o->priority : THREAD_PRIORITY_NORMAL;
 }
 
+DWORD_PTR xbox_host_cpus_by_capacity(int big)
+{
+    DWORD_PTR mask = 0;
+#if defined(__linux__)
+    unsigned long cap[8 * sizeof(DWORD_PTR)], top = 0;
+    int cpu, n = 0;
+    for (cpu = 0; cpu < (int)(8 * sizeof mask); cpu++) {
+        char path[80];
+        FILE *f;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        if (!(f = fopen(path, "r")))
+            break;
+        if (fscanf(f, "%lu", &cap[cpu]) != 1)
+            cap[cpu] = 0;
+        fclose(f);
+        if (cap[cpu] > top)
+            top = cap[cpu];
+        n = cpu + 1;
+    }
+    for (cpu = 0; cpu < n; cpu++)
+        if ((cap[cpu] == top) == (big != 0))
+            mask |= (DWORD_PTR)1 << cpu;
+    if (mask == (n < (int)(8 * sizeof mask) ? ((DWORD_PTR)1 << n) - 1 : ~(DWORD_PTR)0))
+        mask = 0;   /* every core alike */
+#else
+    (void)big;
+#endif
+    return mask;
+}
+
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
 {
     w32_object *o = (h == PSEUDO_CURRENT_THREAD) ? t_self_obj : obj_from_handle(h);

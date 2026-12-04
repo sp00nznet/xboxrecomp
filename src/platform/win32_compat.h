@@ -204,6 +204,9 @@ int    GetThreadPriority(HANDLE h);
  * for an invalid mask. GetProcessAffinityMask is the mask the process
  * started with (macOS: every online core). */
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask);
+/* Linux and Android: the cores with the highest sysfs cpu_capacity (big
+ * nonzero) or the others; 0 where every core is alike, or elsewhere. */
+DWORD_PTR xbox_host_cpus_by_capacity(int big);
 BOOL   GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
                               DWORD_PTR *system_mask);
 VOID   SwitchToThread(void);

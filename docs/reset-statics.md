@@ -1445,6 +1445,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | - | s_batch_pure | file_static | reset | pgraph | draw merge carry-over across methods |
 | src/kernel/nv2a_pb_exec.c | - | s_mrg_save_n | file_static | reset | pgraph | draw merge carry-over across methods |
 | src/kernel/nv2a_pb_exec.c | - | s_mrg_save | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_defer | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_defer_n | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_replay | file_static | reset | pgraph | draw merge carry-over across methods |
 | src/kernel/nv2a_pb_exec.c | merge_mode | env | local_static | keep | - | cached env read |
 | src/kernel/nv2a_pb_exec.c | - | s_mwhy | file_static | keep | - | pb_merge_why debug counters; zeroed each flip, continue across reset |
 | src/kernel/nv2a_pb_exec.c | merge_why_note | on | local_static | keep | - | cached env read |
@@ -1701,6 +1704,41 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/nv2a/nv2a_pgraph_d3d11.c | - | g_textures_loaded | file_static | constant | - | fixed textures loaded once |
 | src/nv2a/nv2a_pgraph_d3d11.c | - | g_pg | file_static | reset | pgraph | PGRAPH translator state from guest stream |
+
+### RECOMP_TRACE=pb_census state (nv2a_census.c, its hooks in the backends)
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/nv2a_pb_metal.m | - | s_census_key | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/d3d/nv2a_pb_metal.m | - | s_census_rc | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_backend_common.c | - | nv2a_occ_census | global | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | nv2a_census_on | global | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_every_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_keys | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_vs | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_ps | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_feat | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_mode | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_rc_stages | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_tex_fmt | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_win | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_wb | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_wb_bytes | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_ev | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_tex_bytes | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_tex_n | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_zero | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_min | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_max | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_val | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_nval | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_more | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_cur_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_cur_window | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_kps | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_kvs | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
 
 ## HLE D3D8, translators, shader cache, D3D11 and Metal backends
 
@@ -2525,6 +2563,240 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_ao_mul_pso | file_static | keep | - | render.ao pipeline from fixed source |
 | src/d3d/nv2a_pb_metal.m | - | s_ao_rep_pso | file_static | keep | - | render.ao pipeline from fixed source |
 | src/d3d/nv2a_pb_metal.m | - | s_ao_cmd | file_static | keep | - | ao trace command buffer of the last pass, host |
+
+### src/d3d/nv2a_pb_gles.c and gles_host.c
+
+The GLES backend registers no reset hook yet (game reset is Metal and D3D11
+only; gles parity is P6): its guest-derived state is classed reset with that
+gap in the row.
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/nv2a_pb_gles.c | - | s_up | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_failed | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_clip01 | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_why | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_pass | file_static | keep | - | pass-through VS from fixed source |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_basic | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_kill | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_vao | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_glc | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_glk | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_comp_flip | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_shs | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_shs_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc | file_static | keep | - | program-binary cache directory, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_id | file_static | keep | - | program-binary cache directory, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_tried | file_static | keep | - | program-binary cache directory, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_hits | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_misses | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_refused | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_rd_ms | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ot | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ctx_gen | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_presents | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_clears | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_skipped | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_prog | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_culled | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_tex | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_uploads | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_rehash | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_changed | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_writebacks | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_zclears | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_z | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_rtt_binds | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_self_copies | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_win_copies | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stale_drops | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_retired | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_evict_lost | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_blits_gpu | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_blits_guest | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_grows | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_partial_clears | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_decode_syncs | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_pitch_alias_binds | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_compile_errors | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_compiled | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_compiled | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_progs_linked | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_waits | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_losses | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_window_presents | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_st | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_ring | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_pos | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_seg | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_lap | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_fence | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_vao_key | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_vao_on | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_lay | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_lay_stride | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_lay_val | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_plans | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_verts | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_bytes | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_idx | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | vp | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | f4 | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | init | tried | local_static | keep | - | init tried once (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_life_seq | file_static | keep | - | lifecycle hook handshake (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_life_done_seq | file_static | keep | - | lifecycle hook handshake (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_life_served | file_static | keep | - | lifecycle hook handshake (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_released | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_gpu_stuck | file_static | keep | - | backend up or failed, host mode (a fence wait gave up; cleared by loss_rebuild) |
+| src/d3d/nv2a_pb_gles.c | - | s_rt | file_static | reset | - | render targets keyed by guest surface; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_dt | file_static | reset | - | depth targets keyed by guest zeta offset; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tick | file_static | reset | - | target LRU clock; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | alias_check_on | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | rt_drop_if_stale | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | rt_grow | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_zonly | file_static | reset | - | the colour side of depth-only passes; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | zonly_surface | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_stage | file_static | reset | - | stages decoded from guest texture registers; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tc | file_static | reset | - | textures keyed by guest offset/format, from guest memory; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tc_hint | file_static | reset | - | texture cache hints by guest offset; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tc_clock | file_static | reset | - | texture LRU clock; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | tex_cache_n | n | local_static | keep | - | cached config read or round-robin index |
+| src/d3d/nv2a_pb_gles.c | - | s_texels | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_texels_cap | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_black | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_magenta | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_black_cube | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | build_stages | memo | local_static | reset | - | stage decode memo of guest registers; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_sgn | file_static | reset | - | signed-stage flags of the bind in progress; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_up_biased | file_static | reset | - | upload bias of the bind in progress; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_last | file_static | reset | - | points into s_tc; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | tex_bind_body | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_smp | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_smp_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | sampler | next | local_static | keep | - | cached config read or round-robin index |
+| src/d3d/nv2a_pb_gles.c | compile_failed | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | depth_target | d24 | local_static | keep | - | env switch, read once |
+| src/d3d/nv2a_pb_gles.c | - | s_vs | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | vs_cache | parsed | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | vs_cache | glsl | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | vs_cache | memo | local_static | reset | - | vertex program memo by guest slot; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_comb | file_static | reset | - | fs_select pick of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_w | file_static | reset | - | fs_select pick of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_sraw | file_static | reset | - | stage variant bits of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_ycvt | file_static | reset | - | stage variant bits of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_census_key | file_static | reset | - | pb_census key of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_census_rc | file_static | reset | - | pb_census key valid; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | fs_select_body | glsl | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | fs_select_body | memo | local_static | reset | - | combiner key memo of guest registers; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | fs_select_body | memos | local_static | reset | - | the last combiner keys' picks; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_prog | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_prog_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_prog_last | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | program | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_ovar | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_ovar_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_self | file_static | reset | - | self-copy target of a guest surface; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_win | file_static | reset | - | window-copy target of a guest surface; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | rt_window_copy | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | rt_texture | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | skip_note | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_vc1 | file_static | reset | - | c[] gen memo; pgraph gen rewinds; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_pc_memo | file_static | reset | - | pixel constants memo of the ring lap; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_vp_memo | file_static | reset | - | transform constants memo of the ring lap; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_wd_memo | file_static | reset | - | W-depth constants memo of the ring lap; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ | file_static | reset | - | visibility tracker: guest report addresses; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_q | file_static | reset | - | query counting now; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_count | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | idx | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | idx_cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_shown_w | file_static | reset | - | last shown guest extent; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_shown_h | file_static | reset | - | last shown guest extent; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | write_back | px | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | write_back | cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | nv2a_pb_gles_host_pixels | px | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | nv2a_pb_gles_host_pixels | cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | - | s_qpool | file_static | reset | - | queries of pending guest reports; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_qfree | file_static | reset | - | free list into s_qpool; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_qmade | file_static | reset | - | queries made from s_qpool; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_buf | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_map | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_ptr | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_stride | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_inexact | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | occ_inexact | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_cpu | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_cpu_on | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_cap | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_w | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_h | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_full | file_static | reset | - | a read frame waits in a PBO (guest frame); no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_i | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | present_sync | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | window_present | px | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | window_present | cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | flip_trace | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_draws | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_prog | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_skip | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_cull | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_clears | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_tex | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_up | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_occ | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_glc | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ft | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_q | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_open | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_i | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_on | file_static | keep | - | trace switch, read once |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_active | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | flip_log | glc0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_times_log | tk0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_times_log | ms0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | glk_log | k0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | lose_at | at | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/gles_host.c | - | s_egl_lib | file_static | keep | - | libEGL handle |
+| src/d3d/gles_host.c | - | s_gles_lib | file_static | keep | - | libGLESv2 handle |
+| src/d3d/gles_host.c | - | s_dpy | file_static | keep | - | EGL display |
+| src/d3d/gles_host.c | - | s_cfg | file_static | keep | - | EGL config |
+| src/d3d/gles_host.c | - | s_ctx | file_static | keep | - | EGL context |
+| src/d3d/gles_host.c | - | s_pbuf | file_static | keep | - | 1x1 pbuffer fallback |
+| src/d3d/gles_host.c | - | s_caps | file_static | keep | - | driver caps after the gles_caps mask |
+| src/d3d/gles_host.c | - | s_state | file_static | keep | - | init once state |
+| src/d3d/gles_host.c | - | s_lost | file_static | keep | - | context lost flag |
+| src/d3d/gles_host.c | - | s_why | file_static | keep | - | why init failed |
+| src/d3d/gles_host.c | - | s_ahb | file_static | keep | - | entry points resolved once, process-wide |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_snap | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_stretch | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | vf_decode | buf | local_static | keep | - | scratch hor+ float4 vertices |
+| src/d3d/nv2a_pb_gles.c | vf_decode | cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | aspect_trace | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_gles.c | aspect_copy_tracks | said | local_static | keep | - | log-once guard |
+| src/d3d/nv2a_pb_gles.c | aspect_log_squeeze | said | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | aspect_log | set | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | aspect_log_flat | set | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log_flat | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | aspect_log_fill | key | local_static | keep | - | log-first-N program hashes |
+| src/d3d/nv2a_pb_gles.c | aspect_log_fill | seen | local_static | keep | - | log-first-N count per program |
+| src/d3d/nv2a_pb_gles.c | aspect_log_fill | used | local_static | keep | - | log-first-N program count |
+| src/d3d/nv2a_pb_gles.c | aspect_log_post | set | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log_post | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | hxy | local_static | keep | - | scratch hor+ vertex xy |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | hxy_cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | host_readback | px | local_static | keep | - | scratch host-size readback |
+| src/d3d/nv2a_pb_gles.c | host_readback | cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | write_back_scaled | row | local_static | keep | - | scratch row buffer |
+| src/d3d/nv2a_pb_gles.c | write_back_scaled | row_cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | flip_log | p_stretch | local_static | keep | - | flip log previous totals |
+| src/d3d/nv2a_pb_gles.c | host_dump_due | prefix | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_gles.c | host_dump_due | every | local_static | keep | - | cached env read |
 
 ## Devices: APU, DSP, audio, input, USB, video, platform
 

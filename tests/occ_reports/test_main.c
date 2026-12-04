@@ -589,6 +589,30 @@ static int case_bound(void)
     return 0;
 }
 
+/* The budget a backend starts from with occ_settle_us unset: none on
+ * Android, where a result still on the GPU at the
+ * flip is settled at once; the full 8 ms elsewhere, where it is waited for. */
+static int case_host_default(void)
+{
+    fresh();
+    nv2a_occ_init(&s_o, &s_ops, (uint8_t *)s_mem);
+    nv2a_occ_set_scale(&s_o, 1);
+    nv2a_occ_set_settle(&s_o, NV2A_OCC_SETTLE_US_HOST);
+    s_tick = 10;
+    vtest(A, 1000, 11);
+    nv2a_occ_flip(&s_o);
+#if defined(__ANDROID__)
+    CHECK(NV2A_OCC_SETTLE_US_HOST == 0);
+    CHECK(s_o.settled == 1 && s_o.settle_wait_us == 0);
+    CHECK(count_at(A) == NV2A_OCC_VISIBLE);     /* no history: visible */
+#else
+    CHECK(NV2A_OCC_SETTLE_US_HOST == NV2A_OCC_SETTLE_US);
+    CHECK(s_o.settled == 0 && count_at(A) == 11);
+#endif
+    CHECK(drained());
+    return 0;
+}
+
 /* The wait is a budget a frame: once a walk has spent it, the frame's later
  * settles take what is in; the flip starts a new one. */
 static int case_budget(void)
@@ -830,6 +854,27 @@ static int case_pause(void)
     return 0;
 }
 
+/* RECOMP_DEBUG=occ_bool, and a GLES backend's any-samples queries: a
+ * visible result reads as NV2A_OCC_VISIBLE, a hidden one as 0, and the
+ * settle's history holds the same boolean. */
+static int case_boolean(void)
+{
+    uint32_t c;
+    fresh();
+    nv2a_occ_set_boolean(&s_o, 1);
+    vtest(A, 0, 37);
+    vtest(B, 0, 0);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(A) == NV2A_OCC_VISIBLE && status_at(A) == 0);
+    CHECK(count_at(B) == 0 && status_at(B) == 0);
+    CHECK(last_of(A, &c) && c == NV2A_OCC_VISIBLE);
+    vtest(A, 5000, 12);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(A) == NV2A_OCC_VISIBLE && s_o.stale == 1);
+    CHECK(drained());
+    return 0;
+}
+
 int main(void)
 {
     static const struct {
@@ -852,6 +897,7 @@ int main(void)
         { "overflow and late", case_overflow_late },
         { "injected delay", case_delay },
         { "the bound", case_bound },
+        { "the host's default budget (Android: none)", case_host_default },
         { "a budget a frame", case_budget },
         { "a late result never replaces a newer count", case_order },
         { "scale change", case_scale },
@@ -859,6 +905,7 @@ int main(void)
         { "the settle waits, not spins", case_wait },
         { "a checkpoint's ask defers, the walk end settles", case_ckpt_defer },
         { "a host pass inside a test is not counted", case_pause },
+        { "boolean results (occ_bool, gles any-samples)", case_boolean },
     };
     unsigned i, fail = 0;
     for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {

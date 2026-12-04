@@ -85,9 +85,13 @@
  * statistics (MAE per channel, share off by more than 8)
  * are printed alongside. The presented surface must also be the one drawn.
  *
- * Backend under test: RECOMP_SMOKE_BACKEND, default "metal" (the only one
- * that writes back on POSIX). RECOMP_SMOKE_DUMP=<prefix> writes
- * <prefix><scene>_{cpu,gpu}.bmp.
+ * Backend under test: RECOMP_SMOKE_BACKEND, default "metal" on macOS and
+ * "gles" elsewhere (the POSIX backends that write back). Each answers the
+ * cases' questions (write-backs, host pixels, the shown extent, blit
+ * statistics) through a probe (struct smoke_probe); the cases a backend
+ * cannot run (metal_fb_guard, the MSL pin) are its own. `lose` (gles): RECOMP_DEBUG=gles_lose at the third flip,
+ * then every scene again on the new context. RECOMP_SMOKE_DUMP=<prefix>
+ * writes <prefix><scene>_{cpu,gpu}.bmp.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -112,6 +116,48 @@ int nv2a_pb_metal_shown(uint32_t offset, uint32_t *tw, uint32_t *th,
                         uint32_t *sw, uint32_t *sh);
 void nv2a_pb_metal_blit_stats(uint64_t *gpu, uint64_t *guest, unsigned *targets);
 int nv2a_pb_metal_copy_state(uint32_t offset);
+#endif
+#ifdef XBOXRECOMP_PB_GLES
+const struct nv2a_pb_backend *nv2a_pb_gles_backend(void);
+const char *nv2a_pb_gles_why(void);
+uint64_t nv2a_pb_gles_writebacks(void);
+uint64_t nv2a_pb_gles_losses(void);
+const uint8_t *nv2a_pb_gles_host_pixels(uint32_t offset, uint32_t *hw, uint32_t *hh);
+int nv2a_pb_gles_shown(uint32_t offset, uint32_t *tw, uint32_t *th,
+                       uint32_t *sw, uint32_t *sh);
+void nv2a_pb_gles_blit_stats(uint64_t *gpu, uint64_t *guest, unsigned *targets);
+int nv2a_pb_gles_copy_state(uint32_t offset);
+int nv2a_pb_gles_occ_counts(void);
+#endif
+
+#if defined(__APPLE__) || defined(XBOXRECOMP_PB_GLES)
+#define SMOKE_PROBE 1
+/* What the cases ask the backend under test, beyond the frames: its
+ * exports, by name. `scale`: it draws render.scale and hor+ pads (the
+ * cases that set them run only then); `counts`: its visibility tests count
+ * samples (else they say visible, NV2A_OCC_VISIBLE). */
+struct smoke_probe {
+    const char *name;
+    uint64_t (*writebacks)(void);
+    const uint8_t *(*host_pixels)(uint32_t offset, uint32_t *hw, uint32_t *hh);
+    int (*shown)(uint32_t offset, uint32_t *tw, uint32_t *th, uint32_t *sw, uint32_t *sh);
+    void (*blit_stats)(uint64_t *gpu, uint64_t *guest, unsigned *targets);
+    int (*copy_state)(uint32_t offset);
+    int scale, counts;
+};
+#ifdef __APPLE__
+static const struct smoke_probe s_metal_probe = {
+    "metal", nv2a_pb_metal_writebacks, nv2a_pb_metal_host_pixels, nv2a_pb_metal_shown,
+    nv2a_pb_metal_blit_stats, nv2a_pb_metal_copy_state, 1, 1,
+};
+#endif
+#ifdef XBOXRECOMP_PB_GLES
+static const struct smoke_probe s_gles_probe = {
+    "gles", nv2a_pb_gles_writebacks, nv2a_pb_gles_host_pixels, nv2a_pb_gles_shown,
+    nv2a_pb_gles_blit_stats, nv2a_pb_gles_copy_state, 1, 0,
+};
+#endif
+static const struct smoke_probe *P;   /* the backend under test's */
 #endif
 
 /* The kernel library expects these from the title's generated code. */
@@ -526,7 +572,7 @@ static int compare(const char *name, const uint32_t *a, const uint32_t *b)
     return ok;
 }
 
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
 static int all_pattern(const uint32_t *g)
 {
     uint32_t i;
@@ -559,27 +605,30 @@ static int writeback_cases(const struct nv2a_pb_backend *b, const uint32_t *ref,
     g = (uint32_t *)guest(BUF0);
     for (i = 0; i < W * H; i++)
         g[i] = 0xFFFF00FFu;
-    n0 = nv2a_pb_metal_writebacks();
+    n0 = P->writebacks();
     scene(SC_CLEAR_QUAD, BUF0, BUF1);
     p = nv2a_pb_present_state();
-    f += check(all_pattern(g) && nv2a_pb_metal_writebacks() == n0,
+    f += check(all_pattern(g) && P->writebacks() == n0,
                "lazy flip: guest untouched, no write-back");
     b->sync_guest(p->offset, p->pitch, p->w, p->h);
-    f += check(!memcmp(g, ref, W * H * 4) && nv2a_pb_metal_writebacks() == n0 + 1,
+    f += check(!memcmp(g, ref, W * H * 4) && P->writebacks() == n0 + 1,
                "sync_guest: the CPU frame, one write-back");
     b->sync_guest(p->offset, p->pitch, p->w, p->h);
-    f += check(nv2a_pb_metal_writebacks() == n0 + 1, "sync_guest again: clean, no write-back");
+    f += check(P->writebacks() == n0 + 1, "sync_guest again: clean, no write-back");
 
-    /* always: written at the flip, before any sync. */
-    recomp_env_set(RENV_METAL_WRITEBACK, "always");
-    for (i = 0; i < W * H; i++)
-        g[i] = 0xFFFF00FFu;
-    scene(SC_CLEAR_QUAD, BUF0, BUF1);
-    f += check(!memcmp(g, ref, W * H * 4), "metal_writeback=always: the CPU frame at the flip");
-    recomp_env_set(RENV_METAL_WRITEBACK, NULL);
+    /* always: written at the flip, before any sync (Metal's option). */
+    if (!strcmp(P->name, "metal")) {
+        recomp_env_set(RENV_METAL_WRITEBACK, "always");
+        for (i = 0; i < W * H; i++)
+            g[i] = 0xFFFF00FFu;
+        scene(SC_CLEAR_QUAD, BUF0, BUF1);
+        f += check(!memcmp(g, ref, W * H * 4),
+                   "metal_writeback=always: the CPU frame at the flip");
+        recomp_env_set(RENV_METAL_WRITEBACK, NULL);
+    }
 
     /* render.scale 2 on a new target: the box filter of the host pixels. */
-    {
+    if (P->scale) {
         struct nv2a_host_opts o;
         const uint8_t *hp;
         uint32_t hw = 0, hh = 0;
@@ -591,13 +640,13 @@ static int writeback_cases(const struct nv2a_pb_backend *b, const uint32_t *ref,
             g[i] = 0xFFFF00FFu;
         scene(SC_CLEAR_QUAD, BUF2, BUF0);
         p = nv2a_pb_present_state();
-        n0 = nv2a_pb_metal_writebacks();
+        n0 = P->writebacks();
         b->sync_guest(p->offset, p->pitch, p->w, p->h);
-        hp = nv2a_pb_metal_host_pixels(BUF2, &hw, &hh);
+        hp = P->host_pixels(BUF2, &hw, &hh);
         if (hp && hw == 2 * W && hh == 2 * H)
             nv2a_downscale_box32(hp, hw * 4u, W, H, 2, (uint8_t *)tmp, W * 4u);
         f += check(hp && hw == 2 * W && !memcmp(g, tmp, W * H * 4)
-                   && nv2a_pb_metal_writebacks() == n0 + 1,
+                   && P->writebacks() == n0 + 1,
                    "render.scale 2: the box-filtered host pixels");
         memset(&o, 0, sizeof o);
         nv2a_host_opts_set(&o);
@@ -807,10 +856,10 @@ static int alias_cases(const struct nv2a_pb_backend *b)
     flip_buf0();
     for (i = 0; i < 64 * 64; i++)
         ((uint32_t *)guest(RTT0))[i] = 0xFF00FF00u;
-    n0 = nv2a_pb_metal_writebacks();
+    n0 = P->writebacks();
     c = sample_rtt(b, RTT0);
     f += check(c == 0xFF00FF00u && px_at(RTT0, 256, 10, 10) == 0xFF00FF00u
-               && nv2a_pb_metal_writebacks() == n0 + 1,
+               && P->writebacks() == n0 + 1,
                "rewritten target: the title's texels, no write-back");
 
     /* Drawn red and left alone: render-to-texture as before. */
@@ -822,7 +871,7 @@ static int alias_cases(const struct nv2a_pb_backend *b)
     /* A 64x32 target over the lower half of the dirty RTT1: RTT1 is written
      * back first, so the new target's seed is the red RTT1 drew. */
     surf(RTT1, 64, 64, 1, 0xFF00FFFFu);   /* dirty again, cyan, memory still red */
-    n0 = nv2a_pb_metal_writebacks();
+    n0 = P->writebacks();
     {
         static const uint32_t blue[4] = {0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu};
         int a;
@@ -836,7 +885,7 @@ static int alias_cases(const struct nv2a_pb_backend *b)
     f += check(px_at(RTT1, 256, 10, 10) == 0xFF00FFFFu
                && px_at(RTT1 + 32u * 256u, 256, 40, 20) == 0xFF00FFFFu
                && px_at(RTT1 + 32u * 256u, 256, 2, 2) == 0xFF0000FFu
-               && nv2a_pb_metal_writebacks() == n0 + 2,
+               && P->writebacks() == n0 + 2,
                "overlapping target: the old one written back, then seeded");
     nv2a_pb_set_backend(NULL);
     return f;
@@ -931,7 +980,7 @@ static void draw_into(uint32_t buf, uint32_t h, uint32_t argb)
 static uint32_t host_px(uint32_t offset, uint32_t hx, uint32_t hy)
 {
     uint32_t hw = 0, hh = 0;
-    const uint8_t *p = nv2a_pb_metal_host_pixels(offset, &hw, &hh);
+    const uint8_t *p = P->host_pixels(offset, &hw, &hh);
     if (!p || hx >= hw || hy >= hh)
         return 0;
     return *(const uint32_t *)(p + ((size_t)hy * hw + hx) * 4u) | 0xFF000000u;
@@ -957,39 +1006,39 @@ static int blit_cases(const struct nv2a_pb_backend *b)
     guest_fill(BL_A, 64, BL_PAT);
     guest_fill(BL_B, 64, BL_PAT);
     surf(BL_A, 64, 64, 1, 0xFFFF0000u);
-    nv2a_pb_metal_blit_stats(&g0, &q0, &t0);
+    P->blit_stats(&g0, &q0, &t0);
     blit2d(BL_A, BL_B, 0, 0, 0, 0, 64, 64);
-    nv2a_pb_metal_blit_stats(&g1, &q1, &t1);
+    P->blit_stats(&g1, &q1, &t1);
     f += blit_check(g1 == g0 + 1 && q1 == q0 && t1 == t0 + 1
-                    && nv2a_pb_metal_copy_state(BL_B) == 1,
+                    && P->copy_state(BL_B) == 1,
                     "whole blit from a target: a twin, a copy in this flip");
     f += blit_check(sample_rtt(b, BL_B) == 0xFFFF0000u
                     && px_at(BL_A, BL_PITCH, 5, 5) == BL_PAT,
                     "the twin samples the source's image, no write-back");
-    f += blit_check(nv2a_pb_metal_copy_state(BL_B) == 2,
+    f += blit_check(P->copy_state(BL_B) == 2,
                     "after the flip the twin is no longer this flip's copy");
     surf(BL_A, 64, 64, 1, 0xFF00FF00u);
-    nv2a_pb_metal_blit_stats(&g0, &q0, &t0);
+    P->blit_stats(&g0, &q0, &t0);
     blit2d(BL_A, BL_B, 0, 0, 0, 0, 64, 64);
-    nv2a_pb_metal_blit_stats(&g1, &q1, &t1);
-    f += blit_check(g1 == g0 + 1 && t1 == t0 && nv2a_pb_metal_copy_state(BL_B) == 1
+    P->blit_stats(&g1, &q1, &t1);
+    f += blit_check(g1 == g0 + 1 && t1 == t0 && P->copy_state(BL_B) == 1
                     && sample_rtt(b, BL_B) == 0xFF00FF00u,
                     "a second blit refills the twin, no new target");
     blit2d(BL_A, BL_B, 0, 0, 0, 0, 64, 64);
     draw_into(BL_B, 64, 0xFF0000FFu);
-    f += blit_check(nv2a_pb_metal_copy_state(BL_B) == 0,
+    f += blit_check(P->copy_state(BL_B) == 0,
                     "a draw into the twin ends its copy");
     flip_buf0();
 
     /* A target over the destination: written back, then retired. */
     guest_fill(BL_C, 64, BL_PAT);
     surf(BL_C + 32u * BL_PITCH, 64, 32, 1, 0xFF0000FFu);
-    w0 = nv2a_pb_metal_writebacks();
+    w0 = P->writebacks();
     blit2d(BL_A, BL_C, 0, 0, 0, 0, 64, 64);
-    f += blit_check(nv2a_pb_metal_copy_state(BL_C + 32u * BL_PITCH) == -1
+    f += blit_check(P->copy_state(BL_C + 32u * BL_PITCH) == -1
                     && px_at(BL_C + 32u * BL_PITCH, BL_PITCH, 5, 5) == 0xFF0000FFu
-                    && nv2a_pb_metal_writebacks() == w0 + 1
-                    && nv2a_pb_metal_copy_state(BL_C) == 1,
+                    && P->writebacks() == w0 + 1
+                    && P->copy_state(BL_C) == 1,
                     "a target over the destination is written back and retired");
     flip_buf0();
 
@@ -999,13 +1048,13 @@ static int blit_cases(const struct nv2a_pb_backend *b)
         surf(BL_FILL + i * 0x4000u, 64, 64, 1, 0xFF000000u | (i * 0x0F0F0Fu + 0x101010u));
     surf(BL_A, 64, 64, 1, 0xFFFF0000u);      /* evicts filler 0 */
     guest_fill(BL_D, 64, BL_PAT);
-    w0 = nv2a_pb_metal_writebacks();
+    w0 = P->writebacks();
     blit2d(BL_A, BL_D, 0, 0, 0, 0, 64, 64);  /* evicts filler 1 */
-    f += blit_check(nv2a_pb_metal_copy_state(BL_FILL + 0x4000u) == -1
+    f += blit_check(P->copy_state(BL_FILL + 0x4000u) == -1
                     && px_at(BL_FILL + 0x4000u, BL_PITCH, 9, 9)
                            == (0xFF000000u | (0x0F0F0Fu + 0x101010u))
-                    && nv2a_pb_metal_writebacks() >= w0 + 1
-                    && nv2a_pb_metal_copy_state(BL_D) == 1,
+                    && P->writebacks() >= w0 + 1
+                    && P->copy_state(BL_D) == 1,
                     "the twin evicts the oldest target, written back first");
     flip_buf0();
 
@@ -1013,9 +1062,9 @@ static int blit_cases(const struct nv2a_pb_backend *b)
     guest_fill(BL_A, 64, BL_PAT);
     guest_fill(BL_D2, 64, BL_PAT);
     surf(BL_A, 64, 64, 1, 0xFFFF0000u);
-    nv2a_pb_metal_blit_stats(&g0, &q0, &t0);
+    P->blit_stats(&g0, &q0, &t0);
     blit2d(BL_A, BL_D2, 8, 8, 4, 4, 16, 16);
-    nv2a_pb_metal_blit_stats(&g1, &q1, &t1);
+    P->blit_stats(&g1, &q1, &t1);
     f += blit_check(g1 == g0 && q1 == q0 + 1 && px_at(BL_D2, BL_PITCH, 4, 4) == 0xFFFF0000u
                     && px_at(BL_D2, BL_PITCH, 19, 19) == 0xFFFF0000u
                     && px_at(BL_D2, BL_PITCH, 20, 20) == BL_PAT
@@ -1025,7 +1074,7 @@ static int blit_cases(const struct nv2a_pb_backend *b)
      * the rectangle lands in what it held. */
     surf(BL_D2, 64, 32, 1, 0xFF00FF00u);
     blit2d(BL_A, BL_D2, 8, 8, 4, 4, 16, 16);
-    f += blit_check(nv2a_pb_metal_copy_state(BL_D2) == -1
+    f += blit_check(P->copy_state(BL_D2) == -1
                     && px_at(BL_D2, BL_PITCH, 4, 4) == 0xFFFF0000u
                     && px_at(BL_D2, BL_PITCH, 30, 10) == 0xFF00FF00u
                     && px_at(BL_D2, BL_PITCH, 0, 0) == 0xFF00FF00u,
@@ -1039,7 +1088,7 @@ static int blit_cases(const struct nv2a_pb_backend *b)
     draw_into(BL_G, 64, 0xFF0000FFu);
     guest_fill(BL_H, 64, 0xFF123456u);
     blit2d(BL_H, BL_G, 0, 0, 40, 40, 8, 8);
-    f += blit_check(nv2a_pb_metal_copy_state(BL_G) == -1
+    f += blit_check(P->copy_state(BL_G) == -1
                     && px_at(BL_G, BL_PITCH, 20, 20) == BL_PAT
                     && px_at(BL_G, BL_PITCH, 41, 41) == 0xFF123456u,
                     "a target drawn in part keeps the guest bytes it never drew");
@@ -1060,7 +1109,7 @@ static int blit_cases(const struct nv2a_pb_backend *b)
     guest_fill(BL_M, 32, BL_PAT);
     clear16(BL_K, 0xF800u);
     blit2df(0x4u, 128, 128, BL_K, BL_L, 0, 0, 0, 0, 64, 64);   /* LE_R5G6B5 */
-    f += blit_check(nv2a_pb_metal_copy_state(BL_L) == 1
+    f += blit_check(P->copy_state(BL_L) == 1
                     && (host_px(BL_L, 5, 5) & 0xFFFFFFu) >= 0xF80000u
                     && (host_px(BL_L, 5, 5) & 0xFFFFu) == 0,
                     "R5G6B5: a whole blit from a 16-bit target makes a twin");
@@ -1076,7 +1125,7 @@ static int blit_cases(const struct nv2a_pb_backend *b)
     guest_fill(BL_N2, 64, BL_PAT);
     surf(BL_A, 64, 64, 1, 0xFFFF0000u);
     blit2df(0xAu, BL_PITCH, 512, BL_A, BL_N, 0, 0, 0, 0, 64, 64);
-    f += blit_check(nv2a_pb_metal_copy_state(BL_N) == 1 && host_px(BL_N, 5, 5) == 0xFFFF0000u,
+    f += blit_check(P->copy_state(BL_N) == 1 && host_px(BL_N, 5, 5) == 0xFFFF0000u,
                     "dst pitch 512 > src pitch 256: a twin on the GPU");
     blit2df(0xAu, 512, BL_PITCH, BL_N, BL_N2, 0, 0, 0, 0, 8, 8);
     f += blit_check(px_at(BL_N, 512, 2, 3) == 0xFFFF0000u
@@ -1087,7 +1136,7 @@ static int blit_cases(const struct nv2a_pb_backend *b)
 
     /* render.scale 2 under 16:9: a 64x48 target has an 11-column pad a
      * side (172 x 96 host texels). */
-    {
+    if (P->scale) {
         struct nv2a_host_opts o;
         memset(&o, 0, sizeof o);
         o.render_scale = 2;
@@ -1347,7 +1396,7 @@ static int border_probes(int bc, const char *path, const uint32_t *px)
 static int border_cases(const struct nv2a_pb_backend *b)
 {
     static uint32_t cpu[W * H];
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
     static uint32_t gpu[W * H];
 #endif
     int bc, f = 0;
@@ -1360,17 +1409,17 @@ static int border_cases(const struct nv2a_pb_backend *b)
         border_stream(bc);
         memcpy(cpu, guest(BUF0), W * H * 4);
         ok = border_probes(bc, "cpu", cpu);
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
         if (b && bc != BC_ODD) {
             const uint8_t *hp;
             uint32_t hw = 0, hh = 0;
             fill(BUF0, PATTERN);
             nv2a_pb_set_backend(b);
             border_stream(bc);
-            hp = nv2a_pb_metal_host_pixels(BUF0, &hw, &hh);
+            hp = P->host_pixels(BUF0, &hw, &hh);
             if (!hp || hw != W || hh != H) {
-                fprintf(stderr, "[backend-smoke] %s: Metal target %ux%u FAIL\n",
-                        s_bc_name[bc], hw, hh);
+                fprintf(stderr, "[backend-smoke] %s: %s target %ux%u FAIL\n",
+                        s_bc_name[bc], P->name, hw, hh);
                 ok = 0;
             } else {
                 memcpy(gpu, hp, W * H * 4);
@@ -1388,7 +1437,7 @@ static int border_cases(const struct nv2a_pb_backend *b)
     return f;
 }
 
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
 /* Each case's stream on the CPU path (guest memory) and on Metal (its host
  * pixels, box-filtered at scale 2; no flip, so nothing is written back),
  * compared whole. The grow cases' guest bytes are the pattern before each
@@ -1406,6 +1455,9 @@ static int clip_cases(const struct nv2a_pb_backend *b, uint32_t *cpu, uint32_t *
         /* render.scale 3 puts the draw clip's scissor on host pixels 300..780 */
         unsigned n = cc == CC_GROW2 ? 2u : cc == CC_DRAW3 ? 3u : 1u;
         int ok;
+
+        if (n > 1 && !P->scale)
+            continue;   /* render.scale: not this backend's */
 
         fill(buf, PATTERN);
         nv2a_pb_set_backend(nv2a_pb_cpu_backend());
@@ -1425,22 +1477,22 @@ static int clip_cases(const struct nv2a_pb_backend *b, uint32_t *cpu, uint32_t *
             memset(&o, 0, sizeof o);
             nv2a_host_opts_set(&o);
         }
-        hp = nv2a_pb_metal_host_pixels(buf, &hw, &hh);
+        hp = P->host_pixels(buf, &hw, &hh);
         ok = hp && hw == W * n && hh == H * n;
         if (ok && n == 1)
             memcpy(gpu, hp, W * H * 4);
         else if (ok)
             nv2a_downscale_box32(hp, hw * 4u, W, H, n, (uint8_t *)gpu, W * 4u);
         if (!ok) {
-            fprintf(stderr, "[backend-smoke] %s: Metal target %ux%u (want %ux%u) FAIL\n",
-                    s_clip_name[cc], hw, hh, W * n, H * n);
+            fprintf(stderr, "[backend-smoke] %s: %s target %ux%u (want %ux%u) FAIL\n",
+                    s_clip_name[cc], P->name, hw, hh, W * n, H * n);
             f++;
             continue;
         }
         ok = compare(s_clip_name[cc], cpu, gpu);
         ok &= clip_probes(cc, "cpu", cpu);
         ok &= clip_probes(cc, "gpu", gpu);
-        if (!nv2a_pb_metal_shown(buf, &tw, &th, &sw, &sh) || tw != W || th != H) {
+        if (!P->shown(buf, &tw, &th, &sw, &sh) || tw != W || th != H) {
             fprintf(stderr, "[backend-smoke] %s: one target of %ux%u (want %ux%u) FAIL\n",
                     s_clip_name[cc], tw, th, W, H);
             ok = 0;
@@ -1472,7 +1524,7 @@ static int clip_cases(const struct nv2a_pb_backend *b, uint32_t *cpu, uint32_t *
             fprintf(stderr, "[backend-smoke] crop: cpu present 0x%08X %ux%u (want 0x%08X"
                     " 320x240) %s\n", p->offset, p->w, p->h, BUF0, ok ? "PASS" : "FAIL");
             f += !ok;
-        } else if (!nv2a_pb_metal_shown(BUF0, &tw, &th, &sw, &sh) || tw != W || th != H
+        } else if (!P->shown(BUF0, &tw, &th, &sw, &sh) || tw != W || th != H
                    || sw != 320 || sh != 240) {
             fprintf(stderr, "[backend-smoke] crop: target %ux%u, shown %ux%u (want 640x480,"
                     " 320x240) FAIL\n", tw, th, sw, sh);
@@ -1492,12 +1544,17 @@ static int clip_cases(const struct nv2a_pb_backend *b, uint32_t *cpu, uint32_t *
  * new one (metal_on_clear); the clear itself is not a sample. Metal must
  * count the 20000 pixels the quads cover. The CPU walker's count is printed,
  * not checked: it counts 101 rows a quad (20200), a fidelity gap of its own
- * (TASKS: occlusion count semantics). Returns the failures. */
-static int occ_case(const struct nv2a_pb_backend *b)
+ * (TASKS: occlusion count semantics).
+ *
+ * With depth, the zeta is cleared to its far value, an occluder writes z 0
+ * (no colour) over the second quad's lower half (100x50), and the quads
+ * (z 0) test LESS with no depth write: only the 15000 pixels that pass count, which is what gles's
+ * counting variants (early_fragment_tests) must keep. Returns the failures. */
+static int occ_case1(const struct nv2a_pb_backend *b, int depth, int counts)
 {
     static const uint32_t white[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
     volatile uint32_t *r = (volatile uint32_t *)guest(REPORT);
-    uint32_t count[2] = {0, 0};
+    uint32_t count[2] = {0, 0}, want = depth ? 15000u : 20000u;
     int k, a, f = 0;
 
     for (k = 0; k < 2; k++) {
@@ -1507,6 +1564,20 @@ static int occ_case(const struct nv2a_pb_backend *b)
         clear_to(0xFF000000u);
         for (a = 0; a < 16; a++)
             M(0x1760 + 4 * a, a == 0 ? 0x42u : a == 3 ? 0x40u : 0x02u);
+        if (depth) {
+            /* the occluder: z 0 written, no colour, over the second quad's
+             * lower half */
+            M(0x030C, 1);                      /* DEPTH_TEST_ENABLE */
+            M(0x1D8C, 0xFFFFFF00u);            /* ZSTENCIL_CLEAR_VALUE: far */
+            M(0x1D94, 0x03);                   /* CLEAR_SURFACE: Z and stencil */
+            M(0x0354, 0x0207);                 /* DEPTH_FUNC: ALWAYS */
+            M(0x035C, 1);                      /* DEPTH_MASK */
+            M(0x0358, 0);                      /* COLOR_MASK: none */
+            quad_uv(400.0f, 150.0f, 500.0f, 200.0f, white, NULL);
+            M(0x0358, 0x01010101u);
+            M(0x0354, 0x0201);                 /* DEPTH_FUNC: LESS */
+            M(0x035C, 0);                      /* DEPTH_MASK off */
+        }
         r[3] = 0xFFFFFFFFu;
         M(0x17C8, 1);                          /* CLEAR_REPORT_VALUE */
         M(0x17CC, 1);                          /* ZPASS_PIXEL_COUNT_ENABLE */
@@ -1517,6 +1588,10 @@ static int occ_case(const struct nv2a_pb_backend *b)
         quad_uv(400.0f, 100.0f, 500.0f, 200.0f, white, NULL);
         M(0x17CC, 0);
         M(0x17D0, (1u << 24) | REPORT);        /* GET_REPORT */
+        if (depth) {
+            M(0x030C, 0);
+            M(0x035C, 1);
+        }
         M(0x0210, BUF1);
         M(0x0130, 0);                          /* FLIP_STALL: the GPU done */
         for (a = 0; a < 2000 && r[3]; a++) {   /* at most 2 s */
@@ -1528,10 +1603,24 @@ static int occ_case(const struct nv2a_pb_backend *b)
         count[k] = r[3] ? 0xFFFFFFFFu : r[2];
     }
     nv2a_pb_set_backend(NULL);
-    f = count[1] != 20000u;
-    fprintf(stderr, "[backend-smoke] occlusion across a partial clear: gpu %u (want 20000)"
-            " %s; cpu %u\n", count[1], f ? "FAIL" : "PASS", count[0]);
+    /* A boolean backend (gles without fragment SSBOs) says visible:
+     * NV2A_OCC_VISIBLE. */
+    f = count[1] != (counts ? want : NV2A_OCC_VISIBLE);
+    fprintf(stderr, "[backend-smoke] occlusion across a partial clear%s: gpu %u (want %u)"
+            " %s; cpu %u\n", depth ? ", depth-tested" : "", count[1],
+            counts ? want : NV2A_OCC_VISIBLE, f ? "FAIL" : "PASS", count[0]);
     return f;
+}
+
+static int occ_case(const struct nv2a_pb_backend *b)
+{
+    int counts = P->counts;
+#ifdef XBOXRECOMP_PB_GLES
+    /* gles counts where the caps have fragment SSBOs (4.2a). */
+    if (P == &s_gles_probe)
+        counts = nv2a_pb_gles_occ_counts();
+#endif
+    return occ_case1(b, 0, counts) + occ_case1(b, 1, counts);
 }
 
 /* metal_fb_guard: the surface is PROT_NONE after a lazy flip; a read faults,
@@ -1958,10 +2047,10 @@ static int mh_capture_end(FILE *tmp, int saved, const char *what)
 
 static uint32_t mh_px(int gpu, uint32_t buf, uint32_t x, uint32_t y)
 {
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
     if (gpu) {
         uint32_t hw = 0, hh = 0;
-        const uint8_t *hp = nv2a_pb_metal_host_pixels(buf, &hw, &hh);
+        const uint8_t *hp = P->host_pixels(buf, &hw, &hh);
         return hp && x < hw && y < hh ? ((const uint32_t *)hp)[y * hw + x] : 0;
     }
 #endif
@@ -2001,13 +2090,13 @@ static int mode_height_cases(const struct nv2a_pb_backend *gpu)
             fprintf(stderr, "[backend-smoke] mode-height: crop with a 640x480 mode, cpu"
                     " presents 640x480 %s\n", ok ? "PASS" : "FAIL");
         }
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
         else {
-            ok = nv2a_pb_metal_shown(BUF0, &tw, &th, &sw, &sh) && tw == W && th == H
+            ok = P->shown(BUF0, &tw, &th, &sw, &sh) && tw == W && th == H
                 && sw == W && sh == H;
-            fprintf(stderr, "[backend-smoke] mode-height: crop with a 640x480 mode, metal"
-                    " target %ux%u shown %ux%u (want 640x480, 640x480) %s\n", tw, th, sw, sh,
-                    ok ? "PASS" : "FAIL");
+            fprintf(stderr, "[backend-smoke] mode-height: crop with a 640x480 mode, %s"
+                    " target %ux%u shown %ux%u (want 640x480, 640x480) %s\n", P->name, tw, th,
+                    sw, sh, ok ? "PASS" : "FAIL");
         }
 #endif
         f += !ok;
@@ -2031,9 +2120,9 @@ static int mode_height_cases(const struct nv2a_pb_backend *gpu)
             M(0x0130, 0);
         }
         ok = b ? mh_is("grow", 2, MH_A, W, H, W * 4u) : 1;
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
         if (!b)
-            ok = nv2a_pb_metal_shown(MH_A, &tw, &th, &sw, &sh) && tw == W && th == H
+            ok = P->shown(MH_A, &tw, &th, &sw, &sh) && tw == W && th == H
                 && sw == W && sh == H;
 #endif
         in = mh_px(!b, MH_A, 10, 10) & 0x00FFFFFFu;
@@ -2045,7 +2134,7 @@ static int mode_height_cases(const struct nv2a_pb_backend *gpu)
                     ok ? "PASS" : "FAIL");
         else
             fprintf(stderr, "[backend-smoke] mode-height: 320x240 clip under a 640x480 mode,"
-                    " metal target %ux%u shown %ux%u, (10,10) %06X (400,300) %06X %s\n",
+                    " gpu target %ux%u shown %ux%u, (10,10) %06X (400,300) %06X %s\n",
                     tw, th, sw, sh, in, out, ok ? "PASS" : "FAIL");
         f += !ok;
         sc_display(0);
@@ -2170,9 +2259,9 @@ static int mode_height_cases(const struct nv2a_pb_backend *gpu)
             M(0x0130, 0);
         }
         ok = mh_is("pass-1 pick", 122, MH_O, 320, 240, W * 4u);
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
         if (!b)
-            ok &= nv2a_pb_metal_shown(MH_O, &tw, &th, &sw, &sh) && tw == 320 && th == 240
+            ok &= P->shown(MH_O, &tw, &th, &sw, &sh) && tw == 320 && th == 240
                 && sw == 320 && sh == 240;
 #endif
         if (b)
@@ -2182,7 +2271,7 @@ static int mode_height_cases(const struct nv2a_pb_backend *gpu)
                     ok ? "PASS" : "FAIL");
         else
             fprintf(stderr, "[backend-smoke] mode-height: offscreen 320x240 with the mode at an"
-                    " undrawn buffer, metal target %ux%u shown %ux%u (want 320x240, 320x240)"
+                    " undrawn buffer, gpu target %ux%u shown %ux%u (want 320x240, 320x240)"
                     " %s\n", tw, th, sw, sh, ok ? "PASS" : "FAIL");
         f += !ok;
         surf_clip(MH_O, 0, 0, W, H);
@@ -2225,13 +2314,18 @@ int main(int argc, char **argv)
     const char *dump = getenv("RECOMP_SMOKE_DUMP");
     const struct nv2a_pb_backend *gpu = NULL;
     uint32_t *cpu_px, *gpu_px;
-    int sc, k = 0, failures = 0;
+    int sc, k = 0, failures = 0, late = 0;
     int guard = argc > 1 && !strcmp(argv[1], "guard");
     int noalias = argc > 1 && !strcmp(argv[1], "noalias");
+    int lose = argc > 1 && !strcmp(argv[1], "lose");
 
     setvbuf(stderr, NULL, _IONBF, 0);
     if (!which)
+#ifdef __APPLE__
         which = "metal";
+#else
+        which = "gles";
+#endif
     build_xbe(xbe, sizeof xbe);
     if (!xbox_MemoryLayoutInit(xbe, sizeof xbe)) {
         fprintf(stderr, "[backend-smoke] FAIL: guest memory init\n");
@@ -2239,25 +2333,49 @@ int main(int argc, char **argv)
     }
     /* The index limit is the walker's alone (CPU path), so it runs before
      * the backend check: a host without a GPU backend still checks it. */
-    if (!guard && !noalias && overflow_case()) {
+    if (lose && strcasecmp(which, "gles")) {
+        fprintf(stderr, "[backend-smoke] lose: a gles case; '%s' skipped\n", which);
+        return 77;
+    }
+    if (!guard && !noalias && !lose && overflow_case()) {
         fprintf(stderr, "[backend-smoke] FAIL: index limit\n");
         failures++;
     }
-    if (!guard && !noalias && snap_case()) {
+    if (!guard && !noalias && !lose && snap_case()) {
         fprintf(stderr, "[backend-smoke] FAIL: screen snap\n");
         failures++;
     }
-    if (!guard && !noalias)
+    if (!guard && !noalias && !lose)
         failures += edge_case(nv2a_pb_cpu_backend(), "cpu");
     /* So is the CPU clear box. */
-    if (!guard && !noalias && clip_cpu_cases()) {
+    if (!guard && !noalias && !lose && clip_cpu_cases()) {
         fprintf(stderr, "[backend-smoke] FAIL: CPU clip clear or clear rect\n");
         failures++;
     }
 #ifdef __APPLE__
-    if (!strcasecmp(which, "metal"))
+    if (!strcasecmp(which, "metal")) {
         gpu = nv2a_pb_metal_backend();
+        P = &s_metal_probe;
+    }
 #endif
+#ifdef XBOXRECOMP_PB_GLES
+    if (!strcasecmp(which, "gles")) {
+        /* gles_lose is read at the first flip: set before any. */
+        if (lose)
+            recomp_env_set(RENV_GLES_LOSE, "3");
+        /* The occlusion scenes compare exact counts, which Android's
+         * default (no settle wait) does not promise: wait for them, as the
+         * deterministic runs do. */
+        if (!recomp_env(RENV_OCC_SETTLE_US))
+            recomp_env_set(RENV_OCC_SETTLE_US, "1000000");
+        gpu = nv2a_pb_gles_backend();
+        P = &s_gles_probe;
+        if (!gpu)
+            fprintf(stderr, "[backend-smoke] gles: %s\n", nv2a_pb_gles_why());
+    }
+#endif
+    if (!gpu && lose)
+        return 77;
     if (!gpu) {
         if (!guard && !noalias && border_cases(NULL)) {
             fprintf(stderr, "[backend-smoke] FAIL: CPU border colour\n");
@@ -2274,7 +2392,11 @@ int main(int argc, char **argv)
     if (!cpu_px || !gpu_px)
         return 1;
     make_textures();
-#ifdef __APPLE__
+#ifdef SMOKE_PROBE
+    if (guard && strcmp(P->name, "metal")) {
+        fprintf(stderr, "[backend-smoke] fb_guard: a Metal option; %s skipped\n", P->name);
+        return 77;
+    }
     if (guard) {
         recomp_env_set(RENV_METAL_FB_GUARD, "1");
         if (!run(nv2a_pb_cpu_backend(), SC_CLEAR_QUAD, cpu_px, 0))
@@ -2296,47 +2418,83 @@ int main(int argc, char **argv)
     (void)noalias;
 #endif
 
-    for (sc = 0; sc < SC_COUNT; sc++) {
+    /* The executor applies RECOMP_PB_BACKEND at its first method (gles by
+     * default in an Android GLES build), replacing the backend set before
+     * it. The CPU-only cases above send that method in the plain run; `lose`
+     * skips them, so without this the first scene's CPU reference was drawn
+     * by gles and clear_quad failed before the loss. A NO_OPERATION with
+     * parameter 0 draws nothing. */
+    M(0x0100, 0);
+
+    for (sc = 0; sc < SC_COUNT * (lose ? 2 : 1); sc++) {
         char path[512];
-        if (!run(nv2a_pb_cpu_backend(), sc, cpu_px, k++)
-                || !run(gpu, sc, gpu_px, k++)) {
+        int sn = sc % SC_COUNT;
+        if (!run(nv2a_pb_cpu_backend(), sn, cpu_px, k++)
+                || !run(gpu, sn, gpu_px, k++)) {
             failures++;
+            late += sc >= SC_COUNT;
             continue;
         }
         if (dump) {
-            snprintf(path, sizeof path, "%s%s_cpu.bmp", dump, s_scene_name[sc]);
+            snprintf(path, sizeof path, "%s%s_cpu.bmp", dump, s_scene_name[sn]);
             write_bmp(path, cpu_px);
-            snprintf(path, sizeof path, "%s%s_gpu.bmp", dump, s_scene_name[sc]);
+            snprintf(path, sizeof path, "%s%s_gpu.bmp", dump, s_scene_name[sn]);
             write_bmp(path, gpu_px);
         }
         {
-            int same = compare(s_scene_name[sc], cpu_px, gpu_px);
-            int pc = probes_ok(sc, "cpu", cpu_px), pg = probes_ok(sc, "gpu", gpu_px);
-            if (!same || !pc || !pg)
+            int same = compare(s_scene_name[sn], cpu_px, gpu_px);
+            int pc = probes_ok(sn, "cpu", cpu_px), pg = probes_ok(sn, "gpu", gpu_px);
+            if (!same || !pc || !pg) {
                 failures++;
+                late += sc >= SC_COUNT;
+            }
         }
     }
     nv2a_pb_set_backend(NULL);
-#ifdef __APPLE__
-    if (gpu == nv2a_pb_metal_backend()) {
+#ifdef XBOXRECOMP_PB_GLES
+    if (lose) {
+        /* The loss after the third flip, then every scene again on the new
+         * context, from guest memory: all identical. The scene whose frame
+         * the loss took before it was read back may differ (a reset loses
+         * what nothing wrote back); no other in the first pass. */
+        int ok = nv2a_pb_gles_losses() == 1 && !late && failures <= 1;
+        fprintf(stderr, "[backend-smoke] gles_lose: %llu context loss(es) (want 1), %d scene"
+                " failure(s) before the second pass (want at most 1), %d after (want 0) %s\n",
+                (unsigned long long)nv2a_pb_gles_losses(), failures - late, late,
+                ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+#endif
+#ifdef SMOKE_PROBE
+    if (gpu) {
         int f = clip_cases(gpu, cpu_px, gpu_px);
+        /* gles_caps=floor has no border clamp: a border reads the edge
+         * texel there, by design (gles-backend D2). */
+        const char *caps = recomp_env(RENV_GLES_CAPS);
+        int no_border = !strcmp(P->name, "gles") && caps && !strcasecmp(caps, "floor");
         if (f)
             fprintf(stderr, "[backend-smoke] FAIL: %d clip-extent cases\n", f);
         failures += f;
         failures += occ_case(gpu);
-        f = border_cases(gpu);
+        if (no_border)
+            fprintf(stderr, "[backend-smoke] border colour: gles_caps=floor clamps to the"
+                    " edge, cases skipped\n");
+        f = no_border ? 0 : border_cases(gpu);
         if (f)
             fprintf(stderr, "[backend-smoke] FAIL: %d border colour cases\n", f);
         failures += f;
+#ifdef __APPLE__
         /* The scenes above compiled their combiners at the pinned MSL 3.0:
          * at the OS default (4.1 on macOS 27) each costs about 100 ms more
          * and a new view stalls for it (first-sight shader stalls). Before
          * macOS 13 the options carry no version (0) and there is no pin. */
-        if (nv2a_pb_metal_msl_version() && nv2a_pb_metal_msl_version() != 0x30000) {
+        if (gpu == nv2a_pb_metal_backend() && nv2a_pb_metal_msl_version()
+                && nv2a_pb_metal_msl_version() != 0x30000) {
             fprintf(stderr, "[backend-smoke] FAIL: Metal shaders compile at MSL 0x%x,"
                     " not the pinned 3.0\n", nv2a_pb_metal_msl_version());
             failures++;
         }
+#endif
         /* The basic shader's CLIPPLANE stage-0 kill: probes only (see
          * scene_clipplane). */
         if (!run(gpu, SC_CLIPBASIC, gpu_px, k++) || !probes_ok(SC_CLIPBASIC, "gpu", gpu_px)) {
@@ -2344,7 +2502,7 @@ int main(int argc, char **argv)
             failures++;
         }
     }
-    if (gpu == nv2a_pb_metal_backend() && run(nv2a_pb_cpu_backend(), SC_CLEAR_QUAD, cpu_px, 0)) {
+    if (gpu && run(nv2a_pb_cpu_backend(), SC_CLEAR_QUAD, cpu_px, 0)) {
         int f = writeback_cases(gpu, cpu_px, gpu_px);
         if (f)
             fprintf(stderr, "[backend-smoke] FAIL: %d write-back checks\n", f);
@@ -2363,8 +2521,8 @@ int main(int argc, char **argv)
 #endif
     /* Last: they set a display mode and fill the table (scanout_cases). */
     failures += scanout_cases();
-#ifdef __APPLE__
-    failures += mode_height_cases(gpu == nv2a_pb_metal_backend() ? gpu : NULL);
+#ifdef SMOKE_PROBE
+    failures += mode_height_cases(gpu);
 #else
     failures += mode_height_cases(NULL);
 #endif

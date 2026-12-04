@@ -64,6 +64,8 @@
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 void nv2a_pb_exec_walk_end(void);
+void nv2a_pb_exec_prologue_state(uint32_t *methods, int *batch_pure,
+                                 int *fence_ref_next, uint32_t *held);
 uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                           const uint32_t *p, uint32_t n);
 
@@ -94,11 +96,15 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 #define LIGHT_CTL   0x0294u     /* SET_LIGHT_CONTROL, bit 16 local eye */
 #define SPECULAR    0x03B8u     /* SET_SPECULAR_ENABLE */
 #define LIGHT_MASK  0x03BCu     /* SET_LIGHT_ENABLE_MASK, 2 bits a light, 3 spot */
+#define DEPTH_MASK  0x035Cu     /* SET_DEPTH_MASK */
+#define BLEND_EQ    0x0350u     /* SET_BLEND_EQUATION */
+#define BREAK_VB    0x1710u     /* BREAK_VERTEX_BUFFER_CACHE */
 
 #define MAX_DRAWS 16
 static struct {
     uint32_t prim, n, batches;
     uint32_t cull, front;       /* the faces the executor drew with */
+    int dmask;                  /* and the depth mask */
     uint16_t idx[64];
 } s_draw[MAX_DRAWS];
 static int s_draws;
@@ -112,6 +118,7 @@ static void rec_on_draw(const struct nv2a_pb_draw *d)
         s_draw[s_draws].batches = d->batches;
         s_draw[s_draws].cull = nv2a_pb_vsh_state()->cull_face;
         s_draw[s_draws].front = nv2a_pb_vsh_state()->front_face;
+        s_draw[s_draws].dmask = nv2a_pb_vsh_state()->depth_mask;
         memcpy(s_draw[s_draws].idx, d->idx,
                (d->idx_count < 64 ? d->idx_count : 64) * sizeof *d->idx);
     }
@@ -482,6 +489,71 @@ int main(int argc, char **argv)
     nv2a_pb_exec_walk_end();
     check("walk end: the held chain is drawn",
           s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, chain, 15));
+
+    /* Writes held back between batches (merge_defer): depth writes turned
+     * on and straight back off between flakes, as BLiNX 1's snow does. */
+    {
+        uint32_t m0, m1, held;
+        int pure, fref;
+
+        M(DEPTH_MASK, 0);
+        M(BLEND_EQ, 0x8006);
+        nv2a_pb_exec_prologue_state(&m0, &pure, &fref, &held);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(DEPTH_MASK, 1);
+        M(DEPTH_MASK, 0);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BREAK_VB, 0);
+        M(BLEND_EQ, 0x8006);
+        batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+        check("defer: writes that change nothing keep the chain held", s_draws == 0);
+        M(BLEND, 0);
+        check("defer: one TRIANGLES draw with the depth mask it had",
+              s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, chain, 15)
+              && s_draw[0].batches == 3 && s_draw[0].dmask == 0);
+        nv2a_pb_exec_prologue_state(&m1, &pure, &fref, &held);
+        check("defer: a held-back write is counted once", m1 - m0 == 14);
+
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(DEPTH_MASK, 1);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 4);
+        M(BLEND, 0);
+        check("defer: a write that changes the state ends the chain first",
+              s_draws == 2 && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+              && s_draw[0].dmask == 0 && s_draw[1].dmask == 1);
+
+        M(DEPTH_MASK, 0);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(DEPTH_MASK, 1);
+        M(BLEND, 0);
+        check("defer: another method draws the chain, then the write lands",
+              s_draws == 1 && s_draw[0].dmask == 0
+              && nv2a_pb_vsh_state()->depth_mask == 1);
+
+        M(DEPTH_MASK, 0);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(DEPTH_MASK, 1);
+        nv2a_pb_exec_walk_end();
+        check("defer: the walk's end draws the chain, then the write lands",
+              s_draws == 1 && s_draw[0].dmask == 0
+              && nv2a_pb_vsh_state()->depth_mask == 1);
+
+        M(DEPTH_MASK, 0);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(DEPTH_MASK, 1);
+        batch(NV_PRIM_QUADS, 20, 4);
+        M(BLEND, 0);
+        check("defer: another primitive draws each with its own depth mask",
+              s_draws == 2 && s_draw[0].dmask == 0 && s_draw[1].dmask == 1);
+        M(DEPTH_MASK, 0);
+    }
 
     M(COLOR_OFF, 0x00100000u);
     M(TEX0_OFF, 0x00100000u);

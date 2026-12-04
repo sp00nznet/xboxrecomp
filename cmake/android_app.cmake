@@ -115,6 +115,11 @@ function(xboxrecomp_android_app target)
     # NDK r30's default; said here so any loader page size maps it. The
     # runtime refuses pages that are not 4 KB on its own (D4).
     target_link_options(${target} PRIVATE -Wl,-z,max-page-size=16384)
+    # The game is a library here, so every call between its own functions
+    # (the recompiled code's ~4.5k direct callees, the runtime's) went
+    # through a PLT stub, as if another library could replace them. None
+    # can: bind them inside libmain.so.
+    target_link_options(${target} PRIVATE -Wl,-Bsymbolic-functions)
 
     set(w ${CMAKE_CURRENT_BINARY_DIR}/${target}_apk)
     if(NOT PROJECT_VERSION)
@@ -132,6 +137,11 @@ function(xboxrecomp_android_app target)
         set(XBR_MIN_SDK 30)
     endif()
     set(XBR_TARGET_SDK ${XBOXRECOMP_ANDROID_TARGET_SDK})
+    if(XBOXRECOMP_PB_GLES)
+        set(XBR_GLES_VERSION 0x00030000)
+    else()
+        set(XBR_GLES_VERSION 0x00020000)
+    endif()
     if(XBOXRECOMP_ANDROID_DEBUGGABLE)
         set(XBR_DEBUGGABLE true)
     else()

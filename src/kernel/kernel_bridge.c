@@ -599,6 +599,53 @@ static void host_cpus_from_env(void)
     fflush(stderr);
 }
 
+/* Host thread placement by role on hosts whose cores differ (phones: two
+ * or so big cores beside small ones, by sysfs cpu_capacity). Left to
+ * itself the scheduler gave BLiNX 1's guest workers (one of them a busy
+ * `while (!flag) count++` loop, at the title's own +2 priority) and the
+ * window loop the big cores, and the walker ran on the small ones; with the
+ * guest workers on the small cores the Mali phone's demo went from 28.9 to
+ * 30.0 flips/s, the game's cap (gles-backend P4 continued). Forcing the
+ * walker or guest-main onto the big cores did worse (27.3, 27.0): the
+ * scheduler places them well once the workers are out of the way.
+ * RECOMP_DEBUG=thread_place=<role>:big|little[+<role>:...] sets it (roles
+ * as logged here: guest-main, guest-worker, nv2a-ack, sdl-main, ...);
+ * =none places nothing. Default: guest-worker:little on Android, nothing
+ * elsewhere. */
+static void thread_place(const char *role)
+{
+#if defined(__linux__)
+    const char *e = recomp_env(RENV_THREAD_PLACE), *at;
+    size_t n = strlen(role);
+    DWORD_PTR set;
+    int big;
+
+#if defined(__ANDROID__)
+    if (!e)
+        e = "guest-worker:little";
+#endif
+    if (!e)
+        return;
+    for (at = strstr(e, role); at; at = strstr(at + 1, role))
+        if ((at == e || at[-1] == '+') && at[n] == ':')
+            break;
+    if (!at)
+        return;
+    big = !strncmp(at + n + 1, "big", 3);
+    set = xbox_host_cpus_by_capacity(big);
+    if (!set)
+        fprintf(stderr, "[THREAD] thread_place %s: no %s cores here\n", role,
+                big ? "big" : "little");
+    else if (!SetThreadAffinityMask(GetCurrentThread(), set))
+        fprintf(stderr, "[THREAD] thread_place %s: refused\n", role);
+    else
+        fprintf(stderr, "[THREAD] thread_place %s: cpus 0x%lX (%s)\n", role,
+                (unsigned long)set, big ? "big" : "little");
+#else
+    (void)role;
+#endif
+}
+
 void xbox_log_thread_role(const char *role, uint32_t routine)
 {
     static DWORD main_tid;   /* the thread that logged process-main */
@@ -621,6 +668,7 @@ void xbox_log_thread_role(const char *role, uint32_t routine)
      * process comm, so renaming it to guest-main breaks pgrep and ps. */
     if (GetCurrentThreadId() != main_tid)
         thread_set_os_name(os);
+    thread_place(role);
     if (routine)
         fprintf(stderr, "[THREAD] tid=%lu role=%s routine=0x%08X\n",
                 (unsigned long)GetCurrentThreadId(), role, routine);

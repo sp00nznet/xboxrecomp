@@ -47,6 +47,7 @@ set(KERNEL_SOURCES
     nv2a_pb_scan.c
     nv2a_pb_exec.c
     nv2a_pb_cost.c
+    nv2a_census.c
     nv2a_flip_hold.c
     nv2a_kick_wake.c
     nv2a_backend_common.c

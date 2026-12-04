@@ -128,6 +128,26 @@ if(XBOXRECOMP_DXVK_NATIVE)
     target_compile_definitions(recomp_env PUBLIC XBOXRECOMP_DXVK_NATIVE)
 endif()
 
+# POSIX: the OpenGL ES 3 backend (openspec gles-backend), RECOMP_PB_BACKEND=gles.
+# ON builds src/d3d/nv2a_pb_gles.c and its EGL host over the vendored glad
+# loaders (third_party/glad): EGL and GLES are dlopen()ed at run time, so
+# nothing links them and a host without them (the Mac) builds and stays on
+# the CPU rasteriser. OFF (the default) builds as before; Android, where
+# it is the GPU path (gles-backend D3, P3), defaults ON.
+if(ANDROID)
+    set(_xbr_gles_default ON)
+else()
+    set(_xbr_gles_default OFF)
+endif()
+option(XBOXRECOMP_PB_GLES "POSIX: build the OpenGL ES 3 backend (RECOMP_PB_BACKEND=gles)"
+    ${_xbr_gles_default})
+if(XBOXRECOMP_PB_GLES)
+    if(WIN32)
+        message(FATAL_ERROR "XBOXRECOMP_PB_GLES is for POSIX hosts")
+    endif()
+    target_compile_definitions(recomp_env PUBLIC XBOXRECOMP_PB_GLES)
+endif()
+
 # iOS and iPadOS: xboxrecomp_ios_app(), which makes a title's executable the
 # app and gives it the toolkit's entry (src/platform/ios_host.m).
 if(IOS)

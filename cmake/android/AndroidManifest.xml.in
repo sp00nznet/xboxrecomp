@@ -9,8 +9,9 @@
 
     <uses-sdk android:minSdkVersion="@XBR_MIN_SDK@" android:targetSdkVersion="@XBR_TARGET_SDK@" />
 
-    <!-- SDL's renderer draws the CPU rasteriser's frames through GLES 2. -->
-    <uses-feature android:glEsVersion="0x00020000" />
+    <!-- SDL's renderer presents through GLES 2; a GLES build's backend
+         (XBOXRECOMP_PB_GLES) draws with GLES 3.0. -->
+    <uses-feature android:glEsVersion="@XBR_GLES_VERSION@" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />

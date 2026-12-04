@@ -484,6 +484,9 @@ static void ao_items(void)
     if (pb_backend_is("cpu")) {
         s_ao[0].note = "no effect on CPU";
         s_ao[0].help = "The CPU renderer does not draw it; Metal and Direct3D 11 do";
+    } else if (pb_backend_is("gles")) {
+        s_ao[0].note = "no effect on GLES";
+        s_ao[0].help = "The OpenGL ES renderer does not draw it yet; Metal and Direct3D 11 do";
     }
 }
 
@@ -3134,6 +3137,8 @@ static void build_rows(void)
         char said[160];
         if (pb_backend_is("cpu"))
             info("CPU path", "pack ignored");
+        else if (pb_backend_is("gles"))
+            info("GLES path", "pack ignored");
         slot_row("textures.pack");
         if (s_pack_more)
             info("More packs", "%d not shown", s_pack_more);
