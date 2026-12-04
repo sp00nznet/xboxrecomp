@@ -614,14 +614,73 @@ uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
     return 0;
 }
 
+/* The front end's method queue while it is trapped.
+ *
+ * On an idle voice the front end traps (SE2FE_IDLE_VOICE) and DirectSound's
+ * interrupt routine takes the voice out of its list -- reading the list top
+ * or the voice before it and writing the link past it -- then resumes the
+ * front end through FECTL. The hardware runs no method meanwhile: the
+ * title's methods wait in the PIO FIFO. Here they ran at once, on the
+ * title's own thread, beside the routine on another host thread (the
+ * console had one CPU, so the two never overlapped there). A VOICE_ON that
+ * put a new voice at the top of a list between the routine's read of the
+ * top and its write lost the voice: active, in no list, never played. JSRF
+ * lost its level music that way: the BGM's ADX stream voice dropped out,
+ * the decoder stopped, and after five seconds ADX's stall watchdog closed
+ * the stream for good. So while trapped the methods queue, and resuming the
+ * front end runs them in order. s_fe_lock makes "trapped? run : queue"
+ * one step against the trap being set and the queue being drained. */
+#define FE_QUEUE_MAX 4096
+static SRWLOCK  s_fe_lock = SRWLOCK_INIT;
+static uint32_t s_feq[FE_QUEUE_MAX][2];
+static int      s_feq_n;
+static unsigned s_feq_total, s_feq_peak;
+
+static bool fe_trapped(MCPXAPUState *d)
+{
+    return (*(volatile uint32_t *)&d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+           == NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+}
+
 void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
                         unsigned int size)
 {
     MCPXAPUState *d = (MCPXAPUState *)opaque;
     (void)size;
 
-    /* Dispatch known methods through fe_method */
-    fe_method(d, (uint32_t)addr, (uint32_t)val);
+    AcquireSRWLockExclusive(&s_fe_lock);
+    if (fe_trapped(d) && s_feq_n < FE_QUEUE_MAX) {
+        s_feq[s_feq_n][0] = (uint32_t)addr;
+        s_feq[s_feq_n][1] = (uint32_t)val;
+        s_feq_n++;
+        s_feq_total++;
+        if ((unsigned)s_feq_n > s_feq_peak)
+            s_feq_peak = (unsigned)s_feq_n;
+    } else {
+        if (s_feq_n == FE_QUEUE_MAX) {
+            static int warned;
+            if (!warned++)
+                fprintf(stderr, "[APU] front end trapped with %d methods queued;"
+                                " running the rest at once\n", s_feq_n);
+        }
+        fe_method(d, (uint32_t)addr, (uint32_t)val);
+    }
+    ReleaseSRWLockExclusive(&s_fe_lock);
+}
+
+/* FECTL was written: if the front end runs again, the methods the title
+ * sent while it was trapped run now, in order. */
+void mcpx_apu_fe_resumed(MCPXAPUState *d)
+{
+    int i;
+
+    AcquireSRWLockExclusive(&s_fe_lock);
+    if (s_feq_n && !fe_trapped(d)) {
+        for (i = 0; i < s_feq_n; i++)
+            fe_method(d, s_feq[i][0], s_feq[i][1]);
+        s_feq_n = 0;
+    }
+    ReleaseSRWLockExclusive(&s_fe_lock);
 }
 
 /* ============================================================
@@ -1743,6 +1802,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         next = voice_list_regs[list].next;
 
         d->regs[current] = d->regs[top];
+        uint16_t prev = 0xFFFF;
 
         for (int i = 0; d->regs[current] != 0xFFFF; i++) {
             if (i >= MCPX_HW_MAX_VOICES) {
@@ -1753,9 +1813,45 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             uint16_t v = (uint16_t)d->regs[current];
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
 
-            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+            /* A voice linked to itself. DirectSound's idle-voice routine
+             * (JSRF sub_001A2E2E) takes a stopped buffer's voices out by
+             * pointing the voice before them past them and linking each to
+             * itself. When the voice before was not the one it took for the
+             * predecessor -- the list and DirectSound's own order had come
+             * apart -- the removed voice stayed reachable, and the walk went
+             * round it for ever: it was the only idle voice the trap ever
+             * reached, the idle voices behind it never reported, and the
+             * title spun waiting on one of them (JSRF froze after minutes of
+             * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
+             * cut out of the list here, as the routine meant; an active one
+             * ends the walk. */
+            if (d->regs[next] == v) {
+                d->regs[next] = 0xFFFF;
+                if (idle) {
+                    static unsigned healed;
+                    AcquireSRWLockExclusive(&s_fe_lock);
+                    if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
+                        if (prev == 0xFFFF)
+                            d->regs[top] = 0xFFFF;
+                        else
+                            voice_set_mask(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                                           0xFFFF);
+                        if (++healed <= 20)
+                            fprintf(stderr, "[APU] list %d: idle voice %04X links to itself"
+                                            " but is still listed after %04X: unlinked (%u)\n",
+                                    list, v, prev, healed);
+                    }
+                    ReleaseSRWLockExclusive(&s_fe_lock);
+                    break;
+                }
+            }
+
+            if (idle) {
                 if (first_idle == 0xFFFF)
                     first_idle = v;
                 if (past_last && next_idle == 0xFFFF)
@@ -1768,6 +1864,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
             if (v == d->vp.idle_trap_last)
                 past_last = true;
+            prev = v;
             d->regs[current] = d->regs[next];
         }
     }
@@ -1783,11 +1880,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
      * never). */
     {
         uint16_t pick = next_idle != 0xFFFF ? next_idle : first_idle;
-        if (pick != 0xFFFF
-                && (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
-                       != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-            fe_method(d, SE2FE_IDLE_VOICE, pick);
-            d->vp.idle_trap_last = pick;
+        if (pick != 0xFFFF) {
+            /* Under s_fe_lock: a title method is either done before the trap
+             * or queued behind it (mcpx_apu_vp_write). */
+            AcquireSRWLockExclusive(&s_fe_lock);
+            if (!fe_trapped(d)) {
+                fe_method(d, SE2FE_IDLE_VOICE, pick);
+                d->vp.idle_trap_last = pick;
+            }
+            ReleaseSRWLockExclusive(&s_fe_lock);
         }
     }
 
