@@ -30,6 +30,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "mkb_input.h"
+#include "input_map.h"      /* key names for look_hold */
 
 #include <windows.h>
 #include <stdio.h>
@@ -46,9 +47,11 @@ typedef struct {
     long   full;        /* mouse counts for full throw, per poll     */
     int    invert_y;    /* invert the vertical aim axis              */
     int    swap_sticks; /* mouse aims with the left stick instead    */
+    int    keys;        /* 0: mouse movement only, no keys/buttons   */
+    int    look_vk;     /* aim only while this VK is held; 0: always */
 } MkbConfig;
 
-static MkbConfig s_cfg = { 1.0, 0.18, 1.0, 8, 0, 0 };
+static MkbConfig s_cfg = { 1.0, 0.18, 1.0, 8, 0, 0, 1, 0 };
 
 /* One "key=value" line; returns 1 when the key was recognised. */
 static int mkb_apply_kv(const char *key, const char *val)
@@ -68,6 +71,18 @@ static int mkb_apply_kv(const char *key, const char *val)
         s_cfg.invert_y = atoi(val) != 0;
     } else if (!strcmp(key, "swap_sticks")) {
         s_cfg.swap_sticks = atoi(val) != 0;
+    } else if (!strcmp(key, "keys")) {
+        s_cfg.keys = atoi(val) != 0;
+    } else if (!strcmp(key, "look_hold")) {
+        /* A key or mouse button by name ("mouse3", "v"); empty or "none"
+         * aims all the time, as before. */
+        int vk = xbox_InputMap_KeyFromName(val);
+        if (vk > 0)
+            s_cfg.look_vk = vk;
+        else if (!*val || !strcmp(val, "none"))
+            s_cfg.look_vk = 0;
+        else
+            fprintf(stderr, "  [MKB] look_hold: no key called %s\n", val);
     } else {
         return 0;
     }
@@ -83,6 +98,8 @@ static void mkb_load_config(void)
         "RECOMP_MKB_FULL", "full",
         "RECOMP_MKB_INVERT_Y",  "invert_y",
         "RECOMP_MKB_SWAP_STICKS", "swap_sticks",
+        "RECOMP_MKB_KEYS", "keys",
+        "RECOMP_MKB_LOOK_HOLD", "look_hold",
         NULL
     };
     char path[MAX_PATH];
@@ -135,8 +152,13 @@ static void mkb_load_config(void)
  * with InterlockedAdd, the poll takes everything with Exchange(0). */
 static volatile LONG s_dx, s_dy;
 static volatile LONG s_wheel;        /* wheel steps since last poll   */
-static volatile LONG s_mouse_btn;    /* 1 L, 2 R, 4 M, 8 X1, 16 X2    */
+/* Mouse buttons, 1 L, 2 R, 4 M, 8 X1, 16 X2: held now, and pressed since
+ * the last poll. The poll reads both, so a button held across polls stays
+ * down and a click shorter than a poll is still seen once. */
+static volatile LONG s_mouse_held;
+static volatile LONG s_mouse_btn;
 static volatile unsigned char s_vk_down[256];
+#define MK_VK(k)  ((unsigned)(k) < 256 && s_vk_down[(k)])
 
 static volatile LONG s_active = 1;   /* F9 toggles this               */
 static volatile LONG s_thread_up;
@@ -144,6 +166,61 @@ static volatile LONG s_thread_up;
 /* F9 is read on the input thread, so the toggle works even while the
  * game is stalled on the poll side. */
 #define MKB_TOGGLE_VK  VK_F9
+
+/* The held state of a VK as this layer sees it: raw keys, or a mouse
+ * button's bit for VK_LBUTTON..VK_XBUTTON2. */
+static int mkb_vk_held(int vk, LONG btn)
+{
+    switch (vk) {
+    case VK_LBUTTON:  return (btn & 1) != 0;
+    case VK_RBUTTON:  return (btn & 2) != 0;
+    case VK_MBUTTON:  return (btn & 4) != 0;
+    case VK_XBUTTON1: return (btn & 8) != 0;
+    case VK_XBUTTON2: return (btn & 16) != 0;
+    }
+    return MK_VK(vk);
+}
+
+void mkb_note_mouse(long dx, long dy, unsigned short flags, short wheel)
+{
+    static const struct { USHORT down, up; LONG bit; } k[] = {
+        { RI_MOUSE_LEFT_BUTTON_DOWN,   RI_MOUSE_LEFT_BUTTON_UP,   1 },
+        { RI_MOUSE_RIGHT_BUTTON_DOWN,  RI_MOUSE_RIGHT_BUTTON_UP,  2 },
+        { RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 4 },
+        { RI_MOUSE_BUTTON_4_DOWN,      RI_MOUSE_BUTTON_4_UP,      8 },
+        { RI_MOUSE_BUTTON_5_DOWN,      RI_MOUSE_BUTTON_5_UP,      16 },
+    };
+    int i;
+
+    for (i = 0; i < 5; i++) {
+        if (flags & k[i].down) {
+            InterlockedOr(&s_mouse_held, k[i].bit);
+            InterlockedOr(&s_mouse_btn, k[i].bit);
+        }
+        if (flags & k[i].up)
+            InterlockedAnd(&s_mouse_held, ~k[i].bit);
+    }
+    /* look_hold: movement made while its key is up is dropped as it
+     * arrives, not kept for later, or pressing the key would jerk the
+     * view by everything moved since the last poll. */
+    if (s_cfg.look_vk && !mkb_vk_held(s_cfg.look_vk, s_mouse_held))
+        dx = dy = 0;
+    if (dx) InterlockedAdd(&s_dx, dx);
+    if (dy) InterlockedAdd(&s_dy, dy);
+    if (wheel)
+        InterlockedAdd(&s_wheel, wheel / WHEEL_DELTA);
+}
+
+void mkb_note_key(unsigned vk, int down)
+{
+    if (vk && vk < 256)
+        s_vk_down[vk] = down ? 1 : 0;
+}
+
+void mkb_set_option(const char *key, const char *value)
+{
+    mkb_apply_kv(key, value);
+}
 
 static void mkb_handle_raw(HRAWINPUT h)
 {
@@ -158,34 +235,14 @@ static void mkb_handle_raw(HRAWINPUT h)
     if (ri->header.dwType == RIM_TYPEMOUSE) {
         const RAWMOUSE *m = &ri->data.mouse;
 
-        if (!(m->usFlags & MOUSE_MOVE_ABSOLUTE)) {
-            if (m->lLastX) InterlockedAdd(&s_dx, m->lLastX);
-            if (m->lLastY) InterlockedAdd(&s_dy, m->lLastY);
-        }
-        if (m->usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)
-            InterlockedOr(&s_mouse_btn, 1);
-        if (m->usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP)
-            InterlockedAnd(&s_mouse_btn, ~1);
-        if (m->usButtonFlags & RI_MOUSE_RIGHT_BUTTON_DOWN)
-            InterlockedOr(&s_mouse_btn, 2);
-        if (m->usButtonFlags & RI_MOUSE_RIGHT_BUTTON_UP)
-            InterlockedAnd(&s_mouse_btn, ~2);
-        if (m->usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_DOWN)
-            InterlockedOr(&s_mouse_btn, 4);
-        if (m->usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_UP)
-            InterlockedAnd(&s_mouse_btn, ~4);
-        if (m->usButtonFlags & RI_MOUSE_BUTTON_4_DOWN)
-            InterlockedOr(&s_mouse_btn, 8);
-        if (m->usButtonFlags & RI_MOUSE_BUTTON_4_UP)
-            InterlockedAnd(&s_mouse_btn, ~8);
-        if (m->usButtonFlags & RI_MOUSE_BUTTON_5_DOWN)
-            InterlockedOr(&s_mouse_btn, 16);
-        if (m->usButtonFlags & RI_MOUSE_BUTTON_5_UP)
-            InterlockedAnd(&s_mouse_btn, ~16);
-        if (m->usButtonFlags & RI_MOUSE_WHEEL) {
-            SHORT d = (SHORT)m->usButtonData;
-            InterlockedAdd(&s_wheel, d / WHEEL_DELTA);
-        }
+        if (!(m->usFlags & MOUSE_MOVE_ABSOLUTE))
+            mkb_note_mouse(m->lLastX, m->lLastY, m->usButtonFlags,
+                           (m->usButtonFlags & RI_MOUSE_WHEEL)
+                               ? (SHORT)m->usButtonData : 0);
+        else
+            mkb_note_mouse(0, 0, m->usButtonFlags,
+                           (m->usButtonFlags & RI_MOUSE_WHEEL)
+                               ? (SHORT)m->usButtonData : 0);
     } else if (ri->header.dwType == RIM_TYPEKEYBOARD) {
         const RAWKEYBOARD *k = &ri->data.keyboard;
         UINT vk = k->VKey;
@@ -199,12 +256,7 @@ static void mkb_handle_raw(HRAWINPUT h)
                 fflush(stderr);
             }
         }
-        if (vk && vk < 256) {
-            if (k->Message == WM_KEYDOWN || k->Message == WM_SYSKEYDOWN)
-                s_vk_down[vk] = 1;
-            else
-                s_vk_down[vk] = 0;
-        }
+        mkb_note_key(vk, k->Message == WM_KEYDOWN || k->Message == WM_SYSKEYDOWN);
     }
 }
 
@@ -312,23 +364,29 @@ static int game_is_foreground(void)
  * end up clicking other apps' title bars. */
 static void mkb_manage_cursor(int capture)
 {
-    static int hidden;          /* how many ShowCursor(FALSE) we owe  */
+    static int captured;        /* hidden and clipped by us           */
     static unsigned long last;
 
     unsigned long now = GetTickCount();
-    if (now - last < 500 && (capture ? hidden : !hidden) == 0)
-        return;
-    last = now;
 
     if (capture) {
-        RECT r;
-        HWND fg = GetForegroundWindow();
-        if (fg && GetWindowRect(fg, &r))
-            ClipCursor(&r);
-        if (hidden < 5) { ShowCursor(FALSE); hidden++; }
-    } else {
-        if (hidden > 0) { ShowCursor(TRUE); hidden--; }
+        /* On the change at once; then the clip again now and then, as
+         * the window can move or resize under it. */
+        if (!captured || now - last >= 500) {
+            RECT r;
+            HWND fg = GetForegroundWindow();
+            if (fg && GetWindowRect(fg, &r))
+                ClipCursor(&r);
+            last = now;
+        }
+        if (!captured) {
+            ShowCursor(FALSE);
+            captured = 1;
+        }
+    } else if (captured) {
+        ShowCursor(TRUE);
         ClipCursor(NULL);
+        captured = 0;
     }
 }
 
@@ -354,17 +412,9 @@ static void mkb_aim_vector(double ax, double ay, SHORT *out_x, SHORT *out_y)
     *out_y = (SHORT)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
 }
 
-#define MK_VK(k)  ((unsigned)(k) < 256 && s_vk_down[(k)])
 
 int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
-    SHORT aim_x = 0, aim_y = 0, mov_x = 0, mov_y = 0;
-    WORD b = 0;
-    BYTE analog[8];
-    LONG dx, dy, wheel, btn;
-    int any = 0, i;
-    static DWORD packet;
-
     if (!pState || dwPort != 0 || !mkb_enabled())
         return 0;
     if (!s_thread_up)
@@ -383,14 +433,40 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         InterlockedExchange(&s_dy, 0);
         return 0;
     }
-    mkb_manage_cursor(1);
+    /* With look_hold the pointer is the player's until they hold the key:
+     * hidden and kept in the window only while looking. */
+    mkb_manage_cursor(!s_cfg.look_vk || mkb_vk_held(s_cfg.look_vk, s_mouse_held));
+    return mkb_poll(pState);
+}
+
+int mkb_poll(XBOX_INPUT_STATE *pState)
+{
+    SHORT aim_x = 0, aim_y = 0, mov_x = 0, mov_y = 0;
+    WORD b = 0;
+    BYTE analog[8];
+    LONG dx, dy, wheel, btn;
+    int any = 0, i;
+    static DWORD packet;
 
     dx    = InterlockedExchange(&s_dx, 0);
     dy    = InterlockedExchange(&s_dy, 0);
     wheel = InterlockedExchange(&s_wheel, 0);
-    btn   = InterlockedExchange(&s_mouse_btn, 0);
+    btn   = InterlockedExchange(&s_mouse_btn, 0) | s_mouse_held;
 
     memset(analog, 0, sizeof analog);
+
+    /* ---- mouse: aim ---- */
+    if (dx || dy) {
+        double ax =  (double)dx / (double)s_cfg.full;
+        double ay = -(double)dy / (double)s_cfg.full;
+        if (s_cfg.invert_y) ay = -ay;
+        mkb_aim_vector(ax, ay, &aim_x, &aim_y);
+    }
+
+    /* keys=0: keys and mouse buttons belong to another layer (keyboard.c's
+     * bindings); this one only aims. */
+    if (!s_cfg.keys)
+        goto merge;
 
     /* ---- mouse buttons, as the Xbox pad sees them ---- */
     if (btn & 0x01) analog[XBOX_BUTTON_RTRIGGER] = 255;  /* fire      */
@@ -408,13 +484,9 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
         if (mx || my) mkb_aim_vector(mx / 100.0, my / 100.0, &mov_x, &mov_y);
     }
 
-    /* ---- mouse: aim ---- */
-    if (dx || dy) {
-        double ax =  (double)dx / (double)s_cfg.full;
-        double ay = -(double)dy / (double)s_cfg.full;
-        if (s_cfg.invert_y) ay = -ay;
-        mkb_aim_vector(ax, ay, &aim_x, &aim_y);
-    }
+    /* ---- wheel / middle button: cycle weapon ---- */
+    if (wheel || (btn & 0x04))
+        analog[XBOX_BUTTON_Y] = 255;
 
     /* ---- keyboard: buttons (Black's layout) ---- */
     if (MK_VK(VK_SPACE))  analog[XBOX_BUTTON_A]     = 255; /* use/jump */
@@ -433,10 +505,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     if (MK_VK(VK_LEFT))  b |= XBOX_GAMEPAD_DPAD_LEFT;
     if (MK_VK(VK_RIGHT)) b |= XBOX_GAMEPAD_DPAD_RIGHT;
 
-    /* ---- wheel / middle button: cycle weapon ---- */
-    if (wheel || (btn & 0x04))
-        analog[XBOX_BUTTON_Y] = 255;
-
+merge:
     /* ---- merge on top of whatever the host pad produced ---- */
     if (b)        { pState->Gamepad.wButtons |= b; any = 1; }
     for (i = 0; i < 8; i++) {
