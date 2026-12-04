@@ -36,12 +36,40 @@ A v5 recolour entry (`XRTP_FLAG_RECOLOUR`, below) is keyed by the first term
 alone, the index plane's hash (`nv2a_stage_plane_hash`), and serves every
 palette of that plane. Lookup order for a 2D upload (`nv2a_stage_pack_find`):
 the full hash's exact entry first, then, for a P8 texture and only when the
-pack holds a recolour entry, the plane hash's recolour entry. A pack without
-recolour entries never computes a plane hash. The texture caches stay keyed
+pack holds a recolour entry, the plane hash's recolour entry, then the
+level-0 key below. A pack without recolour entries never computes a plane
+hash. The texture caches stay keyed
 by the full hash, so a (plane, palette) is recoloured when it goes up and
 then hits the cache like any texture until that cache evicts it. A plane
 whose palette keeps changing (a palette fade or cycle) is not recoloured: see
 "Volatile palettes" below.
+
+### Level-0 key
+
+A game's load often rebuilds the small levels of a file's chain: it
+re-encodes the levels under 4x4, generates the levels a short file lacks, or
+binds fewer levels than the file has (the draw's `MAX_LOD`). The full hash of
+such an upload is in no file, but its level 0 is the file's own bytes. So
+after the exact and recolour lookups miss, a mipped swizzled or DXT upload
+that is not a cube map is looked up once more by the hash of level 0 alone
+(`nv2a_stage_top_hash`: `nv2a_stage_hash` over `nv2a_tex_extent(.., 1)`, a P8
+texture's palette folded in as above). A pack built from the game's files
+keys each file texture by that hash, which for a one-level upload is its
+full hash already, so the same entry serves every chain the game builds on
+that level 0. The entry's own texels and levels are what goes up, as for an
+exact hit; the aspect check is the same. An exact entry whose class is
+switched off (the Textures page, `nv2a_tex_pack_set_kind_enabled`) is no
+miss: that texture stays stock rather than take the level-0 entry of a class
+still on (`nv2a_tex_pack_holds`).
+
+The hash runs only on an exact miss, so a stock run (no pack) and a texture
+the pack serves exactly never pay for it. The texture caches stay keyed by
+the full hash. A hit counts in the pack's hits and, apart, in its level-0
+hits (`nv2a_tex_pack_top_hits`: the backends' 600-flip `textures.pack:`
+line, the Textures page). `RECOMP_DEBUG=tex_pack_exact` turns the fallback
+off, for A/B. The format is unchanged: any pack's keys are looked up this
+way, and a pack keyed by level 0 works on a runtime without the fallback
+wherever the game uploads one level.
 
 Test vector, shared with the CLI's Python port: the 1034 bytes `0..255`
 four times followed by `xboxrecomp` hash to `0x0B060D91FB09F186`; the

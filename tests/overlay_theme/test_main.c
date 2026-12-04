@@ -55,6 +55,7 @@ static int fails;
 int xbox_PacingMode(void) { return 1; }
 unsigned nv2a_host_render_scale(void) { return 2; }
 uint64_t nv2a_tex_pack_hits(void) { return 7; }
+uint64_t nv2a_tex_pack_top_hits(void) { return 3; }
 uint64_t nv2a_tex_pack_miss_total(void) { return 7; }
 
 /* enhance_theme.c's config and folders, set per case. */

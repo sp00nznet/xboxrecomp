@@ -986,6 +986,9 @@ declares `OriginalSize` in its uniform block) is not a read.
   ([texture-dump.md](../formats/texture-dump.md)).
 - **`RECOMP_DEBUG=tex_pack_keep`.** Keeps a pack entry's payload in RAM after
   its GPU upload, under the 512 MB budget, instead of freeing it, for A/B.
+- **`RECOMP_DEBUG=tex_pack_exact`.** Looks pack entries up by the full texel
+  hash only, without the level-0 fallback
+  ([texture-pack.md](../formats/texture-pack.md), "Level-0 key"), for A/B.
 - **`RECOMP_DEBUG=pack_mip_bias=x`.** The LOD bias, -2 to 2, of a pack entry
   marked `XRTP_FLAG_MIP_BLEND` under a guest texture of one level (default
   -0.5), for A/B ([texture-pack.md](../formats/texture-pack.md)).

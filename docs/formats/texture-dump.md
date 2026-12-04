@@ -20,7 +20,9 @@ would replace that texture. A P8 texture's hash has its palette folded in
 (`nv2a_stage_hash`), so an entry built from its dump replaces that one palette:
 the same indices under another palette are another hash and another dump.
 Its sidecar also names the index plane's own hash (`plane_hash`), the key of
-a recolour pack entry that serves every palette.
+a recolour pack entry that serves every palette. A mipped texture's sidecar
+names the hash of its level 0 alone (`top_hash`), the key a pack built from
+the game's files has for it (texture-pack.md, "Level-0 key").
 
 ## Files
 
@@ -116,6 +118,11 @@ entry, so a dumped texture goes into a pack unchanged.
   texture-pack.md), 16 hex digits written like `hash`; `palette_argb` is the palette bound at the upload, one
   string of 8 hex digits (`AARRGGBB`) per entry, `palette_len` entries (256 at
   most). Older dumps lack both.
+- `top_hash`: the hash of level 0 alone (`nv2a_stage_top_hash`), before
+  `wrap_u`, for a swizzled or DXT texture of more than one level that is not
+  a cube map; the pack's level-0 key. Absent otherwise (a one-level upload's
+  `hash` is that hash already) and in older dumps, where a reader matches
+  level 0's decoded texels instead.
 - `wrap_u`, `wrap_v`: `wrap`, `mirror`, `clamp_edge`, `border`, `clamp`, as
   sampled.
 - `min_filter`: `point`, `linear`, `point_mip_point`, `linear_mip_point`,

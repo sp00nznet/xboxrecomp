@@ -91,6 +91,8 @@ struct nv2a_tex_pack_palettes {
     int      vol, any;
 };
 static uint64_t  s_hits;
+static uint64_t  s_top_hits;
+static int       s_exact_only;   /* RECOMP_DEBUG=tex_pack_exact */
 
 /* Read entries, most recently used at the head, and their payload bytes. */
 static struct nv2a_tex_pack_entry *s_lru_head, *s_lru_tail;
@@ -248,6 +250,7 @@ void nv2a_tex_pack_unload(void)
     s_rc_set = 0;
     s_bc3_count = 0;
     s_hits = 0;
+    s_top_hits = 0;
     memset(s_miss, 0, sizeof s_miss);
     s_miss_n = s_miss_next = 0;
     __atomic_store_n(&s_miss_total, 0, __ATOMIC_RELAXED);
@@ -632,6 +635,26 @@ uint64_t nv2a_tex_pack_hits(void)
     return s_hits;
 }
 
+uint64_t nv2a_tex_pack_top_hits(void)
+{
+    return s_top_hits;
+}
+
+void nv2a_tex_pack_count_top_hit(void)
+{
+    s_top_hits++;
+}
+
+void nv2a_tex_pack_set_exact_only(int exact)
+{
+    s_exact_only = exact;
+}
+
+int nv2a_tex_pack_exact_only(void)
+{
+    return s_exact_only;
+}
+
 static void set_mask(unsigned m)
 {
     if (atomic_exchange_explicit(&s_mask, m, memory_order_relaxed) != m)
@@ -705,6 +728,16 @@ struct nv2a_tex_pack_entry *nv2a_tex_pack_find(uint64_t hash, uint32_t guest_w,
         return NULL;
     s_hits++;
     return e;
+}
+
+int nv2a_tex_pack_holds(uint64_t hash, uint32_t guest_w, uint32_t guest_h)
+{
+    unsigned m = atomic_load_explicit(&s_mask, memory_order_relaxed);
+    struct nv2a_tex_pack_entry *e;
+    if (!(m & PACK_ON))
+        return 0;
+    e = lookup(hash, guest_w, guest_h);
+    return e && !(e->flags & XRTP_FLAG_RECOLOUR);
 }
 
 void nv2a_tex_pack_flip(void)

@@ -1460,6 +1460,18 @@ uint64_t nv2a_stage_plane_hash(const uint8_t *mem, const struct nv2a_stage *t)
                          NV2A_TEX_HASH_SEED);
 }
 
+uint64_t nv2a_stage_top_hash(const uint8_t *mem, const struct nv2a_stage *t)
+{
+    uint32_t top;
+    /* A one-level upload's full hash is this one already; a cube map has
+     * no pack entry; a linear texture's pitch-based bytes are one level. */
+    if (t->levels < 2 || t->cube
+            || !(d3d8_format_dxt_block_bytes(t->color) || d3d8_format_is_swizzled(t->color)))
+        return 0;
+    top = nv2a_tex_extent(t->color, t->width, t->height, t->pitch, 1);
+    return top ? nv2a_stage_hash(mem, t, top) : 0;
+}
+
 struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struct nv2a_stage *t,
                                                  uint64_t hash)
 {
@@ -1467,6 +1479,21 @@ struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struc
     if (!e && t->color == NV2A_TEX_P8 && !t->cube && nv2a_tex_pack_recolour_count())
         e = nv2a_tex_pack_find_recolour(nv2a_stage_plane_hash(mem, t),
                                         nv2a_stage_palette_hash(mem, t), t->width, t->height);
+    /* The full hash covers every level the stage binds, but a game's load
+     * often rebuilds the small levels of a file's chain (re-encodes those
+     * under 4x4, or generates the levels a short file lacks), and the LOD
+     * clamp of each draw decides how many levels are hashed. Level 0 is the
+     * file's own bytes in all of these, so on a miss the hash of level 0
+     * alone names the file texture a pack keys from the disc. Only on an
+     * exact miss, so a texture the pack already serves, and every stock
+     * run, never pays for it. An exact entry of a class switched off is no
+     * miss: the owner wants that texture stock, and its level-0 key may name
+     * an entry of a class still on. */
+    if (!e && !nv2a_tex_pack_exact_only() && !nv2a_tex_pack_holds(hash, t->width, t->height)) {
+        uint64_t top = nv2a_stage_top_hash(mem, t);
+        if (top && (e = nv2a_tex_pack_find(top, t->width, t->height)) != NULL)
+            nv2a_tex_pack_count_top_hit();
+    }
     return e;
 }
 

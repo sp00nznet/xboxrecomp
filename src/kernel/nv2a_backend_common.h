@@ -2361,12 +2361,19 @@ uint64_t nv2a_stage_hash(const uint8_t *mem, const struct nv2a_stage *t, uint32_
  * plane ^ palette * 31. A 2D stage only: a cube map is never recoloured. */
 uint64_t nv2a_stage_plane_hash(const uint8_t *mem, const struct nv2a_stage *t);
 uint64_t nv2a_stage_palette_hash(const uint8_t *mem, const struct nv2a_stage *t);
+/* The hash of level 0 alone, as nv2a_stage_hash takes it (a P8 texture's
+ * palette folded in): the key a pack built from the game's files has for
+ * a texture whose load rebuilt its small levels, and the dump sidecar's
+ * `top_hash`. 0 when it would add nothing: a one-level upload (its full
+ * hash is this one), a cube map, a linear texture. */
+uint64_t nv2a_stage_top_hash(const uint8_t *mem, const struct nv2a_stage *t);
 struct nv2a_tex_pack_entry;
 /* The pack entry for a 2D stage whose full hash is `hash`: the exact entry
  * first (the one a dump of this very palette built), then, for a P8 texture
  * and a pack holding recolour entries, the recolour entry of its index
- * plane. NULL when neither; without a recolour entry in the pack this is
- * nv2a_tex_pack_find and no plane hash is computed. */
+ * plane, then the entry keyed by level 0 alone (nv2a_stage_top_hash; off
+ * under RECOMP_DEBUG=tex_pack_exact), counted by nv2a_tex_pack_top_hits.
+ * NULL when none. An exact hit computes no other hash. */
 struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struct nv2a_stage *t,
                                                  uint64_t hash);
 /* The entry's payload for stage t: the texels, or for a recolour entry the

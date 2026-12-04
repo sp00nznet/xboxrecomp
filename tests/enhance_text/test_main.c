@@ -44,6 +44,7 @@ static int fails;
 int xbox_PacingMode(void) { return 1; }
 unsigned nv2a_host_render_scale(void) { return 1; }
 uint64_t nv2a_tex_pack_hits(void) { return 0; }
+uint64_t nv2a_tex_pack_top_hits(void) { return 0; }
 uint64_t nv2a_tex_pack_miss_total(void) { return 0; }
 
 /* The first pad's family, for XBOX_PAD_FAMILY_AUTO. */

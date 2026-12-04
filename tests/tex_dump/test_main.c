@@ -46,6 +46,12 @@
  *             guest decode of every level; a palette changing every flip
  *             turns the plane volatile (the guest texels go up, the miss
  *             says why) and it recolours again once quiet
+ *   top       an entry keyed by the hash of a DXT1 chain's level 0 alone
+ *             serves the chain whose small levels the game rebuilt: found
+ *             after the full hash misses, counted as a level-0 hit, never
+ *             under tex_pack_exact, nor for another aspect; the sidecar
+ *             of a mipped DXT upload names that key (`top_hash`), a
+ *             one-level upload's has none
  */
 #include "nv2a_tex_dump.h"
 #include "nv2a_backend_common.h"
@@ -1384,6 +1390,160 @@ static void test_mag_exit_lines(void)
 }
 #endif
 
+/* A v3 pack of one 8x8 raw world entry keyed by `key`. */
+static size_t build_top(uint8_t *buf, uint64_t key)
+{
+    size_t ix = NV2A_TEX_PACK_HDR, pay = ix + NV2A_TEX_PACK_ENTRY, end = pay + 64 * 4;
+    unsigned i;
+    memset(buf, 0, end);
+    memcpy(buf, NV2A_TEX_PACK_MAGIC, 4);
+    buf[4] = 3;
+    buf[8] = 1;
+    buf[12] = 1;
+    buf[16] = (uint8_t)ix;
+    buf[28] = 1u << XRTP_KIND_WORLD;
+    for (i = 0; i < 8; i++)
+        buf[ix + i] = (uint8_t)(key >> (i * 8));
+    buf[ix + 8] = 8; buf[ix + 12] = 8; buf[ix + 16] = 1; buf[ix + 20] = XRTP_KIND_WORLD;
+    buf[ix + 24] = (uint8_t)pay;
+    for (i = 0; i < 64 * 4; i++)
+        buf[pay + i] = 0xEE;
+    return end;
+}
+
+static void test_top(void)
+{
+    static uint8_t mem[0x2000];
+    uint8_t pack[NV2A_TEX_PACK_HDR + NV2A_TEX_PACK_ENTRY + 64 * 4];
+    /* DXT1 (0x0C) 8x8, three levels: 32 + 8 + 8 bytes. */
+    struct nv2a_stage t = stage(0x1000, 0x0C, 8, 8, 3), one = stage(0x1000, 0x0C, 8, 8, 1);
+    struct nv2a_stage wide = stage(0x1000, 0x0C, 16, 4, 3);
+    uint64_t top, full, rebuilt;
+    uint32_t texels[64 + 16 + 4] = { 0 };
+    char err[128] = "", name[64], want[64], *b;
+    unsigned i;
+    FILE *f;
+
+    for (i = 0; i < 48; i++)
+        mem[0x1000 + i] = (uint8_t)(i * 29 + 3);
+    top = nv2a_tex_hash(mem + 0x1000, 32, NV2A_TEX_HASH_SEED);
+    full = nv2a_stage_hash(mem, &t, 48);
+    CHECK(nv2a_stage_hash(mem, &one, 32) == top && full != top);
+    CHECK(nv2a_stage_top_hash(mem, &t) == top && nv2a_stage_top_hash(mem, &one) == 0);
+    /* The dump names level 0's hash, the key a pack from the files has. */
+    nv2a_stage_dump_upload(mem, &t, full, texels);
+    name_of(name, sizeof name, full, "json");
+    b = slurp(name, NULL);
+    CHECK(b != NULL);
+    if (b) {
+        snprintf(want, sizeof want, "\"top_hash\": \"%016llX\",\n", (unsigned long long)top);
+        CHECK(strstr(b, want) != NULL);
+        free(b);
+    }
+    nv2a_stage_dump_upload(mem, &one, top, texels);
+    name_of(name, sizeof name, top, "json");
+    b = slurp(name, NULL);
+    CHECK(b != NULL && strstr(b, "top_hash") == NULL);
+    free(b);
+    f = fopen("tex_dump_top.pack", "wb");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fwrite(pack, 1, build_top(pack, top), f);
+    fclose(f);
+    CHECK(nv2a_tex_pack_load("tex_dump_top.pack", err, sizeof err) == 1);
+    /* The one-level upload is the exact key; no level-0 hit counted. */
+    CHECK(nv2a_stage_pack_find(mem, &one, top) != NULL);
+    CHECK(nv2a_tex_pack_top_hits() == 0);
+    /* The game rebuilt the small levels: the full hash is new, level 0 is
+     * the file's. */
+    mem[0x1000 + 40] ^= 0x55;
+    rebuilt = nv2a_stage_hash(mem, &t, 48);
+    CHECK(rebuilt != full);
+    CHECK(nv2a_stage_pack_find(mem, &t, rebuilt) != NULL);
+    CHECK(nv2a_tex_pack_top_hits() == 1);
+    /* Another aspect over the same level-0 bytes is another texture. */
+    CHECK(nv2a_stage_pack_find(mem, &wide, nv2a_stage_hash(mem, &wide, 48)) == NULL);
+    /* A changed level 0 misses. */
+    mem[0x1000] ^= 1;
+    CHECK(nv2a_stage_pack_find(mem, &t, nv2a_stage_hash(mem, &t, 48)) == NULL);
+    mem[0x1000] ^= 1;
+    nv2a_tex_pack_set_exact_only(1);
+    CHECK(nv2a_stage_pack_find(mem, &t, rebuilt) == NULL);
+    nv2a_tex_pack_set_exact_only(0);
+    CHECK(nv2a_tex_pack_top_hits() == 1);
+    nv2a_tex_pack_unload();
+    remove("tex_dump_top.pack");
+}
+
+/* Two 8x8 one-level entries, sorted by hash: an exact (text) and a level-0
+ * (world) one, as a pack holds a dump's chain beside its file's key. */
+static size_t build_two(uint8_t *buf, uint64_t exact, uint64_t top)
+{
+    size_t ix = NV2A_TEX_PACK_HDR, pay = ix + 2 * NV2A_TEX_PACK_ENTRY, end = pay + 2 * 64 * 4;
+    uint64_t key[2];
+    uint32_t kind[2];
+    unsigned i, k;
+    key[0] = exact < top ? exact : top;
+    key[1] = exact < top ? top : exact;
+    kind[0] = key[0] == exact ? XRTP_KIND_TEXT : XRTP_KIND_WORLD;
+    kind[1] = key[1] == exact ? XRTP_KIND_TEXT : XRTP_KIND_WORLD;
+    memset(buf, 0, end);
+    memcpy(buf, NV2A_TEX_PACK_MAGIC, 4);
+    buf[4] = 3;
+    buf[8] = 2;
+    buf[12] = 1;
+    buf[16] = (uint8_t)ix;
+    buf[28] = (uint8_t)((1u << XRTP_KIND_WORLD) | (1u << XRTP_KIND_TEXT));
+    for (k = 0; k < 2; k++) {
+        uint8_t *r = buf + ix + k * NV2A_TEX_PACK_ENTRY;
+        size_t off = pay + k * 64 * 4;
+        for (i = 0; i < 8; i++)
+            r[i] = (uint8_t)(key[k] >> (i * 8));
+        r[8] = 8; r[12] = 8; r[16] = 1; r[20] = (uint8_t)kind[k];
+        r[24] = (uint8_t)off; r[25] = (uint8_t)(off >> 8);
+        for (i = 0; i < 64 * 4; i++)
+            buf[off + i] = (uint8_t)(0x10 + k);
+    }
+    return end;
+}
+
+static void test_exact_wins(void)
+{
+    static uint8_t mem[0x2000];
+    uint8_t pack[NV2A_TEX_PACK_HDR + 2 * NV2A_TEX_PACK_ENTRY + 2 * 64 * 4];
+    struct nv2a_stage t = stage(0x1000, 0x0C, 8, 8, 3);
+    struct nv2a_tex_pack_entry *e;
+    uint64_t top, full;
+    char err[128] = "";
+    unsigned i;
+    FILE *f;
+
+    for (i = 0; i < 48; i++)
+        mem[0x1000 + i] = (uint8_t)(i * 13 + 7);
+    top = nv2a_stage_top_hash(mem, &t);
+    full = nv2a_stage_hash(mem, &t, 48);
+    f = fopen("tex_dump_two.pack", "wb");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fwrite(pack, 1, build_two(pack, full, top), f);
+    fclose(f);
+    CHECK(nv2a_tex_pack_load("tex_dump_two.pack", err, sizeof err) == 2);
+    /* The dumped chain's own entry wins over the file's level-0 one. */
+    e = nv2a_stage_pack_find(mem, &t, full);
+    CHECK(e != NULL && e->kind == XRTP_KIND_TEXT);
+    CHECK(nv2a_tex_pack_top_hits() == 0);
+    /* Its class switched off, the texture stays stock: the fallback does not
+     * hand it the world entry of its level 0. */
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_TEXT, 0);
+    CHECK(nv2a_stage_pack_find(mem, &t, full) == NULL);
+    CHECK(nv2a_tex_pack_top_hits() == 0);
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_TEXT, 1);
+    nv2a_tex_pack_unload();
+    remove("tex_dump_two.pack");
+}
+
 int main(void)
 {
     snprintf(s_dir, sizeof s_dir, "tex_dump_out_%d/a/b", (int)getpid());
@@ -1401,6 +1561,8 @@ int main(void)
     test_p8();
     test_recolour();
     test_recolour_mips();
+    test_top();
+    test_exact_wins();
 #ifndef _WIN32
     test_retry();   /* rename onto a directory fails the POSIX way */
     test_mag_exit_lines();

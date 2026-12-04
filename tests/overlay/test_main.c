@@ -53,6 +53,7 @@ static int fails;
 int xbox_PacingMode(void) { return 1; }
 unsigned nv2a_host_render_scale(void) { return 2; }
 uint64_t nv2a_tex_pack_hits(void) { return 7; }
+uint64_t nv2a_tex_pack_top_hits(void) { return 3; }
 uint64_t nv2a_tex_pack_miss_total(void) { return 7; }
 
 static const char *s_ref_out;
@@ -1091,8 +1092,9 @@ static void test_stats(void)
     CHECK(s.frames == 60, "%u frames in the last second", s.frames);
     CHECK(s.ms_avg > 16.6f && s.ms_avg < 16.7f && s.ms_max < 16.7f, "%.3f ms (max %.3f)",
           s.ms_avg, s.ms_max);
-    CHECK(s.pack_hits == 7 && s.pack_misses == 7, "pack %llu/%llu",
-          (unsigned long long)s.pack_hits, (unsigned long long)s.pack_misses);
+    CHECK(s.pack_hits == 7 && s.pack_top_hits == 3 && s.pack_misses == 7, "pack %llu (%llu)/%llu",
+          (unsigned long long)s.pack_hits, (unsigned long long)s.pack_top_hits,
+          (unsigned long long)s.pack_misses);
     nv2a_stats_use(NV2A_STATS_TITLE, 0);
     CHECK(!nv2a_stats_enabled(), "flag left on");
 }

@@ -561,8 +561,10 @@ static int write_xtd(const struct nv2a_stage *t, uint64_t hash, const uint32_t *
 static void print_facts(FILE *f, uint64_t hash);
 static MagSlot *mag_slot(uint64_t hash, int add);
 
-/* A P8 upload's index plane and live palette (nv2a_tex_dump_upload_p8). */
+/* What only guest memory tells (nv2a_stage_dump_upload): level 0's own
+ * hash, and a P8 upload's index plane and live palette. */
 struct p8_facts {
+    uint64_t top_hash;
     uint64_t plane_hash;
     const uint8_t *plane;
     uint32_t plane_bytes;
@@ -614,8 +616,9 @@ static int write_json(const struct nv2a_stage *t, uint64_t hash, int texels,
 {
     char name[48], tmp[sizeof s_dir + 64], fbuf[8];
     /* The P8 lines: the plane's key and the palette as one hex string, 8
-     * digits (AARRGGBB) per entry; 256 entries at most. */
-    static char p8buf[96 + 8 * 256];
+     * digits (AARRGGBB) per entry; 256 entries at most. Then level 0's
+     * hash, for a mipped upload the pack's fallback would key. */
+    static char p8buf[96 + 8 * 256 + 48];
     const char *fn = fmt_name(t->color);
     uint32_t fl = layout_flags(t);
     FILE *f;
@@ -629,6 +632,11 @@ static int write_json(const struct nv2a_stage *t, uint64_t hash, int texels,
         for (i = 0; i < n; i++)
             k += snprintf(p8buf + k, sizeof p8buf - (size_t)k, "%08X", p8->pal[i]);
         snprintf(p8buf + k, sizeof p8buf - (size_t)k, "\",\n");
+    }
+    if (p8 && p8->top_hash) {
+        size_t k = strlen(p8buf);
+        snprintf(p8buf + k, sizeof p8buf - k, "  \"top_hash\": \"%016llX\",\n",
+                 (unsigned long long)p8->top_hash);
     }
     if (!fn) {
         snprintf(fbuf, sizeof fbuf, "fmt%02X", t->color & 0xFFu);
@@ -717,6 +725,7 @@ void nv2a_tex_dump_upload_p8(const struct nv2a_stage *t, uint64_t hash,
                              const uint32_t *pal, uint32_t pal_len)
 {
     struct p8_facts p8;
+    p8.top_hash = 0;
     p8.plane_hash = plane_hash;
     p8.plane = plane;
     p8.plane_bytes = plane_bytes;
@@ -728,14 +737,22 @@ void nv2a_tex_dump_upload_p8(const struct nv2a_stage *t, uint64_t hash,
 void nv2a_stage_dump_upload(const uint8_t *mem, const struct nv2a_stage *t, uint64_t hash,
                             const uint32_t *levels)
 {
-    if (t->color == NV2A_TEX_P8 && nv2a_tex_dump_wants(t, hash))
-        nv2a_tex_dump_upload_p8(t, hash, levels, nv2a_stage_plane_hash(mem, t),
-                                mem + t->offset,
-                                nv2a_tex_extent(t->color, t->width, t->height, t->pitch,
-                                                t->levels),
-                                (const uint32_t *)(mem + t->palette), t->pal_len);
-    else
-        nv2a_tex_dump_upload(t, hash, levels);
+    struct p8_facts x;
+    /* The extra hashes only for a sidecar about to be written. */
+    if (!nv2a_tex_dump_wants(t, hash)) {
+        dump_upload(t, hash, levels, NULL);
+        return;
+    }
+    memset(&x, 0, sizeof x);
+    x.top_hash = nv2a_stage_top_hash(mem, t);
+    if (t->color == NV2A_TEX_P8) {
+        x.plane_hash = nv2a_stage_plane_hash(mem, t);
+        x.plane = mem + t->offset;
+        x.plane_bytes = nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels);
+        x.pal = (const uint32_t *)(mem + t->palette);
+        x.pal_len = t->pal_len;
+    }
+    dump_upload(t, hash, levels, &x);
 }
 
 static void dump_upload(const struct nv2a_stage *t, uint64_t hash, const uint32_t *levels,

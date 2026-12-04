@@ -6146,8 +6146,9 @@ static void flip_log(uint32_t surface_offset)
     nv2a_tex_dump_flip(s_presents);
     /* With a pack, its hit count every 600 flips, flip trace or not. */
     if (nv2a_tex_pack_count() && s_presents % 600 == 0) {
-        fprintf(stderr, LOGP "textures.pack: %llu hits so far\n",
-                (unsigned long long)nv2a_tex_pack_hits());
+        fprintf(stderr, LOGP "textures.pack: %llu hits so far, %llu by level 0\n",
+                (unsigned long long)nv2a_tex_pack_hits(),
+                (unsigned long long)nv2a_tex_pack_top_hits());
         if (recomp_env(RENV_TEX_PACK_TRACE))
             nv2a_tex_pack_print_misses();
     }

@@ -260,6 +260,7 @@ static void load_tex_pack(const struct nv2a_host_opts *o)
 
     /* Before the "none" return: a pack the menu loads later keeps it too. */
     nv2a_tex_pack_set_keep(recomp_env_on(RENV_TEX_PACK_KEEP));
+    nv2a_tex_pack_set_exact_only(recomp_env_on(RENV_TEX_PACK_EXACT));
     /* The edit pack layers over whatever pack loads, this one or the
      * menu's pick; unset, nothing of it runs (stock). */
     if (xbox_enhance_pack_path(edits, epath, sizeof epath))

@@ -3371,7 +3371,8 @@ static void build_rows(void)
             info("Scale", "%ux, text %ux", nv2a_tex_pack_scale(), nv2a_tex_pack_text_scale());
             info("Block entries", "%u BC1, %u BC3", nv2a_tex_pack_bc1_count(),
                  nv2a_tex_pack_bc3_count());
-            info("Hits", "%llu", (unsigned long long)nv2a_tex_pack_hits());
+            info("Hits", "%llu (%llu by level 0)", (unsigned long long)nv2a_tex_pack_hits(),
+                 (unsigned long long)nv2a_tex_pack_top_hits());
         }
         info("Misses", "%llu", (unsigned long long)nv2a_tex_pack_miss_total());
         miss_rows(4);

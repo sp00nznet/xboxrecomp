@@ -63,6 +63,7 @@ void nv2a_stats_read(struct nv2a_stats_snap *s, uint64_t now_ns)
     for (k = 0; k < NV2A_STAT_COUNT; k++)
         s->count[k] = __atomic_load_n(&nv2a_stats_count_[k], __ATOMIC_RELAXED);
     s->pack_hits = nv2a_tex_pack_hits();
+    s->pack_top_hits = nv2a_tex_pack_top_hits();
     /* The total, not the ring: the ring is the walker's, unlocked. */
     s->pack_misses = nv2a_tex_pack_miss_total();
 

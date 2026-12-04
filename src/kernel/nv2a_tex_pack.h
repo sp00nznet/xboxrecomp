@@ -223,6 +223,14 @@ void nv2a_tex_pack_bump_gen(void);
 FILE *nv2a_tex_pack_fopen(const char *path);
 /* Hits of nv2a_tex_pack_find, for the backends' statistics. */
 uint64_t nv2a_tex_pack_hits(void);
+/* Of those, the hits found by the hash of level 0 alone after the full
+ * hash missed (nv2a_stage_pack_find), for the trace and the stats. */
+uint64_t nv2a_tex_pack_top_hits(void);
+void nv2a_tex_pack_count_top_hit(void);
+/* The level-0 fallback (nv2a_stage_pack_find) is on unless this was set
+ * (RECOMP_DEBUG=tex_pack_exact, for A/B). Kept across unload and load. */
+void nv2a_tex_pack_set_exact_only(int exact);
+int nv2a_tex_pack_exact_only(void);
 
 /* The entry for a texel hash, or NULL. The hash is the one the backend
  * computed for its cache entry and the dump names its files by; a P8
@@ -232,6 +240,11 @@ uint64_t nv2a_tex_pack_hits(void);
  * not taken, nor counted as a hit. A recolour entry is never returned here. */
 struct nv2a_tex_pack_entry *nv2a_tex_pack_find(uint64_t hash, uint32_t guest_w,
                                                uint32_t guest_h);
+/* Whether the pack holds an exact entry for the hash and the guest's aspect,
+ * whatever its kind and whether that kind is switched on: an entry of a
+ * class the owner turned off keeps its texture stock, so the level-0
+ * fallback must not serve it from another entry. Counts no hit. */
+int nv2a_tex_pack_holds(uint64_t hash, uint32_t guest_w, uint32_t guest_h);
 /* The recolour entry for a P8 index plane's hash (nv2a_stage_plane_hash)
  * under the palette whose hash is palette_hash (nv2a_stage_palette_hash),
  * or NULL; the same switches and aspect rule as find, and NULL while the
