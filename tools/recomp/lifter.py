@@ -3238,6 +3238,39 @@ class Lifter:
             f"ecx = 0; }} /* {m} */",
         ]
 
+    def _lift_rep_stos(self, size, m):
+        """Forward fills below the hardware windows go through a host pointer.
+
+        The range is checked in 64 bits, so a fill that wraps the 32-bit
+        address or crosses 0xFD000000 takes the element loop. The windows
+        above that are PAGE_NOACCESS and serviced by a fault handler that
+        decodes ordinary moves; a libc memset or a vectorised store landing
+        in the APU window at 0xFE800000 is a decode failure, not an MMIO
+        write. DF=1 walks downwards and always takes the loop.
+
+        eax, ecx and edi are thread-local globals that the guest stores may
+        alias as far as the compiler knows, so a loop over them reloads all
+        three from TLS on every element. Copying them into locals first lets
+        the fast arm vectorise for any fill value, not just a repeated byte.
+        """
+        bits = size * 8
+        value = {1: "LO8(eax)", 2: "LO16(eax)", 4: "eax"}[size]
+        if size == 1:
+            fill = "  memset((void*)XBOX_PTR(_e), _v, _c);"
+        else:
+            fill = (f"  {{ uint{bits}_t *_p = (uint{bits}_t*)XBOX_PTR(_e); uint32_t _i;"
+                    " for (_i = 0; _i < _c; _i++) _p[_i] = _v; }")
+        return [
+            f"{{ uint32_t _c = ecx, _e = edi; uint{bits}_t _v = {value};",
+            f"if (!g_df && (uint64_t)_e + (uint64_t)_c * {size}u <= 0xFD000000u) {{",
+            fill,
+            f"  edi = _e + _c * {size}u; }}",
+            f"else {{ uint32_t _i; int32_t _st = RECOMP_DF_STEP({size});",
+            f"  for (_i = 0; _i < _c; _i++) MEM{bits}(_e + _i*_st) = _v;",
+            "  edi = _e + _c * _st; }",
+            f"ecx = 0; }} /* {m} */",
+        ]
+
     def _lift_rep_string(self, insn, m):
         # Every one of these steps by RECOMP_DF_STEP(size) rather than a
         # literal, because EFLAGS.DF decides the direction and the block
@@ -3267,24 +3300,11 @@ class Lifter:
         if "movsw" in m:
             return self._lift_rep_movs(2, m)
         if "stosb" in m:
-            return ["if (!g_df) { memset((void*)XBOX_PTR(edi), (uint8_t)eax, ecx); edi += ecx; }",
-                    "else { uint32_t _i; for (_i = 0; _i < ecx; _i++)"
-                    " MEM8(edi - _i) = LO8(eax); edi -= ecx; }",
-                    "ecx = 0; /* rep stosb */"]
+            return self._lift_rep_stos(1, m)
         if "stosd" in m:
-            return [
-                "{ uint32_t _i; int32_t _st = RECOMP_DF_STEP(4);"
-                " for (_i = 0; _i < ecx; _i++) MEM32(edi + _i*_st) = eax;"
-                " edi += ecx * _st; }",
-                "ecx = 0; /* rep stosd */"
-            ]
+            return self._lift_rep_stos(4, m)
         if "stosw" in m:
-            return [
-                "{ uint32_t _i; int32_t _st = RECOMP_DF_STEP(2);"
-                " for (_i = 0; _i < ecx; _i++) MEM16(edi + _i*_st) = LO16(eax);"
-                " edi += ecx * _st; }",
-                "ecx = 0; /* rep stosw */"
-            ]
+            return self._lift_rep_stos(2, m)
         if "cmpsb" in m:
             return self._rep_compare(m, "MEM8(esi)", "MEM8(edi)", 1, True)
         if "scasb" in m:
