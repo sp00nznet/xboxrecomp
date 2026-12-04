@@ -556,6 +556,252 @@ static void pad_script_apply(int pad, uint8_t *out)
     }
 }
 
+/* Pad movies (pad_movie.h): recorded input keyed by the title's own frame
+ * count, for scenario tests.
+ *
+ *   RECOMP_PAD_RECORD=<file>  write every change of every pad's report.
+ *                             F8 writes a checkpoint ("wait cp<n>") and F7 a
+ *                             mark ("mark m<n>"); with RECOMP_GPU_SHOT set,
+ *                             both also ask for a screenshot, the reference
+ *                             a test runner matches or compares against.
+ *                             <file>.wait and <file>.mark do the same from
+ *                             a script: the first word inside names it.
+ *   RECOMP_PAD_MOVIE=<file>   play one back. The movie replaces the host
+ *                             pad's input until it ends; then the host pad
+ *                             works again.
+ *   RECOMP_PAD_SYNC=<dir>     a wait is met once <dir>/<name> exists (the
+ *                             runner creates it when the screen matches).
+ *                             Unset, every wait is met at once.
+ *
+ * A mark asks for a screenshot through RECOMP_GPU_SHOT's trigger file. Every
+ * wait, mark and the end are logged as "PAD-MOVIE:" lines with the frame,
+ * which is what a runner reads. Both polls of the report (the interrupt
+ * endpoint and GET_REPORT) come from the OHCI thread, so there is no lock. */
+#include "pad_movie.h"
+
+extern uint32_t nv2a_pb_exec_flip_count(void);
+extern int xbox_FramebufferKeyDown(int vk);
+
+static int s_movie_init;
+static PadMovie s_movie;
+static int s_movie_on;
+static const char *s_movie_sync;
+static PadMovieRec s_rec;
+static FILE *s_rec_file;
+
+static void movie_touch(const char *path)
+{
+    FILE *f;
+    if (!path || !*path)
+        return;
+    f = fopen(path, "ab");
+    if (f)
+        fclose(f);
+}
+
+static int movie_sync(const char *name, void *user)
+{
+    char path[1024];
+    FILE *f;
+    (void)user;
+    if (!s_movie_sync)
+        return 1;
+    snprintf(path, sizeof path, "%s/%s", s_movie_sync, name);
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    fclose(f);
+    return 1;
+}
+
+static void movie_event(int kind, const char *name, uint32_t frame,
+                        uint32_t seg, void *user)
+{
+    (void)user;
+    fprintf(stderr, "  PAD-MOVIE: %s %s frame %lu (segment %lu)\n",
+            kind == PAD_MOVIE_WAIT ? "wait" : kind == PAD_MOVIE_MARK ? "mark"
+                                                                     : "end",
+            name, (unsigned long)frame, (unsigned long)seg);
+    fflush(stderr);
+    if (kind == PAD_MOVIE_MARK)
+        movie_touch(getenv("RECOMP_GPU_SHOT"));
+}
+
+static void rec_write(const char *line, void *user)
+{
+    (void)user;
+    if (s_rec_file) {
+        fputs(line, s_rec_file);
+        fflush(s_rec_file);     /* the window's close ends the process */
+    }
+}
+
+static void movie_init(void)
+{
+    const char *play = getenv("RECOMP_PAD_MOVIE");
+    const char *rec = getenv("RECOMP_PAD_RECORD");
+
+    s_movie_init = 1;
+    s_movie_sync = getenv("RECOMP_PAD_SYNC");
+    if (s_movie_sync && !*s_movie_sync)
+        s_movie_sync = NULL;
+    if (play && *play) {
+        FILE *f = fopen(play, "rb");
+        char err[160];
+        char *text = NULL;
+        long n = -1;
+        if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0
+            && fseek(f, 0, SEEK_SET) == 0
+            && (text = (char *)malloc((size_t)n + 1)) != NULL) {
+            n = (long)fread(text, 1, (size_t)n, f);
+            text[n] = 0;
+        }
+        if (f)
+            fclose(f);
+        if (!text) {
+            fprintf(stderr, "  PAD-MOVIE: cannot read %s\n", play);
+        } else if (pad_movie_parse(&s_movie, text, err, sizeof err) < 0) {
+            fprintf(stderr, "  PAD-MOVIE: %s: %s\n", play, err);
+        } else {
+            s_movie_on = 1;
+            fprintf(stderr, "  PAD-MOVIE: playing %s (%d lines)%s%s\n", play,
+                    s_movie.n, s_movie_sync ? ", sync dir " : "",
+                    s_movie_sync ? s_movie_sync : "");
+        }
+        free(text);
+    }
+    if (rec && *rec) {
+        s_rec_file = fopen(rec, "wb");
+        if (s_rec_file) {
+            s_rec.write = rec_write;
+            fprintf(stderr, "  PAD-MOVIE: recording to %s (F8 checkpoint,"
+                    " F7 mark)\n", rec);
+        } else {
+            fprintf(stderr, "  PAD-MOVIE: cannot write %s\n", rec);
+        }
+    }
+    fflush(stderr);
+}
+
+static void report_to_movie(const uint8_t *r, PadMovieInput *in)
+{
+    int i;
+    in->digital = r[2];
+    memcpy(in->analog, r + 4, 8);
+    for (i = 0; i < 4; i++)
+        in->axis[i] = (int16_t)(r[12 + 2 * i] | (r[13 + 2 * i] << 8));
+}
+
+static void movie_to_report(const PadMovieInput *in, uint8_t *r)
+{
+    int i;
+    r[2] = in->digital;
+    r[3] = 0;
+    memcpy(r + 4, in->analog, 8);
+    for (i = 0; i < 4; i++) {
+        r[12 + 2 * i] = (uint8_t)((uint16_t)in->axis[i] & 0xFF);
+        r[13 + 2 * i] = (uint8_t)((uint16_t)in->axis[i] >> 8);
+    }
+}
+
+/* The movie's clock: the title's flips when the pushbuffer executor runs
+ * (RECOMP_PB_EXEC), which is the title's own frame count; otherwise host
+ * time in 60ths of a second, which a title that drops frames drifts from
+ * but which still moves. RECOMP_PAD_CLOCK=flips|time picks one. */
+static uint32_t movie_frame(void)
+{
+    static int use_flips = -1;
+    static unsigned long t0;
+    if (use_flips < 0) {
+        const char *c = getenv("RECOMP_PAD_CLOCK");
+        const char *pb = getenv("RECOMP_PB_EXEC");
+        use_flips = c && *c ? strcmp(c, "time") != 0
+                            : (pb && *pb && strcmp(pb, "0") != 0);
+        t0 = (unsigned long)GetTickCount();
+        fprintf(stderr, "  PAD-MOVIE: clock %s\n",
+                use_flips ? "flips" : "time (60 Hz)");
+        fflush(stderr);
+    }
+    if (use_flips)
+        return nv2a_pb_exec_flip_count();
+    return (uint32_t)(((unsigned long)GetTickCount() - t0) * 3u / 50u);
+}
+
+static void pad_movie_apply(int pad, uint8_t *out)
+{
+    uint32_t frame;
+
+    if (!s_movie_init)
+        movie_init();
+    if (!s_movie_on && !s_rec_file)
+        return;
+    frame = movie_frame();
+    if (s_movie_on && pad < PAD_MOVIE_PADS) {
+        PadMovieHooks h = { movie_sync, movie_event, NULL };
+        PadMovieInput in;
+        if (pad_movie_step(&s_movie, frame, &h) == PAD_MOVIE_DONE) {
+            s_movie_on = 0;
+        } else {
+            pad_movie_input(&s_movie, pad, &in);
+            movie_to_report(&in, out);
+        }
+    }
+    if (s_rec_file && pad < PAD_MOVIE_PADS) {
+        static int f7, f8, n_cp, n_mark;
+        static unsigned long last_look;
+        int k7 = xbox_FramebufferKeyDown(0x76), k8 = xbox_FramebufferKeyDown(0x77);
+        char wname[PAD_MOVIE_NAME] = "", mname[PAD_MOVIE_NAME] = "";
+        PadMovieInput in;
+        unsigned long now = (unsigned long)GetTickCount();
+
+        /* <file>.wait / <file>.mark: the same from a script, named by the
+         * trigger's first word if it has one. Looked for ten times a second. */
+        if (now - last_look >= 100) {
+            static const char *const ext[2] = { ".wait", ".mark" };
+            char *names[2] = { wname, mname };
+            int i;
+            last_look = now;
+            for (i = 0; i < 2; i++) {
+                char path[1024];
+                FILE *t;
+                snprintf(path, sizeof path, "%s%s", getenv("RECOMP_PAD_RECORD"),
+                         ext[i]);
+                t = fopen(path, "rb");
+                if (!t)
+                    continue;
+                if (fscanf(t, "%47s", names[i]) != 1 || !names[i][0])
+                    strcpy(names[i], "-");
+                fclose(t);
+                remove(path);
+            }
+        }
+        if ((k8 && !f8) || wname[0]) {
+            char name[PAD_MOVIE_NAME];
+            ++n_cp;
+            if (wname[0] && strcmp(wname, "-") != 0)
+                snprintf(name, sizeof name, "%s", wname);
+            else
+                snprintf(name, sizeof name, "cp%d", n_cp);
+            pad_movie_rec_directive(&s_rec, frame, PAD_MOVIE_WAIT, name);
+            movie_event(PAD_MOVIE_MARK, name, frame, 0, NULL);
+        }
+        if ((k7 && !f7) || mname[0]) {
+            char name[PAD_MOVIE_NAME];
+            ++n_mark;
+            if (mname[0] && strcmp(mname, "-") != 0)
+                snprintf(name, sizeof name, "%s", mname);
+            else
+                snprintf(name, sizeof name, "m%d", n_mark);
+            pad_movie_rec_directive(&s_rec, frame, PAD_MOVIE_MARK, name);
+            movie_event(PAD_MOVIE_MARK, name, frame, 0, NULL);
+        }
+        f7 = k7;
+        f8 = k8;
+        report_to_movie(out, &in);
+        pad_movie_rec_input(&s_rec, frame, pad, &in);
+    }
+}
+
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
@@ -611,6 +857,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     if (xbox_InputGetState((DWORD)pad, &state) != 0) {
         out[2] = synth;
         pad_script_apply(pad, out);
+        pad_movie_apply(pad, out);
         return 20;
     }
 
@@ -628,5 +875,6 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     out[18] = (uint8_t)(g->sThumbRY & 0xFF);
     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
     pad_script_apply(pad, out);
+    pad_movie_apply(pad, out);
     return 20;
 }
