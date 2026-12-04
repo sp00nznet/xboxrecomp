@@ -205,6 +205,29 @@ As binding text (`xbox_InputMap_BindingsFormat`), the same map is
 `left_stick_up = W, Numpad8` and so on: a port that lets the player rebind
 starts from that.
 
+### Rebinding
+
+The player can move any control with `RECOMP_KEY_<CONTROL>`, the control's
+setting name in capitals: `RECOMP_KEY_A=space, mouse1`, `RECOMP_KEY_START=none`.
+A key named there is taken off the control the map gave it, so
+`RECOMP_KEY_A=E` moves E from Black to A rather than pressing both. A port
+that wants its own layout instead of the map hands it to
+`xbox_InputKeyboardSetLayout` as `"name=keys"` strings before the title
+polls; the controls it leaves out are unbound, and the variables still
+apply over it. `xbox_InputKeyboardActiveBindings` gives the result, for a
+port that draws key prompts.
+
+Keys only ever push a stick all the way. `RECOMP_KEY_WALK` names keys that
+hold the keyboard's left stick at `RECOMP_KEY_WALK_SCALE` (default 0.5) of
+full throw while held, for titles that walk below full throw and run at it;
+`RECOMP_KEY_DIAGONAL=round` makes a diagonal no faster than a straight line.
+In a layout these are `walk=`, `walk_scale=` and `diagonal=`.
+
+While the keyboard is a pad the Windows window ignores the keyboard menu
+(`SC_KEYMENU`), so Alt can be bound: otherwise a bare Alt puts the window in
+menu mode and the keys after it stop reaching the game. Alt+F4 and
+Alt+Enter still work.
+
 ## Bindings, remapping and deadzones
 
 `input_map.h` (target `xbox_input_map`) holds the rules a port needs to let a

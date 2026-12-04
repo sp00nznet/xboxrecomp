@@ -8,6 +8,7 @@
  * so a wrong row fails here rather than being compared with itself.
  */
 #include "keyboard.h"
+#include "input_map.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -244,6 +245,108 @@ static void test_presses(void)
           "out-of-range keys read 0");
 }
 
+/* ── 5. the player's bindings: RECOMP_KEY_*, a port's layout, walk ────── */
+
+static const char *const k_env_names[] = {
+    "RECOMP_KEY_A", "RECOMP_KEY_LEFT_STICK_UP", "RECOMP_KEY_WALK",
+    "RECOMP_KEY_WALK_SCALE", "RECOMP_KEY_DIAGONAL", NULL
+};
+
+static void clear_bindings_env(void)
+{
+    for (const char *const *e = k_env_names; *e; e++)
+        set_env(*e, NULL);
+}
+
+static XBOX_GAMEPAD press(const int *vks)
+{
+    XBOX_INPUT_STATE st;
+    xbox_InputKeysClear();
+    for (; *vks; vks++)
+        xbox_InputKeySet(*vks, 1);
+    xbox_InputKeyboardState(&st);
+    return st.Gamepad;
+}
+
+static void test_bindings(void)
+{
+    XBOX_GAMEPAD g;
+
+    /* An override replaces the control's keys: Space is A, Z is nothing. */
+    clear_bindings_env();
+    set_env("RECOMP_KEY_A", "space, mouse1");
+    xbox_InputKeyboardReload();
+    g = press((const int[]){ 0x20, 0 });
+    CHECK(g.bAnalogButtons[0] == 255, "RECOMP_KEY_A=space: A %d", g.bAnalogButtons[0]);
+    g = press((const int[]){ 0x01, 0 });
+    CHECK(g.bAnalogButtons[0] == 255, "RECOMP_KEY_A=mouse1: A %d", g.bAnalogButtons[0]);
+    g = press((const int[]){ 'Z', 0 });
+    CHECK(g.bAnalogButtons[0] == 0, "Z still presses A after the override");
+
+    /* A key moved onto a control leaves the one the map gave it: E is
+     * Black in the map, and must not press both. */
+    set_env("RECOMP_KEY_A", "E");
+    xbox_InputKeyboardReload();
+    g = press((const int[]){ 'E', 0 });
+    CHECK(g.bAnalogButtons[0] == 255, "RECOMP_KEY_A=E: A %d", g.bAnalogButtons[0]);
+    CHECK(g.bAnalogButtons[4] == 0, "RECOMP_KEY_A=E: E still presses Black (%d)",
+          g.bAnalogButtons[4]);
+
+    /* An unknown name is skipped; the rest of the list is kept. */
+    set_env("RECOMP_KEY_A", "nosuchkey, X");
+    xbox_InputKeyboardReload();
+    g = press((const int[]){ 'X', 0 });
+    CHECK(g.bAnalogButtons[0] == 255, "unknown name dropped the list: A %d", g.bAnalogButtons[0]);
+    clear_bindings_env();
+
+    /* A port's layout replaces the map; what it does not name is unbound. */
+    {
+        static const char *const layout[] = {
+            "a=space", "left_stick_up=W", "left_stick_right=D",
+            "walk=lalt", "diagonal=round", NULL
+        };
+        xbox_InputKeyboardSetLayout(layout);
+    }
+    g = press((const int[]){ 'Z', 0 });
+    CHECK(g.bAnalogButtons[0] == 0, "layout: Z (not in it) presses A");
+    g = press((const int[]){ 0x0D, 0 });
+    CHECK(g.wButtons == 0, "layout: Enter (not in it) 0x%04X", g.wButtons);
+    g = press((const int[]){ 'W', 0 });
+    CHECK(g.sThumbLY == 32767, "layout: W LY %d", g.sThumbLY);
+
+    /* Walk holds the stick at half throw. */
+    g = press((const int[]){ 'W', 0xA4, 0 });
+    CHECK(g.sThumbLY == 16383, "walk: LY %d, want 16383", g.sThumbLY);
+    set_env("RECOMP_KEY_WALK_SCALE", "0.25");
+    xbox_InputKeyboardReload();
+    g = press((const int[]){ 'W', 0xA4, 0 });
+    CHECK(g.sThumbLY == 8191, "walk 0.25: LY %d, want 8191", g.sThumbLY);
+
+    /* Round diagonals. */
+    g = press((const int[]){ 'W', 'D', 0 });
+    CHECK(g.sThumbLX == 23169 && g.sThumbLY == 23169, "round: (%d, %d)",
+          g.sThumbLX, g.sThumbLY);
+
+    /* The player's key leaves walk too: Left Alt moved to A. */
+    set_env("RECOMP_KEY_A", "lalt");
+    xbox_InputKeyboardReload();
+    g = press((const int[]){ 'W', 0xA4, 0 });
+    CHECK(g.bAnalogButtons[0] == 255 && g.sThumbLY == 32767,
+          "lalt moved to A: A %d LY %d", g.bAnalogButtons[0], g.sThumbLY);
+
+    /* The active bindings are what a prompt would show. */
+    {
+        InputBindings b;
+        xbox_InputKeyboardActiveBindings(&b);
+        CHECK(b.count[INPUT_A] == 1 && b.key[INPUT_A][0] == 0xA4,
+              "active bindings: A has %d keys", b.count[INPUT_A]);
+    }
+
+    clear_bindings_env();
+    xbox_InputKeyboardSetLayout(NULL);
+    xbox_InputKeysClear();
+}
+
 int main(void)
 {
     test_presses();
@@ -251,6 +354,7 @@ int main(void)
     test_unique();
     test_combos();
     test_enable();
+    test_bindings();
     printf("input_keyboard: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -122,6 +122,23 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out);
  * resolves, and what xbox_InputMap_BindingsFormat writes as text. */
 struct InputBindings;
 void xbox_InputKeyboardBindings(struct InputBindings *b);
+/* The player's bindings: the port's layout, or the map below when it gave
+ * none, with RECOMP_KEY_<CONTROL> applied over it ("RECOMP_KEY_A=space,
+ * mouse1"; control names as input_map.h's xbox_InputMap_ControlName, in
+ * capitals). A key named in such a variable leaves the controls the player
+ * did not set. Also RECOMP_KEY_WALK (keys holding the keyboard's left stick
+ * at RECOMP_KEY_WALK_SCALE of full throw, default 0.5) and
+ * RECOMP_KEY_DIAGONAL (full or round). Read on the first poll. What
+ * xbox_InputKeyboardState resolves; a port drawing key prompts reads it. */
+void xbox_InputKeyboardActiveBindings(struct InputBindings *b);
+/* The port's own layout instead of the map below: a NULL-terminated list of
+ * "name=keys" strings, the names being the controls and walk, walk_scale and
+ * diagonal ("a=space", "walk=lalt", "diagonal=round"). Controls it does not
+ * name are unbound. The strings are kept, not copied. NULL goes back to the
+ * map. Call before the title polls; applies the environment again. */
+void xbox_InputKeyboardSetLayout(const char *const *pairs);
+/* Read the RECOMP_KEY_* variables again (tests, a settings screen). */
+void xbox_InputKeyboardReload(void);
 /* 0 when RECOMP_KEYBOARD is off, else 1 with *out filled by
  * xbox_InputKeyboardState(). */
 int  xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
