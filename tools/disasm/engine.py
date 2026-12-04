@@ -19,7 +19,18 @@ from capstone.x86_const import (
 from capstone import x86_const
 
 from . import config
+from ..recomp.disasm import disasm_lazily
 from .loader import BinaryImage, SectionInfo
+
+
+def _is_far_jump(insn) -> bool:
+    """FF /5, `jmp far [mem]`: a segment and offset, never a compiled tail.
+    Capstone prints it as `jmp ptr [...]`, so the bytes decide."""
+    raw = bytes.fromhex(insn.bytes_hex)
+    i = 0
+    while i < len(raw) and raw[i] in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF2, 0xF3):
+        i += 1
+    return i + 1 < len(raw) and raw[i] == 0xFF and (raw[i + 1] >> 3) & 7 == 5
 
 
 @dataclass
@@ -522,7 +533,7 @@ class DisasmEngine:
 
         added = 0
         overlaps = set()
-        for cs_insn in self._cs.disasm(data[offset:], addr):
+        for cs_insn in disasm_lazily(self._cs, data[offset:], addr):
             if cs_insn.address >= file_end:
                 break
             if cs_insn.address != addr and cs_insn.address in self.instructions:
@@ -577,7 +588,7 @@ class DisasmEngine:
             return None
 
         count = 0
-        for decoded in self._cs.disasm(data, addr):
+        for decoded in disasm_lazily(self._cs, data, addr):
             count += 1
             if count > max_insns:
                 return None
@@ -658,7 +669,7 @@ class DisasmEngine:
             limit = resume + len(data)
             start = resume
             resume = None
-            for decoded in self._cs.disasm(data, start):
+            for decoded in disasm_lazily(self._cs, data, start):
                 count += 1
                 mnemonic = decoded.mnemonic.lower()
                 if mnemonic == "int3":
@@ -714,7 +725,10 @@ class DisasmEngine:
         allow_indirect_tails: an indirect jmp that is not a measured table is
         an exit. True takes any form; "mem" takes a memory operand
         (`jmp [reg + N]`, a vtable slot or a function-pointer field), or a
-        register the body itself wrote, never a bare `jmp reg`.
+        register the body itself wrote, never a bare `jmp reg`; "index"
+        takes only a `jmp [reg*4 + T]` dispatch through a table the sweep
+        did not measure. No mode takes a far jump (FF /5): `jmp ptr [edi]`
+        is what data decodes as, never a compiled tail.
 
         escapes: when given, a direct jmp or jcc out of [lower, upper) to an
         address nobody has proven is not a refusal: the destination is added
@@ -739,7 +753,7 @@ class DisasmEngine:
             # writer defines only its own flags: inc and dec leave CF.
             pending = {"AF", "CF", "OF", "PF", "SF", "ZF"}
             flag = lambda kind, name: getattr(x86_const, f"X86_EFLAGS_{kind}_{name}")
-            for insn in self._cs.disasm(raw[addr - lower:], addr):
+            for insn in disasm_lazily(self._cs, raw[addr - lower:], addr):
                 if (X86_REG_EFLAGS in insn.regs_read
                         and (not insn.eflags or any(
                             insn.eflags & flag("TEST", f) for f in pending))):
@@ -773,6 +787,12 @@ class DisasmEngine:
                 if (allow_indirect_tails
                         and (op.type != "mem" or not op.mem_index
                              or not self.jump_table_entries(op.mem_disp))):
+                    if _is_far_jump(insn):
+                        return False
+                    if allow_indirect_tails == "index" and (
+                            op.type != "mem" or not op.mem_index or op.mem_base
+                            or op.mem_scale != 4 or op.mem_seg):
+                        return False
                     # "mem": `jmp reg` only when the body loaded that
                     # register itself, a handler fetched from a table
                     # (`mov eax, [eax*4+T] ; ... ; jmp eax`). A lone `ff e0`
@@ -803,6 +823,17 @@ class DisasmEngine:
 
         starts = {insn.address for insn in decoded}
         call_ends = {insn.end_address for insn in decoded if insn.is_call}
+        # `call <no-return>; pop esi; int3`: the compiler still restored a
+        # register after a call it did not know was final, then padded. BLiNX
+        # 2's main loop 0x5E410 ends that way (the call is exit()), and its
+        # three `push` immediates were refused for the trap.
+        by_address = {insn.address: insn for insn in decoded}
+        for end in list(call_ends):
+            insn = by_address.get(end)
+            while insn is not None and insn.mnemonic == "pop":
+                end = insn.end_address
+                call_ends.add(end)
+                insn = by_address.get(end)
         branch_targets = {insn.jump_target for insn in decoded if insn.is_branch}
         branch_targets.update(arms)
         end = lower

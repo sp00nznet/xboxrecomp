@@ -29,8 +29,9 @@ from tools.disasm.functions import FunctionDetector  # noqa: E402
 class _Insn:
     def __init__(self, addr, size, mnemonic="mov", target=None,
                  is_ret=False, is_jump=False, is_cond_jump=False,
-                 jump_table=None):
+                 jump_table=None, is_call=False):
         self.address = addr
+        self.is_call = is_call
         self.size = size
         self.end_address = addr + size
         self.mnemonic = mnemonic
@@ -55,9 +56,20 @@ class _Engine:
         return self.entries.get(tbl, [])
 
 
-def _detector(insns, jump_tables=None, entries=None):
+class _Image:
+    """Bytes between the stub instructions: alignment padding."""
+
+    def __init__(self, data=None):
+        self.data = data or {}
+
+    def read_bytes_at_va(self, va, size):
+        return bytes(self.data.get(va + i, 0xCC) for i in range(size))
+
+
+def _detector(insns, jump_tables=None, entries=None, data=None):
     det = FunctionDetector.__new__(FunctionDetector)
     det.engine = _Engine(insns, jump_tables, entries)
+    det.image = _Image(data)
     return det
 
 
@@ -133,6 +145,98 @@ def test_jump_table_past_next_function_is_ignored():
     det = _detector(insns, jump_tables={0x2100: 0x2200})
     end = det._find_function_end(0x2000, next_func=0x2050, sec_end=0x3000)
     assert end == 0x2004, f"expected {0x2004:#x}, got {end:#x}"
+
+
+def test_no_return_call_padding_ends_the_body():
+    # BLiNX 1 0xF9820: a thread body that ends in `call ExitThread; int3`,
+    # then nop padding and the next thread entry, 0xF9860, which nothing
+    # calls directly. Walking on took 0xF9860 in as this body's code.
+    insns = [
+        _Insn(0xF9844, 5, "push"),
+        _Insn(0xF9849, 10),
+        _Insn(0xF9853, 5, "call", is_call=True),
+        _Insn(0xF9858, 1, "int3"),
+        _Insn(0xF9859, 1, "nop"),
+        _Insn(0xF9860, 5),
+        _Insn(0xF9865, 1, "ret", is_ret=True),
+    ]
+    det = _detector(insns)
+    end = det._find_function_end(0xF9844, next_func=None, sec_end=0xFA000)
+    assert end == 0xF9858, f"walked past a no-return call: {end:#x}"
+
+
+def test_pop_between_no_return_call_and_padding_ends_the_body():
+    # BLiNX 2 0x5E410, the main loop: `call exit; pop esi; int3`, a
+    # register restored after a call the compiler did not know was final.
+    insns = [
+        _Insn(0x5E500, 5, "push"),
+        _Insn(0x5E505, 5, "call", is_call=True),
+        _Insn(0x5E50A, 1, "pop"),
+        _Insn(0x5E50B, 1, "int3"),
+        _Insn(0x5E50C, 4, "nop"),
+        _Insn(0x5E510, 5),
+        _Insn(0x5E515, 1, "ret", is_ret=True),
+    ]
+    det = _detector(insns)
+    end = det._find_function_end(0x5E500, next_func=None, sec_end=0x5F000)
+    assert end == 0x5E50B, f"walked past a no-return call: {end:#x}"
+
+
+def test_branch_past_no_return_call_keeps_the_rest():
+    # The same int3, but a branch earlier in the body lands after it: the
+    # code there is this function's, so the walk goes on.
+    insns = [
+        _Insn(0x3000, 2, "jne", target=0x3008, is_cond_jump=True),
+        _Insn(0x3002, 5, "call", is_call=True),
+        _Insn(0x3007, 1, "int3"),
+        _Insn(0x3008, 3),
+        _Insn(0x300B, 1, "ret", is_ret=True),
+    ]
+    det = _detector(insns)
+    end = det._find_function_end(0x3000, next_func=None, sec_end=0x4000)
+    assert end == 0x300C, f"expected the branch target kept, got {end:#x}"
+
+
+def test_table_behind_real_code_is_not_this_jumps():
+    # Breakdown 0xB7F90 ends `jmp <tail>; pop esi; ret; nop`, and an
+    # unrelated switch table sits behind that. The jmp is not a dispatch
+    # through it, so the walk must not step over it into 0xB8000.
+    insns = [
+        _Insn(0xB7FDE, 2, "jne", target=0xB7FE5, is_cond_jump=True),
+        _Insn(0xB7FE0, 5, "jmp", target=0x18C310, is_jump=True),
+        _Insn(0xB7FE5, 1, "pop"),
+        _Insn(0xB7FE6, 1, "ret", is_ret=True),
+        _Insn(0xB7FE7, 1, "nop"),
+        _Insn(0xB8000, 3),
+        _Insn(0xB8003, 1, "ret", is_ret=True),
+    ]
+    det = _detector(insns, jump_tables={0xB7FE8: 0xB7FFC},
+                    data={0xB7FE5: 0x5E, 0xB7FE6: 0xC3, 0xB7FE7: 0x90})
+    end = det._find_function_end(0xB7FDE, next_func=None, sec_end=0xB9000)
+    assert end == 0xB7FE7, f"stepped over a table that is not its own: {end:#x}"
+
+
+def test_table_no_branch_passes_ends_the_body():
+    # Breakdown 0x11CA70: a switch whose arms all sit before the dispatch,
+    # its table after it, then padding and the next function (0x11CB30).
+    insns = [
+        _Insn(0x11CB00, 2, "jmp", target=0x11CB08, is_jump=True),
+        _Insn(0x11CB02, 3),                     # arm 0
+        _Insn(0x11CB05, 1, "ret", is_ret=True),
+        _Insn(0x11CB06, 1, "ret", is_ret=True),  # arm 1
+        _Insn(0x11CB07, 1, "ret", is_ret=True),
+        _Insn(0x11CB08, 3, "cmp"),
+        _Insn(0x11CB0B, 2, "ja", target=0x11CB06, is_cond_jump=True),
+        _Insn(0x11CB0D, 7, "jmp", is_jump=True, jump_table=0x11CB14),
+        # 0x11CB14..0x11CB1C: the table, then the sweep's int3s to 0x11CB30
+        *(_Insn(a, 1, "int3") for a in range(0x11CB1C, 0x11CB30)),
+        _Insn(0x11CB30, 3),
+        _Insn(0x11CB33, 1, "ret", is_ret=True),
+    ]
+    det = _detector(insns, jump_tables={0x11CB14: 0x11CB1C},
+                    entries={0x11CB14: [0x11CB02, 0x11CB06]})
+    end = det._find_function_end(0x11CB00, next_func=None, sec_end=0x11D000)
+    assert end == 0x11CB1C, f"walked past its own table: {end:#x}"
 
 
 if __name__ == "__main__":

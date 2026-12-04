@@ -11,7 +11,9 @@
 #if !defined(_WIN32)
 
 /* Enable memfd_create, MAP_FIXED_NOREPLACE, timegm. Must precede all #includes. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 /* Darwin: exposes memset_s, its explicit_bzero equivalent. */
 #define __STDC_WANT_LIB_EXT1__ 1
 
@@ -36,7 +38,18 @@
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+/* The iOS SDK refuses <mach/mach_vm.h> outright (#error "unsupported"). On a
+ * 64-bit task vm_map is the same call with vm_address_t, which is 64 bits on
+ * arm64, so VM_FLAGS_FIXED keeps its refuse-rather-than-displace meaning. */
+#include <mach/vm_map.h>
+#define mach_vm_map(task, addr, size, mask, flags, obj, off, copy, cur, max, inh) \
+    vm_map((task), (vm_address_t *)(addr), (vm_size_t)(size), (mask), (flags), \
+           (obj), (vm_offset_t)(off), (copy), (cur), (max), (inh))
+#else
 #include <mach/mach_vm.h>
+#endif
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -58,7 +71,6 @@ LONG InterlockedIncrement(volatile LONG *p)        { return __atomic_add_fetch(p
 LONG InterlockedDecrement(volatile LONG *p)        { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
 LONG InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
 LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
-
 LONG InterlockedAnd(volatile LONG *p, LONG v)      { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
 LONG InterlockedOr(volatile LONG *p, LONG v)       { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 
@@ -271,6 +283,11 @@ typedef struct w32_object {
     /* event */
     int             signaled;
     int             manual_reset;
+    unsigned        set_gen;        /* SetEvent/PulseEvent count */
+    int             release_on_set; /* see w32_event_release_on_set */
+    /* An abort event of w32_wait_abortable: the object its thread waits on
+     * now (a reference held), whose waiters a set must wake. */
+    struct w32_object *abort_wait;
 
     /* semaphore */
     long            sem_count;
@@ -313,6 +330,11 @@ typedef struct w32_object {
     int             fd;
     SIZE_T          map_size;
     char           *file_path;
+#if defined(__APPLE__)
+    /* Named memory entry backing a file mapping when shm_open is unavailable
+     * (fd is then -1); MACH_PORT_NULL otherwise. */
+    mach_port_t     mem_entry;
+#endif
 } w32_object;
 
 /* pseudo handles for "current thread"/"current process" */
@@ -523,6 +545,17 @@ BOOL DeleteFileA(LPCSTR path)
 HANDLE GetCurrentThread(void)   { return t_self_obj ? obj_handle(t_self_obj) : PSEUDO_CURRENT_THREAD; }
 HANDLE GetCurrentProcess(void)  { return PSEUDO_CURRENT_PROCESS; }
 
+/* Live fd-backed file handles, for the out-of-descriptors message
+ * (kernel_file.c). The handle table (obj_from_handle) is what keeps a bad
+ * guest value from being dereferenced: INVALID_HANDLE_VALUE or a synthetic
+ * 0xDEAD0001 used to fault on o->kind (BLiNX 2 on a first boot). */
+static volatile LONG s_open_files;
+
+int w32_open_file_handles(void)
+{
+    return (int)InterlockedCompareExchange(&s_open_files, 0, 0);
+}
+
 static w32_object *obj_alloc(w32_kind kind)
 {
     w32_object *o = (w32_object *)calloc(1, sizeof(w32_object));
@@ -542,10 +575,16 @@ static void obj_release(w32_object *o)
     if (InterlockedDecrement(&o->refcount) > 0)
         return;
     if (o->kind == K_FILE) {
+        if (o->handle_id)
+            InterlockedDecrement(&s_open_files);
         if (o->fd >= 0) close(o->fd);
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
+#if defined(__APPLE__)
+        if (o->mem_entry != MACH_PORT_NULL)
+            mach_port_deallocate(mach_task_self(), o->mem_entry);
+#endif
     } else if (o->kind == K_WAITABLE_TIMER) {
         /* Waitable timers: no special cleanup needed */
     }
@@ -564,7 +603,16 @@ HANDLE w32_open_handle(int fd, const char *host_path)
     w32_object *o = obj_alloc(K_FILE);
     o->fd        = fd;
     o->file_path = host_path ? strdup(host_path) : NULL;
-    return obj_handle(o);
+    {
+        HANDLE h = obj_handle(o);
+        if (!h) {
+            /* No table slot: fail the open. The release closes the fd. */
+            obj_release(o);
+            return NULL;
+        }
+        InterlockedIncrement(&s_open_files);
+        return h;
+    }
 }
 
 int w32_handle_fd(HANDLE h)
@@ -584,10 +632,11 @@ void w32_handle_set_path(HANDLE h, const char *host_path)
     w32_object *o = obj_from_handle(h);
     char *old;
 
-    if (!o || o->kind != K_FILE)
-        return;
+    if (!o || o->kind != K_FILE) return;
+    pthread_mutex_lock(&o->lock);
     old = o->file_path;
     o->file_path = host_path ? strdup(host_path) : NULL;
+    pthread_mutex_unlock(&o->lock);
     free(old);
 }
 
@@ -725,11 +774,21 @@ static int waitable_due(w32_object *o)
     return 1;
 }
 
+/* w32_wait_abortable's: the abort event is set. Read without its lock;
+ * the set wakes the waiter through the waited object's lock (SetEvent). */
+static int abort_set(w32_object *ab)
+{
+    return ab && __atomic_load_n(&ab->signaled, __ATOMIC_ACQUIRE);
+}
+
+#define W32_WAIT_ABORTED 0xFFFF0001u
+
 /*
  * Wait on a single object. The object lock must NOT be held.
- * Returns WAIT_OBJECT_0 / WAIT_TIMEOUT.
+ * Returns WAIT_OBJECT_0 / WAIT_TIMEOUT, or W32_WAIT_ABORTED once ab (an
+ * event, or NULL) is set.
  */
-static DWORD wait_single(w32_object *o, DWORD ms)
+static DWORD wait_single(w32_object *o, DWORD ms, w32_object *ab)
 {
     struct timespec ts;
     int timed = (ms != INFINITE);
@@ -737,11 +796,15 @@ static DWORD wait_single(w32_object *o, DWORD ms)
 
     pthread_mutex_lock(&o->lock);
     DWORD result = WAIT_OBJECT_0;
+    unsigned gen0 = o->set_gen;
 
     for (;;) {
         int ready = 0;
         switch (o->kind) {
-        case K_EVENT:  ready = o->signaled; break;
+        case K_EVENT:
+            ready = o->signaled ||
+                    (o->release_on_set && o->manual_reset && o->set_gen != gen0);
+            break;
         case K_THREAD: ready = o->exited;   break;
         case K_SEM:    ready = (o->sem_count > 0); break;
         case K_MUTEX:
@@ -751,6 +814,7 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         default:       ready = 1; break;
         }
         if (ready) break;
+        if (abort_set(ab)) { result = W32_WAIT_ABORTED; break; }
 
         /* An armed timer has its own deadline. Waiting on the caller's alone
          * would sleep straight past the due time, so take whichever comes
@@ -804,7 +868,7 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
         return WAIT_OBJECT_0;
     w32_object *o = obj_from_handle(h);
     if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-    return wait_single(o, ms);
+    return wait_single(o, ms, NULL);
 }
 
 DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
@@ -835,11 +899,40 @@ static int wait_handle_ok(HANDLE h)
     return obj_from_handle(h) != NULL;
 }
 
-DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
-                               DWORD ms, BOOL alertable)
+/* The set generation of a manual-reset event marked by
+ * w32_event_release_on_set, or 0 when h is anything else. */
+static int marked_event_gen(HANDLE h, unsigned *gen)
+{
+    w32_object *o = obj_from_handle(h);
+    int marked;
+    if (!o || o->kind != K_EVENT) return 0;
+    pthread_mutex_lock(&o->lock);
+    marked = o->release_on_set && o->manual_reset;
+    *gen = o->set_gen;
+    pthread_mutex_unlock(&o->lock);
+    return marked;
+}
+
+/* One poll of handle i: ready now, or (marked events) set at any point since
+ * the wait began. The poll runs every millisecond, and a set followed by a
+ * reset inside one gap would otherwise be lost, as wait_single's generation
+ * check prevents for a single-object wait. */
+static int multi_ready(HANDLE h, int marked, unsigned gen0)
+{
+    unsigned gen;
+    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return 1;
+    return marked && marked_event_gen(h, &gen) && gen != gen0;
+}
+
+static DWORD wait_multi(DWORD count, const HANDLE *handles, BOOL waitAll,
+                        DWORD ms, BOOL alertable, w32_object *ab)
 {
     struct timespec ts;
     int timed = (ms != INFINITE);
+    /* MAXIMUM_WAIT_OBJECTS; handles past it just go without the snapshot. */
+    unsigned gen0[64];
+    int marked[64];
+    DWORD snap = count < 64 ? count : 64;
     DWORD k;
 
     /* Win32 rejects the whole call when any handle is not one, before waiting
@@ -855,6 +948,8 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
             { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
 
     if (timed) deadline_from_ms(ms, &ts);
+    for (DWORD i = 0; i < snap; i++)
+        marked[i] = marked_event_gen(handles[i], &gen0[i]);
 
     for (;;) {
         if (alertable && drain_apcs() > 0)
@@ -863,11 +958,13 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
         if (waitAll) {
             DWORD got = 0;
             for (DWORD i = 0; i < count; i++)
-                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) got++;
+                if (multi_ready(handles[i], i < snap && marked[i],
+                                i < snap ? gen0[i] : 0)) got++;
             if (got == count) return WAIT_OBJECT_0;
         } else {
             for (DWORD i = 0; i < count; i++)
-                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
+                if (multi_ready(handles[i], i < snap && marked[i],
+                                i < snap ? gen0[i] : 0))
                     return WAIT_OBJECT_0 + i;
         }
 
@@ -878,8 +975,53 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                 (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
                 return WAIT_TIMEOUT;
         }
+        if (abort_set(ab))
+            return WAIT_OBJECT_0 + count;
         usleep(1000);
     }
+}
+
+DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
+                               DWORD ms, BOOL alertable)
+{
+    return wait_multi(count, handles, waitAll, ms, alertable, NULL);
+}
+
+/* A wait that also ends, as index count, when abort_ev is set: what Win32
+ * gives by adding the event to a WaitAny, for a WaitAll too. The single
+ * object waits on its condition variable as before; the event's set wakes
+ * it through abort_wait. */
+DWORD w32_wait_abortable(HANDLE abort_ev, DWORD count, const HANDLE *handles,
+                         BOOL waitAll, DWORD ms, BOOL alertable)
+{
+    w32_object *ab = obj_from_handle(abort_ev), *o;
+    DWORD r;
+
+    if (!ab || ab->kind != K_EVENT)
+        ab = NULL;
+    if (count != 1)
+        return wait_multi(count, handles, waitAll, ms, alertable, ab);
+    if (alertable && drain_apcs() > 0)
+        return WAIT_IO_COMPLETION;
+    if (abort_set(ab))
+        return WAIT_OBJECT_0 + 1;
+    if (!handles[0] || handles[0] == PSEUDO_CURRENT_THREAD
+            || handles[0] == PSEUDO_CURRENT_PROCESS)
+        return WAIT_OBJECT_0;
+    o = obj_from_handle(handles[0]);
+    if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    if (!ab)
+        return wait_single(o, ms, NULL);
+    pthread_mutex_lock(&ab->lock);
+    InterlockedIncrement(&o->refcount);
+    ab->abort_wait = o;
+    pthread_mutex_unlock(&ab->lock);
+    r = wait_single(o, ms, ab);
+    pthread_mutex_lock(&ab->lock);
+    ab->abort_wait = NULL;
+    pthread_mutex_unlock(&ab->lock);
+    obj_release(o);
+    return r == W32_WAIT_ABORTED ? WAIT_OBJECT_0 + 1 : r;
 }
 
 /* ===================================================================== */
@@ -905,8 +1047,17 @@ BOOL SetEvent(HANDLE h)
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
-    o->signaled = 1;
+    __atomic_store_n(&o->signaled, 1, __ATOMIC_RELEASE);
+    o->set_gen++;
     pthread_cond_broadcast(&o->cond);
+    /* An abort event: its thread re-reads it under the lock of the object
+     * it waits on, so wake that one's waiters too. */
+    if (o->abort_wait) {
+        w32_object *t = o->abort_wait;
+        pthread_mutex_lock(&t->lock);
+        pthread_cond_broadcast(&t->cond);
+        pthread_mutex_unlock(&t->lock);
+    }
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }
@@ -921,12 +1072,32 @@ BOOL ResetEvent(HANDLE h)
     return TRUE;
 }
 
+/* Win32 and the NT kernel release every waiter of a manual-reset event when
+ * it is set, there and then. Here a waiter only wakes from the condition
+ * variable later and re-reads `signaled`, so a reset in between -- by the
+ * first waiter to run, typically -- sends the others back to sleep with the
+ * set lost. XDK D3D's BlockUntilVerticalBlank does exactly that: it writes 0
+ * to the vblank event's SignalState before each wait, so of two threads
+ * waiting on vblank one runs every frame and the other never does (JSRF's
+ * CRI file server thread). Marked events count a set that happened during the
+ * wait as satisfying it, as the kernel does. Opt-in per event so the shared
+ * shim's behaviour changes only where the kernel layer asks for it. */
+void w32_event_release_on_set(HANDLE h)
+{
+    w32_object *o = obj_from_handle(h);
+    if (!o || o->kind != K_EVENT) return;
+    pthread_mutex_lock(&o->lock);
+    o->release_on_set = 1;
+    pthread_mutex_unlock(&o->lock);
+}
+
 BOOL PulseEvent(HANDLE h)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
     o->signaled = 1;
+    o->set_gen++;
     pthread_cond_broadcast(&o->cond);
     o->signaled = 0;
     pthread_mutex_unlock(&o->lock);
@@ -1152,7 +1323,8 @@ DWORD SuspendThread(HANDLE h)
      * different matter: it is at a known point, and it parks on the same gate
      * CREATE_SUSPENDED uses until a ResumeThread brings the count to zero.
      * Worker pools idle that way; returning at once turned one title's pool
-     * into a suspend/check spin of millions of calls a second. */
+     * into a suspend/check spin of millions of calls a second. A thread
+     * another one suspended parks at its next w32_suspend_point. */
     if (h == PSEUDO_CURRENT_THREAD) h = GetCurrentThread();
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD)
@@ -1165,6 +1337,24 @@ DWORD SuspendThread(HANDLE h)
             pthread_cond_wait(&o->gate, &o->lock);
     pthread_mutex_unlock(&o->lock);
     return prev;
+}
+
+int w32_suspend_point(void)
+{
+    w32_object *o = t_self_obj;
+    int parked = 0;
+
+    /* Threads the shim did not create (the host main thread) have no
+     * object and no count. */
+    if (!o || o->kind != K_THREAD)
+        return 0;
+    pthread_mutex_lock(&o->lock);
+    while (o->suspend_count > 0) {
+        parked = 1;
+        pthread_cond_wait(&o->gate, &o->lock);
+    }
+    pthread_mutex_unlock(&o->lock);
+    return parked;
 }
 
 BOOL TerminateThread(HANDLE h, DWORD exitCode)
@@ -1475,18 +1665,42 @@ SIZE_T HeapSize(HANDLE heap, DWORD flags, LPCVOID mem)
 /* Virtual memory                                                        */
 /* ===================================================================== */
 
+/* The guest's PAGE_EXECUTE* requests map without PROT_EXEC. Static
+ * recompilation never runs guest bytes: the title's code is host code in the
+ * executable, and nothing here generates code at run time. Asking for exec
+ * only costs: Apple silicon refuses a writable+executable mapping without
+ * MAP_JIT (macOS and iOS alike), so a guest PAGE_EXECUTE_READWRITE used to
+ * come back NULL. The read/write sense is kept; on x86 an executable page is
+ * always readable, so PAGE_EXECUTE alone is read-only. Logged once. */
+static void exec_dropped(DWORD protect)
+{
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "[win32_compat] guest asked for executable memory "
+                "(protect 0x%02X); mapped without execute, since recompiled "
+                "code never runs guest pages (logged once)\n",
+                (unsigned)(protect & 0xFF));
+}
+
 static int prot_from_page(DWORD protect)
 {
     switch (protect & 0xFF) {
     case PAGE_NOACCESS:          return PROT_NONE;
     case PAGE_READONLY:          return PROT_READ;
     case PAGE_READWRITE:         return PROT_READ | PROT_WRITE;
-    case PAGE_EXECUTE:           return PROT_EXEC;
-    case PAGE_EXECUTE_READ:      return PROT_READ | PROT_EXEC;
-    case PAGE_EXECUTE_READWRITE: return PROT_READ | PROT_WRITE | PROT_EXEC;
+    case PAGE_EXECUTE:
+    case PAGE_EXECUTE_READ:      exec_dropped(protect); return PROT_READ;
+    case PAGE_EXECUTE_READWRITE: exec_dropped(protect); return PROT_READ | PROT_WRITE;
     default:                     return PROT_READ | PROT_WRITE;
     }
 }
+
+/* Length registry, defined with the view helpers below. Win32 frees by address
+ * alone -- UnmapViewOfFile takes no length and VirtualFree(MEM_RELEASE) is
+ * documented to take size 0 -- so the length has to be recoverable here or
+ * munmap cannot be called at all. */
+void view_register(void *addr, size_t len);
+size_t view_take(const void *addr);
 
 #if defined(__APPLE__)
 /* Darwin has no MAP_FIXED_NOREPLACE, and the two mmap options are both wrong
@@ -1841,7 +2055,7 @@ BOOL FlushFileBuffers(HANDLE h)
 
 /* ===================================================================== */
 /* Keyboard + window helpers -- stubs. Real keyboard polling will come   */
-/* via SDL_GetKeyboardState when main.c gets its SDL2 port.              */
+/* via SDL_GetKeyboardState when main.c gets its SDL port.              */
 /* ===================================================================== */
 
 SHORT GetAsyncKeyState(int vKey)          { (void)vKey; return 0; }
@@ -1866,7 +2080,7 @@ BOOL    PeekMessageA(LPMSG m, HWND w, UINT a, UINT b, UINT f)
 BOOL    TranslateMessage(const MSG *m) { (void)m; return TRUE; }
 LRESULT DispatchMessageA(const MSG *m) { (void)m; return 0; }
 
-/* XInput stub: real gamepad is wired through input_compat (SDL2). */
+/* XInput stub: real gamepad is wired through input_compat (SDL). */
 DWORD XInputGetState(DWORD idx, XINPUT_STATE *state)
 { (void)idx; if (state) memset(state, 0, sizeof(*state)); return ERROR_DEVICE_NOT_CONNECTED; }
 
@@ -2044,6 +2258,37 @@ static int anon_map_fd(const char *name)
 #endif
 }
 
+#if defined(__APPLE__)
+/* The iOS app sandbox denies shm_open with EPERM (ipados-spike M0, iPad Pro
+ * M4), and without it there is no fd to mmap twice. A Mach named memory entry
+ * is the same thing without a name: every vm_map of the entry shares its
+ * pages, so mirrors and the tiled aperture still alias RAM. */
+static int s_filemap_force_mach;
+
+void w32_filemap_force_mach(int on) { s_filemap_force_mach = on; }
+
+int w32_filemap_is_mach(HANDLE mapping)
+{
+    w32_object *o = obj_from_handle(mapping);
+    return o && o->kind == K_FILEMAP && o->mem_entry != MACH_PORT_NULL;
+}
+
+static HANDLE filemap_mach_create(SIZE_T size)
+{
+    memory_object_size_t len = size;
+    mach_port_t entry = MACH_PORT_NULL;
+    kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &len, 0,
+        MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL);
+    if (kr != KERN_SUCCESS) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+
+    w32_object *o = obj_alloc(K_FILEMAP);
+    o->fd        = -1;
+    o->map_size  = size;
+    o->mem_entry = entry;
+    return obj_handle(o);
+}
+#endif
+
 HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name)
 {
@@ -2051,7 +2296,15 @@ HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
     SIZE_T size = ((SIZE_T)maxSizeHigh << 32) | maxSizeLow;
     if (size == 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
 
+#if defined(__APPLE__)
+    if (s_filemap_force_mach)
+        return filemap_mach_create(size);
+#endif
     int fd = anon_map_fd(name);
+#if TARGET_OS_IPHONE
+    if (fd < 0)
+        return filemap_mach_create(size);
+#endif
     if (fd < 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (ftruncate(fd, (off_t)size) != 0) {
         close(fd);
@@ -2083,6 +2336,28 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
     int prot   = PROT_READ | ((access != FILE_MAP_READ) ? PROT_WRITE : 0);
     int flags  = MAP_SHARED;
     int placeholder = 0;
+
+#if defined(__APPLE__)
+    if (o->mem_entry != MACH_PORT_NULL) {
+        /* copy=FALSE shares the entry's pages instead of snapshotting them.
+         * VM_FLAGS_FIXED refuses an occupied range, as Win32 does, so no
+         * placeholder claim is needed. Max protection stays RW: nothing in
+         * the guest window is ever executable. Inherited shared, as a
+         * MAP_SHARED view of the shm_open path is: a forked child (the
+         * layout ctest's fault probe) sees the same pages, not a hole. */
+        mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)baseAddr;
+        vm_prot_t cur = VM_PROT_READ | ((prot & PROT_WRITE) ? VM_PROT_WRITE : 0);
+        kern_return_t kr = mach_vm_map(mach_task_self(), &addr, len, 0,
+            baseAddr ? VM_FLAGS_FIXED : VM_FLAGS_ANYWHERE, o->mem_entry, off, FALSE,
+            cur, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_SHARE);
+        if (kr != KERN_SUCCESS) {
+            SetLastError(kr == KERN_NO_SPACE ? ERROR_INVALID_ADDRESS : ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+        view_register((void *)(uintptr_t)addr, len);
+        return (void *)(uintptr_t)addr;
+    }
+#endif
 
     /* Win32 MapViewOfFileEx *fails* when the requested address is unavailable.
      * Plain MAP_FIXED does the opposite: it silently unmaps whatever is there
