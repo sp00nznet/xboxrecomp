@@ -4,9 +4,9 @@ A mod is C code built into a game's executable. It reads and steers the guest
 through one small API, `src/enhance/mod.h`. It exists only with
 `XBOXRECOMP_ENHANCE=ON`.
 
-This page is the map: what belongs in a mod, the contract, and every call with a
-link to its full rules in [config.md](config.md#mods). For a first mod, read
-[Write a mod](mod-howto.md).
+This page is the map: what belongs in a mod, the contract, how a mod reaches the
+build as a package, and every call with a link to its full rules in
+[config.md](config.md#mods). For a first mod, read [Write a mod](mod-howto.md).
 
 ## What goes where
 
@@ -55,7 +55,7 @@ and every toolkit layer (the HUD table, for one) takes them as data.
 
 | The game does | So that | Where |
 | --- | --- | --- |
-| `xbox_mod_register_table(table)` before `xbox_enhance_init` | The toolkit knows the mods. The table is NULL-terminated and fixes their order. | `main.c` |
+| `xbox_mod_register_table(table)` before `xbox_enhance_init`, or `xbr_mods_register()` from the generated table ([Packages](#packages)) | The toolkit knows the mods. The table is NULL-terminated and fixes their order. | `main.c` |
 | `xbox_mod_frame()` once per guest frame, on the guest's thread | `on_frame`, `on_enable`, `on_setting` and the HUD layer run. Nothing else drives them. | A wrapper around the game's per-frame function, in `recomp_manual.c` |
 | In its own pad glue, after its merge: `xbox_enhance_pad_filter`, `xbox_enhance_pad_seen` and `xbox_mod_input_captured()`. A game on `xbox_InputGetState` gets all of this from it. | Actions see the host pad, consumed chords leave the state, and `input_capture` and `control_value` work. | The pad glue |
 | `game.toml [mods] hook_functions` | `api->hook` has slots. | `game.toml`, then `analyze` and `recomp` |
@@ -80,6 +80,12 @@ setting or that setting is on. With the setting off, `menu.enabled` on and the
 setting's live class `ENHANCE_LIVE`, it inits *dormant*: its hooks stay silent
 until the menu turns it on. Otherwise it does not init.
 [Full rule](config.md#the-descriptor-v3).
+
+**A third-party package** (v14, [origins](#origins-v14)) inits only when
+`mods."<id>" = true`. Without that key it does not init at all, whatever its
+descriptor says, so a player's mod never runs because it was built in. The key
+also turns its enable setting on when no config row, env row or
+`display.aspect` sets that setting, so one key runs the mod.
 
 **Threads.** `on_frame`, `on_enable` and `on_setting` run on the guest's frame
 thread. Hooks run on whichever guest thread made the call. `batch_filter` runs on
@@ -114,6 +120,10 @@ thread.
 | [`draw3d_*`](config.md#3d-debug-draw-v8) | 8 | Frame | World-space triangles and lines over the frame. |
 | `input_capture_try`, `on_capture_lost` | 9 | Any, init | Take port 0 with an answer (refused while a pad recording plays); told when a playback takes it away. |
 | `action_pad_fireable` | 10 | Any | Let a pad recording fire an action (`!<name>`) and a record write its fires. |
+| `input_watch` | 11 | Any | Read port 0 through `control_value` without taking it: the title keeps its pad. |
+| `in_eax`, `in_ebx`, `in_esi`, `in_edi`, `in_ebp` in a hook's call | 12 | Hook | The guest registers at entry, read-only, for custom conventions. |
+| [`host_image`, `file_read`](config.md#host-images-and-file-reads-v13) | 13 | Init | The mod's own image for a texture; the bytes of a guest file as it is read. Both follow the mod's state. |
+| (no member) | 14 | | The title's side gains `xbox_mod_register_origins`: [origins](#origins-v14). Nothing changes for a mod. |
 
 `mod.h` heads each version's members "check size before using these", and
 `config.md` asks it of `glyph_name` and `status`. At or below a mod's guard
@@ -185,10 +195,176 @@ On those pins a mod uses plain addresses, in named `#define`s.
 | | |
 | --- | --- |
 | `mods."<id>" = false` | Leaves a mod out at start. |
+| `mods."<id>" = true` | Starts a third-party package (off without it, v14), and turns its enable setting on unless a row sets it. |
 | `mods."<id>.<name>"` | A setting. |
 | `RECOMP_MODS_DESCRIBE=json` | Writes every descriptor [as JSON](config.md#the-descriptor-dump) and exits. No mod inits. |
 | `RECOMP_DEBUG=mod_set_at=<frame>:<key>=<value>,...` | Changes a setting at a frame, to test without the menu. Needs the actions tick armed, by the menu or by a key on. |
-| `[ENHANCE] mods=` | [What runs now.](config.md#the-mods-line) |
+| `[ENHANCE] mods=` | [What runs now.](config.md#the-mods-line) A third-party package prints as `name*`. |
+
+## Packages
+
+A mod can live as a *package*: a folder with a `mod.toml` manifest, its sources,
+a README and its hook entries, built by the game's CLI (`<game> mods ...`; the
+CLI's docs have the manifest and the commands). A game's own mods are
+*built-in* packages, kept in its `mods/` folder. A player adds *third-party*
+packages to a mods folder outside the game tree. The toolkit's side is below.
+
+### The generated table
+
+The CLI turns the build set into `<out>/mods/xbr_mods.c`, a table of
+`struct xbr_mod_entry` (`order`, `id`, `get`, `third`) in `(order, id)` order,
+with two functions from `src/enhance/xbr_mods.h`, and a merge there for a game
+that keeps hand-written mods:
+
+| Function | Does |
+| --- | --- |
+| `xbr_mods_register()` | Registers every entry whose accessor gives a mod, with its origins (v14), before `xbox_enhance_init`. |
+| `xbr_mods_entries(&out)` | The generated entries, in order. |
+| `xbr_mods_register_with(own, n)` | The way to merge (the port, D15): the game's own mods, as `struct xbr_mod_entry` rows with an `order`, and the generated entries become one table in `(order, id)` order, registered with its origins in the same call (`xbox_mod_register_merged`; the game's own are never third-party). An own entry with a package's id is dropped, the package kept, with one log line; past 64 built mods the rest are left out in merged order, one line each. Before `xbox_enhance_init`. |
+
+The toolkit keeps only the last table given, so a game cannot register the
+generated table and its own. Merging by hand and calling
+`xbox_mod_register_table` is not enough: `register_table` leaves the origins as
+they were, so with none every third-party package runs by default, and after an
+`xbr_mods_register()` its origins mark the wrong entries.
+
+A game with no package gets a table with no entries; it compiles and registers
+nothing. With the enhancements layer off no table is compiled and the two
+functions do not exist, so the game calls them only under `XBR_HAVE_MOD_TABLE`
+(defined by `xboxrecomp_mods()` when it adds the table) or
+`RECOMP_ENV_HAVE_ENHANCE_KEYS`:
+
+```c
+#ifdef XBR_HAVE_MOD_TABLE
+    xbr_mods_register();
+#endif
+    xbox_enhance_init(".", NULL);
+```
+
+### xboxrecomp_mods()
+
+`cmake/xboxrecomp_mods.cmake`, included by the toolkit's `CMakeLists.txt`. The
+game calls it once after `add_subdirectory(xboxrecomp)`, so an older toolkit
+stops the configure instead of building without mods:
+
+```cmake
+if(COMMAND xboxrecomp_mods)
+    xboxrecomp_mods(blinx1_recomp)
+else()
+    message(FATAL_ERROR "this toolkit has no xboxrecomp_mods(); set XBOXRECOMP_DIR to one that does")
+endif()
+```
+
+`xboxrecomp_mods(<target>)` reads:
+
+1. `XBR_MODS_CMAKE`, which the CLI passes as `-D`: the build set it generated. A
+   relative path is the build tree's.
+2. Else `<game root>/mods/xbr_mods.builtin.cmake`: the game's tracked table of
+   its built-in packages (`<game> mods generate --builtin` writes it). A
+   configure that never runs the CLI, Xcode for iOS or a hand `cmake`, still
+   builds every built-in.
+
+With neither file it stops. With `XBOXRECOMP_ENHANCE` off it does nothing at
+all: no source, no define. (`LIST <file>`, `BUILTIN <file>` and `SLOTS <file>`
+stand in for the second and for the slot file, for tests; `XBR_MODS_CMAKE` still
+comes first.)
+
+It adds the table and every package source to the target, each source with its
+own package's include dirs and defines only, and `XBR_HAVE_MOD_TABLE=1`.
+
+**Paths in the exe.** A package outside both the game tree and the build tree
+(a player's mods folder), and a generated folder outside both, are staged
+first: every file of the package but its dot entries (`.git`) is copied, only
+when it changed, to `<build>/xbr_mods/t/<target>/pkg/<id>/`. A link to a folder
+is not followed: it is skipped with a warning. A file deleted or renamed in the
+package (by case only, too) leaves that copy at the next configure, before the
+copy is made, and so does a package that left the build set, so a deleted
+header fails the build as it would in place. The table goes to
+`<build>/xbr_mods/t/<target>/gen/` and the env header, when its own folder is
+outside both trees, to `<build>/xbr_mods/env/` (removed when no call stages
+one), and the copies are compiled. A package id must match
+`[A-Za-z_][A-Za-z0-9_]*`, or the configure stops. So no file name, object name (CMake names objects
+after the source's path), `__FILE__` or debug info refers to the original
+folder; this holds for `-g` builds, the macOS debug map and a Windows PDB's
+module list too. `-ffile-prefix-map` makes `__FILE__` and the debug info read
+`mods/<id>/...` and `mods-gen/...`. What can remain is the build tree's own
+path (the object names in a macOS debug map, for one), the same as for every
+other source of the game; `cmake/reproducible.cmake` handles that tree as it
+does today, and this adds nothing to it. A package in the game tree or the
+build tree is compiled where it is. `tests/mods_cmake` builds a `-g` binary
+from a folder beside the build tree and finds no byte of that folder's path in
+it, with or without the leading `/`. The list file, every staged file (and
+the package folders' listings, dot entries left out, so git activity does not
+re-run the configure), the env header and the slot file are configure
+dependencies, so a change re-runs the configure. A debugger shows a staged
+package's sources as `mods/<id>/...`: give it a source map from `mods` to the
+mods folder (`settings set target.source-map mods <folder>` in LLDB) to step
+through them.
+
+**The list file**, schema 1, is CMake that only sets variables. A relative path
+is relative to the list file's folder; a package's sources and include dirs are
+relative to its `DIR`. Every package sets all four of its variables (`""` for
+none), so a caller's variable of the same name never leaks in:
+
+| Variable | Holds |
+| --- | --- |
+| `XBR_MODS_SCHEMA` | `1`. Another value stops the configure. |
+| `XBR_MODS_TABLE` | The generated table, `xbr_mods.c`. |
+| `XBR_MODS_PACKAGES` | The package ids, in `(order, id)` order. |
+| `XBR_MODS_PKG_<id>_DIR`, `_SOURCES`, `_INCLUDES`, `_DEFINES` | One package. |
+| `XBR_MODS_ENV_HEADER` | `recomp_env_mods.h`, when a package has env rows. One per program: a second call naming another stops. |
+| `XBR_MODS_REQUIRED_SLOTS` | `mod\|VA\|name` per hook slot a built-in needs. |
+| `XBR_MODS_SLOTS_FILE` | The generated slot file; default `<game root>/src/recomp/gen/recomp_hook_slots.c`. |
+
+**Required slots.** A hook needs a slot from generation, and a CLI that does not
+merge packages generates slots only from `game.toml [mods] hook_functions`.
+`xboxrecomp_mods()` checks each required slot is in the slot file (it matches
+the text `{ 0x%08Xu,` that the CLI's slot writer emits) and stops,
+naming the mod and the VA, when one is missing, so a stale `gen/` fails the
+configure instead of shipping a mod whose hook is refused.
+
+### Env rows from packages
+
+A third-party package's env rows come from the CLI's `recomp_env_mods.h`, which
+defines `RECOMP_ENV_MOD_KEYS(X)` in the same row format as the game's keys.
+`xboxrecomp_mods()` puts its folder on `recomp_env`'s include path and defines
+`RECOMP_ENV_HAVE_MOD_KEYS` there, both PUBLIC, so the toolkit's TUs (`mod.c`'s
+env lookup) and the game's agree on one table. `recomp_env.h` takes the rows
+after the toolkit's and the game's, so no id moves when a package comes or goes.
+With the define set and no header the build stops with an `#error`. A row is
+named `RECOMP_<ID>` or `RECOMP_<ID>_...` (`<ID>` the package id in upper case),
+so it cannot take a toolkit or game key; the CLI checks it. A built-in's rows
+stay in the game's `recomp_env_game.h`.
+
+### Origins (v14)
+
+`xbox_mod_register_origins(third)` takes one flag per table entry, non-zero for
+a third-party package, before `xbox_enhance_init`; the generated table calls
+it. For such an entry:
+
+- `mods."<id>"` defaults to false: the mod is not inited unless the config turns
+  it on, with or without a descriptor, and even when its enable setting defaults
+  on or the menu could switch it live.
+- `mods."<id>" = true` also turns its enable setting on (true, or an enum's first
+  choice that is not its default) when no config row, env row or
+  `display.aspect` sets it. Its source reads `switch`. A row that sets it off
+  wins, and so does the player's choice on the Mods page.
+- The `mods=` line prints it as `name*`, so a golden tells a player's mod from a
+  stock run.
+- The Mods page's toggle writes `mods."<id>" = true` (on) or removes it (off;
+  `false` only when the defaults file sets it true), as well as the enable
+  setting. Its stock is the defaults file's `mods."<id>"`, else off, so Reset
+  leaves the mod off. When the enable setting is forced, by its env row or by
+  `display.aspect`, the toggle is still switchable: it shows and writes
+  `mods."<id>"` alone, and Save leaves the forced setting out. So at 16:9 the
+  player turns on an aspect-following package from the menu, for the next
+  start.
+
+With no origins call, or all flags 0, a start behaves and prints as API 13 did.
+
+**What it costs.** `tests/mod_hook_cost` prints the ns per call of a direct
+call, a slot no mod hooked, a slot with a dormant mod's hook and one with a
+running empty hook.
 
 ## Helpers
 

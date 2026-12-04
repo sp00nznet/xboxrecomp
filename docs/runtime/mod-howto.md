@@ -72,6 +72,35 @@ To see the mod, build with `-DXBOXRECOMP_ENHANCE=ON` and add to
 The log says `[MOD demo] on` and `[ENHANCE] mods=demo`, and the panel appears at
 the top left.
 
+## Or ship it as a package
+
+A game whose CLI has `<game> mods` builds mods as packages instead of a hand
+list in `main.c` ([Packages](mods.md#packages)):
+
+- `<game> mods new <id>` writes the package from `templates/mod/`: the sources, a
+  `mod.toml` manifest with `mod_api` set to this toolkit's version, a README.
+  Hook entries go in the manifest's `[hooks]`, not in `game.toml`.
+- The game calls `xboxrecomp_mods(<target>)` once in its `CMakeLists.txt` and
+  `xbr_mods_register()` before `xbox_enhance_init`, under `#ifdef
+  XBR_HAVE_MOD_TABLE`: with the enhancements layer off there is no table and no
+  such function. The CLI generates the table
+  from the build set; no game source changes when a package comes or goes.
+- A third-party package (one a player added) starts off. The player turns it on
+  with `mods."<id>" = true` (`<game> mods enable <id>`), which also turns its
+  enable setting on, and the log names it `<id>*`:
+
+  ```toml
+  [mods]
+  demo = true
+  ```
+
+- Its own env rows, if any, are `[[env]]` rows in the manifest, named
+  `RECOMP_<ID>_...`; they reach the table through `recomp_env_mods.h`
+  ([Env rows from packages](mods.md#env-rows-from-packages)). A README lists
+  them.
+- A package needs mod API 14 for its third-party switch; the CLI refuses one on
+  an older toolkit.
+
 ## The minimal mod
 
 The guard, an id, an `init`, and an accessor. The rest of this page adds to it.

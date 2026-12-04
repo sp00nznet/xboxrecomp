@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 13u
+#define XBOX_MOD_API_VERSION 14u
 
 struct xbox_mod_api;
 
@@ -610,6 +610,13 @@ struct xbox_mod_api {
      * (XBOX_MOD_MAX_FILE) or an argument is missing. */
     int (*file_read)(const struct xbox_mod *m, const char *path, xbox_mod_file_fn fn,
                      void *user);
+
+    /* ---- version 14 ----------------------------------------------------
+     * No new entry here: the title's side gains xbox_mod_register_origins
+     * (below), which marks table entries as third-party packages. Such a
+     * mod is not inited unless mods.<id> = true, and that key also turns
+     * its enable setting on when the config does not set it (drop-in mods
+     * D11). Nothing changes for a mod's own code. */
 };
 
 /* glyph_name's flags: one of the two. */
@@ -637,8 +644,32 @@ struct xbox_mod_api {
 #define XBOX_MOD_MEMF(api, va)  (*(volatile float *)((api)->mem + (uint32_t)(va)))
 
 /* The title's table, NULL-terminated and kept (not copied): before
- * xbox_enhance_init. A second call replaces the first; NULL clears it. */
+ * xbox_enhance_init. A second call replaces the first; NULL clears it. It
+ * leaves the origins (below) as they were: a game that merges generated
+ * package entries with its own mods registers them through
+ * xbox_mod_register_merged (xbr_mods.h), which sets both together. */
 void xbox_mod_register_table(const struct xbox_mod *const *mods);
+
+/* Version 14: one flag per entry of the table, non-zero for a third-party
+ * package (a mod the player added, not one the game ships). Kept, not
+ * copied, like the table, and read at xbox_enhance_init for every entry
+ * up to the table's NULL, so it must hold at least as many flags. Before
+ * xbox_enhance_init, in either order with the table (the generated
+ * xbr_mods.c calls both). NULL, or never calling it, makes every entry
+ * the game's own: the start behaves and prints exactly as API 13 did.
+ *
+ * A third-party entry differs in three ways (drop-in mods D11):
+ *   - mods.<id> defaults to false, so it is not inited at all unless the
+ *     config turns it on, whatever its descriptor says (an enable setting
+ *     on by default, or one the menu could switch live) and with no
+ *     descriptor;
+ *   - mods.<id> = true also turns its enable setting on (true, or an
+ *     ENUM's first choice that is not its default) when no row sets that
+ *     setting: one key starts the mod. An enable row in a config file, its
+ *     env row or display.aspect still wins;
+ *   - the [ENHANCE] mods= token prints it as name*, so a golden can tell
+ *     a run with a player's mod from a stock one. */
+void xbox_mod_register_origins(const unsigned char *third);
 
 /* Called by xbox_enhance_init. Runs the inits; returns the mods running. */
 int xbox_mod_init(void);
@@ -675,8 +706,9 @@ void xbox_enhance_pad_filter(DWORD port, const struct xbox_host_pad *host,
 /* ---- the menu's Mods page ---------------------------------------------
  *
  * The toolkit keeps the table, each init's result and the enable state.
- * `mods.<name>` (bool, default true) is the persisted key: a mod set false
- * is not inited at start. Index i is the table's. */
+ * `mods.<name>` (bool, default true; false for a third-party entry, v14)
+ * is the persisted key: a mod set false is not inited at start. Index i
+ * is the table's. */
 enum xbox_mod_state {
     XBOX_MOD_ON = 0,
     XBOX_MOD_OFF,           /* off now: by its key at start, or live */
@@ -689,9 +721,16 @@ enum xbox_mod_state xbox_mod_state(int i);
 const char *xbox_mod_state_name(enum xbox_mod_state s);   /* "on", ... */
 int xbox_mod_has_on_enable(int i);
 int xbox_mod_enabled(int i);                /* the key's value as set now */
+/* 1 for a third-party entry (xbox_mod_register_origins), else 0. */
+int xbox_mod_third_party(int i);
+/* The Mods page's toggle as it reads: xbox_mod_enabled, except for a
+ * third-party mod whose enable setting is forced (env row,
+ * display.aspect), where it is mods.<id> alone (v14). */
+int xbox_mod_switched(int i);
 /* The Mods page's toggle (any thread): through on_enable at the next
  * xbox_mod_frame when the mod gave one and runs, else recorded for the
- * next start. Returns the new state. */
+ * next start. A third-party mod's toggle also sets mods.<id>, and only
+ * that while its enable setting is forced. Returns the new state. */
 enum xbox_mod_state xbox_mod_set_enabled(int i, int on);
 /* The items mod i added with menu_add, in order; returns the count. */
 int xbox_mod_items(int i, const struct enhance_item **out, int max);
@@ -715,7 +754,9 @@ int xbox_mod_setting_literal(int i, uint32_t idx, double v, char *out, size_t n)
 double xbox_mod_setting_value(int i, uint32_t idx);
 /* The precedence row the value came from: "env", "user", "user_alias",
  * "defaults", "defaults_alias", "default" (or "menu" once set live);
- * "link" for a LINK setting. */
+ * "link" for a LINK setting; "aspect" for a switch display.aspect sets;
+ * "switch" for a third-party mod's enable setting that mods.<id> = true
+ * turned on (v14). */
 const char *xbox_mod_setting_source(int i, uint32_t idx);
 int xbox_mod_setting_forced(int i, uint32_t idx);   /* env-set (or aspect): read-only */
 /* What forces setting idx, for the menu's "set by": its env row's name, or

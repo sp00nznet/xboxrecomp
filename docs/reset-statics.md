@@ -4170,6 +4170,10 @@ gap in the row.
 | src/enhance/mod.c | - | s_on_enable | file_static | keep | - | mods' on_enable callbacks |
 | src/enhance/mod.c | - | s_on_enable_user | file_static | keep | - | on_enable user pointers, host |
 | src/enhance/mod.c | - | s_key | file_static | keep | - | mods.<name> config keys |
+| src/enhance/mod.c | - | s_origins | file_static | keep | - | the title's third-party flags per table entry (v14), as the table |
+| src/enhance/mod.c | - | s_third | file_static | keep | - | third-party package per mod, set at init |
+| src/enhance/mod.c | xbox_mod_register_merged | t | local_static | keep | - | the merged table it registers, as the table |
+| src/enhance/mod.c | xbox_mod_register_merged | third | local_static | keep | - | the merged table's origins, as the origins |
 | src/enhance/mod.c | - | s_mod | file_static | keep | - | descriptor runtime: settings, controls, bindings |
 | src/enhance/mod.c | - | s_menu_on | file_static | keep | - | menu.enabled at init |
 | src/enhance/mod.c | - | s_rw | file_static | keep | - | pending config alias rewrites |

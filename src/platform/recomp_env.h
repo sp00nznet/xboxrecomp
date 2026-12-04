@@ -80,6 +80,31 @@ extern "C" {
 #define RECOMP_ENV_GAME_KEYS(X)
 #endif
 
+/* Third-party mod packages' rows (drop-in mods D7), after the game's, so
+ * neither the toolkit's ids nor the game's move when a package comes or
+ * goes. xboxrecomp_mods() (cmake/xboxrecomp_mods.cmake) defines
+ * RECOMP_ENV_HAVE_MOD_KEYS on this target, PUBLIC, and puts the CLI's
+ * generated recomp_env_mods.h on its include path; that header defines
+ * RECOMP_ENV_MOD_KEYS(X), same row format. A row's name is RECOMP_<ID> or
+ * RECOMP_<ID>_..., <ID> the package's id, so no package takes a toolkit or
+ * game key (the CLI checks). With the define set the header must be there:
+ * a build that silently lost a mod's rows would refuse its descriptor
+ * ("no env row") at run time instead. */
+#ifdef RECOMP_ENV_HAVE_MOD_KEYS
+#  if defined(__has_include)
+#    if !__has_include("recomp_env_mods.h")
+#      error "RECOMP_ENV_HAVE_MOD_KEYS is set but recomp_env_mods.h is not on the include path (xboxrecomp_mods(), XBR_MODS_ENV_HEADER)"
+#    endif
+#  endif
+#include "recomp_env_mods.h"
+#  ifndef RECOMP_ENV_MOD_KEYS
+#    error "recomp_env_mods.h does not define RECOMP_ENV_MOD_KEYS(X)"
+#  endif
+#endif
+#ifndef RECOMP_ENV_MOD_KEYS
+#define RECOMP_ENV_MOD_KEYS(X)
+#endif
+
 /* The opt-in enhancements layer (src/enhance/, XBOXRECOMP_ENHANCE=ON) adds
  * its config-tier keys by defining RECOMP_ENV_HAVE_ENHANCE_KEYS on this
  * target. They mirror keys of the configuration files (config.toml over
@@ -445,7 +470,9 @@ extern "C" {
     /* ── the enhancements layer's keys (RECOMP_ENV_ENHANCE_KEYS, below) ── */ \
     RECOMP_ENV_ENHANCE_KEYS(X) \
     /* ── the game's own keys (RECOMP_ENV_GAME_KEYS, below) ──────────────── */ \
-    RECOMP_ENV_GAME_KEYS(X)
+    RECOMP_ENV_GAME_KEYS(X) \
+    /* ── third-party mod packages' keys (RECOMP_ENV_MOD_KEYS, above) ───── */ \
+    RECOMP_ENV_MOD_KEYS(X)
 
 typedef enum {
 #define RECOMP_ENV_ENUM_(id, tier, name, legacy, help) RENV_##id,

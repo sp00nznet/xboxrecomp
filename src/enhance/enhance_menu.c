@@ -860,6 +860,10 @@ struct slot {
     int env;                    /* forced by the environment: read only */
     int dset;                   /* a descriptor setting's index, else -1 */
     const char *envname;        /* the env row that forces it, or NULL */
+    /* A third-party toggle's forced enable setting (its env row or
+     * display.aspect): named beside the row and in the State, but the
+     * toggle stays switchable for mods."<id>" (v14). */
+    const char *forced_by;
     const char *help;           /* the footer's text for its row, or NULL */
     const char *off;            /* the item's unavailable(): read only, why */
 };
@@ -1024,7 +1028,7 @@ static void mod_toggle_set(const struct enhance_item *it, const char *v)
 
 static const char *mod_toggle_get(const struct enhance_item *it, char *b, size_t n)
 {
-    snprintf(b, n, "%s", xbox_mod_enabled((int)(intptr_t)it->user) ? "true" : "false");
+    snprintf(b, n, "%s", xbox_mod_switched((int)(intptr_t)it->user) ? "true" : "false");
     return b;
 }
 
@@ -1212,7 +1216,8 @@ static void build_slots(void)
         t->get = mod_toggle_get;
         /* Without on_enable the mod reads its key at init only. */
         t->live = xbox_mod_has_on_enable(m) ? ENHANCE_LIVE : ENHANCE_LIVE_RESTART;
-        t->def = "true";
+        /* A third-party package's mods.<id> is off until set (mod API v14). */
+        t->def = xbox_mod_third_party(m) ? "false" : "true";
         t->user = (void *)(intptr_t)m;
         slot_add(t, PAGE_MODS, m);
         if (s_nslot) {
@@ -1224,9 +1229,20 @@ static void build_slots(void)
              * forces it, as the setting rows do (D5). */
             if (e >= 0 && d && (uint32_t)e < d->n_settings)
                 ts->help = d->settings[e].help;
+            /* A third-party mod's toggle is its mods.<id> as well, which
+             * nothing forces: it stays switchable (v14), with what forces
+             * its setting still named. */
+            if (xbox_mod_third_party(m)) {
+                ts->env = 0;    /* slot_add read the setting key's source */
+                ts->envname = NULL;
+            }
             if (e >= 0 && xbox_mod_setting_forced(m, (uint32_t)e)) {
-                ts->env = 1;
-                ts->envname = xbox_mod_setting_forced_by(m, (uint32_t)e);
+                if (xbox_mod_third_party(m)) {
+                    ts->forced_by = xbox_mod_setting_forced_by(m, (uint32_t)e);
+                } else {
+                    ts->env = 1;
+                    ts->envname = xbox_mod_setting_forced_by(m, (uint32_t)e);
+                }
             }
         }
         dset_slots(m);
@@ -1255,6 +1271,15 @@ static int slot_stock(const struct slot *s, char *out, size_t n)
         int m;
         uint32_t k;
         dset_text(dset_of(it, &m, &k), xbox_mod_setting_stock(m, k), out, n);
+        return 1;
+    }
+    /* A third-party package is off until mods."<id>" turns it on (mod API
+     * v14), whatever its enable setting's default: its stock is the
+     * defaults file's mods."<id>", else false, so Reset leaves it off. */
+    if (s->toggle && xbox_mod_third_party(s->mod)) {
+        char sw[96];
+        snprintf(sw, sizeof sw, "mods.%s", xbox_mod_name(s->mod));
+        snprintf(out, n, "%s", d && recomp_cfg_bool(d, sw, 0) ? "true" : "false");
         return 1;
     }
     if (s->toggle && xbox_mod_enable_setting(s->mod) >= 0) {
@@ -2292,6 +2317,20 @@ static int aspect_flips(int m, char *out, size_t n)
     return 0;
 }
 
+/* A third-party mod whose forced enable setting is off: what forces it,
+ * which holds the mod off whatever its toggle (mods."<id>") says. */
+static int third_forced_off(int m, const char **by)
+{
+    int e = xbox_mod_enable_setting(m);
+    if (!xbox_mod_third_party(m) || e < 0 || !xbox_mod_setting_forced(m, (uint32_t)e)
+        || xbox_mod_setting_value(m, (uint32_t)e) != 0)
+        return 0;
+    *by = xbox_mod_setting_forced_by(m, (uint32_t)e);
+    if (!*by)
+        *by = "the environment";
+    return 1;
+}
+
 static void state_text(int m, char *out, size_t n, int *tint)
 {
     char sw[96];
@@ -2310,7 +2349,11 @@ static void state_text(int m, char *out, size_t n, int *tint)
         /* The switch that holds it off, so the player knows which key to
          * change: a descriptor mod's own setting may say on. */
         snprintf(sw, sizeof sw, "mods.%s", xbox_mod_name(m));
-        if (!enhance_cfg_bool(sw, 1))
+        if (third_forced_off(m, &why))
+            snprintf(out, n, "Off (%s)", why);
+        else if (xbox_mod_third_party(m) && enhance_cfg_source_of(sw) == ENHANCE_SRC_DEFAULT)
+            snprintf(out, n, "Off (mods.\"%s\" not set)", xbox_mod_name(m));
+        else if (!enhance_cfg_bool(sw, !xbox_mod_third_party(m)))
             snprintf(out, n, "Off (mods.\"%s\" = false)", xbox_mod_name(m));
         else
             snprintf(out, n, "Off");
@@ -3578,20 +3621,34 @@ static void enable_text(int m, int e, double v, char *out, size_t n)
  * (D4): the value the setting now holds (an enum keeps the choice the
  * player had), NULL when that is the stock (the defaults file's, else the
  * descriptor's). Turning it on also removes mods."<id>" = false from the
- * user file, which would hold the mod off at the next start. Returns the
- * entries added at n. */
+ * user file, which would hold the mod off at the next start. A third-party
+ * package's mods."<id>" is off until set (mod API v14), so its toggle
+ * writes that key too: on writes true, off removes it (absence is off), or
+ * writes false when the defaults file sets it true. Returns the entries
+ * added at n. */
 static int enable_save(const struct slot *s, int n)
 {
     int m = s->mod, e = xbox_mod_enable_setting(m), k = 0;
     char stock[VAL_MAX * 4], sw[96];
 
-    snprintf(s_pkey[n], sizeof s_pkey[n], "%s", s->key);
-    enable_text(m, e, xbox_mod_setting_value(m, (uint32_t)e), s_pval[n], sizeof s_pval[n]);
-    enable_text(m, e, enable_stock(m, e, s->key), stock, sizeof stock);
-    s_pnull[n] = !strcmp(stock, s_pval[n]);
-    k++;
+    /* A forced enable setting (a third-party toggle's, which stays
+     * switchable for mods."<id>") is not the player's to write. */
+    if (!xbox_mod_setting_forced(m, (uint32_t)e)) {
+        snprintf(s_pkey[n], sizeof s_pkey[n], "%s", s->key);
+        enable_text(m, e, xbox_mod_setting_value(m, (uint32_t)e), s_pval[n], sizeof s_pval[n]);
+        enable_text(m, e, enable_stock(m, e, s->key), stock, sizeof stock);
+        s_pnull[n] = !strcmp(stock, s_pval[n]);
+        k++;
+    }
     snprintf(sw, sizeof sw, "mods.%s", xbox_mod_name(m));
-    if (on_text(s->cur) && enhance_cfg_source_of(sw) == ENHANCE_SRC_FILE
+    if (xbox_mod_third_party(m)) {
+        const recomp_cfg *d = enhance_cfg_defaults();
+        int on = on_text(s->cur);
+        snprintf(s_pkey[n + k], sizeof s_pkey[n + k], "%s", sw);
+        snprintf(s_pval[n + k], sizeof s_pval[n + k], "%s", on ? "true" : "false");
+        s_pnull[n + k] = !on && !(d && recomp_cfg_bool(d, sw, 0));
+        k++;
+    } else if (on_text(s->cur) && enhance_cfg_source_of(sw) == ENHANCE_SRC_FILE
         && !enhance_cfg_bool(sw, 1)) {
         snprintf(s_pkey[n + k], sizeof s_pkey[n + k], "%s", sw);
         s_pnull[n + k] = 1;
@@ -4538,6 +4595,16 @@ static void imp_user_literal(const char *key, char *out, size_t n)
         ef_literal(under, key, out, n);
 }
 
+/* The Mods-page toggle slot of the third-party mod named id, or -1. */
+static int third_toggle_slot(const char *id)
+{
+    for (int i = 0; i < s_nslot; i++)
+        if (s_slot[i].toggle && xbox_mod_third_party(s_slot[i].mod)
+            && !strcmp(xbox_mod_name(s_slot[i].mod), id))
+            return i;
+    return -1;
+}
+
 /* The user file Save writes, read for imp_user_literal and
  * imp_check_patch: NULL text when there is none or it cannot be read. */
 static void imp_read_disk(void)
@@ -4582,13 +4649,22 @@ static void imp_walk(int apply)
         si = slot_find(key);
         if (!strncmp(key, "input.actions.", 14))
             id = enhance_action_find(key + 14);
-        if (enhance_cfg_source_of(key) == ENHANCE_SRC_ENV || (si >= 0 && s_slot[si].env)) {
+        /* A third-party toggle whose enable setting is forced: its key is
+         * that setting's, forced as an env row is (the toggle itself is
+         * mods."<id>", below). */
+        if (enhance_cfg_source_of(key) == ENHANCE_SRC_ENV
+            || (si >= 0 && (s_slot[si].env || s_slot[si].forced_by))) {
             if (!apply) {
                 s_imp.nenv++;
                 files_list_add(s_imp.env, sizeof s_imp.env, key);
             }
             continue;
         }
+        /* mods."<id>" of a third-party mod with an enable setting is its
+         * toggle's (whose key is the setting's), so it goes through the
+         * toggle and is written once, by Save. */
+        if (si < 0 && !strncmp(key, "mods.", 5))
+            si = third_toggle_slot(key + 5);
         if (si >= 0) {
             struct slot *s = &s_slot[si];
             if (!slot_saveable(s)) {
@@ -9476,6 +9552,9 @@ static void row_lead(const struct row *rw, const char **cls, const char **note, 
     if (it && it->kind != ENHANCE_ITEM_INFO) {
         if (sl && sl->off) {
             *cls = "unavailable";
+        } else if (sl && sl->forced_by) {
+            snprintf(forced, n, "setting set by %s", sl->forced_by);
+            *cls = forced;
         } else if (ro) {
             if (envname)
                 snprintf(forced, n, "set by %s", envname);
@@ -9715,7 +9794,7 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
     row_uv(rw, uv, sizeof uv);
 
     if (rw->type == R_MOD || (it && it->kind == ENHANCE_ITEM_TOGGLE)) {
-        int on = rw->type == R_MOD ? xbox_mod_enabled(rw->ref) : on_text(rw->value);
+        int on = rw->type == R_MOD ? xbox_mod_switched(rw->ref) : on_text(rw->value);
         draw_pill(ctx, mr(vr->pill), on, ro, u, selected ? t->sel_fill : t->popup);
         if (rw->type == R_MOD) {
             enum xbox_mod_state st = xbox_mod_state(rw->ref);
@@ -10911,7 +10990,7 @@ int enhance_menu_row(int i, char *label, size_t ln, char *value, size_t vn, int 
         snprintf(label, ln, "%s", s_row[i].label);
     if (value && vn) {
         if (s_row[i].type == R_MOD)
-            snprintf(value, vn, "%s", xbox_mod_enabled(s_row[i].ref) ? "true" : "false");
+            snprintf(value, vn, "%s", xbox_mod_switched(s_row[i].ref) ? "true" : "false");
         else
             snprintf(value, vn, "%s", s_row[i].para ? s_row[i].para : s_row[i].value);
     }

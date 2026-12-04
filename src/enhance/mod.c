@@ -33,6 +33,7 @@
 #include "recomp_exit_hook.h"
 #include "recomp_guest_call.h"
 #include "recomp_hook_mod.h"
+#include "xbr_mods.h"         /* xbox_mod_register_merged's entries */
 #include "xbox_memory_layout.h"
 #include "keyboard.h"           /* xbox_FramebufferKeyDown: a host key binding */
 #include "mouse.h"              /* xbox_InputMouseHeld: a mouse button binding */
@@ -61,6 +62,9 @@ struct item_ref { const struct enhance_item *it; int owner; };
 #define PENDING_NONE (-1)
 
 static const struct xbox_mod *const *s_table;
+/* xbox_mod_register_origins' flags (v14), the caller's; NULL: all the
+ * game's own. Read into s_third at each start. */
+static const unsigned char *s_origins;
 static const struct xbox_mod *s_running[MOD_MAX];
 static int s_nrunning;
 static int s_init_owner = -1;       /* the table index whose init is running */
@@ -84,6 +88,7 @@ static int s_any_pending;                   /* 1 once a toggle waits: the stock 
 static void (*s_on_enable[MOD_MAX])(int on, void *user);
 static void *s_on_enable_user[MOD_MAX];
 static char s_key[MOD_MAX][80];             /* "mods.<name>" */
+static int s_third[MOD_MAX];                /* a third-party package (v14) */
 
 /* A descriptor mod's resolved state (mod.h, "the descriptor"). The values
  * are doubles stored as their bits in a uint64_t, so a relaxed atomic load
@@ -98,11 +103,11 @@ static char s_key[MOD_MAX][80];             /* "mods.<name>" */
 
 enum {
     SRC_ENV = 0, SRC_USER, SRC_USER_ALIAS, SRC_DEFAULTS, SRC_DEFAULTS_ALIAS,
-    SRC_DEFAULT, SRC_MENU, SRC_LINK, SRC_ASPECT
+    SRC_DEFAULT, SRC_MENU, SRC_LINK, SRC_ASPECT, SRC_SWITCH
 };
 static const char *const s_src_name[] = {
     "env", "user", "user_alias", "defaults", "defaults_alias", "default", "menu", "link",
-    "aspect"
+    "aspect", "switch"
 };
 
 struct set_rt {
@@ -157,6 +162,7 @@ struct mod_rt {
 
 static struct mod_rt s_mod[MOD_MAX];
 static double ld_val(const uint64_t *p);
+static int enable_on(int i);
 static int s_menu_on;               /* menu.enabled at init: the dormant rule */
 
 /* The pending rewrites (D4): each user-file alias that won its row. */
@@ -2078,6 +2084,109 @@ void xbox_mod_register_table(const struct xbox_mod *const *mods)
     s_table = mods;
 }
 
+void xbox_mod_register_origins(const unsigned char *third)
+{
+    s_origins = third;
+}
+
+/* 1 when a sorts after b: (order, id). */
+static int entry_after(const struct xbr_mod_entry *a, const struct xbr_mod_entry *b)
+{
+    if (a->order != b->order)
+        return a->order > b->order;
+    return strcmp(a->id, b->id) > 0;
+}
+
+int xbox_mod_register_merged(const struct xbr_mod_entry *own, int n_own,
+                             const struct xbr_mod_entry *gen, int n_gen)
+{
+    /* Kept, as the table and the origins are: both point here. */
+    static const struct xbox_mod *t[MOD_MAX + 1];
+    static unsigned char third[MOD_MAX + 1];
+    /* The built entries (accessor not NULL), the candidates to sort. */
+    enum { CAND_MAX = 4 * MOD_MAX };
+    const struct xbr_mod_entry *all[CAND_MAX];
+    const struct xbox_mod *mod_of[CAND_MAX];
+    int own_of[CAND_MAX];
+    int n = 0, k = 0;
+
+    if (n_own < 0 || n_gen < 0 || (n_own && !own) || (n_gen && !gen))
+        return -1;
+    for (int i = 0; i < n_own + n_gen; i++) {
+        const struct xbr_mod_entry *e = i < n_own ? &own[i] : &gen[i - n_own];
+        const struct xbox_mod *m = e->get ? (const struct xbox_mod *)e->get() : NULL;
+        int j, dup = 0;
+        if (!m || !e->id)
+            continue;
+        /* A package and a hand-written mod of one id: the package wins
+         * (the port moved it), so the game's copy is dropped. */
+        if (i < n_own) {
+            for (j = 0; j < n_gen && !dup; j++)
+                dup = gen[j].id && !strcmp(gen[j].id, e->id) && gen[j].get && gen[j].get();
+            if (dup) {
+                fprintf(stderr, LOGP "%s: the game's own entry has the id of a package; "
+                        "the package's is kept\n", e->id);
+                continue;
+            }
+        }
+        if (n == CAND_MAX) {
+            fprintf(stderr, LOGP "%s: more than %d mods; left out\n", e->id, MOD_MAX);
+            continue;
+        }
+        /* Insertion keeps equal keys in input order, own first; there are
+         * few. */
+        for (j = n; j > 0 && entry_after(all[j - 1], e); j--) {
+            all[j] = all[j - 1];
+            mod_of[j] = mod_of[j - 1];
+            own_of[j] = own_of[j - 1];
+        }
+        all[j] = e;
+        mod_of[j] = m;
+        own_of[j] = i < n_own;
+        n++;
+    }
+    /* As xbox_enhance_init does with a long table: the first MOD_MAX, in
+     * merged order, and one line for each left out. */
+    for (int i = MOD_MAX; i < n; i++)
+        fprintf(stderr, LOGP "%s: more than %d mods; left out\n", all[i]->id, MOD_MAX);
+    for (k = 0; k < n && k < MOD_MAX; k++) {
+        t[k] = mod_of[k];
+        /* The game's own entries are never third-party, whatever they say. */
+        third[k] = (unsigned char)(!own_of[k] && all[k]->third);
+    }
+    t[k] = NULL;
+    s_origins = third;
+    s_table = t;
+    return k;
+}
+
+/* A third-party mod switched on by mods.<id> = true with no row for its
+ * enable setting (D11): the setting is taken as on, so one key runs the
+ * mod even when its enable defaults off, as an ENUM, LIVE one can. Only a
+ * setting nothing set: a config row, its env row and display.aspect keep
+ * their say, and so does a player who turned it off. */
+static void third_switch_on(int i)
+{
+    struct mod_rt *r = &s_mod[i];
+    const struct xbox_mod_setting *e;
+    struct set_rt *sr;
+    if (!s_third[i] || !s_want[i] || r->enable < 0)
+        return;
+    sr = &r->set[r->enable];
+    if (sr->src != SRC_DEFAULT || enable_on(i))
+        return;
+    e = &r->d.settings[r->enable];
+    /* On is 1 for a BOOL. For an ENUM it is its first choice that is not
+     * the default: the value is the default here (nothing set it) and it
+     * is off (enable_on is 0), so the default is index 0 and that choice
+     * is index 1. */
+    if (e->kind == XBOX_SET_ENUM && (!e->choices[0] || !e->choices[1]))
+        return;
+    st_val(&sr->cur, 1);
+    st_val(&sr->want, 1);
+    sr->src = SRC_SWITCH;
+}
+
 /* An enable setting's value as its [ENHANCE] line spells it. */
 static const char *enable_text(int i)
 {
@@ -2219,8 +2328,10 @@ static void token_print(uint64_t m)
         if (!(m & ((uint64_t)1 << i)))
             continue;
         nm = s_table[i]->name ? s_table[i]->name : "?";
-        len += (size_t)snprintf(line + len, len < sizeof line ? sizeof line - len : 0, "%s%s",
-                                len ? "," : "", nm);
+        /* A third-party package is marked (v14), so the golden can tell a
+         * player's mod from the game's own; with no origins none is. */
+        len += (size_t)snprintf(line + len, len < sizeof line ? sizeof line - len : 0, "%s%s%s",
+                                len ? "," : "", nm, s_third[i] ? "*" : "");
         if (len >= sizeof line)
             break;
     }
@@ -2247,6 +2358,7 @@ static int mod_init(int describe)
     for (i = 0; i < MOD_MAX; i++) {
         s_active[i] = -1;
         s_follows_on[i] = 0;
+        s_third[i] = 0;
     }
     s_token = 0;
     /* A re-init (tests) forgets the blocks; the arena keeps them. */
@@ -2351,9 +2463,12 @@ static int mod_init(int describe)
         r->enable = -1;
         r->arm_idx = -1;
         snprintf(s_key[i], sizeof s_key[i], "mods.%s", name);
+        s_third[i] = s_origins && s_origins[i];
         /* The Mods page's key: a mod switched off there is not even inited
-         * at the next start, so it registers nothing and costs nothing. */
-        s_want[i] = enhance_cfg_bool(s_key[i], 1);
+         * at the next start, so it registers nothing and costs nothing. A
+         * third-party package is off until the config turns it on (D11):
+         * a player's mod never runs because it was built in. */
+        s_want[i] = enhance_cfg_bool(s_key[i], s_third[i] ? 0 : 1);
         if (m->name && *m->name)
             enhance_cfg_owner_add(m->name);
         r->has_desc = m->desc != NULL;
@@ -2376,6 +2491,7 @@ static int mod_init(int describe)
                 continue;
             }
             r->valid = 1;
+            third_switch_on(i);
             /* The golden reads the switch from this line, so it is printed
              * whether or not the mod is inited (D2), and it prints what the
              * run uses: mods."<id>" = false holds the mod off whatever its
@@ -2673,6 +2789,26 @@ int xbox_mod_enabled(int i)
     return __atomic_load_n(&s_want[i], __ATOMIC_RELAXED);
 }
 
+int xbox_mod_third_party(int i)
+{
+    return i >= 0 && i < s_count && s_third[i];
+}
+
+/* A third-party mod whose enable setting something forces: its switch is
+ * mods.<id> alone, which the player can still set (v14). */
+static int third_forced(int i)
+{
+    return s_third[i] && s_mod[i].valid && s_mod[i].enable >= 0
+        && xbox_mod_setting_forced(i, (uint32_t)s_mod[i].enable);
+}
+
+int xbox_mod_switched(int i)
+{
+    if (i >= 0 && i < s_count && third_forced(i))
+        return __atomic_load_n(&s_want[i], __ATOMIC_RELAXED);
+    return xbox_mod_enabled(i);
+}
+
 /* A live switch of a started mod: on_enable at the next frame, its actions
  * live or dormant now, and its arm key (actions_arm on its enable setting)
  * following them. */
@@ -2695,12 +2831,33 @@ enum xbox_mod_state xbox_mod_set_enabled(int i, int on)
     if (i < 0 || i >= s_count)
         return XBOX_MOD_FAILED;
     on = on != 0;
+    if (third_forced(i)) {
+        /* Only mods.<id> moves; the forced setting decides whether the mod
+         * runs once the key lets it. */
+        __atomic_store_n(&s_want[i], on, __ATOMIC_RELAXED);
+        int eff = on && enable_on(i);
+        const struct xbox_mod_setting *e = &s_mod[i].d.settings[s_mod[i].enable];
+        if (s_state[i] == XBOX_MOD_FAILED)
+            return XBOX_MOD_FAILED;
+        /* As xbox_mod_setting_set switches the setting: live only for a
+         * LIVE enable whose mod gave on_enable, else back to what this
+         * run started with, or at the next start. */
+        if (e->live == ENHANCE_LIVE && xbox_mod_has_on_enable(i))
+            st = switch_live(i, eff);
+        else if (eff == (s_mod[i].start == XBOX_MOD_ON))
+            st = s_mod[i].start;
+        else
+            st = XBOX_MOD_RESTART;
+        state_store(i, st);
+        return st;
+    }
     if (s_mod[i].valid && s_mod[i].enable >= 0) {
         /* The Enabled row is the enable setting; turning it on also lifts a
          * stale mods."<id>" = false (D4). */
         double v = ld_val(&s_mod[i].set[s_mod[i].enable].want);
-        if (on)
-            __atomic_store_n(&s_want[i], 1, __ATOMIC_RELAXED);
+        /* A third-party mod's mods.<id> follows its toggle both ways. */
+        if (on || s_third[i])
+            __atomic_store_n(&s_want[i], on, __ATOMIC_RELAXED);
         xbox_mod_setting_set(i, (uint32_t)s_mod[i].enable, on ? (v ? v : 1) : 0);
         return xbox_mod_state(i);
     }

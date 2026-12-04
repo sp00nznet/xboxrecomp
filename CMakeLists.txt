@@ -63,6 +63,10 @@ if(XBOXRECOMP_ENHANCE)
     target_compile_definitions(recomp_env PUBLIC RECOMP_ENV_HAVE_ENHANCE_KEYS XBOXRECOMP_ENHANCE)
     add_subdirectory(src/enhance)
 endif()
+# xboxrecomp_mods(<target>): a game's mod packages and their generated
+# table (drop-in mods D5). Defined either way; with XBOXRECOMP_ENHANCE off
+# it adds nothing, so a game calls it unconditionally.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/xboxrecomp_mods.cmake)
 # present.shader's presets and librashader, staged beside every executable
 # that links xbox_enhance when the top-level CMakeLists ends. Nothing without
 # XBOXRECOMP_ENHANCE. xboxrecomp_present_shaders(<target>) stays defined for

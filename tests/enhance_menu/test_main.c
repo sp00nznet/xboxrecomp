@@ -819,6 +819,268 @@ static void test_mods_desc_toggle(void)
     open_menu();
 }
 
+/* Third-party packages (mod API 14): mods."<id>" is off until set, so the
+ * Mods page shows them off with no key, its toggle writes that key (true
+ * on, removed off), the State row says the key is not set, and Reset
+ * leaves them off even when the enable setting defaults on. */
+static const struct xbox_mod_setting k_tp_set[] = {
+    { "enabled", "tpmod.enabled", NULL, NULL, "TP mod", NULL, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, XBOX_SET_ENABLE, 1, 0, 0, 0, NULL },
+};
+static const struct xbox_mod_desc k_tp_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TP mod", NULL, NULL, NULL, k_tp_set, 1, NULL, 0
+};
+static const struct xbox_mod k_tp = { "tpmod", dm_init, NULL, &k_tp_desc };
+static const struct xbox_mod k_tpv2 = { "tpv2", NULL, NULL, NULL };
+static const struct xbox_mod *const k_tpmods[] = { &k_tp, &k_tpv2, NULL };
+static const unsigned char k_tp_third[] = { 1, 1 };
+
+/* A third-party mod whose enable follows display.aspect: the setting is
+ * forced, its toggle is mods."<id>" alone and stays switchable. */
+static const struct xbox_mod_setting k_ta_set[] = {
+    { "enable", "tamod.enable", NULL, NULL, "TA mod", NULL, NULL, XBOX_SET_ENUM,
+      ENHANCE_LIVE, XBOX_SET_ENABLE | XBOX_SET_FOLLOWS_ASPECT, 1, 0, 0, 0, k_dm_offon },
+};
+static const struct xbox_mod_desc k_ta_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TA mod", NULL, NULL, NULL, k_ta_set, 1, NULL, 0
+};
+static const struct xbox_mod k_ta = { "tamod", dm_init, NULL, &k_ta_desc };
+static const struct xbox_mod *const k_tamods[] = { &k_ta, NULL };
+
+/* The same switch on a mod without on_enable: a switch applies at restart. */
+static int tb_init(const struct xbox_mod_api *api) { (void)api; return 0; }
+static const struct xbox_mod_setting k_tb_set[] = {
+    { "enable", "tbmod.enable", NULL, NULL, "TB mod", NULL, NULL, XBOX_SET_ENUM,
+      ENHANCE_LIVE, XBOX_SET_ENABLE | XBOX_SET_FOLLOWS_ASPECT, 1, 0, 0, 0, k_dm_offon },
+};
+static const struct xbox_mod_desc k_tb_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TB mod", NULL, NULL, NULL, k_tb_set, 1, NULL, 0
+};
+static const struct xbox_mod k_tb = { "tbmod", tb_init, NULL, &k_tb_desc };
+static const struct xbox_mod *const k_tbmods[] = { &k_tb, NULL };
+
+/* An enable bound to an env row (any row of the table will do). */
+static const struct xbox_mod_setting k_te_set[] = {
+    { "enabled", NULL, "RECOMP_HEAP_RECLAIM", NULL, "TE mod", NULL, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, XBOX_SET_ENABLE, 0, 0, 0, 0, NULL },
+};
+static const struct xbox_mod_desc k_te_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TE mod", NULL, NULL, NULL, k_te_set, 1, NULL, 0
+};
+static const struct xbox_mod k_te = { "temod", dm_init, NULL, &k_te_desc };
+static const struct xbox_mod *const k_temods[] = { &k_te, NULL };
+
+static void open_detail(const char *mod);
+
+static void test_mods_third_party(void)
+{
+    const char *f;
+    char dpath[4096];
+
+    xbox_mod_register_origins(k_tp_third);
+    /* No key: off, whatever the enable setting's default says. */
+    start_with(ARMED, k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_value("TP mod") && !strcmp(row_value("TP mod"), "false"));
+    CHECK(row_value("tpv2") && !strcmp(row_value("tpv2"), "false"));
+    CHECK(enhance_menu_unsaved() == 0);
+    CHECK(enhance_menu_select_row("TP mod"));
+    tap(0x0D);
+    CHECK(row_value("State") && !strcmp(s_val, "Off (mods.\"tpmod\" not set)"));
+    tap(0x08);
+
+    /* On: mods."<id>" = true for both; the enable row at its stock goes. */
+    CHECK(enhance_menu_select_row("TP mod"));
+    tap(0x27);
+    xbox_mod_frame();
+    CHECK(enhance_menu_select_row("tpv2"));
+    tap(0x27);
+    CHECK(pending_has("mods.tpmod", "true"));
+    CHECK(pending_has("tpmod.enabled", NULL));
+    CHECK(pending_has("mods.tpv2", "true"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "tpmod = true") != NULL && strstr(f, "tpv2 = true") != NULL);
+    open_menu();
+
+    /* Off: the key goes (absence is off), not mods."<id>" = false. */
+    start_with(ARMED "[mods]\ntpmod = true\ntpv2 = true\n", k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TP mod"), "true") && !strcmp(row_value("tpv2"), "true"));
+    CHECK(enhance_menu_select_row("TP mod"));
+    tap(0x25);
+    xbox_mod_frame();
+    CHECK(enhance_menu_select_row("tpv2"));
+    tap(0x25);
+    CHECK(pending_has("mods.tpmod", NULL));
+    CHECK(pending_has("mods.tpv2", NULL));
+    CHECK(!pending_has("mods.tpmod", "false"));
+    open_menu();
+
+    /* Reset everything: both back off, their keys removed. */
+    start_with(ARMED "[mods]\ntpmod = true\ntpv2 = true\n", k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    xbox_mod_frame();
+    CHECK(pending_has("mods.tpmod", NULL) && pending_has("mods.tpv2", NULL));
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TP mod"), "false") && !strcmp(row_value("tpv2"), "false"));
+    open_menu();
+
+    /* Reset with nothing set leaves them off: it never writes mods."<id>"
+     * = true from the enable setting's default on. */
+    start_with(ARMED, k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    xbox_mod_frame();
+    CHECK(!pending_any("mods.tpmod") && !pending_any("mods.tpv2"));
+    CHECK(!xbox_mod_enabled(0) && !xbox_mod_enabled(1));
+    open_menu();
+
+    /* The defaults file turning one on makes that its stock: Reset puts
+     * it back on, and no key is written. */
+    snprintf(dpath, sizeof dpath, "%s/config.default.toml", recomp_exe_dir());
+    write_file(dpath, "[mods]\ntpv2 = true\n");
+    start_with(ARMED, k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("tpv2"), "true"));
+    CHECK(enhance_menu_select_row("tpv2"));
+    tap(0x25);
+    CHECK(pending_has("mods.tpv2", "false"));
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    CHECK(!pending_any("mods.tpv2"));
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("tpv2"), "true"));
+    open_menu();
+    remove(dpath);
+
+    /* An enable that follows display.aspect is forced, but the toggle is
+     * mods."<id>": at 16:9 the player switches the mod on from the menu
+     * (for the next start: it was never inited), and only that key is
+     * written, never the forced setting. */
+    xbox_mod_register_origins(k_tp_third);
+    start_with(ARMED "[display]\naspect = \"16:9\"\n", k_tamods);
+    open_menu();
+    CHECK(xbox_mod_setting_forced(0, 0));
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_value("TA mod") && !strcmp(row_value("TA mod"), "false"));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    CHECK(xbox_mod_state(0) == XBOX_MOD_RESTART);
+    CHECK(pending_has("mods.tamod", "true"));
+    CHECK(!pending_any("tamod.enable"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "tamod = true") != NULL && strstr(f, "[tamod]") == NULL);
+    open_menu();
+
+    /* At 4:3 the setting holds it off, but the key still switches: off
+     * removes it. */
+    start_with(ARMED "[mods]\ntamod = true\n", k_tamods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    CHECK(!xbox_mod_enabled(0));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x25);
+    CHECK(!strcmp(row_value("TA mod"), "false"));
+    CHECK(pending_has("mods.tamod", NULL));
+    CHECK(!pending_any("tamod.enable"));
+    open_menu();
+
+    /* The State names what holds the mod off, whatever the toggle says:
+     * 4:3 with the key set, and 4:3 with the key just switched on. */
+    start_with(ARMED "[mods]\ntamod = true\n", k_tamods);
+    open_menu();
+    open_detail("TA mod");
+    CHECK(row_value("State") && !strcmp(s_val, "Off (display.aspect)"));
+    open_menu();
+    start_with(ARMED, k_tamods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    tap(0x0D);
+    CHECK(row_value("State") && !strcmp(s_val, "Off (display.aspect)"));
+    open_menu();
+
+    /* Started at 16:9 with on_enable: off and on again are live. */
+    start_with(ARMED "[display]\naspect = \"16:9\"\n[mods]\ntamod = true\n", k_tamods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x25);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    xbox_mod_frame();
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    xbox_mod_frame();
+    CHECK(!pending_any("mods.tamod") && !pending_any("tamod.enable"));
+    open_menu();
+
+    /* Without on_enable: off applies at restart. */
+    start_with(ARMED "[display]\naspect = \"16:9\"\n[mods]\ntbmod = true\n", k_tbmods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TB mod"));
+    tap(0x25);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_RESTART);
+    tap(0x0D);
+    CHECK(row_value("State") && !strcmp(s_val, "Off at restart"));
+    tap(0x08);
+    CHECK(enhance_menu_select_row("TB mod"));
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);    /* back to how it started */
+    open_menu();
+
+    /* An env row forcing the enable on: the toggle still switches the
+     * key, live; forcing it off: the State names the row. */
+    set_env("RECOMP_HEAP_RECLAIM", "1");
+    start_with(ARMED "[mods]\ntemod = true\n", k_temods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TE mod"));
+    tap(0x25);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    xbox_mod_frame();
+    CHECK(pending_has("mods.temod", NULL) && !pending_any("temod.enabled"));
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    xbox_mod_frame();
+    open_menu();
+    set_env("RECOMP_HEAP_RECLAIM", "0");
+    start_with(ARMED "[mods]\ntemod = true\n", k_temods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    open_menu();
+    open_detail("TE mod");
+    CHECK(row_value("State") && !strcmp(s_val, "Off (RECOMP_HEAP_RECLAIM)"));
+    open_menu();
+    set_env("RECOMP_HEAP_RECLAIM", NULL);
+    xbox_mod_register_origins(NULL);
+}
+
 /* A mod's switch shows its enable setting's help as the tooltip, on the
  * Mods list and on the mod page's Enabled row; a switch with no help (the
  * descriptor mod above) keeps an empty one. */
@@ -8054,6 +8316,36 @@ static void test_files_export(void)
     remove(EXPORTS "/mine.toml");
 }
 
+/* An import names a forced third-party enable setting as set by the
+ * environment and leaves it alone; its mods."<id>" goes through the
+ * toggle, so Save writes it once. */
+static void test_files_import_third_party(void)
+{
+    const char *f;
+    MKDIR("config/exports");
+    write_file(EXPORTS "/tp.toml", "[tamod]\nenable = \"on\"\n[mods]\ntamod = true\n");
+    xbox_mod_register_origins(k_tp_third);
+    start_with(ARMED, k_tamods);
+    open_menu();
+    files_open("Import");
+    CHECK(enhance_menu_select_row("tp.toml"));
+    tap(0x0D);
+    CHECK(row_value("Changes") && !strcmp(s_val, "1"));
+    CHECK(row_value("Set by the environment") && strstr(s_val, "tamod.enable"));
+    CHECK(row_value("Kept as written") && !strcmp(s_val, "0"));
+    CHECK(enhance_menu_select_row("Apply"));
+    tap(0x0D);
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "tamod = true") != NULL && strstr(f, "[tamod]") == NULL);
+    CHECK(strstr(f, "tamod = true") && !strstr(strstr(f, "tamod = true") + 1, "tamod = true"));
+    files_quit();
+    remove(EXPORTS "/tp.toml");
+    xbox_mod_register_origins(NULL);
+}
+
 static void test_files_import(void)
 {
     const char *f;
@@ -9821,6 +10113,8 @@ int main(int argc, char **argv)
     test_navigate();
     test_mods();
     test_mods_desc_toggle();
+    test_mods_third_party();
+    test_files_import_third_party();
     test_mods_toggle_help();
     test_capture_and_save();
     test_code_default();

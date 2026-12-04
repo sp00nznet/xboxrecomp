@@ -220,7 +220,7 @@ the stock settings, `present.pacing = "spin"` included.
 | `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)) | the default layout | none |
 | `storage.ram_cache` | bool | the title's cache partition (`Z:`, `Partition3`-`5`) lives in memory: capped at the stock 750 MB (a full one answers `STATUS_DISK_FULL`, as FATX does), seeded read-only from `<hdd>/Cache` at the first file call, never written back. For a title that rewrites its cache all the time (BLiNX 1: about 7 GB an hour); the console clears these partitions anyway. On by default for every title; `false` puts the files in `<hdd>/Cache` as stock. Read before the guest starts | `true` | `RECOMP_STORAGE_RAM_CACHE` |
 | `system.language` | string | the dashboard language the title is told (`XC_LANGUAGE`, EEPROM index 7, and `+0x30` of the `XC_MAX_OS` block): `en`, `ja`, `de`, `fr`, `es`, `it`, `ko`, `zh` (traditional Chinese) or `pt` (1 to 9), lower case only. A game that names its languages (game.toml `[system] languages`, built in as `XBOXRECOMP_LANGUAGES`) gets a Language item on the menu's Game page with those only, and any other code is logged and gives English. Read before the guest starts; titles read it once at boot, so a change applies at the next start (kernel_language.h) | `"en"` | `RECOMP_SYSTEM_LANGUAGE` |
-| `mods.<name>` | bool | a mod ([Mods](#mods)) runs; `false` leaves its init out at start. The menu's Mods page writes it | `true` | none |
+| `mods.<name>` | bool | a mod ([Mods](#mods)) runs; `false` leaves its init out at start. The menu's Mods page writes it. For a third-party package (mod API 14) `true` is needed to start it at all, and also turns its enable setting on when no row sets it ([Origins](mods.md#origins-v14)) | `true`; `false` for a third-party package | none |
 
 A title adds its own tables (`[fps]`, `[fx]`, ...) in the same files, and
 lists them with their stock values in its `config.default.toml`. The
@@ -2358,7 +2358,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 13, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 14, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2393,6 +2393,9 @@ The title's glue calls two entries:
 | `input_watch(mod, on)` | v11. Watches port 0 without taking it: while any mod watches and no capture holds port 0, `control_value` answers BUTTON and STICK controls from the title's own read of port 0 (after `[input.pad]`, the bindings and the consumed-chord mask), and the title keeps its pad. A mod can then follow a button the game also gets, such as a "Skip" control bound to the game's Start by default (an ACTION cannot be: the pad map gives that source to the game). A capture wins while it holds port 0. A record from before the watch started never reads. Dropped when the mod is turned off or fails. 0, or -1 when the mod is not in the table or (for on) not on. Any thread. |
 | `host_image(mod, hashes, n, fn, user)` | v13. The mod's own image for the textures whose pack hashes are listed (up to `XBOX_MOD_IMAGE_HASHES`, the names `debug.tex_dump` gives): `fn(src, scale, out, user)` gets the stock level 0 decoded to A8R8G8B8 and the render scale, and answers one level of any size, or 0 for the stock texture ([Host images and file reads](#host-images-and-file-reads-v13)). Init only; up to `XBOX_MOD_MAX_IMAGE`. |
 | `file_read(mod, path, fn, user)` | v13. `fn(off, buf, len, user)` sees, and may change, the bytes of each read of a guest file whose name ends with `path`, before the title gets them ([Host images and file reads](#host-images-and-file-reads-v13)). Init only; up to `XBOX_MOD_MAX_FILE`. |
+
+v14 adds no member: the title's side gains `xbox_mod_register_origins`, which marks
+third-party packages ([Origins](mods.md#origins-v14)).
 
 `struct xbox_mod` gained two fields in v4, after `desc`:
 
@@ -3012,7 +3015,11 @@ After the inits, the toolkit prints the mods that run and take effect:
 ```
 [ENHANCE] mods=none
 [ENHANCE] mods=camera.free,hud
+[ENHANCE] mods=hud,demo_shuffle*
 ```
+
+A third-party package (mod API 14, [Origins](mods.md#origins-v14)) is
+printed with a `*`, so a run with a player's mod never reads as stock.
 
 A mod is listed when all of these hold:
 
@@ -3113,8 +3120,8 @@ A value read from a user-file alias goes on the pending-rewrite list
 removes the alias. An ACTION or captured control read from an alias goes
 on the same list, as an array of strings.
 
-**The switch and the init rule.** `mods."<id>"` (bool, default true)
-keeps its meaning. A descriptor may mark one bool or enum setting
+**The switch and the init rule.** `mods."<id>"` (bool, default true;
+false for a third-party package, mod API 14) keeps its meaning. A descriptor may mark one bool or enum setting
 `XBOX_SET_ENABLE`; the Mods page shows it as the mod's Enabled switch, and
 its value is printed at start whether or not the mod is inited:
 
@@ -3132,11 +3139,20 @@ the mod off, it says off and why, whatever the setting holds:
 The Mods page's toggle for such a mod is its enable setting: Save writes
 that key in the setting's own type (an enum's choice text, a bool), never
 `mods."<id>"`, and turning it on removes a `mods."<id>" = false` from the
-user file. A setting's or control's full key must be under 64 bytes (the
-env binding's limit), or the descriptor is refused.
+user file. For a third-party package the toggle also writes
+`mods."<id>" = true` when on and removes it when off (absence is off
+there), and Reset leaves the mod off unless the defaults file sets the
+key; with its enable setting forced (env row, `display.aspect`) the toggle
+stays switchable and is `mods."<id>"` alone, the forced setting unwritten. A
+setting's or control's full key must be under 64 bytes (the env binding's
+limit), or the descriptor is refused.
 
 The mod is inited when `mods."<id>"` is true and either it has no enable
-setting or that setting is on. With the setting off, the menu on
+setting or that setting is on. For a third-party package, `mods."<id>" =
+true` takes its enable setting as on (true, or an enum's first choice that
+is not its default; source `switch`) when no config row, env row or
+`display.aspect` sets it, and without that key it is never inited, dormant
+or not ([Origins](mods.md#origins-v14)). With the setting off, the menu on
 (`menu.enabled`) and the setting's live class `live`, it is inited
 dormant, so the menu can turn it on without a restart. A dormant mod that
 gave no `on_enable` gets one line, and turning it on applies at restart:
