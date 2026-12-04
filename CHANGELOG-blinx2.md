@@ -9,6 +9,48 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.4] - 2026-12-04
+
+### Added
+- An OpenGL ES 3 backend, the phone's GPU path: BLiNX 1 runs on an
+  Android phone (Mali-G57) at the game's 30 flips/s. It carries GLSL ES
+  twins of the Metal shader emitters, exact occlusion counts, a
+  program-binary cache across launches, render scale, Hor+, `render.snap_2d`
+  and `render.aniso`, and rebuilds after a lost context. On Android it is
+  built and is the default backend; a device without ES 3 draws on the CPU
+  with one log line. Texture packs do not apply on it yet.
+- The launch page: the in-game menu opens on a new Start section before
+  the game starts, with the common settings, and Start game saves and
+  boots. `prelaunch.show` (`RECOMP_PRELAUNCH`) defaults on for Android, iOS
+  and iPadOS and off on every desktop, so stock desktop runs are
+  unchanged. The page turns itself off after the first launch, and
+  turned back on it shows at every launch.
+- Mod API v14: a mod's origin (the game's own or a player's package), with
+  a player's package off until `mods.<id> = true`, and `xboxrecomp_mods()`
+  in CMake, which compiles the CLI's list of mod packages into a game with
+  no per-game CMake and wires each package's settings into `recomp_env`.
+  With no packages the toolkit behaves as at API 13.
+- Texture packs match a mipped texture by the hash of its level 0 after an
+  exact miss, so a pack built from the game's files finds the textures a
+  game re-encodes or rebuilds the small levels of, with no dump. An exact
+  entry still wins. `RECOMP_DEBUG=tex_pack_exact` turns the fallback off;
+  level-0 hits are counted on the Pack page, and dump sidecars gain
+  `top_hash`. The pack format is unchanged.
+
+### Changed
+- The Android APK builds on a Windows or Linux host as on the Mac: the
+  APK steps run d8 and apksigner through the JDK instead of the
+  build-tools' shell wrappers.
+- Merged draw batches stay merged across plain state writes that return
+  to the same state, on every backend.
+
+### Fixed
+- The recompiler's `rep stosb` checks its range: a fill reaching the
+  hardware windows (the APU's MMIO) is a run of MMIO stores instead of a
+  fatal, and a fill that wraps the 32-bit address no longer runs off the
+  host mapping. `rep stosd` and `rep stosw` take the same bounded fill and
+  stop reloading their registers for every element.
+
 ## [blinx2-v0.17.3] - 2026-12-04
 
 ### Added
