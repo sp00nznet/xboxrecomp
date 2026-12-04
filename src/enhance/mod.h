@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 12u
+#define XBOX_MOD_API_VERSION 13u
 
 struct xbox_mod_api;
 
@@ -239,6 +239,25 @@ struct xbox_mod_desc {
     const struct xbox_mod_control *controls;
     uint32_t n_controls;
 };
+
+/* host_image's texture (version 13): the stock level 0 as the guest holds
+ * it, decoded. */
+struct xbox_mod_texture {
+    uint64_t hash;              /* the pack hash (a tex_dump file's name) */
+    uint32_t width, height;     /* level 0 */
+    uint32_t format;            /* the NV2A colour format (0x0B: P8) */
+    const uint32_t *texels;     /* A8R8G8B8, width * height, row-major */
+};
+/* host_image's answer: one level, any size. */
+struct xbox_mod_image {
+    uint32_t width, height;
+    const uint32_t *texels;     /* A8R8G8B8, the mod's buffer, good until its
+                                 * next call */
+};
+typedef int (*xbox_mod_image_fn)(const struct xbox_mod_texture *src, unsigned scale,
+                                 struct xbox_mod_image *out, void *user);
+/* file_read's callback: len bytes at buf, read from file offset off. */
+typedef void (*xbox_mod_file_fn)(uint64_t off, uint8_t *buf, uint32_t len, void *user);
 
 typedef void (*xbox_mod_frame_fn)(void *user);
 /* Non-zero skips the batch (nv2a_backend_common.h, "Batch filter"). */
@@ -557,6 +576,40 @@ struct xbox_mod_api {
      * No new entry here: a hook's struct xbox_mod_call carries the guest
      * registers at entry (in_eax, in_ebx, in_esi, in_edi, in_ebp;
      * recomp_hook_mod.h). Read them only when version >= 12. */
+
+    /* ---- version 13 (check size before using these) --------------------
+     * What the title shows and hears, changed without its code: a mod's
+     * own image for a texture, and the bytes of a file as it is read. Both
+     * follow the mod's state as hooks do: while it is off (dormant, or
+     * switched off live) nothing of the mod's runs and the title gets the
+     * stock texture and the file's own bytes. */
+
+    /* Init only. fn answers the host image (nv2a_host_image.h) of any
+     * texture whose pack hash is one of hashes[0..n) (up to
+     * XBOX_MOD_IMAGE_HASHES; copied): src is the stock level 0, decoded
+     * from guest memory, scale the render scale. Fill *out and return 1,
+     * or 0 to keep the stock texture. Called on the thread that uploads
+     * textures, never for a cube map; it must not touch guest memory
+     * outside src. The provider is added while the mod is on and removed
+     * while it is off, at the next flip, and each switch uploads the
+     * textures again. An answer comes before a texture pack's entry. Metal
+     * and D3D11 ask it; the CPU rasteriser and GLES show the stock
+     * texture. Returns 0 when the table is full (XBOX_MOD_MAX_IMAGE) or an
+     * argument is missing. */
+    int (*host_image)(const struct xbox_mod *m, const uint64_t *hashes, uint32_t n,
+                      xbox_mod_image_fn fn, void *user);
+    /* Init only. fn sees each read of a guest file whose name ends with
+     * path (case-insensitive, '\\' and '/' alike, the name as the title
+     * opens it: "afs00.afs"), after the read and before the title gets the
+     * bytes (before the read's status block and event say it is done, so
+     * a thread waiting on either sees them changed), on the reading
+     * thread, inside the read: off is the file offset
+     * of buf[0], len the bytes read, and fn may change them. A read that
+     * reads nothing calls nothing; files of the RAM file system are not
+     * filtered (file_read_filter.h). Returns 0 when the table is full
+     * (XBOX_MOD_MAX_FILE) or an argument is missing. */
+    int (*file_read)(const struct xbox_mod *m, const char *path, xbox_mod_file_fn fn,
+                     void *user);
 };
 
 /* glyph_name's flags: one of the two. */
@@ -574,6 +627,9 @@ struct xbox_mod_api {
 #define XBOX_MOD_MAX_FRAME   16
 #define XBOX_MOD_MAX_FILTER  8
 #define XBOX_MOD_MAX_ITEMS   32
+#define XBOX_MOD_MAX_IMAGE   4      /* host_image calls, across mods */
+#define XBOX_MOD_IMAGE_HASHES 16    /* hashes per host_image call */
+#define XBOX_MOD_MAX_FILE    4      /* file_read calls, across mods */
 
 /* Guest memory through the API: XBOX_MOD_MEM32(api, 0x0035C2A0) = 1. The
  * guest is little-endian and so is every host the toolkit runs on. */

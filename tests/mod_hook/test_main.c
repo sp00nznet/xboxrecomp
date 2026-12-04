@@ -31,11 +31,13 @@
 #include "enhance_cfg.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
+#include "file_read_filter.h"
 #include "input_backend.h"
 #include "input_names.h"
 #include "mod.h"
 #include "hud_anchor.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_host_image.h"
 #include "nv2a_overlay.h"
 #include "nv2a_pb_state.h"
 #include "recomp_env.h"
@@ -1067,6 +1069,143 @@ static void test_hud_capturing(void)
     frame_out();
 }
 
+/* ---- 5. version 13: host images and file reads ------------------------ */
+
+#define MED_HASH 0x1122334455667788ull
+static const struct xbox_mod_api *s_mapi;
+static uint32_t s_med_src[4], s_med_img[16], s_med_scale;
+static int s_med_calls, s_file_calls;
+static uint64_t s_file_off;
+static uint32_t s_file_len;
+
+/* The answer: the stock texels, each pixel scale x scale, inverted. */
+static int med_image(const struct xbox_mod_texture *src, unsigned scale,
+                     struct xbox_mod_image *out, void *user)
+{
+    uint32_t x, y;
+    (void)user;
+    s_med_calls++;
+    if (src->width != 2 || src->height != 2 || scale > 2 || src->hash != MED_HASH)
+        return 0;
+    memcpy(s_med_src, src->texels, sizeof s_med_src);
+    s_med_scale = scale;
+    for (y = 0; y < 2 * scale; y++)
+        for (x = 0; x < 2 * scale; x++)
+            s_med_img[y * 2 * scale + x] = ~src->texels[(y / scale) * 2 + x / scale];
+    out->width = out->height = 2 * scale;
+    out->texels = s_med_img;
+    return 1;
+}
+
+static void med_file(uint64_t off, uint8_t *buf, uint32_t len, void *user)
+{
+    (void)user;
+    s_file_calls++;
+    s_file_off = off;
+    s_file_len = len;
+    memset(buf, 0, len);
+}
+
+static void med_enable(int on, void *u) { (void)on; (void)u; }
+static int med_init(const struct xbox_mod_api *api)
+{
+    static const uint64_t hashes[] = { MED_HASH };
+    s_mapi = api;
+    api->on_enable(med_enable, NULL);   /* a live switch, not "at restart" */
+    if (api->version < 13u || api->size < offsetof(struct xbox_mod_api, file_read)
+            + sizeof api->file_read)
+        return 1;
+    CHECK(!api->host_image(NULL, hashes, 0, med_image, NULL));         /* no hashes */
+    CHECK(!api->file_read(NULL, "", med_file, NULL));                   /* no path */
+    return !api->host_image(NULL, hashes, 1, med_image, NULL)
+        || !api->file_read(NULL, "\\AFS\\afs00.afs", med_file, NULL);
+}
+static const struct xbox_mod k_med = { "med", med_init, NULL, NULL, 0, NULL };
+
+static int med_ask(unsigned scale, struct nv2a_host_image *hi, uint64_t hash)
+{
+    struct nv2a_stage t;
+    memset(&t, 0, sizeof t);
+    t.offset = 0x10C0u;         /* 2x2 P8: a 2x2 swizzle is row order */
+    t.color = 0x0Bu;
+    t.width = t.height = 2;
+    t.levels = 1;
+    t.palette = 0x10D0u;
+    t.pal_len = 4;
+    return nv2a_host_image_get((const uint8_t *)xbox_GetMemoryOffset(), &t, hash, scale, hi);
+}
+
+static void test_media(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_med, NULL };
+    static const uint32_t pal[4] = { 0xFF000000u, 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu };
+    struct nv2a_host_image hi;
+    uint8_t buf[8];
+    unsigned mask;
+    const char *out;
+    int med;
+
+    s_guest[0xC0] = 3; s_guest[0xC1] = 2; s_guest[0xC2] = 1; s_guest[0xC3] = 0;
+    memcpy(s_guest + 0xD0, pal, sizeof pal);
+    out = start(NULL, NULL, mods);
+    HAS(out, "[MOD] 1 host image, 1 file filter");
+    med = index_of("med");
+    CHECK(med >= 0 && xbox_mod_state(med) == XBOX_MOD_ON);
+
+    /* The provider joins the table at the next flip, and answers only its
+     * hash, with the stock texels decoded through the palette. */
+    CHECK(nv2a_host_image_count() == 0);
+    nv2a_host_image_flip(2);
+    CHECK(nv2a_host_image_count() == 1);
+    s_med_calls = 0;
+    CHECK(!med_ask(2, &hi, MED_HASH ^ 1u) && s_med_calls == 0);
+    CHECK(med_ask(2, &hi, MED_HASH) && hi.width == 4 && hi.height == 4);
+    CHECK(s_med_scale == 2 && s_med_src[0] == pal[3] && s_med_src[3] == pal[0]);
+    CHECK(hi.texels && hi.texels[0] == ~pal[3] && hi.texels[15] == ~pal[0]);
+
+    /* The file filter: the suffix matches either slash and any case; the
+     * callback sees the offset and changes the bytes, only while on. */
+    mask = xbox_file_read_filter_match("\\Device\\CdRom0\\SRC\\AFS\\AFS00.AFS");
+    CHECK(mask != 0);
+    CHECK(xbox_file_read_filter_match("D:/src/afs/afs00.afs") == mask);
+    CHECK(xbox_file_read_filter_match("\\AFS\\xafs00.afs") == 0
+          && xbox_file_read_filter_match("afs00.afs") == 0);
+    xbox_file_read_filter_opened((const void *)(uintptr_t)0x55u, mask);
+    CHECK(xbox_file_read_filter_of((const void *)(uintptr_t)0x55u) == mask);
+    memset(buf, 0xAB, sizeof buf);
+    s_file_calls = 0;
+    xbox_file_read_filter_run(mask, 0x1A382800u, buf, sizeof buf);
+    CHECK(s_file_calls == 1 && s_file_off == 0x1A382800u && s_file_len == 8 && buf[7] == 0);
+
+    /* Off: no answer once the flip applies it, no callback, stock bytes. */
+    CHECK(xbox_mod_set_enabled(med, 0) == XBOX_MOD_OFF);
+    frame_out();
+    nv2a_host_image_flip(2);
+    CHECK(nv2a_host_image_count() == 0);
+    s_med_calls = 0;
+    CHECK(!med_ask(2, &hi, MED_HASH) && s_med_calls == 0);
+    memset(buf, 0xAB, sizeof buf);
+    xbox_file_read_filter_run(mask, 0, buf, sizeof buf);
+    CHECK(s_file_calls == 1 && buf[0] == 0xAB);
+
+    /* On again: back at the next flip. */
+    CHECK(xbox_mod_set_enabled(med, 1) == XBOX_MOD_ON);
+    frame_out();
+    nv2a_host_image_flip(2);
+    CHECK(nv2a_host_image_count() == 1 && med_ask(1, &hi, MED_HASH) && hi.width == 2);
+    xbox_file_read_filter_closed((const void *)(uintptr_t)0x55u);
+    CHECK(xbox_file_read_filter_of((const void *)(uintptr_t)0x55u) == 0);
+
+    /* A re-init holds one filter and one provider, not two. */
+    start(NULL, NULL, mods);
+    nv2a_host_image_flip(2);
+    CHECK(xbox_file_read_filter_count() == 1 && nv2a_host_image_count() == 1);
+    /* Switched off by the user file: not inited, nothing registered. */
+    start("[mods]\nmed = false\n", NULL, mods);
+    nv2a_host_image_flip(2);
+    CHECK(xbox_file_read_filter_count() == 0 && nv2a_host_image_count() == 0);
+}
+
 int main(void)
 {
     MKDIR("config");
@@ -1077,6 +1216,7 @@ int main(void)
     test_hook_state();
     test_hud_table();
     test_hud_capturing();
+    test_media();
     xbox_mod_shutdown();
     remove("config/config.toml");
     printf("mod_hook: %d checks, %d failed\n", s_checks, s_fail);

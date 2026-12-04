@@ -19,6 +19,7 @@
 #endif
 #include "kernel.h"
 #include "kernel_ramfs.h"
+#include "file_read_filter.h"
 #include "guest_det_device.h"
 #include <stdatomic.h>
 #include <stddef.h>
@@ -555,10 +556,14 @@ static NTSTATUS host_NtCreateFile(
     return STATUS_SUCCESS;
 }
 
+/* filters, at: the handle's read filters and the file offset the read
+ * starts at (file_read_filter.h). They run on the bytes read before the
+ * status block and the event say the read is done, so a guest thread
+ * waiting on either never sees the bytes unfiltered. */
 static NTSTATUS host_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
-    PLARGE_INTEGER ByteOffset)
+    PLARGE_INTEGER ByteOffset, unsigned filters, uint64_t at)
 {
     DWORD bytes_read = 0;
     BOOL result;
@@ -579,6 +584,8 @@ static NTSTATUS host_NtReadFile(
     }
 
     if (result || GetLastError() == ERROR_HANDLE_EOF) {
+        if (filters && bytes_read)
+            xbox_file_read_filter_run(filters, at, (uint8_t *)Buffer, (uint32_t)bytes_read);
         IoStatusBlock->Information = bytes_read;
         if (bytes_read == 0 && Length > 0) {
             IoStatusBlock->Status = STATUS_END_OF_FILE;
@@ -594,6 +601,16 @@ static NTSTATUS host_NtReadFile(
     IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
     IoStatusBlock->Information = 0;
     return STATUS_UNSUCCESSFUL;
+}
+
+/* Where the next sequential read starts (file_read_filter.h's offset). */
+static uint64_t host_tell(HANDLE FileHandle)
+{
+    LARGE_INTEGER zero, pos;
+    zero.QuadPart = 0;
+    if (!SetFilePointerEx(FileHandle, zero, &pos, FILE_CURRENT))
+        return 0;
+    return (uint64_t)pos.QuadPart;
 }
 
 static NTSTATUS host_NtWriteFile(
@@ -1516,10 +1533,14 @@ static NTSTATUS host_NtCreateFile(
     return STATUS_SUCCESS;
 }
 
+/* filters, at: the handle's read filters and the file offset the read
+ * starts at (file_read_filter.h). They run on the bytes read before the
+ * status block and the event say the read is done, so a guest thread
+ * waiting on either never sees the bytes unfiltered. */
 static NTSTATUS host_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
-    PLARGE_INTEGER ByteOffset)
+    PLARGE_INTEGER ByteOffset, unsigned filters, uint64_t at)
 {
     (void)ApcRoutine; (void)ApcContext;
     if (!IoStatusBlock)
@@ -1543,6 +1564,8 @@ static NTSTATUS host_NtReadFile(
         return STATUS_UNSUCCESSFUL;
     }
 
+    if (filters && n > 0)
+        xbox_file_read_filter_run(filters, at, (uint8_t *)Buffer, (uint32_t)n);
     IoStatusBlock->Information = (ULONG_PTR)n;
     if (n == 0 && Length > 0) {
         IoStatusBlock->Status = STATUS_END_OF_FILE;
@@ -1551,6 +1574,14 @@ static NTSTATUS host_NtReadFile(
     IoStatusBlock->Status = STATUS_SUCCESS;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
+}
+
+/* Where the next sequential read starts (file_read_filter.h's offset). */
+static uint64_t host_tell(HANDLE FileHandle)
+{
+    int fd = w32_handle_fd(FileHandle);
+    off_t pos = fd < 0 ? -1 : lseek(fd, 0, SEEK_CUR);
+    return pos < 0 ? 0 : (uint64_t)pos;
 }
 
 static NTSTATUS host_NtWriteFile(
@@ -2288,6 +2319,12 @@ NTSTATUS __stdcall xbox_NtCreateFile(
                            ShareAccess, CreateDisposition, CreateOptions);
     if (NT_SUCCESS(st) && FileHandle && ObjectAttributes)
         saves_opened(ObjectAttributes, *FileHandle, CreateOptions);
+    /* A read filter's file (file_read_filter.h). Mask 0 forgets the handle,
+     * so a value the host reuses never keeps another file's filters. */
+    if (NT_SUCCESS(st) && FileHandle && xbox_file_read_filter_count())
+        xbox_file_read_filter_opened(*FileHandle,
+                                     ObjectAttributes ? xbox_file_read_filter_match(
+                                         get_xbox_path(ObjectAttributes)) : 0);
     return st;
 }
 
@@ -2296,10 +2333,16 @@ NTSTATUS __stdcall xbox_NtReadFile(
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset)
 {
+    unsigned filters;
+    uint64_t at = 0;
     RAMFS_FIRST(xbox_ramfs_read(FileHandle, Event, IoStatusBlock, Buffer, Length,
                                 ByteOffset, &ramfs_st));
+    filters = xbox_file_read_filter_count() ? xbox_file_read_filter_of(FileHandle) : 0;
+    if (filters)
+        at = ByteOffset && ByteOffset->QuadPart >= 0 ? (uint64_t)ByteOffset->QuadPart
+                                                     : host_tell(FileHandle);
     return host_NtReadFile(FileHandle, Event, ApcRoutine, ApcContext,
-                           IoStatusBlock, Buffer, Length, ByteOffset);
+                           IoStatusBlock, Buffer, Length, ByteOffset, filters, at);
 }
 
 NTSTATUS __stdcall xbox_NtWriteFile(
@@ -2319,6 +2362,8 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
     if (xbox_ramfs_active() && xbox_ramfs_close(Handle))
         return STATUS_SUCCESS;
     saves_closed(Handle);
+    if (xbox_file_read_filter_count())
+        xbox_file_read_filter_closed(Handle);
     return host_NtClose(Handle);
 }
 

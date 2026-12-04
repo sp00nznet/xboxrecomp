@@ -230,6 +230,15 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | - | g_ordinal_remap_count | file_static | constant | - | per-title ordinal remap the game sets |
 | src/kernel/kernel_bridge.c | bridge_NtSetTimerEx | warned | local_static | keep | - | warn-once guard |
 
+### src/kernel/file_read_filter.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/file_read_filter.c | - | s_filter | file_static | keep | - | read filters (mod API 13), host fn pointers |
+| src/kernel/file_read_filter.c | - | s_nfilter | file_static | keep | - | read filter count |
+| src/kernel/file_read_filter.c | - | s_open | file_static | keep | - | filtered handles; each open of a handle value rewrites its entry, so a reset's reused handle never keeps another file's filters |
+| src/kernel/file_read_filter.c | - | s_lock | file_static | keep | - | host spin lock over the handle table, never held at a stop point |
+
 ### src/kernel/kernel_file.c
 
 | file | scope | name | kind | class | hook | why |
@@ -698,6 +707,10 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/nv2a_host_image.c | - | s_n | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
 | src/kernel/nv2a_host_image.c | - | s_scale | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
 | src/kernel/nv2a_host_image.c | - | s_answers | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_slot | file_static | keep | - | switched providers (a mod's) and their want, host-side |
+| src/kernel/nv2a_host_image.c | - | s_nslots | file_static | keep | - | switched provider count, fixed before the guest starts |
+| src/kernel/nv2a_host_image.c | - | s_slot_gen | file_static | keep | - | monotonic want counter |
+| src/kernel/nv2a_host_image.c | - | s_slot_seen | file_static | keep | - | want counter the walker last applied |
 
 ### src/kernel/nv2a_xbr.c
 
@@ -3898,6 +3911,11 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/mod.c | - | s_watch_epoch | file_static | keep | - | monotonic watch epoch; bump invalidates s_rec |
 | src/enhance/mod.c | - | s_code_lock | file_static | keep | - | host spin lock over controls' parsed sources |
 | src/enhance/mod.c | - | s_cap_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
+| src/enhance/mod.c | - | s_images | file_static | keep | - | mods' host-image providers (mod API 13), host fn pointers and decode buffers; their want follows the mods' state |
+| src/enhance/mod.c | - | s_nimages | file_static | keep | - | mods' host-image provider count |
+| src/enhance/mod.c | - | s_image_slot1 | file_static | keep | - | nv2a_host_image slots the providers hold (+ 1, 0 for none), kept for a re-init |
+| src/enhance/mod.c | - | s_files | file_static | keep | - | mods' file-read filters (mod API 13), host fn pointers |
+| src/enhance/mod.c | - | s_nfiles | file_static | keep | - | mods' file-read filter count |
 | src/enhance/mod.c | - | s_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
 | src/enhance/mod.c | - | s_nlost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
 

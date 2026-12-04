@@ -24,7 +24,11 @@
  * nv2a_host_image_flip, on the walker at each flip, notices the scale.
  *
  * Not thread-safe: add and remove before the guest starts or on the walker
- * at a flip; get is called from the thread that uploads textures.
+ * at a flip; get is called from the thread that uploads textures. A
+ * provider that comes and goes while the guest runs (a mod's, which follows
+ * the mod's state from any thread) takes a slot before the guest starts and
+ * says whether it wants to be in the table; nv2a_host_image_flip, on the
+ * walker, adds or removes it there.
  */
 #ifndef NV2A_HOST_IMAGE_H
 #define NV2A_HOST_IMAGE_H
@@ -66,9 +70,18 @@ unsigned nv2a_host_image_count(void);
 int nv2a_host_image_get(const uint8_t *mem, const struct nv2a_stage *t, uint64_t hash,
                         unsigned scale, struct nv2a_host_image *out);
 
-/* At each flip (nv2a_pb_exec), with the live render.scale: a change while
- * a provider is registered bumps the pack generation. One load and a
- * compare otherwise. */
+/* A provider switched from any thread: a slot (fn, user), taken before the
+ * guest starts, and nv2a_host_image_want(slot, on), which the next
+ * nv2a_host_image_flip applies as nv2a_host_image_add or _remove (each
+ * bumps the pack generation, so the textures it answers, or answered, go
+ * up again). The slot id, or -1 when NV2A_HOST_IMAGE_MAX slots are taken
+ * or fn is NULL. A slot starts unwanted. */
+int nv2a_host_image_slot(nv2a_host_image_fn fn, void *user);
+void nv2a_host_image_want(int slot, int on);
+
+/* At each flip (nv2a_pb_exec), with the live render.scale: the slots'
+ * wants applied, then a scale change while a provider is registered bumps
+ * the pack generation. A load and a compare or two otherwise. */
 void nv2a_host_image_flip(unsigned scale);
 
 /* Answers given so far, for the stats and the tests. */

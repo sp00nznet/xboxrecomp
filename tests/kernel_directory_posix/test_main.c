@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "kernel.h"
 #include "guest_det_device.h"
+#include "file_read_filter.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,6 +206,74 @@ static void saves_guard(const char *root)
     check(!xbox_saves_busy(),"saves: a handle closed by its duplicate is not open");
     if (f) xbox_NtClose(f);
 }
+/* Read filters (file_read_filter.h, the mod API's file_read): a file whose
+ * name ends with the suffix has its reads seen, with the file offset of
+ * the first byte (given, or the file position for a sequential read), and
+ * changed before the caller gets them; another file is left alone; a
+ * read past the end calls nothing; a closed handle forgets its filters.
+ * A read with an event and a status block runs the filters before either
+ * says the read is done: a guest thread waiting on them never sees the
+ * bytes unfiltered. */
+static uint64_t s_rf_off[8]; static uint32_t s_rf_len[8]; static int s_rf_n;
+static HANDLE s_rf_event; static XBOX_IO_STATUS_BLOCK *s_rf_ios;
+static int s_rf_early;              /* a filter call saw the read already done */
+static void rf_fn(uint64_t off, uint8_t *buf, uint32_t len, void *user)
+{
+    (void)user;
+    if (s_rf_n < 8) { s_rf_off[s_rf_n] = off; s_rf_len[s_rf_n] = len; }
+    s_rf_n++;
+    if (s_rf_event && WaitForSingleObject(s_rf_event, 0) != WAIT_TIMEOUT) s_rf_early = 1;
+    if (s_rf_ios && s_rf_ios->Status == STATUS_SUCCESS) s_rf_early = 1;
+    for (uint32_t i = 0; i < len; i++) buf[i] ^= 0xFF;
+}
+static int rf_read(HANDLE h, uint8_t *buf, ULONG len, long long at)
+{
+    XBOX_IO_STATUS_BLOCK ios = {0};
+    LARGE_INTEGER off; off.QuadPart = at;
+    NTSTATUS st = xbox_NtReadFile(h, NULL, NULL, NULL, &ios, buf, len, at >= 0 ? &off : NULL);
+    return st == STATUS_SUCCESS ? (int)ios.Information : -1;
+}
+static void read_filters(const char *root)
+{
+    char path[512]; uint8_t data[256], buf[64]; HANDLE h=NULL, o=NULL; int ok;
+    for (int i=0;i<256;i++) data[i]=(uint8_t)i;
+    snprintf(path,sizeof path,"%s/Cache/dir0/data.afs",root);
+    {FILE *f=fopen(path,"wb");if(!f){failures++;return;}fwrite(data,1,sizeof data,f);fclose(f);}
+    check(xbox_file_read_filter_add("/DIR0/Data.afs",rf_fn,NULL),"read filter: added (any case, either slash)");
+    /* The game's D:, host files (as Auto Modellista's AFS archives). */
+    ok=open_guest("d:\\Cache\\dir0\\data.afs",0,&h)==STATUS_SUCCESS && h;
+    check(ok && xbox_file_read_filter_of(h)!=0,"read filter: the file's handle has it");
+    ok = ok && rf_read(h,buf,16,100)==16;
+    check(ok && s_rf_n==1 && s_rf_off[0]==100 && s_rf_len[0]==16 && buf[0]==(uint8_t)~100
+          && buf[15]==(uint8_t)~115,"read filter: an offset read, seen and changed");
+    ok = ok && rf_read(h,buf,8,-1)==8;
+    check(ok && s_rf_n==2 && s_rf_off[1]==116 && buf[0]==(uint8_t)~116,
+          "read filter: a sequential read at the file position");
+    ok = ok && rf_read(h,buf,64,240)==16;
+    check(ok && s_rf_n==3 && s_rf_len[2]==16,"read filter: a short read, its length");
+    rf_read(h,buf,8,256);
+    check(s_rf_n==3,"read filter: a read past the end calls nothing");
+    {
+        XBOX_IO_STATUS_BLOCK ios; LARGE_INTEGER off; NTSTATUS st;
+        memset(&ios,0,sizeof ios); ios.Status=STATUS_PENDING; off.QuadPart=32;
+        s_rf_event=CreateEventA(NULL,TRUE,FALSE,NULL); s_rf_ios=&ios;
+        st=s_rf_event ? xbox_NtReadFile(h,s_rf_event,NULL,NULL,&ios,buf,16,&off) : -1;
+        check(st==STATUS_SUCCESS && s_rf_n==4 && !s_rf_early && ios.Status==STATUS_SUCCESS
+              && ios.Information==16 && WaitForSingleObject(s_rf_event,0)==WAIT_OBJECT_0
+              && buf[0]==(uint8_t)~32 && buf[15]==(uint8_t)~47,
+              "read filter: an event read, filtered before its status and event say done");
+        if(s_rf_event)CloseHandle(s_rf_event);
+        s_rf_event=NULL; s_rf_ios=NULL;
+    }
+    ok=open_guest("d:\\Cache\\dir0\\dir0-a.sav",0,&o)==STATUS_SUCCESS && o;
+    check(ok && xbox_file_read_filter_of(o)==0,"read filter: another file is not filtered");
+    if(o)xbox_NtClose(o);
+    if(h)xbox_NtClose(h);
+    check(!xbox_file_read_filter_of(h),"read filter: a closed handle forgets it");
+    xbox_file_read_filter_remove(rf_fn,NULL);
+    check(xbox_file_read_filter_count()==0,"read filter: removed");
+    unlink(path);
+}
 int main(void)
 {
     char root[]="/tmp/xbox-dir-search-XXXXXX",path[512];
@@ -224,6 +293,7 @@ int main(void)
     {FILE *f=fopen(path,"wb");if(!f)return 2;fclose(f);}
     xbox_path_init(root,root);
     lifetime();independent_searches();volume_size();file_times();saves_guard(root);
+    read_filters(root);
     snprintf(path,sizeof path,"%s/UDATA/4d530065/s/f.bin",root);unlink(path);
     snprintf(path,sizeof path,"%s/UDATA/4d530065/s",root);rmdir(path);
     snprintf(path,sizeof path,"%s/UDATA/4d530065",root);rmdir(path);

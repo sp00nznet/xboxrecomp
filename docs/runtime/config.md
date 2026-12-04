@@ -2288,7 +2288,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 12, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 13, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2321,6 +2321,8 @@ The title's glue calls two entries:
 | `on_capture_lost(fn, user)` | v9. `fn(user)` once when a playback starts while the mod holds port 0: the toolkit drops the capture, and `xbox_enhance_pad_seen` returns 0 while the recording plays. Called from the next `xbox_mod_frame`, on the guest's thread; a free camera lands there and says so with a toast. Init only; up to `XBOX_MOD_MAX_FRAME` across mods. |
 | `action_pad_fireable(id)` | v10. Lets a pad recording fire the action with a `!<name>` step, and a record write its fires ([Pad recordings](#pad-recordings)). 0, or -1 for an unknown id or a refused action: the menu's, screenshots', the recorder's, saves', files' and overlay toggles never are. Any thread. |
 | `input_watch(mod, on)` | v11. Watches port 0 without taking it: while any mod watches and no capture holds port 0, `control_value` answers BUTTON and STICK controls from the title's own read of port 0 (after `[input.pad]`, the bindings and the consumed-chord mask), and the title keeps its pad. A mod can then follow a button the game also gets, such as a "Skip" control bound to the game's Start by default (an ACTION cannot be: the pad map gives that source to the game). A capture wins while it holds port 0. A record from before the watch started never reads. Dropped when the mod is turned off or fails. 0, or -1 when the mod is not in the table or (for on) not on. Any thread. |
+| `host_image(mod, hashes, n, fn, user)` | v13. The mod's own image for the textures whose pack hashes are listed (up to `XBOX_MOD_IMAGE_HASHES`, the names `debug.tex_dump` gives): `fn(src, scale, out, user)` gets the stock level 0 decoded to A8R8G8B8 and the render scale, and answers one level of any size, or 0 for the stock texture ([Host images and file reads](#host-images-and-file-reads-v13)). Init only; up to `XBOX_MOD_MAX_IMAGE`. |
+| `file_read(mod, path, fn, user)` | v13. `fn(off, buf, len, user)` sees, and may change, the bytes of each read of a guest file whose name ends with `path`, before the title gets them ([Host images and file reads](#host-images-and-file-reads-v13)). Init only; up to `XBOX_MOD_MAX_FILE`. |
 
 `struct xbox_mod` gained two fields in v4, after `desc`:
 
@@ -2338,6 +2340,38 @@ The title's glue calls two entries:
 Tables written for v1 to v4 compile unchanged: the new fields are zero.
 `struct xbox_mod` has no size field, so it is a source contract for mods
 linked into the title, not a plugin ABI.
+
+### Host images and file reads (v13)
+
+Two ways to change what the title shows and hears without touching its
+code. Both follow the mod's state as hooks do: while the mod is off
+(inited dormant, or switched off live) none of its callbacks runs, the
+textures upload from the guest and the reads are the file's own bytes.
+Both are taken in init and reach the toolkit after the inits, so a failed
+init leaves nothing behind.
+
+- **`host_image`.** A provider (`src/kernel/nv2a_host_image.h`) for the
+  listed pack hashes. The toolkit adds it to the providers at the first
+  flip after the mod goes on and removes it at the first flip after it goes
+  off; each switch bumps the pack generation, so the cached textures
+  upload again. `fn` runs on the thread that uploads textures, never for a
+  cube map, and reads only `src`; its answer is a pack entry of its own
+  size for the LOD and `render.snap_2d`, and it comes before a texture
+  pack's entry for the same texture. Metal and D3D11 ask it; the CPU
+  rasteriser and GLES show the stock texture. A switched provider is a
+  slot (`nv2a_host_image_slot`, `nv2a_host_image_want`), which any code that
+  must come and go while the guest runs can use too.
+- **`file_read`.** A filter (`src/kernel/file_read_filter.h`) on the files
+  whose name ends with `path`, case-insensitive, `\` and `/` alike, matched
+  against the name the title opens (a name relative to a RootDirectory as
+  given, so a bare file name). `NtCreateFile` notes a matching handle;
+  after each read on it, `fn` gets the file offset of the first byte (the
+  one given, or the file position for a sequential read), the buffer and
+  the bytes read, on the reading thread inside the read, before the title
+  sees them: before the read's I/O status block and its event say it is
+  done, so a guest thread waiting on either gets the changed bytes. A read that fails or reads nothing calls nothing. Files of
+  the RAM file system (`storage.ram_cache`) are not filtered. With no
+  filter, an open and a read cost one load each.
 
 ### Hooks (v4)
 

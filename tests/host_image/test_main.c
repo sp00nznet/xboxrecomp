@@ -143,6 +143,43 @@ static void test_providers(void)
     CHECK(nv2a_tex_pack_gen() == g, "a new scale bumped with no provider");
 }
 
+/* A switched provider (a mod's, mod.h version 13): its want, from any
+ * thread, reaches the table at the next flip, and only then. */
+static void test_slots(void)
+{
+    struct nv2a_stage st;
+    struct nv2a_host_image hi;
+    uint8_t mem[16] = { 0 };
+    uint32_t g;
+    int slot;
+    memset(&st, 0, sizeof st);
+
+    CHECK(nv2a_host_image_slot(NULL, NULL) < 0, "a slot with no provider");
+    slot = nv2a_host_image_slot(prov_answer, &st);
+    CHECK(slot >= 0, "no slot");
+    nv2a_host_image_flip(4);
+    CHECK(nv2a_host_image_count() == 0, "a slot starts in the table");
+    g = nv2a_tex_pack_gen();
+    nv2a_host_image_want(slot, 1);
+    CHECK(nv2a_host_image_count() == 0 && nv2a_tex_pack_gen() == g, "want applied before a flip");
+    nv2a_host_image_flip(4);
+    CHECK(nv2a_host_image_count() == 1 && nv2a_tex_pack_gen() != g, "want 1 not applied");
+    CHECK(nv2a_host_image_get(mem, &st, 0, 4, &hi) && hi.texels == s_img, "no answer");
+    g = nv2a_tex_pack_gen();
+    nv2a_host_image_want(slot, 1);
+    nv2a_host_image_flip(4);
+    CHECK(nv2a_host_image_count() == 1 && nv2a_tex_pack_gen() == g, "a repeated want bumped");
+    nv2a_host_image_want(slot, 0);
+    nv2a_host_image_want(slot, 1);
+    nv2a_host_image_want(slot, 0);      /* the last want before the flip wins */
+    nv2a_host_image_flip(4);
+    CHECK(nv2a_host_image_count() == 0 && nv2a_tex_pack_gen() != g, "want 0 not applied");
+    CHECK(!nv2a_host_image_get(mem, &st, 0, 4, &hi), "an answer while unwanted");
+    nv2a_host_image_want(slot + 99, 1);  /* no such slot: ignored */
+    nv2a_host_image_flip(4);
+    CHECK(nv2a_host_image_count() == 0, "a bad slot added something");
+}
+
 /* ---- xbr ---- */
 
 static void test_xbr(void)
@@ -552,6 +589,7 @@ static void test_compose(void)
 int main(void)
 {
     test_providers();
+    test_slots();
     test_xbr();
     test_xbr_vector();
     test_load();

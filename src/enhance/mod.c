@@ -27,6 +27,8 @@
 #include "pad_session.h"
 #endif
 #include "enhance_menu.h"
+#include "file_read_filter.h"
+#include "nv2a_host_image.h"
 #include "recomp_cfg.h"
 #include "recomp_exit_hook.h"
 #include "recomp_guest_call.h"
@@ -637,6 +639,7 @@ static void status_drop(int i)
  * dropped) or sees the new state (and is refused). Never a card left
  * behind to come back on the next switch on. */
 static int s_dbg_last = -1;         /* atomic: the table index whose draw3d frame shows */
+static void images_follow(int i);   /* version 13, with mod_mem below */
 
 static void state_store(int i, enum xbox_mod_state st)
 {
@@ -658,6 +661,7 @@ static void state_store(int i, enum xbox_mod_state st)
         nv2a_dbg_hide();
     if (st != XBOX_MOD_ON)
         watch_drop(i);
+    images_follow(i);
 }
 
 static int api_status(const struct xbox_mod *m, const char *text)
@@ -806,6 +810,212 @@ static int api_glyph_name(const struct xbox_mod *m, const char *ref, char *out, 
  * before its first frame or draw). Either the guest's thread (frames) or
  * the render thread (filters) may get there first; both store the same
  * value. A mod with only a filter never sees a frame, so both ask. */
+/* ---- version 13: host images and file reads ----
+ *
+ * Both are taken in init and published after the inits, so a failed
+ * init's never reach the toolkit. A host image's provider is a slot in
+ * nv2a_host_image.h that follows its mod's state (images_follow at each
+ * state_store); a file filter is always in file_read_filter.h's table and
+ * file_cb tests the mod's state at each read. The toolkit-side
+ * registrations outlive a re-init (the tests): a slot is kept per index and
+ * the filters are removed and added again. */
+struct mod_image {
+    int owner;
+    uint64_t hash[XBOX_MOD_IMAGE_HASHES];
+    uint32_t n;
+    xbox_mod_image_fn fn;
+    void *user;
+    uint32_t *src;              /* the stock texels, decoded (upload thread) */
+    size_t cap;
+};
+static struct mod_image s_images[XBOX_MOD_MAX_IMAGE];
+static int s_nimages;
+/* nv2a_host_image_slot's slot + 1, 0 for none: zero-filled whatever
+ * XBOX_MOD_MAX_IMAGE is. Kept across a re-init (media_reset), since the
+ * toolkit's slots cannot be given back. */
+static int s_image_slot1[XBOX_MOD_MAX_IMAGE];
+#define IMAGE_SLOT(k) (s_image_slot1[k] - 1)
+
+struct mod_file {
+    int owner;
+    char path[128];
+    xbox_mod_file_fn fn;
+    void *user;
+    int added;                  /* in file_read_filter.h's table */
+};
+static struct mod_file s_files[XBOX_MOD_MAX_FILE];
+static int s_nfiles;
+
+static int api_host_image(const struct xbox_mod *m, const uint64_t *hashes, uint32_t n,
+                          xbox_mod_image_fn fn, void *user)
+{
+    int i = s_init_owner;
+    struct mod_image *e;
+    const char *name = m && m->name ? m->name : "?";
+
+    if (i < 0 || i >= MOD_MAX) {
+        fprintf(stderr, "[MOD %s] host_image: taken only during init\n", name);
+        return 0;
+    }
+    if (!fn || !hashes || !n || n > XBOX_MOD_IMAGE_HASHES || s_nimages >= XBOX_MOD_MAX_IMAGE) {
+        fprintf(stderr, "[MOD %s] host_image: refused (%s)\n", name,
+                s_nimages >= XBOX_MOD_MAX_IMAGE ? "the table is full" : "bad arguments");
+        return 0;
+    }
+    e = &s_images[s_nimages++];
+    e->owner = i;
+    memcpy(e->hash, hashes, n * sizeof *hashes);
+    e->n = n;
+    e->fn = fn;
+    e->user = user;
+    return 1;
+}
+
+static int api_file_read(const struct xbox_mod *m, const char *path, xbox_mod_file_fn fn,
+                         void *user)
+{
+    int i = s_init_owner;
+    struct mod_file *e;
+    const char *name = m && m->name ? m->name : "?";
+
+    if (i < 0 || i >= MOD_MAX) {
+        fprintf(stderr, "[MOD %s] file_read: taken only during init\n", name);
+        return 0;
+    }
+    if (!fn || !path || !*path || strlen(path) >= sizeof s_files[0].path
+            || s_nfiles >= XBOX_MOD_MAX_FILE) {
+        fprintf(stderr, "[MOD %s] file_read: refused (%s)\n", name,
+                s_nfiles >= XBOX_MOD_MAX_FILE ? "the table is full" : "bad arguments");
+        return 0;
+    }
+    e = &s_files[s_nfiles++];
+    e->owner = i;
+    snprintf(e->path, sizeof e->path, "%s", path);
+    e->fn = fn;
+    e->user = user;
+    e->added = 0;
+    return 1;
+}
+
+static int image_cb(const uint8_t *mem, const struct nv2a_stage *t, uint64_t hash,
+                    unsigned scale, struct nv2a_host_image *out, void *user)
+{
+    struct mod_image *e = user;
+    struct xbox_mod_texture src;
+    struct xbox_mod_image img;
+    size_t need;
+    uint32_t k;
+
+    for (k = 0; k < e->n && e->hash[k] != hash; k++)
+        ;
+    if (k == e->n || __atomic_load_n(&s_shut, __ATOMIC_ACQUIRE) || !hook_owner_on(e->owner)
+            || t->cube || !t->width || !t->height || t->width > 4096 || t->height > 4096)
+        return 0;
+    need = (size_t)t->width * t->height;
+    if (need > e->cap) {
+        uint32_t *p = realloc(e->src, need * sizeof *p);
+        if (!p)
+            return 0;
+        e->src = p;
+        e->cap = need;
+    }
+    nv2a_tex_decode(mem + t->offset, t->color, t->width, t->height, t->pitch, 1,
+                    t->pal_len ? (const uint32_t *)(mem + t->palette) : NULL, t->pal_len,
+                    e->src);
+    src.hash = hash;
+    src.width = t->width;
+    src.height = t->height;
+    src.format = t->color;
+    src.texels = e->src;
+    memset(&img, 0, sizeof img);
+    mod_mem();
+    if (!e->fn(&src, scale, &img, e->user) || !img.width || !img.height || !img.texels)
+        return 0;
+    out->width = img.width;
+    out->height = img.height;
+    out->texels = img.texels;
+    return 1;
+}
+
+static void file_cb(uint64_t off, uint8_t *buf, uint32_t len, void *user)
+{
+    const struct mod_file *e = user;
+    if (__atomic_load_n(&s_shut, __ATOMIC_ACQUIRE) || !hook_owner_on(e->owner))
+        return;
+    mod_mem();
+    e->fn(off, buf, len, e->user);
+}
+
+/* Each of mod i's host images in or out of the toolkit's table with its
+ * state (applied at the next flip). */
+static void images_follow(int i)
+{
+    int k;
+    for (k = 0; k < s_nimages; k++)
+        if (s_images[k].owner == i)
+            nv2a_host_image_want(IMAGE_SLOT(k), hook_owner_on(i));
+}
+
+/* After the inits: the survivors' images and filters to the toolkit. */
+static void media_publish(void)
+{
+    int k;
+    for (k = 0; k < XBOX_MOD_MAX_IMAGE; k++) {
+        if (k < s_nimages && IMAGE_SLOT(k) < 0) {
+            s_image_slot1[k] = nv2a_host_image_slot(image_cb, &s_images[k]) + 1;
+            /* host_image said yes at init; say here that it will not be
+             * drawn (the toolkit's table is shared with the glyph pages). */
+            if (IMAGE_SLOT(k) < 0)
+                fprintf(stderr, LOGP "host_image of %s: no slot left in the toolkit's"
+                        " table; its image is not drawn\n",
+                        xbox_mod_name(s_images[k].owner) ? xbox_mod_name(s_images[k].owner) : "?");
+        }
+        if (IMAGE_SLOT(k) >= 0)
+            nv2a_host_image_want(IMAGE_SLOT(k), k < s_nimages && hook_owner_on(s_images[k].owner));
+    }
+    for (k = 0; k < s_nfiles; k++)
+        s_files[k].added = xbox_file_read_filter_add(s_files[k].path, file_cb, &s_files[k]);
+    if (s_nimages || s_nfiles)
+        fprintf(stderr, LOGP "%d host image%s, %d file filter%s\n", s_nimages,
+                s_nimages == 1 ? "" : "s", s_nfiles, s_nfiles == 1 ? "" : "s");
+}
+
+/* A failed init's entries go; a re-init (the tests) starts empty. */
+static void media_drop(int owner)
+{
+    int k, n;
+    for (k = n = 0; k < s_nimages; k++)
+        if (s_images[k].owner != owner) {
+            if (n != k) {
+                uint32_t *src = s_images[n].src;
+                size_t cap = s_images[n].cap;
+                s_images[n] = s_images[k];
+                s_images[k].src = src;
+                s_images[k].cap = cap;
+            }
+            n++;
+        }
+    s_nimages = n;
+    for (k = n = 0; k < s_nfiles; k++)
+        if (s_files[k].owner != owner)
+            s_files[n++] = s_files[k];
+    s_nfiles = n;
+}
+
+static void media_reset(void)
+{
+    int k;
+    for (k = 0; k < XBOX_MOD_MAX_FILE; k++)
+        if (s_files[k].added) {
+            xbox_file_read_filter_remove(file_cb, &s_files[k]);
+            s_files[k].added = 0;
+        }
+    for (k = 0; k < XBOX_MOD_MAX_IMAGE; k++)
+        if (IMAGE_SLOT(k) >= 0)
+            nv2a_host_image_want(IMAGE_SLOT(k), 0);
+    s_nimages = s_nfiles = 0;
+}
+
 static void mod_mem(void)
 {
     if (!__atomic_load_n(&s_api.mem, __ATOMIC_ACQUIRE))
@@ -852,6 +1062,7 @@ static void drop_owner(int owner)
         recomp_hook_drop_owner(&s_mod[owner]);
     status_drop(owner);
     watch_drop(owner);
+    media_drop(owner);
 }
 
 static void exit_hook(const char *why)
@@ -2043,6 +2254,7 @@ static int mod_init(int describe)
     memset(s_galloc_size, 0, sizeof s_galloc_size);
     s_nhooks = 0;
     s_ncap_hooks = 0;
+    media_reset();
     s_hud_owner = -1;
     s_hud_owner_on = 0;
     /* A re-init (tests) starts with no panels and no version 7 use. */
@@ -2117,6 +2329,8 @@ static int mod_init(int describe)
     s_api.draw3d_tris = api_draw3d_tris;
     s_api.draw3d_lines = api_draw3d_lines;
     s_api.draw3d_end = api_draw3d_end;
+    s_api.host_image = api_host_image;
+    s_api.file_read = api_file_read;
     hud_layer_set_mem(&s_api.mem);
     s_menu_on = enhance_cfg_bool("menu.enabled", 0);
 
@@ -2239,6 +2453,7 @@ static int mod_init(int describe)
 
     /* Installed last, so a filter a failed init asked for is never seen. */
     nv2a_batch_filter_set(s_nfilter ? filter_all : NULL);
+    media_publish();
     cap_start();
     /* The hooks likewise: a failed init's were dropped from the queue. */
     {
