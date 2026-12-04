@@ -99,8 +99,11 @@
 #include <strings.h>
 #include "fb_present_metal.h"
 #endif
-#if TARGET_OS_IPHONE
+#include "host_mobile.h"
+#if XBOX_HOST_MOBILE
 #include "host_lifecycle.h"
+#endif
+#if XBOX_HOST_IOS
 #include "ios_notice.h"
 #endif
 #include "keyboard.h"         /* src/input: the notice's and touch's keyboard switch */
@@ -110,6 +113,7 @@
 #include "host_open_sdl.h"    /* src/input: the menu's Open exports folder */
 #include "touch_sdl.h"        /* src/input: the on-screen touch controls */
 #include "present_sdl_quit.h"
+#include "present_sdl_output.h"
 #include "fb_present_swap.h"
 #ifdef XBOXRECOMP_ENHANCE
 #include "kernel/nv2a_overlay.h"
@@ -208,6 +212,9 @@ void xbox_FramebufferWindowPresentPixels(const void *px, uint32_t w, uint32_t h,
     if (s_swap_win || !__atomic_load_n(&s_running, __ATOMIC_SEQ_CST) || !px || !w || !h
             || (bpp != 2 && bpp != 4) || pitch < w * bpp)
         return;
+#if XBOX_HOST_ANDROID
+    xbox_HostGate();   /* as xbox_FramebufferWindowPresent */
+#endif
     __atomic_add_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&s_running, __ATOMIC_SEQ_CST))
         present_pixels((const uint8_t *)px, w, h, pitch, bpp, now_ns(CLOCK_MONOTONIC));
@@ -222,6 +229,12 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
      * this present in flight or this present sees the window closing. */
     if (s_swap_win || !__atomic_load_n(&s_running, __ATOMIC_SEQ_CST) || !fb_va || !pitch)
         return;
+#if XBOX_HOST_ANDROID
+    /* Android does not freeze the guest in the background, as iOS does:
+     * it stops here, at its next flip, until the app is back
+     * (host_lifecycle.h); the other guest threads block on it. */
+    xbox_HostGate();
+#endif
     __atomic_add_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&s_running, __ATOMIC_SEQ_CST)) {   /* closing */
         __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
@@ -833,15 +846,23 @@ static void ovl_draw(SDL_Renderer *ren, const SDL_FRect *place)
         SDL_SetRenderLogicalPresentation(ren, lw, lh, mode);
 }
 
-static void ovl_close(void)
+/* The overlay's textures go; the next draw makes them again. */
+static void ovl_drop_textures(void)
 {
     unsigned k;
-    nv2a_overlay_set_wake(NULL);
     for (k = 0; k <= NV2A_OVL_IMAGES; k++) {
         if (s_ovl_tex[k])
             SDL_DestroyTexture(s_ovl_tex[k]);
         s_ovl_tex[k] = NULL;
+        s_ovl_tex_gen[k] = 0;
     }
+}
+
+static void ovl_close(void)
+{
+    unsigned k;
+    nv2a_overlay_set_wake(NULL);
+    ovl_drop_textures();
     for (k = 0; k < NV2A_OVL_COUNT; k++)
         free(s_ovl_conv[k].v);
     memset(s_ovl_conv, 0, sizeof s_ovl_conv);
@@ -1092,7 +1113,7 @@ static int post_quit(const char *why)
     return SDL_PushEvent(&q) ? 1 : 0;
 }
 
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_IOS
 /* "Connect a game controller": an iPad has no pad and often no keyboard,
  * and a title waiting at its first screen looks hung without one. Shown
  * once the title has read the host pads for this long with no pad open
@@ -1139,11 +1160,33 @@ static void controller_notice(SDL_Window *win, int *shown, uint64_t *checked, in
     }
     *shown = want;
 }
+#endif
 
+#if XBOX_HOST_MOBILE
 /* The app's lifecycle (host_lifecycle.h). SDL calls a watch as it queues
- * the event, which for these is inside the UIKit callback on the main
- * thread: the GPU work has to be off the queue before the callback
- * returns, and a queued event would only be read after it. */
+ * the event. On iOS that is inside the UIKit callback on the main thread:
+ * the GPU work has to be off the queue before the callback returns, and a
+ * queued event would only be read after it. On Android the Java side only
+ * posts onPause, onResume, onTrimMemory and onDestroy; SDL queues them on
+ * this thread, inside Android_PumpEvents, and with its default
+ * SDL_HINT_ANDROID_BLOCK_ON_PAUSE that pump then blocks in SDL_PollEvent
+ * until the resume. The watch still runs before the block, so the gating
+ * is the same on both.
+ *
+ * Android, unlike iOS, does not end the process after onDestroy: SDL's
+ * Java side waits a second for this thread, then leaves the process alive
+ * with the guest parked and 4 GB held, and the next launch's onCreate only
+ * System.exit()s it, so the player's tap seems to do nothing. The app ends
+ * itself there instead, once the logs are flushed. */
+#if XBOX_HOST_ANDROID
+static void android_end(const char *why)
+{
+    fprintf(stderr, "[PRESENT] %s: ending the process\n", why);
+    xbox_HostTerminating();
+    _exit(0);
+}
+#endif
+
 static bool lifecycle_watch(void *ud, SDL_Event *ev)
 {
     (void)ud;
@@ -1162,7 +1205,11 @@ static bool lifecycle_watch(void *ud, SDL_Event *ev)
         break;
     case SDL_EVENT_TERMINATING:
         fprintf(stderr, "[PRESENT] the system is ending the app\n");
+#if XBOX_HOST_ANDROID
+        android_end("terminating");
+#else
         xbox_HostTerminating();
+#endif
         break;
     default:
         break;
@@ -1203,10 +1250,13 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     int vsync_refused = -1;   /* the value the renderer last refused */
     int stats = recomp_env_on(RENV_PRESENT_STATS);
     int scale = recomp_env(RENV_WINDOW_SCALE) ? atoi(recomp_env(RENV_WINDOW_SCALE)) : 2;
-    int quit = 0, guest_done = 0, dirty = 0, shoot = 0;
+    int quit = 0, guest_done = 0, dirty = 0, shoot = 0, remake = 0;
     int touch_state = 0;         /* XBOX_TOUCH_VIS_OFF: the banner's own rule */
-#if TARGET_OS_IPHONE
-    int quit_noted = 0, away = 0, notice = -1, key_seen = 0;
+#if XBOX_HOST_MOBILE
+    int away = 0;
+#endif
+#if XBOX_HOST_IOS
+    int quit_noted = 0, notice = -1, key_seen = 0;
     uint64_t notice_checked = 0;
 #endif
     double quit_after = recomp_env(RENV_WINDOW_QUIT_AFTER)
@@ -1264,7 +1314,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
          * fullscreen; set after creation. */
         SDL_WindowFlags wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
                                | (eo->fullscreen ? SDL_WINDOW_FULLSCREEN : 0);
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_IOS
         /* SDL's view controller shows the status bar over a window that is
          * neither fullscreen nor borderless, whatever Info.plist says; a
          * UIKit window fills the screen either way. */
@@ -1314,6 +1364,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             }
         }
 #endif
+        /* The OpenGL ES backend's window (XBOXRECOMP_PB_GLES, not written
+         * yet) goes here, as the Vulkan window above is lent to D3D11: an
+         * SDL_WINDOW_OPENGL window and its EGL context lent to the backend,
+         * which then presents itself (s_swap_win), with the SDL renderer
+         * below as its fallback. Until then a gles run is a cpu run
+         * (pb_backend_built) and takes the renderer. */
         if (!s_layer && !s_swap_win) {
             win = SDL_CreateWindow(window_name(), win_w, 480 * scale, wflags);
             if (win && eo->fullscreen)
@@ -1399,7 +1455,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
 
     t_start = t_stat = now_ns(CLOCK_MONOTONIC);
     cpu_start = cpu_stat = now_ns(CLOCK_THREAD_CPUTIME_ID);
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_MOBILE
     if (!SDL_AddEventWatch(lifecycle_watch, NULL))
         fprintf(stderr, "[PRESENT] lifecycle watch failed (%s): no pause in the"
                 " background\n", SDL_GetError());
@@ -1432,12 +1488,24 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 xbox_InputSdlTextEvent(&ev);
                 if (ev.type == SDL_EVENT_KEY_DOWN)
                     key_down = 1;
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_ANDROID
+                /* Back (SDL_HINT_ANDROID_TRAP_BACK_BUTTON, set by the host)
+                 * opens the menu as the touch menu button does; it never
+                 * ends the app. */
+                if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.scancode == SDL_SCANCODE_AC_BACK
+                        && !ev.key.repeat && !xbox_TouchMenuRequest())
+                    fprintf(stderr, "[PRESENT] Back: no menu in this build\n");
+#endif
+#if XBOX_HOST_IOS
                 if (ev.type == SDL_EVENT_KEY_DOWN)
                     key_seen = 1;
 #endif
                 if (ev.type == SDL_EVENT_QUIT) {
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_ANDROID
+                    /* onDestroy (or the pad quit, RECOMP_WINDOW_QUIT_AFTER):
+                     * see android_end. */
+                    android_end("quit");
+#elif XBOX_HOST_IOS
                     /* An iOS app does not end itself: the system ends it
                      * (TERMINATING, then this) and the watch has flushed
                      * the logs. The pad quit and RECOMP_WINDOW_QUIT_AFTER
@@ -1457,6 +1525,23 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                          || ev.type == SDL_EVENT_WINDOW_RESIZED
                          || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
                     dirty = 1;
+                else if ((ev.type == SDL_EVENT_RENDER_DEVICE_RESET
+                          || ev.type == SDL_EVENT_RENDER_TARGETS_RESET) && ren) {
+                    /* The GL context was lost (Android can lose it across a
+                     * pause; a desktop driver reset can too): the textures
+                     * are remade from the frame in its slot and redrawn. */
+                    fprintf(stderr, "[PRESENT] renderer %s reset: remaking the textures\n",
+                            ev.type == SDL_EVENT_RENDER_DEVICE_RESET ? "device" : "targets");
+                    if (tex)
+                        SDL_DestroyTexture(tex);
+                    tex = NULL;
+                    tex_w = tex_h = tex_bpp = 0;
+                    remake = 1;
+#ifdef XBOXRECOMP_ENHANCE
+                    ovl_drop_textures();
+#endif
+                    dirty = 1;
+                }
             } while (SDL_PollEvent(&ev));
         }
         /* The capture can change on the poll thread (the release key, a
@@ -1478,7 +1563,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
 #else
         (void)key_down;
 #endif
-#if !TARGET_OS_IPHONE
+#if !XBOX_HOST_IOS
         (void)touch_state;   /* no banner away from iOS */
 #else
         /* The touch controls take the banner's place (D6): it runs only
@@ -1575,11 +1660,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             shoot |= s_shot_n && shot_due(shown_flip);
             shown_seq = seq;
             dirty = 1;
-        } else if (seq != shown_seq) {
+        } else if (seq != shown_seq || (remake && shown_seq)) {
             struct fb_slot *f = &s_slot[s_front];
             uint64_t t0 = now_ns(CLOCK_MONOTONIC);
 
-            dropped_base += seq - shown_seq - 1;
+            /* A remake (renderer reset) uploads the frame already shown. */
+            if (seq != shown_seq)
+                dropped_base += seq - shown_seq - 1;
+            remake = 0;
             shown_flip = f->flip;
             shoot = s_shot_n && shot_due(shown_flip);
             shown_seq = seq;
@@ -1620,7 +1708,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             }
         }
 #endif
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_MOBILE
         /* In the background nothing is drawn (host_lifecycle.h): a present
          * there fails. The frame waits in its slot and is drawn on return. */
         if (xbox_HostSuspended()) {
@@ -1670,7 +1758,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             SDL_RenderClear(ren);
             if (tex && filter == NV2A_PRESENT_INTEGER) {
                 int ow = 0, oh = 0;
-                if (SDL_GetCurrentRenderOutputSize(ren, &ow, &oh)
+                if (xbox_PresentOutputSize(ren, &ow, &oh)
                         && (!dst_ok || ow != out_w || oh != out_h)) {
                     struct nv2a_rect r;
                     int whole = nv2a_present_rect(tex_w, tex_h, (uint32_t)ow, (uint32_t)oh,
@@ -1699,7 +1787,10 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 SDL_FRect pl = {0, 0, 0, 0};
                 SDL_Rect sr;
                 int ow = 0, oh = 0, ww = 0, wh = 0, wpw = 0, wph = 0, r[4];
-                SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
+                /* The window's pixels, not the current view's: with the
+                 * frame's letterbox set that is the frame's rectangle
+                 * (present_sdl_output.h). */
+                xbox_PresentOutputSize(ren, &ow, &oh);
                 /* Inside the window's safe area, as Metal (a phone's notch;
                  * the whole output on a desktop). */
                 if (win && SDL_GetWindowSafeArea(win, &sr) && SDL_GetWindowSize(win, &ww, &wh)
@@ -1826,11 +1917,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     /* The main pump flag stays set: guest and OHCI threads keep running
      * until exit(), and must not start calling SDL_UpdateGamepads
      * while SDL is torn down under them. */
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_MOBILE
     SDL_RemoveEventWatch(lifecycle_watch, NULL);
 #endif
     SDL_QuitSubSystem(XBOX_PRESENT_SDL_QUIT);
-#if !TARGET_OS_IPHONE
+#if !XBOX_HOST_MOBILE
     if (quit)
         exit(0);
 #endif

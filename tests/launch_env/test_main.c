@@ -192,10 +192,35 @@ static void test_rotation(void)
     CHECK(launch_env_keep_logs(path("absent"), "game-", ".log", 3) == -1);
 }
 
+/* The Android entry's asset list and the path its first-run dialog shows. */
+static void test_android_helpers(void)
+{
+    char buf[128];
+
+    CHECK(str_is(launch_env_asset_name("ab12 launch.env.default"), "launch.env.default"));
+    CHECK(launch_env_asset_name("# ab12 launch.env.default") == NULL);
+    CHECK(launch_env_asset_name("ab12") == NULL);
+    CHECK(launch_env_asset_name("ab12 ") == NULL);
+    CHECK(launch_env_asset_name("ab12 ../x") == NULL);
+    CHECK(launch_env_asset_name("ab12 a..b") == NULL);
+    CHECK(launch_env_asset_name("ab12 sub/x") == NULL);
+    CHECK(str_is(launch_env_adb_path("/storage/emulated/0/Android/data/p/files/game_files",
+                                     buf, sizeof buf),
+                 "/sdcard/Android/data/p/files/game_files"));
+    CHECK(str_is(launch_env_adb_path("/data/user/0/p/files", buf, sizeof buf),
+                 "/data/user/0/p/files"));
+    CHECK(str_is(launch_env_adb_path("/storage/emulated/0", buf, sizeof buf),
+                 "/storage/emulated/0"));
+}
+
 int main(void)
 {
-    char tmpl[] = "/tmp/launch_env.XXXXXX";
+    /* TMPDIR first: Android has no /tmp (the device runs use
+     * /data/local/tmp), and macOS points it at the per-user dir. */
+    const char *base = getenv("TMPDIR");
+    char tmpl[sizeof g_dir];
 
+    snprintf(tmpl, sizeof tmpl, "%s/launch_env.XXXXXX", base && *base ? base : "/tmp");
     if (!mkdtemp(tmpl)) {
         perror("mkdtemp");
         return 1;
@@ -207,6 +232,7 @@ int main(void)
     test_missing();
     test_precedence();
     test_rotation();
+    test_android_helpers();
     printf("%s\n", g_fail ? "launch_env: FAIL" : "launch_env: all passed");
     return g_fail;
 }

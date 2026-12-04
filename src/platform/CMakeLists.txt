@@ -59,6 +59,11 @@ else()
     if(NOT APPLE)
         target_link_libraries(platform PUBLIC m)   # feclearexcept etc.; libSystem has them on macOS
     endif()
+    if(ANDROID)
+        # ASharedMemory (libandroid): the RAM backing when a vendor policy
+        # refuses memfd_create (win32_compat.c).
+        target_link_libraries(platform PUBLIC android)
+    endif()
     # dladdr (the games' crash reports name the faulting function) lives in
     # libdl before glibc 2.34; sniper's 2.31 links fail without it.
     target_link_libraries(platform PUBLIC ${CMAKE_DL_LIBS})

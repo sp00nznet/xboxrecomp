@@ -832,6 +832,68 @@ static void test_hidden(void)
     xbox_TouchReset();
 }
 
+/* A phone-wide window (the Moto Edge 20 Lite's 2180x1080 beside its
+ * navigation bar, then the whole 2400x1080 panel), laid out first at the
+ * portrait size Android reports at its first surfaceChanged: the layout
+ * follows each size change, the right-hand controls sit in the right
+ * half, nothing leaves the window, and a finger on each drawn control
+ * (the snapshot the overlay draws) hits that control. */
+static void wide_area(float w, float h, const char *name)
+{
+    struct xbox_touch_snapshot s;
+    const struct xbox_touch_layout *l;
+    int right = 0;
+
+    xbox_TouchSetSafeArea(0, 0, w, h, 1);
+    l = xbox_TouchLayout();
+    CHECK(l->sw == w && l->sh == h, "%s: layout for %.0fx%.0f", name, l->sw, l->sh);
+    xbox_TouchSnapshot(&s);
+    CHECK(s.shown && s.n == XBOX_TOUCH_TARGETS - 1, "%s: %d drawn, want every target but FACE",
+          name, s.n);
+    for (int i = 0; i < s.n; i++) {
+        const struct xbox_touch_draw_item *d = &s.it[i];
+        uint64_t id = 100 + (uint64_t)i;
+        XBOX_GAMEPAD g;
+        CHECK(d->x - d->r >= -0.01f && d->x + d->r <= w + 0.01f && d->y - d->r >= -0.01f
+                  && d->y + d->r <= h + 0.01f,
+              "%s: %s at (%.1f, %.1f) leaves the window", name, xbox_TouchTargetName(d->target),
+              d->x, d->y);
+        CHECK(xbox_TouchHit(l, d->x, d->y) == d->target, "%s: a finger on the drawn %s hits %d",
+              name, xbox_TouchTargetName(d->target), xbox_TouchHit(l, d->x, d->y));
+        switch (d->target) {
+        case XBOX_TOUCH_RIGHT_STICK: case XBOX_TOUCH_RIGHT_TRIGGER: case XBOX_TOUCH_BLACK:
+        case XBOX_TOUCH_RIGHT_THUMB: case XBOX_TOUCH_A: case XBOX_TOUCH_B: case XBOX_TOUCH_X:
+        case XBOX_TOUCH_Y:
+            right++;
+            CHECK(d->x > w * 0.5f, "%s: %s at x %.1f, not in the right half", name,
+                  xbox_TouchTargetName(d->target), d->x);
+            break;
+        }
+        /* Pressed through the fingers' path, as touch_sdl.c feeds it. */
+        if (d->target == XBOX_TOUCH_A || d->target == XBOX_TOUCH_RIGHT_TRIGGER) {
+            xbox_TouchFingerDown(id, d->x, d->y);
+            xbox_TouchGamepad(&g);
+            CHECK(d->target == XBOX_TOUCH_A ? g.bAnalogButtons[XBOX_BUTTON_A] == 255
+                                            : g.bAnalogButtons[XBOX_BUTTON_RTRIGGER] == 255,
+                  "%s: a finger on %s did not press it", name, xbox_TouchTargetName(d->target));
+            xbox_TouchFingerUp(id, d->x, d->y);
+        }
+    }
+    CHECK(right == 8, "%s: %d right-hand controls drawn, want 8", name, right);
+}
+
+static void test_wide_window(void)
+{
+    shown();
+    xbox_TouchSetSafeArea(0, 0, 1080, 2180, 1);
+    CHECK(xbox_TouchLayout()->sw == 1080, "portrait layout");
+    wide_area(2180, 1080, "2180x1080");
+    wide_area(2400, 1080, "2400x1080");
+    /* And back to a 4:3 window (the iPad's shape, the desktop's start). */
+    wide_area(1280, 960, "1280x960");
+    xbox_TouchReset();
+}
+
 /* SDL's touch-to-mouse hint: turned off only with no finger down, so a
  * finger SDL took for its taps is lifted with them; put back at once. */
 static void test_hint(void)
@@ -855,6 +917,7 @@ int main(void)
     test_core();
     test_menu();
     test_hidden();
+    test_wide_window();
     test_hint();
     printf("input_touch: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

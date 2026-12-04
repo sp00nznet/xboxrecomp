@@ -63,6 +63,22 @@ static void *submitter(void *arg)
     return NULL;
 }
 
+/* A loop that passes the gate each round, as Android's vblank timer and the
+ * guest's present do: it stops within a round of Suspend and goes on after
+ * Resume. */
+static int s_rounds, s_loop_stop;
+
+static void *looper(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&s_loop_stop, __ATOMIC_SEQ_CST)) {
+        xbox_HostGate();
+        __atomic_add_fetch(&s_rounds, 1, __ATOMIC_SEQ_CST);
+        xbox_HostSleepNs(1000000ull);
+    }
+    return NULL;
+}
+
 /* xbox_HostGateCount against Suspend: once the main thread has seen the
  * count at 0 after Suspend, no submitter may be between its gate and its
  * completion until Resume. */
@@ -136,6 +152,28 @@ int main(void)
     xbox_HostResume();
     check(xbox_HostResumes() == 1 && strcmp(s_trail, "ABba") == 0,
           "a second Resume runs nothing");
+
+    /* A looping thread (the Android timer and present gates) parks across
+     * a whole Suspend and Resume. */
+    {
+        pthread_t lt;
+        int r0, r1, r2;
+        pthread_create(&lt, NULL, looper, NULL);
+        xbox_HostSleepNs(30 * MS);
+        r0 = __atomic_load_n(&s_rounds, __ATOMIC_SEQ_CST);
+        xbox_HostSuspend();
+        xbox_HostSleepNs(10 * MS);             /* the round in flight ends */
+        r1 = __atomic_load_n(&s_rounds, __ATOMIC_SEQ_CST);
+        xbox_HostSleepNs(60 * MS);
+        r2 = __atomic_load_n(&s_rounds, __ATOMIC_SEQ_CST);
+        check(r0 > 0 && r1 == r2, "a looping thread stops at the gate while away");
+        xbox_HostResume();
+        xbox_HostSleepNs(30 * MS);
+        check(__atomic_load_n(&s_rounds, __ATOMIC_SEQ_CST) > r2,
+              "...and loops again after Resume");
+        __atomic_store_n(&s_loop_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(lt, NULL);
+    }
 
     {
         pthread_t ct[2];

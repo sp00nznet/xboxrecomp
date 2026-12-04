@@ -562,6 +562,24 @@ BOOL   UnmapViewOfFile(LPCVOID baseAddr);
 void w32_filemap_force_mach(int on);
 int  w32_filemap_is_mach(HANDLE mapping);
 #endif
+#if defined(__ANDROID__)
+/* memfd_create may be refused by a vendor's policy, so there a mapping falls
+ * back to ASharedMemory. Forcing it lets the ctest cover that path on any
+ * Android device; off by default. */
+void w32_filemap_force_ashmem(int on);
+#endif
+/* What backs a file mapping, for the layout's log line: "shm_open" or
+ * "Mach memory entry" on Apple, "memfd" or "ASharedMemory" elsewhere;
+ * "none" for a handle that is no mapping. */
+const char *w32_filemap_backing(HANDLE mapping);
+#if !defined(__APPLE__)
+/* MapViewOfFileEx (offset 0, read-write) and VirtualAlloc (reserve and
+ * commit) at an address inside a reservation the caller holds, replacing it
+ * in one step (MAP_FIXED) instead of releasing it first, which another
+ * thread could race. Never on a range the caller does not own. */
+LPVOID w32_map_view_over(HANDLE mapping, SIZE_T count, LPVOID addr);
+LPVOID w32_alloc_over(LPVOID addr, SIZE_T size, DWORD protect);
+#endif
 
 /* ---- Aligned allocation ---------------------------------------------- */
 void *_aligned_malloc(SIZE_T size, SIZE_T alignment);

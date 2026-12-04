@@ -137,3 +137,26 @@ int launch_env_keep_logs(const char *dir, const char *prefix, const char *suffix
     free(v);
     return gone;
 }
+
+const char *launch_env_asset_name(const char *line)
+{
+    const char *name = strchr(line, ' ');
+
+    if (!name || line[0] == '#')
+        return NULL;
+    name++;
+    if (!*name || strstr(name, "..") || strchr(name, '/'))
+        return NULL;
+    return name;
+}
+
+const char *launch_env_adb_path(const char *p, char *buf, size_t n)
+{
+    static const char emu[] = "/storage/emulated/0/";
+
+    if (!strncmp(p, emu, sizeof emu - 1))
+        snprintf(buf, n, "/sdcard/%s", p + sizeof emu - 1);
+    else
+        snprintf(buf, n, "%s", p);
+    return buf;
+}

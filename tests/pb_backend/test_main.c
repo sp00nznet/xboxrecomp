@@ -35,18 +35,48 @@ int main(void)
     recomp_env_set(RENV_PB_BACKEND, "Null");
     CHECK(pb_backend_is("null"));
     CHECK(!pb_backend_is("d3d11"));
+    /* The backends this binary has: the gles seam is never built yet. */
+    CHECK(pb_backend_built("cpu") && pb_backend_built("CPU") && pb_backend_built("null"));
+    CHECK(!pb_backend_built("gles"));
+    CHECK(!pb_backend_built(NULL) && !pb_backend_built("vulkan"));
+#if defined(__APPLE__)
+    CHECK(pb_backend_built("metal"));
+#else
+    CHECK(!pb_backend_built("metal"));
+#endif
+#if defined(_WIN32) || defined(XBOXRECOMP_DXVK_NATIVE)
+    CHECK(pb_backend_built("d3d11"));
+#else
+    CHECK(!pb_backend_built("d3d11"));
+#endif
+    CHECK(pb_backend_known("gles") && pb_backend_known("D3D11") && !pb_backend_known("vulkan"));
+    /* A known backend this binary lacks becomes cpu; an unknown name is
+     * kept, as before. */
+    CHECK(SAME(pb_backend_resolve_built("gles"), "cpu"));
+    CHECK(SAME(pb_backend_resolve_built("cpu"), "cpu"));
+    CHECK(SAME(pb_backend_resolve_built("vulkan"), "vulkan"));
+    recomp_env_set(RENV_PB_BACKEND, "gles");
+    CHECK(pb_backend_is("cpu"));
+    CHECK(!pb_backend_is("gles"));
+    CHECK(pb_backend_is("cpu"));   /* said once */
+
     /* A cpu run is never demoted, and the call leaves no mark. */
     recomp_env_set(RENV_PB_BACKEND, "cpu");
     pb_backend_demote("test");
     recomp_env_set(RENV_PB_BACKEND, "d3d11");
-    CHECK(pb_backend_is("d3d11"));
-    /* A d3d11 run is, and stays so. */
-    pb_backend_demote("test");
-    CHECK(pb_backend_is("cpu"));
-    CHECK(!pb_backend_is("d3d11"));
-    pb_backend_demote("again");   /* said once */
+    if (pb_backend_built("d3d11")) {
+        CHECK(pb_backend_is("d3d11"));
+        /* A d3d11 run is, and stays so. */
+        pb_backend_demote("test");
+        CHECK(pb_backend_is("cpu"));
+        CHECK(!pb_backend_is("d3d11"));
+        pb_backend_demote("again");   /* said once */
+    } else {
+        /* No d3d11 here: the run is a cpu run before any demotion. */
+        CHECK(pb_backend_is("cpu"));
+    }
     recomp_env_set(RENV_PB_BACKEND, "metal");
-    CHECK(pb_backend_is("metal"));
+    CHECK(pb_backend_is(pb_backend_built("metal") ? "metal" : "cpu"));
 
     printf("pb_backend: ok (default %s)\n", dflt);
     return 0;

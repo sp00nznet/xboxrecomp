@@ -35,8 +35,26 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__)
 #include "platform/win32_compat.h"
+#endif
+
+/* The hosts that hold the whole window with a second RAM backing to force:
+ * Darwin's Mach memory entry (iOS refuses shm_open), Android's
+ * ASharedMemory (a vendor policy may refuse memfd_create). */
+#if defined(__APPLE__) || defined(__ANDROID__)
+#define T_WINDOW_CASES 1
+#if defined(__APPLE__)
+#define T_FORCE_ALT(on) w32_filemap_force_mach(on)
+#define T_BACKING(alt)  ((alt) ? "Mach memory entry" : "shm_open")
+#define T_HOST          "darwin"
+#define T_ALT_TAG(alt)  ((alt) ? "mach" : "shm")
+#else
+#define T_FORCE_ALT(on) w32_filemap_force_ashmem(on)
+#define T_BACKING(alt)  ((alt) ? "ASharedMemory" : "memfd")
+#define T_HOST          "android"
+#define T_ALT_TAG(alt)  ((alt) ? "ashmem" : "memfd")
+#endif
 #endif
 
 
@@ -49,13 +67,13 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 
 static int failures = 0;
 
-#if defined(__APPLE__)
+#if T_WINDOW_CASES
 static void err_drain(void);
 #endif
 
 static void check(int ok, const char *what, const char *detail)
 {
-#if defined(__APPLE__)
+#if T_WINDOW_CASES
     /* What init said before this verdict, ahead of it in a merged log. */
     fflush(stderr);
     err_drain();
@@ -105,7 +123,7 @@ static int read_byte_in_child(const unsigned char *addr, unsigned char *out)
     return 0;
 }
 
-#if defined(__APPLE__)
+#if T_WINDOW_CASES
 /* Darwin holds the whole 4 GB guest window (ipados-port D1), with views from
  * shm_open or, as on iOS where the sandbox refuses it, Mach memory entries
  * (D2). The layout says which in one stderr line, so these cases read it. */
@@ -133,9 +151,18 @@ static off_t s_err_shown;       /* bytes of the temp file already copied */
 
 static void err_capture_start(void)
 {
-    char path[] = "/tmp/memory_layout_posix.XXXXXX";
+    /* TMPDIR first: Android has no /tmp, and without the capture every
+     * case that reads the log fails while init itself worked. */
+    const char *base = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/memory_layout_posix.XXXXXX",
+             base && *base ? base : "/tmp");
     int fd = mkstemp(path);
-    if (fd < 0) return;
+    if (fd < 0) {
+        fprintf(stderr, "err_capture_start: mkstemp %s: %s (the log checks "
+                "below cannot pass)\n", path, strerror(errno));
+        return;
+    }
     unlink(path);
     fflush(stderr);
     s_real_err = dup(2);
@@ -190,13 +217,12 @@ static int mirror_skipped(uint64_t lo, uint64_t hi)
         || (lo < (uint64_t)T_FLASH_END && T_NV2A_BASE < hi);
 }
 
-static void darwin_window_cases(const unsigned char *xbe, size_t n,
-                                size_t map, int mach)
+static void window_cases(const unsigned char *xbe, size_t n, size_t map, int alt)
 {
     char tag[48], what[128], d[160];
-    snprintf(tag, sizeof tag, "darwin %zu MB %s:", (map ? map : 64u << 20) >> 20,
-             mach ? "mach" : "shm");
-    w32_filemap_force_mach(mach);
+    snprintf(tag, sizeof tag, "%s %zu MB %s:", T_HOST, (map ? map : 64u << 20) >> 20,
+             T_ALT_TAG(alt));
+    T_FORCE_ALT(alt);
     xbox_SetMapSize(map);
 
     off_t saved = log_begin();
@@ -204,7 +230,14 @@ static void darwin_window_cases(const unsigned char *xbe, size_t n,
     log_end(saved);
     snprintf(what, sizeof what, "%s init succeeds", tag);
     check(ok, what, NULL);
-    if (!ok) { w32_filemap_force_mach(0); xbox_SetMapSize(0); return; }
+    if (!ok) { T_FORCE_ALT(0); xbox_SetMapSize(0); return; }
+
+    {
+        char line[64];
+        snprintf(line, sizeof line, "RAM backing: %s\n", T_BACKING(alt));
+        snprintf(what, sizeof what, "%s the log names the RAM backing", tag);
+        check(strstr(s_log, line) != NULL, what, line);
+    }
 
     unsigned char *b = (unsigned char *)xbox_GetMemoryBase();
     size_t size = xbox_GetMappedSize();
@@ -324,7 +357,7 @@ static void darwin_window_cases(const unsigned char *xbe, size_t n,
              was_held, last_held, first_gone, last_gone);
     check(early && was_held && last_held && first_gone && last_gone, what, d);
 
-    w32_filemap_force_mach(0);
+    T_FORCE_ALT(0);
     xbox_SetMapSize(0);
 }
 #endif
@@ -400,7 +433,15 @@ int main(int argc, char **argv)
     printf("host page size %ld, %d mirrors expected\n\n",
            host_page, XBOX_NUM_MIRRORS);
 
-#if defined(__APPLE__)
+    /* The page sizes the layout runs on: 4 KB everywhere, and on Android
+     * nothing else (16 KB-page devices are refused, with one line). */
+    check(xbox_MemoryPageSizeOk(4096, 1) && !xbox_MemoryPageSizeOk(16384, 1)
+              && !xbox_MemoryPageSizeOk(65536, 1),
+          "Android runs on 4 KB pages only", NULL);
+    check(xbox_MemoryPageSizeOk(4096, 0) && xbox_MemoryPageSizeOk(16384, 0),
+          "other hosts are not refused by page size", NULL);
+
+#if T_WINDOW_CASES
     /* Before the first init, so before any thread the layout starts. */
     err_capture_start();
 #endif
@@ -700,11 +741,12 @@ int main(int argc, char **argv)
               "init and shutdown leave no descriptor open", d);
     }
 
-#if defined(__APPLE__)
-    /* 10. Darwin: the whole window, held, on both backings and both maps. */
-    for (int mach = 0; mach <= 1; mach++) {
-        darwin_window_cases(xbe, n, 0, mach);
-        darwin_window_cases(xbe, n, (size_t)128 << 20, mach);
+#if T_WINDOW_CASES
+    /* 10. Darwin and Android: the whole window, held, on both backings and
+     * both maps. */
+    for (int alt = 0; alt <= 1; alt++) {
+        window_cases(xbe, n, 0, alt);
+        window_cases(xbe, n, (size_t)128 << 20, alt);
     }
 
     /* The capture itself: a write that failed on stderr sets its error flag,

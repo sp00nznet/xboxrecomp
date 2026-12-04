@@ -2962,6 +2962,17 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/xinput_device.c | - | g_packet | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_xi_seen | file_static | keep | - | host pad log state; slots stay connected |
 
+### src/platform/android_host.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/android_host.c | - | s_env_err | file_static | keep | - | Android entry: the launcher-file error, logged once the log is open |
+| src/platform/android_host.c | - | s_root | file_static | keep | - | Android entry: the external files dir the game files, saves, config and logs live in |
+| src/platform/android_host.c | - | s_app | file_static | keep | - | Android entry: the app files dir the APK assets are copied to (recomp_exe_dir) |
+| src/platform/android_host.c | - | s_xbe | file_static | keep | - | Android entry: the XBE path the first-run dialog waits for |
+| src/platform/android_host.c | - | s_first_note | file_static | keep | - | Android entry: the first-run wait, logged once the log is open |
+| src/platform/android_host.c | - | s_logs | file_static | keep | - | Android entry: the logs dir, the working directory |
+
 ### src/platform/host_lifecycle.c
 
 | file | scope | name | kind | class | hook | why |
@@ -3081,6 +3092,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/platform/pb_backend.c | - | s_demoted | file_static | keep | - | the run's backend demoted to cpu (no window); a reset keeps the same window |
+| src/platform/pb_backend.c | - | s_missing_said | file_static | keep | - | log-once guard: a named backend this build lacks became cpu |
 
 ### src/platform/recomp_env.c
 
@@ -3143,6 +3155,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/win32_compat.c | - | s_next_tid | file_static | keep | - | monotonic host thread ids |
 | src/platform/win32_compat.c | - | s_process_mask | file_static | constant | - | host CPU affinity mask |
 | src/platform/win32_compat.c | - | s_filemap_force_mach | file_static | keep | - | test switch for the Darwin Mach mapping path; off in a game |
+| src/platform/win32_compat.c | - | s_filemap_force_ashmem | file_static | keep | - | test switch for the Android ASharedMemory mapping path; off in a game |
 | src/platform/win32_compat.c | - | s_process_heap | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | exec_dropped | said | local_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_views | file_static | keep | - | host mapping views; guest RAM kept in place |

@@ -453,6 +453,15 @@ void xbox_TouchSetMenuFn(void (*fn)(void))
     __atomic_store_n(&s_menu_fn, fn, __ATOMIC_RELEASE);
 }
 
+int xbox_TouchMenuRequest(void)
+{
+    void (*menu)(void) = __atomic_load_n(&s_menu_fn, __ATOMIC_ACQUIRE);
+    if (!menu)
+        return 0;
+    menu();
+    return 1;
+}
+
 static void resolve(void)
 {
     const struct xbox_touch_config *c = xbox_TouchConfig();

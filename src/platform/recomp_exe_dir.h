@@ -17,6 +17,13 @@ extern "C" {
  * call it first from one thread (startup). */
 const char *recomp_exe_dir(void);
 
+/* Point recomp_exe_dir at dir instead, for a host whose executable is not
+ * the game's: on Android /proc/self/exe is the system's app_process64, and
+ * the app's own files are copied out of the APK to a directory of its own
+ * (android_host.c). Call once, before the first recomp_exe_dir. Returns 0
+ * (and changes nothing) for an empty or too long dir. */
+int recomp_exe_dir_set(const char *dir);
+
 #ifdef __cplusplus
 }
 #endif

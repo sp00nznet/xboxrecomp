@@ -11,7 +11,7 @@
 # On success <target-var> is the imported target dsp56300::emu (the library,
 # include/dsp56300.h and the system libraries the bundled Rust std needs) and
 # <reason-var> is empty. When this target has no archive (iPadOS, MSVC, a
-# universal macOS build), <target-var> is empty and <reason-var> says why;
+# universal macOS build, Android without a local build), <target-var> is empty and <reason-var> says why;
 # the caller decides whether that is an error. A failed download and an
 # archive whose sha256 does not match are always configure errors: the
 # option was asked for on a target that has it, so building without it
@@ -25,6 +25,14 @@
 # Cache variables:
 #   XBOXRECOMP_DSP56300_ARCHIVE  a local copy of the release tarball for this
 #                                target (offline builds); still sha-checked
+#   XBOXRECOMP_DSP56300_SHA256   the archive's sha256 for a target the release
+#                                has no archive for (aarch64-linux-android):
+#                                `<game> setup --android` builds the crate
+#                                into a tarball of the release's layout and
+#                                passes both. Without both, that target
+#                                defaults OFF quietly, as iPadOS does. Its
+#                                link libraries come from the archive's
+#                                native-static-libs.txt (rustc's list).
 #   XBOXRECOMP_DSP56300_CACHE    where downloads and the extracted tree go
 #                                (default <build>/_deps/dsp56300, so a
 #                                configure writes nothing outside its tree;
@@ -61,6 +69,8 @@ set(_dsp56300_old_help "Build the opt-in MCPX APU DSP emulation (dsp56300 JIT)")
 
 set(XBOXRECOMP_DSP56300_ARCHIVE "" CACHE FILEPATH
     "Local dsp56300 release tarball for this target (default: download it)")
+set(XBOXRECOMP_DSP56300_SHA256 "" CACHE STRING
+    "sha256 of XBOXRECOMP_DSP56300_ARCHIVE for a target with no release archive (Android)")
 set(XBOXRECOMP_DSP56300_CACHE "${CMAKE_BINARY_DIR}/_deps/dsp56300" CACHE PATH
     "Download and extraction directory for the dsp56300 release")
 
@@ -92,6 +102,11 @@ function(_xboxrecomp_dsp56300_triple out)
         endif()
     elseif(arch AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(triple ${arch}-unknown-linux-gnu)
+    elseif(arch STREQUAL "aarch64" AND CMAKE_SYSTEM_NAME STREQUAL "Android"
+           AND XBOXRECOMP_DSP56300_ARCHIVE AND XBOXRECOMP_DSP56300_SHA256)
+        # No release archive: only a local build of the crate, by path and
+        # sha256 (the Android port spec, D8).
+        set(triple aarch64-linux-android)
     endif()
     set(${out} "${triple}" PARENT_SCOPE)
 endfunction()
@@ -187,7 +202,11 @@ function(xboxrecomp_dsp56300 out_target out_reason)
         set(${out_reason} "${why}" PARENT_SCOPE)
         return()
     endif()
-    set(sha ${_dsp56300_sha256_${triple}})
+    if(DEFINED _dsp56300_sha256_${triple})
+        set(sha ${_dsp56300_sha256_${triple}})
+    else()
+        string(TOLOWER "${XBOXRECOMP_DSP56300_SHA256}" sha)
+    endif()
     set(name dsp56300-${XBOXRECOMP_DSP56300_VERSION}-${triple})
     set(tarball "${XBOXRECOMP_DSP56300_CACHE}/${name}.tar.gz")
     set(root "${XBOXRECOMP_DSP56300_CACHE}/${name}")
@@ -285,7 +304,15 @@ function(xboxrecomp_dsp56300 out_target out_reason)
         INTERFACE_INCLUDE_DIRECTORIES "${root}/include")
     # What the bundled Rust std needs from the system (rustc's
     # native-static-libs for each target).
-    if(APPLE)
+    if(EXISTS "${root}/native-static-libs.txt")
+        # A local build (Android) records rustc's own list for its target:
+        # bionic folds pthread, rt and util into libc, and has no gcc_s.
+        file(READ "${root}/native-static-libs.txt" libs)
+        string(STRIP "${libs}" libs)
+        separate_arguments(libs UNIX_COMMAND "${libs}")
+        list(TRANSFORM libs REPLACE "^-l" "")
+        set_property(TARGET dsp56300::emu PROPERTY INTERFACE_LINK_LIBRARIES ${libs})
+    elseif(APPLE)
         set_property(TARGET dsp56300::emu PROPERTY INTERFACE_LINK_LIBRARIES
             "-framework CoreFoundation" "-framework Security")
     elseif(WIN32)

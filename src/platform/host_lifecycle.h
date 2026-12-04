@@ -1,5 +1,6 @@
 /*
- * host_lifecycle.h - the app leaving the screen and coming back (iOS).
+ * host_lifecycle.h - the app leaving the screen and coming back (iOS,
+ * Android).
  *
  * iOS sends an app to the background on Home, the app switcher or a call,
  * gives it a few seconds, then freezes every thread. While it is in the
@@ -25,9 +26,18 @@
  * Guest threads are not stopped: iOS freezes them. The vblank schedule is
  * not rebased: a gap over 100 ms restarts it once (kernel_pacing.h).
  *
+ * Android raises the same SDL events from onPause and onResume, and the
+ * same watch calls Suspend and Resume. Android does not freeze the
+ * process, though: its threads run on with the window's surface gone. So
+ * there the guest's present and the kernel's timer loops also wait at
+ * xbox_HostGate, which stops the frames and the vblank and timer DPCs.
+ * Guest threads are not stopped: one blocked on the walker or a vblank
+ * waits, but one in a timed wait or a spin keeps running in the background.
+ *
  * Plain C, so the SDL and Metal files register hooks and nothing else in
- * the toolkit sees UIKit or SDL. Nothing calls Suspend off iOS, so the
- * gate never closes there and every host keeps its stock behaviour.
+ * the toolkit sees UIKit or SDL. Nothing calls Suspend off iOS and
+ * Android, so the gate never closes there and every host keeps its stock
+ * behaviour.
  */
 #ifndef XBOX_HOST_LIFECYCLE_H
 #define XBOX_HOST_LIFECYCLE_H

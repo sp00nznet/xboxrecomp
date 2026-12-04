@@ -33,10 +33,8 @@
 #include <SDL3/SDL.h>
 #include <time.h>
 #include "platform/sdl_env.h"
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
-#if TARGET_OS_IPHONE
+#include "host_mobile.h"
+#if XBOX_HOST_MOBILE
 #include "host_lifecycle.h"
 #endif
 
@@ -65,7 +63,7 @@ static int64_t   g_underrun_logged_ms;
 static int        g_virtual;
 static apu_vclock g_vclock;
 
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_MOBILE
 /* The app going to the background (host_lifecycle.h): the device stops
  * pulling, so the queue holds at the high mark and the pacer's stall rule
  * takes over until it plays again. A phone call or Siri is SDL's own
@@ -137,7 +135,7 @@ int xa2_init(void)
      * SIGTERM into SDL_EVENT_QUIT; nothing pumps events in a headless run, so
      * Ctrl-C would be swallowed. Keep the process defaults. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_IOS
     /* The default (soloambient) is muted by the silent switch and stops
      * other apps' audio anyway; a game plays like a media app. Read when
      * the device opens. */
@@ -197,7 +195,7 @@ int xa2_init(void)
     if (g_virtual)
         apu_vclock_init(&g_vclock, SDLA_SAMPLE_RATE);
     g_initialized = 1;
-#if TARGET_OS_IPHONE
+#if XBOX_HOST_MOBILE
     xbox_HostLifecycleHook(audio_lifecycle);
 #endif
 

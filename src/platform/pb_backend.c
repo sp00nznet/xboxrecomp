@@ -36,10 +36,60 @@ const char *pb_backend_resolve(const char *env, const char *dflt, int demoted)
     return b;
 }
 
+int pb_backend_built(const char *name)
+{
+    if (!name)
+        return 0;
+    if (!pbb_strcasecmp(name, "cpu") || !pbb_strcasecmp(name, "null"))
+        return 1;
+#if defined(__APPLE__)
+    if (!pbb_strcasecmp(name, "metal"))
+        return 1;
+#endif
+#if defined(_WIN32) || defined(XBOXRECOMP_DXVK_NATIVE)
+    if (!pbb_strcasecmp(name, "d3d11"))
+        return 1;
+#endif
+#if defined(XBOXRECOMP_PB_GLES)
+    /* Reserved for the OpenGL ES backend (Android, and any GLES host); no
+     * build defines it yet. */
+    if (!pbb_strcasecmp(name, "gles"))
+        return 1;
+#endif
+    return 0;
+}
+
+int pb_backend_known(const char *name)
+{
+    static const char *const known[] = { "cpu", "null", "metal", "d3d11", "gles" };
+    size_t i;
+    if (!name)
+        return 0;
+    for (i = 0; i < sizeof known / sizeof known[0]; i++)
+        if (!pbb_strcasecmp(name, known[i]))
+            return 1;
+    return 0;
+}
+
+const char *pb_backend_resolve_built(const char *b)
+{
+    return pb_backend_known(b) && !pb_backend_built(b) ? "cpu" : b;
+}
+
+/* Said once per run: pb_backend is asked on every flip. */
+static volatile int s_missing_said;
+
 const char *pb_backend(void)
 {
-    return pb_backend_resolve(recomp_env(RENV_PB_BACKEND), pb_backend_default(),
-                              s_demoted);
+    const char *b = pb_backend_resolve(recomp_env(RENV_PB_BACKEND), pb_backend_default(),
+                                       s_demoted);
+    const char *r = pb_backend_resolve_built(b);
+    if (r != b && !s_missing_said) {
+        s_missing_said = 1;
+        fprintf(stderr, "[GPU] %s backend not in this build: drawing with the CPU"
+                        " rasteriser\n", b);
+    }
+    return r;
 }
 
 int pb_backend_is(const char *name)

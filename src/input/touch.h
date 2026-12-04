@@ -175,6 +175,9 @@ void xbox_TouchReleaseAll(void);
 /* The menu button, called on its finger's lift over it: the enhance layer
  * installs enhance_actions_request_menu (D7). NULL: nothing. */
 void xbox_TouchSetMenuFn(void (*fn)(void));
+/* What the menu button does, from another source (Android's Back button):
+ * calls the function above. 0 when none is set (no enhancements layer). */
+int xbox_TouchMenuRequest(void);
 
 /* The Duke state the held fingers make. */
 void xbox_TouchGamepad(XBOX_GAMEPAD *out);

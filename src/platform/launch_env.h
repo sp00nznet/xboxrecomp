@@ -38,6 +38,18 @@ int launch_env_apply(const char *path, char *err, size_t errn);
  * deletes them all). Returns the number deleted, or -1 when dir cannot be read. */
 int launch_env_keep_logs(const char *dir, const char *prefix, const char *suffix, int keep);
 
+/* The Android entry's (android_host.c) pure pieces, here so a host ctest
+ * covers them. */
+
+/* One "<sha256> <name>" line of the APK's xbr-assets.txt: the name, or NULL
+ * for a comment, a line with no name, or a name that is not a plain file
+ * name ("..", a '/'), which could write outside the app's folder. */
+const char *launch_env_asset_name(const char *line);
+
+/* A path as adb sees it: /storage/emulated/0/... is /sdcard/... there; any
+ * other path is copied as is. Returns buf. */
+const char *launch_env_adb_path(const char *p, char *buf, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

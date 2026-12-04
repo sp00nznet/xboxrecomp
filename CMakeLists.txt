@@ -21,6 +21,15 @@ if(APPLE)
     enable_language(OBJC)
 endif()
 
+# The mobile hosts (iOS and iPadOS, Android): no OpenGL desktop layer, no
+# pkg-config, no OpenSSL, and an app entry of the toolkit's own instead of
+# the title's main. One name, so each exclusion says what it means.
+if(IOS OR ANDROID)
+    set(XBOXRECOMP_MOBILE ON)
+else()
+    set(XBOXRECOMP_MOBILE OFF)
+endif()
+
 # Common definitions for all targets
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
@@ -123,6 +132,12 @@ endif()
 # app and gives it the toolkit's entry (src/platform/ios_host.m).
 if(IOS)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ios_app.cmake)
+endif()
+# Android: xboxrecomp_android_app(), which makes a title's target the
+# APK's libmain.so and gives it the toolkit's entry
+# (src/platform/android_host.c), and the APK steps (no Gradle).
+if(ANDROID)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_app.cmake)
 endif()
 
 # Core: Xbox kernel replacement (memory layout, file I/O, threading, sync)

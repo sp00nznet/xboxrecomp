@@ -53,6 +53,19 @@
 #else
 #include <sys/sysinfo.h>
 #endif
+#if defined(__ANDROID__)
+/* ASharedMemory: the guest RAM's backing when memfd_create is refused. */
+#include <android/sharedmem.h>
+#endif
+
+#if defined(__ANDROID__)
+/* bionic has no pthread_[gs]etaffinity_np; sched_[gs]etaffinity on the
+ * thread's kernel id is the same call. */
+#define pthread_setaffinity_np(th, n, set) \
+    (sched_setaffinity(pthread_gettid_np(th), (n), (set)) == 0 ? 0 : errno)
+#define pthread_getaffinity_np(th, n, set) \
+    (sched_getaffinity(pthread_gettid_np(th), (n), (set)) == 0 ? 0 : errno)
+#endif
 
 /* ===================================================================== */
 /* Last-error (thread-local)                                             */
@@ -334,6 +347,10 @@ typedef struct w32_object {
     /* Named memory entry backing a file mapping when shm_open is unavailable
      * (fd is then -1); MACH_PORT_NULL otherwise. */
     mach_port_t     mem_entry;
+#endif
+#if defined(__ANDROID__)
+    /* The fd is an ASharedMemory region (memfd_create refused), not a memfd. */
+    int             ashmem;
 #endif
 } w32_object;
 
@@ -1361,7 +1378,14 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
 {
     w32_object *o = obj_from_handle(h);
     if (!o || o->kind != K_THREAD) return FALSE;
+#if defined(__ANDROID__)
+    /* bionic has no pthread_cancel: the thread is only marked exited, and
+     * keeps running until it returns. No title's boot path calls this. */
+    fprintf(stderr, "[W32] TerminateThread(tid %lu): no pthread_cancel on Android;"
+                    " marked exited, left running\n", (unsigned long)o->tid);
+#else
     pthread_cancel(o->thread);
+#endif
     pthread_mutex_lock(&o->lock);
     o->exit_code = exitCode;
     o->exited    = 1;
@@ -1783,20 +1807,22 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD pro
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
-    /* Remember the length: VirtualFree(MEM_RELEASE) is passed size 0 by every
-     * Win32 caller, and munmap cannot be called without one. */
-    view_register(p, size);
-#if !defined(MAP_FIXED_NOREPLACE) && !defined(__APPLE__)
-    /* Older kernels without MAP_FIXED_NOREPLACE: plain MAP_FIXED would silently
-     * unmap whatever already lives there, so we pass the address as a hint and
-     * treat a different result as "taken". Apple goes through mach_map_fixed
-     * above, which reports that properly instead of inferring it. */
+#if !defined(__APPLE__)
+    /* A kernel before 4.17 takes MAP_FIXED_NOREPLACE as an unknown flag and
+     * the address as a hint, and a build without the macro passes only the
+     * hint: either way another address back means "taken", as
+     * MapViewOfFileEx treats it. Plain MAP_FIXED would have unmapped
+     * whatever lived there. Apple goes through mach_map_fixed above, which
+     * reports that properly instead of inferring it. */
     if (address && p != address) {
         munmap(p, size);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
 #endif
+    /* Remember the length: VirtualFree(MEM_RELEASE) is passed size 0 by every
+     * Win32 caller, and munmap cannot be called without one. */
+    view_register(p, size);
     return p;
 }
 
@@ -1942,6 +1968,12 @@ VOID SecureZeroMemory(PVOID ptr, SIZE_T cnt)
 {
 #if defined(__APPLE__)
     memset_s(ptr, cnt, 0, cnt);
+#elif defined(__ANDROID__)
+    /* Bionic has no explicit_bzero, and memset_explicit only from API 34
+     * (the floor is 30): a plain memset the empty asm keeps, since the
+     * compiler must assume the asm reads the zeroed bytes. */
+    memset(ptr, 0, cnt);
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
 #else
     explicit_bzero(ptr, cnt);
 #endif
@@ -2289,6 +2321,57 @@ static HANDLE filemap_mach_create(SIZE_T size)
 }
 #endif
 
+#if defined(__ANDROID__)
+/* An Android vendor's seccomp or SELinux policy may refuse memfd_create
+ * (EPERM, or ENOSYS on an old kernel). ASharedMemory (libandroid, API 26)
+ * is the same thing for this purpose: its fd maps MAP_SHARED any number of
+ * times, so mirrors and the tiled aperture still alias RAM. Its size is
+ * fixed when it is made, so there is no ftruncate. The Darwin Mach entry
+ * above is the pattern, force switch included (the ctest). */
+static int s_filemap_force_ashmem;
+
+void w32_filemap_force_ashmem(int on) { s_filemap_force_ashmem = on; }
+
+static HANDLE filemap_ashmem_create(const char *name, SIZE_T size)
+{
+    int fd = ASharedMemory_create(name ? name : "xbox_map", size);
+    if (fd < 0) {
+        /* Where libcutils backs ashmem with memfd itself (sys.use_memfd,
+         * Android 14 and later), this hits the same refusal: say so, as
+         * the caller's error alone would read as plain lack of memory. */
+        fprintf(stderr, "[MEMORY] ASharedMemory_create(%zu MB) failed (%s): where ashmem"
+                " is itself memfd-backed (Android 14+), memfd_create's refusal applies"
+                " here too\n", (size_t)(size >> 20), strerror(errno));
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+
+    w32_object *o = obj_alloc(K_FILEMAP);
+    o->fd       = fd;
+    o->map_size = size;
+    o->ashmem   = 1;
+    return obj_handle(o);
+}
+#endif
+
+const char *w32_filemap_backing(HANDLE mapping)
+{
+    w32_object *o = obj_from_handle(mapping);
+    if (!o || o->kind != K_FILEMAP)
+        return "none";
+#if defined(__APPLE__)
+    if (o->mem_entry != MACH_PORT_NULL)
+        return "Mach memory entry";
+    return "shm_open";
+#else
+#if defined(__ANDROID__)
+    if (o->ashmem)
+        return "ASharedMemory";
+#endif
+    return "memfd";
+#endif
+}
+
 HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
                           DWORD maxSizeHigh, DWORD maxSizeLow, LPCSTR name)
 {
@@ -2304,6 +2387,14 @@ HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
 #if TARGET_OS_IPHONE
     if (fd < 0)
         return filemap_mach_create(size);
+#endif
+#if defined(__ANDROID__)
+    if (s_filemap_force_ashmem) {
+        if (fd >= 0) close(fd);
+        return filemap_ashmem_create(name, size);
+    }
+    if (fd < 0)
+        return filemap_ashmem_create(name, size);
 #endif
     if (fd < 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (ftruncate(fd, (off_t)size) != 0) {
@@ -2407,6 +2498,59 @@ LPVOID MapViewOfFile(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow, 
 {
     return MapViewOfFileEx(mapping, access, offHigh, offLow, count, NULL);
 }
+
+#if !defined(__APPLE__)
+/* A view, or zeroed memory, at an address inside a reservation the caller
+ * holds (the memory layout's span), in one mmap with MAP_FIXED: the kernel
+ * replaces the reservation's pages there in the same step. Releasing the
+ * slice first and then mapping it with MAP_FIXED_NOREPLACE left a gap in
+ * which another thread's mmap could take the hole, and with top-down
+ * placement a fresh hole is often the first fit. On Android, where the
+ * allocator and the runtime's own threads map memory while the layout is
+ * built, one or two of the 28 RAM mirrors failed on most inits. Only for
+ * ranges the caller owns: MAP_FIXED over anyone else's would destroy it. */
+LPVOID w32_map_view_over(HANDLE mapping, SIZE_T count, LPVOID addr)
+{
+    w32_object *o = obj_from_handle(mapping);
+    if (!o || o->kind != K_FILEMAP || !addr) { SetLastError(ERROR_INVALID_HANDLE); return NULL; }
+    /* Past the end of the backing, mmap still succeeds and the first touch
+     * of the tail raises SIGBUS, far from here. */
+    if (count == 0 || count > o->map_size) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    void *p = mmap(addr, count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, o->fd, 0);
+    if (p == MAP_FAILED) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    /* A reservation that started here is replaced at its head: drop its
+     * length, so UnmapViewOfFile on this view frees the view and not the
+     * whole reservation. The caller frees the rest with an explicit size,
+     * as the layout does with its span. */
+    view_take(p);
+    view_register(p, count);
+    return p;
+}
+
+LPVOID w32_alloc_over(LPVOID addr, SIZE_T size, DWORD protect)
+{
+    /* MAP_FIXED at NULL would map page zero, or replace whatever is there. */
+    if (!addr || size == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    void *p = mmap(addr, size, prot_from_page(protect),
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    view_take(p);
+    view_register(p, size);
+    return p;
+}
+#endif
 
 BOOL UnmapViewOfFile(LPCVOID baseAddr)
 {

@@ -167,9 +167,11 @@ static int span_holds(void *addr, size_t size)
 /* POSIX: hand back the part of our span reservation a fixed-address window is
  * about to take. Only when the span holds the whole window; the stock span
  * covers RAM and the mirrors alone, whose loop frees its own slices. Not
- * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE,
- * and another thread's mmap could land in between. The window's map then fails
- * and says so, as it did before the span held it. */
+ * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE
+ * (or Mach's VM_FLAGS_FIXED), and another thread's mmap could land in
+ * between. The window's map then fails and says so, as it did before the span
+ * held it. Linux and Android no longer come here for a slice of the span:
+ * layout_map_view and layout_commit_at replace it in one MAP_FIXED step. */
 static void span_release_for(void *addr, size_t size)
 {
 #if !defined(_WIN32)
@@ -360,6 +362,12 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
                                 NULL, 0);
     }
+#elif !defined(__APPLE__)
+    /* Linux and Android: replace our own reservation in one mmap. Released
+     * first, the slice was a hole another thread's mmap could take (the
+     * phone lost one or two RAM mirrors that way on most inits). */
+    if (g_span_whole_window && span_holds(addr, size))
+        return w32_map_view_over(mapping, size, addr);
 #endif
     span_release_for(addr, size);
     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
@@ -380,6 +388,9 @@ static void *layout_commit_at(void *addr, size_t size)
             return NULL;
         return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
     }
+#elif !defined(__APPLE__)
+    if (g_span_whole_window && span_holds(addr, size))
+        return w32_alloc_over(addr, size, PAGE_READWRITE);
 #endif
     span_release_for(addr, size);
     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -3980,6 +3991,15 @@ BOOL xbox_MemoryReserveWindowEarly(void)
 #endif
 }
 
+int xbox_MemoryPageSizeOk(long page_size, int android)
+{
+    /* The mirrors, the traps and the guest's own page protections are laid
+     * out in 4 KB host pages. Android 15 devices may run 16 KB pages; the
+     * other hosts (Apple silicon's 16 KB included) carve their views at
+     * 64 KB boundaries already and are not refused here. */
+    return !android || page_size == 4096;
+}
+
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     g_force_return = recomp_env(RENV_FORCE_RETURN) != NULL;
@@ -3990,6 +4010,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
         return FALSE;
     }
+#if defined(__ANDROID__)
+    if (!xbox_MemoryPageSizeOk(sysconf(_SC_PAGESIZE), 1)) {
+        fprintf(stderr, "xbox_MemoryLayoutInit: this device runs %ld KB memory pages;"
+                " the guest layout needs 4 KB pages (16 KB-page devices are not"
+                " supported yet)\n", sysconf(_SC_PAGESIZE) / 1024);
+        return FALSE;
+    }
+#endif
 
     /*
      * Calculate the full range we need to map.
@@ -4148,10 +4176,24 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             g_span_method = whole_window ? "held window" : "span";
         }
         if (g_span_base) {
-            VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
-            g_memory_base = MapViewOfFileEx(g_mapping_handle,
-                                            FILE_MAP_ALL_ACCESS, 0, 0,
-                                            g_memory_size, g_span_base);
+#if !defined(__APPLE__)
+            /* Linux and Android: map RAM over the head of our own span in one
+             * MAP_FIXED step, as layout_map_view does for the other windows.
+             * Releasing the slice first left a hole another thread's mmap
+             * could take, and the release of the whole span below would then
+             * have unmapped that thread's mapping. Mapped over, a failure is
+             * a plain mmap error and the span is still all ours to free. */
+            if (g_span_whole_window)
+                g_memory_base = w32_map_view_over(g_mapping_handle,
+                                                  g_memory_size, g_span_base);
+            else
+#endif
+            {
+                VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
+                g_memory_base = MapViewOfFileEx(g_mapping_handle,
+                                                FILE_MAP_ALL_ACCESS, 0, 0,
+                                                g_memory_size, g_span_base);
+            }
             if (!g_memory_base) {
                 VirtualFree(g_span_base, g_span_size, MEM_RELEASE);
                 g_span_base = NULL;
@@ -4209,11 +4251,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             " base %p, %zu MB held\n", g_span_method, g_memory_base,
             g_span_base ? g_span_size >> 20 : (size_t)0);
 #endif
-#if defined(__APPLE__)
+#if !defined(_WIN32)
     /* The iOS sandbox refuses shm_open, and RAM then lives in a Mach memory
-     * entry (win32_compat.c): say which one this run's views alias. */
+     * entry; an Android vendor policy may refuse memfd_create, and RAM then
+     * lives in ASharedMemory (win32_compat.c): say which one this run's
+     * views alias. */
     fprintf(stderr, "xbox_MemoryLayoutInit: RAM backing: %s\n",
-            w32_filemap_is_mach(g_mapping_handle) ? "Mach memory entry" : "shm_open");
+            w32_filemap_backing(g_mapping_handle));
 #endif
 
     /* Guest page zero: no access.

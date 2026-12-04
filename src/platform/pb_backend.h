@@ -29,7 +29,23 @@ const char *pb_backend_default(void);
  * for the test. */
 const char *pb_backend_resolve(const char *env, const char *dflt, int demoted);
 
-/* The backend for this run (pb_backend_resolve over RECOMP_PB_BACKEND). */
+/* Whether this binary has the backend name (any case): cpu and null
+ * always, metal on Apple, d3d11 on Windows and in the dxvk-native build,
+ * gles only under XBOXRECOMP_PB_GLES, which nothing defines yet (the
+ * OpenGL ES backend's seam). */
+int pb_backend_built(const char *name);
+
+/* Whether name is one of the backends any build may have (cpu, null, metal,
+ * d3d11, gles), built here or not. */
+int pb_backend_known(const char *name);
+
+/* b, or "cpu" when b is a known backend this binary lacks. Pure. */
+const char *pb_backend_resolve_built(const char *b);
+
+/* The backend for this run (pb_backend_resolve over RECOMP_PB_BACKEND),
+ * then a known backend this binary lacks becomes cpu with one line ("[GPU]
+ * gles backend not in this build: ..."). An unknown name is kept, as
+ * before. */
 const char *pb_backend(void);
 
 /* Whether this run's backend is name, in any case ("d3d11", "metal", ...). */

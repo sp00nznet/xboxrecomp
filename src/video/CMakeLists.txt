@@ -16,6 +16,13 @@ else()
     find_package(SDL3 3.2 CONFIG REQUIRED)
     target_sources(xbox_video PRIVATE fb_present_sdl.c)
     target_link_libraries(xbox_video PUBLIC SDL3::SDL3 xbox_input)
+    # The overlay's placement is the window's whole output, letterbox or
+    # not (present_sdl_output.h): a wide window and resizes, on SDL's
+    # dummy driver.
+    if(NOT IOS AND NOT ANDROID)
+        add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/present_output_sdl
+                         ${CMAKE_CURRENT_BINARY_DIR}/present_output_sdl)
+    endif()
     if(APPLE)
         # The window's CAMetalLayer present for the Metal backend (manual
         # retain/release, like nv2a_pb_metal.m).

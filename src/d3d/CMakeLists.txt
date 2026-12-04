@@ -59,9 +59,11 @@ else()
     )
     find_package(SDL3 3.2 CONFIG REQUIRED)
     target_link_libraries(xbox_d3d8 PUBLIC platform SDL3::SDL3)
-    # iOS has no OpenGL and no pkg-config: the pushbuffer executor renders
-    # there (Metal), and the HLE GL entry points stay unreferenced.
-    if(NOT IOS)
+    # iOS and Android have no desktop OpenGL and no pkg-config: the
+    # pushbuffer executor renders there (Metal on iOS, the CPU rasteriser on
+    # Android until its GLES backend), and the HLE GL entry points stay
+    # unreferenced.
+    if(NOT XBOXRECOMP_MOBILE)
         target_sources(xbox_d3d8 PRIVATE d3d8_gl.c)
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(EPOXY REQUIRED epoxy)

@@ -73,6 +73,18 @@ static int resolve(char *out, size_t cap)
 #endif
 }
 
+int recomp_exe_dir_set(const char *dir)
+{
+    size_t n = dir ? strlen(dir) : 0;
+    if (!n || n >= sizeof s_dir)
+        return 0;
+    memcpy(s_dir, dir, n + 1);
+    /* Without its trailing separator, as resolve leaves it ("/" stays). */
+    while (n > 1 && s_dir[n - 1] == '/')
+        s_dir[--n] = 0;
+    return 1;
+}
+
 const char *recomp_exe_dir(void)
 {
     if (!s_dir[0] && !resolve(s_dir, sizeof s_dir))

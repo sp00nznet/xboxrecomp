@@ -151,6 +151,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size);
  */
 BOOL xbox_MemoryReserveWindowEarly(void);
 
+/* Whether the guest layout can run on host pages of page_size bytes: on
+ * Android (android != 0) only 4 KB pages; every other host is not refused
+ * here. Pure, for the test; layout init asks it on Android. */
+int xbox_MemoryPageSizeOk(long page_size, int android);
+
 /**
  * Release the reserved Xbox memory layout.
  */

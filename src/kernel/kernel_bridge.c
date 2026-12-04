@@ -46,6 +46,9 @@
 #include "recomp_icall_feedback.h"
 #include "kernel_user_apc.h"
 #include "usb_gamepad.h"   /* usb_gamepad_file_open: pad anchors */
+#if defined(__ANDROID__)
+#include "host_lifecycle.h" /* the timer waits while the app is away */
+#endif
 #include <stdio.h>
 #ifndef _WIN32
 #include <pthread.h>
@@ -4502,6 +4505,12 @@ static void kernel_timer_loop_ms(void)
     for (;;) {
         long long now, next_due;
         int ran;
+#if defined(__ANDROID__)
+        /* Android does not freeze an app that leaves the screen, as iOS
+         * does: the vblanks stop here while it is away (host_lifecycle.h),
+         * and the schedule restarts once on return (the 100 ms rule). */
+        xbox_HostGate();
+#endif
 
         /* Until the next vblank, at most the 10 ms timer tick. */
         if (xbox_ProfOn()) {
@@ -4545,6 +4554,12 @@ static void kernel_timer_loop_ns(void)
         uint64_t now, vbl_next, target;
         long long now_ms, timer_due;
         int raised, ran, busy, fired, gr;
+#if defined(__ANDROID__)
+        /* Android does not freeze an app that leaves the screen, as iOS
+         * does: the vblanks stop here while it is away (host_lifecycle.h),
+         * and the schedule restarts once on return (the 100 ms rule). */
+        xbox_HostGate();
+#endif
 
         /* Wakeable: KeInsertQueueDpc ends it, so a DPC that no guest thread
          * drains at a raise runs now rather than at the next edge. */
@@ -4677,7 +4692,12 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         for (;;) {
             long long timer_due;
             int ran;
-
+#if defined(__ANDROID__)
+            /* Android does not freeze an app that leaves the screen, as iOS
+             * does: the vblanks stop here while it is away (host_lifecycle.h),
+             * and the schedule restarts once on return (the 100 ms rule). */
+            xbox_HostGate();
+#endif
             Sleep(10);
             kernel_vblank_tick_legacy();  /* the GPU's frame clock */
             kernel_drain_dpcs(&ran);
