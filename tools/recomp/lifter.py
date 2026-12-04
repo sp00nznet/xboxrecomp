@@ -2262,7 +2262,7 @@ class Lifter:
 
     # ── ALU binary operations ──
 
-    def _result_snapshot(self, ops, m, src_too=False):
+    def _result_snapshot(self, ops, m, src_too=False, value=None):
         """Publish a result-setter's flags where they are computed.
 
         The consuming jcc can be several instructions -- or several basic
@@ -2278,19 +2278,42 @@ class Lifter:
         src_too captures the SOURCE into _fb instead, for add and sub, whose
         carry and ordered conditions recover the original destination from
         result and source. The caller emits it BEFORE the write.
+
+        value, when given, is the C expression to publish in place of a read
+        of the operand: the local a memory read-modify-write loaded its
+        operand or computed its result into (see _rmw_block).
         """
         size = _operand_width(ops[0])
         if size not in self._SNAP_MASK:
             size = 4
         mask, sx = self._SNAP_MASK[size], self._SNAP_SX[size]
         if src_too:
-            src = _fmt_operand_read(ops[1])
+            src = value or _fmt_operand_read(ops[1])
             return (f"_fb = (uint32_t)({src}) & {mask};"
                     f" _fbs = (int32_t){sx}(_fb);"
                     f" /* {m} source, before the write */")
-        dst = _fmt_operand_read(ops[0])
+        dst = value or _fmt_operand_read(ops[0])
         return (f"_fa = (uint32_t)({dst}) & {mask};"
                 f" _fas = (int32_t){sx}(_fa); /* {m} result */")
+
+    @staticmethod
+    def _rmw_block(decls, body):
+        """Wrap a memory read-modify-write in a block holding its locals.
+
+        A guest memory operand is a volatile access, so every textual read of
+        it is a separate load. The RMW lifts used to read the destination for
+        the carry, again for the new value and a third time, after the
+        store, for the flag snapshot. Each load is one more chance for another
+        guest thread or a trapped hardware register to hand back a different
+        value than the one the instruction worked on, and the flags then
+        describe a result that was never written. x86 reads the operand once,
+        so these lifts load it into a local once and take the carry, the
+        stored value and the snapshot from the locals (the xadd lowering's
+        rule). This does not make the RMW atomic: the load and the store are
+        still separate, as they always were here.
+        """
+        return ([f"{{ {decls}"] + [f"  {line}" for line in body[:-1]]
+                + [f"  {body[-1]} }}"])
 
     def _lift_alu_binop(self, insn, ops, m):
         if len(ops) < 2:
@@ -2304,10 +2327,24 @@ class Lifter:
             out.append(_fmt_operand_write(ops[0], "0") + " /* xor self */")
             out.append(self._result_snapshot(ops, m))
             return out
+        # A memory operand, destination or source, is read once into a local
+        # (_rmw_block says why); register-only forms keep the plain statements.
+        decls = []
+        if ops[0].type == "mem":
+            decls.append(f"_d = {dst}")
+            dst = "_d"
+        src_value = None
+        if ops[1].type == "mem":
+            decls.append(f"_s = {src}")
+            src = src_value = "_s"
         expr = f"{dst} {c_op} {src}"
+        result = None
+        if ops[0].type == "mem":
+            decls.append(f"_r = {expr}")
+            expr = result = "_r"
         out = []
         if m in _RESULT_SRC_SETTERS:
-            out.append(self._result_snapshot(ops, m, src_too=True))
+            out.append(self._result_snapshot(ops, m, src_too=True, value=src_value))
         if self.needs_cf:
             # CF must be computed from the pre-write operands.
             if m == "add":
@@ -2318,7 +2355,9 @@ class Lifter:
             else:
                 out.append("_cf = 0; /* logical op clears CF */")
         out.append(_fmt_operand_write(ops[0], expr))
-        out.append(self._result_snapshot(ops, m))
+        out.append(self._result_snapshot(ops, m, value=result))
+        if decls:
+            return self._rmw_block("uint32_t " + ", ".join(decls) + ";", out)
         return out
 
     def _lift_inc_dec(self, insn, ops, m):
@@ -2327,10 +2366,16 @@ class Lifter:
         val = _fmt_operand_read(ops[0])
         delta = "1"
         op_char = "+" if m == "inc" else "-"
+        decls = None
         # For sub-registers (al, cl, etc.), use the SET macro instead of ++
         if ops[0].type == "reg" and ops[0].reg in (
                 "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"):
             out = [f"{val}{'++' if m == 'inc' else '--'};"]
+        elif ops[0].type == "mem":
+            # Read once, snapshot the computed value (_rmw_block).
+            decls = f"uint32_t _r = {val} {op_char} {delta};"
+            out = [_fmt_operand_write(ops[0], "_r")]
+            val = "_r"
         else:
             out = [_fmt_operand_write(ops[0], f"{val} {op_char} {delta}")]
         size = _operand_width(ops[0]) or 4
@@ -2338,19 +2383,25 @@ class Lifter:
         overflow_result = (1 << (size * 8 - 1)) - (m == "dec")
         out += [f"_fa = (uint32_t)({val}) & {mask};",
                 f"_fas = (int32_t){sx}(_fa); _fb = (_fa == 0x{overflow_result:X}u); /* {m} result/SF/OF; CF unchanged */"]
-        return out
+        return self._rmw_block(decls, out) if decls else out
 
     def _lift_neg(self, insn, ops, preserve_carry=False):
         if len(ops) < 1:
             return ["/* neg: no operand */"]
         val = _fmt_operand_read(ops[0])
+        expr = f"(uint32_t)(0u - (uint32_t)({val}))"
+        decls = result = None
+        if ops[0].type == "mem":
+            # Read once, snapshot the computed value (_rmw_block).
+            decls = f"uint32_t _d = {val}, _r = (uint32_t)(0u - _d);"
+            val, expr, result = "_d", "_r", "_r"
         out = []
         if preserve_carry or self.needs_cf:
             # neg sets CF iff the operand was non-zero (neg/sbb sign-extract).
             out.append(f"_cf = (int)(({val}) != 0);")
-        out.append(_fmt_operand_write(ops[0], f"(uint32_t)(0u - (uint32_t)({val}))"))
-        out.append(self._result_snapshot(ops, "neg"))
-        return out
+        out.append(_fmt_operand_write(ops[0], expr))
+        out.append(self._result_snapshot(ops, "neg", value=result))
+        return self._rmw_block(decls, out) if decls else out
 
     def _lift_not(self, insn, ops):
         if len(ops) < 1:
@@ -2370,15 +2421,16 @@ class Lifter:
                     + " /* sbb self (CF extend) */ _fb = 0;",
                     self._result_snapshot(ops, "sbb")]
         w = (_operand_width(ops[0]) or 4) * 8
+        load, dst, src, result = self._carry_rmw_load(ops, dst, src)
         # OF goes to _fb, as inc/dec keep theirs: it needs the operands and
         # the carry-in, which are gone once the result is written.
-        return ["{ uint64_t _t = (uint64_t)(%s) - (uint64_t)(%s) - (uint64_t)_cf;"
+        body = ("{ %suint64_t _t = (uint64_t)(%s) - (uint64_t)(%s) - (uint64_t)_cf;"
                 " _cf = (int)((_t >> %d) & 1);"
                 " _fb = (((uint32_t)(%s) ^ (uint32_t)(%s)) & ((uint32_t)(%s) ^ (uint32_t)_t)) >> %d & 1u;"
-                " %s }  /* sbb */"
-                % (dst, src, w, dst, src, dst, w - 1,
-                   _fmt_operand_write(ops[0], "(uint32_t)_t")),
-                self._result_snapshot(ops, "sbb")]
+                " %s"
+                % (load, dst, src, w, dst, src, dst, w - 1,
+                   _fmt_operand_write(ops[0], "(uint32_t)_t")))
+        return self._carry_rmw_close(ops, "sbb", body, result)
 
     def _lift_adc(self, insn, ops):
         """ADC: add with carry."""
@@ -2387,13 +2439,35 @@ class Lifter:
         dst = _fmt_operand_read(ops[0])
         src = _narrow_source(ops)
         w = (_operand_width(ops[0]) or 4) * 8
-        return ["{ uint64_t _t = (uint64_t)(%s) + (uint64_t)(%s) + (uint64_t)_cf;"
+        load, dst, src, result = self._carry_rmw_load(ops, dst, src)
+        body = ("{ %suint64_t _t = (uint64_t)(%s) + (uint64_t)(%s) + (uint64_t)_cf;"
                 " _cf = (int)((_t >> %d) & 1);"
                 " _fb = (((uint32_t)(%s) ^ (uint32_t)_t) & ((uint32_t)(%s) ^ (uint32_t)_t)) >> %d & 1u;"
-                " %s }  /* adc */"
-                % (dst, src, w, dst, src, w - 1,
-                   _fmt_operand_write(ops[0], "(uint32_t)_t")),
-                self._result_snapshot(ops, "adc")]
+                " %s"
+                % (load, dst, src, w, dst, src, w - 1,
+                   _fmt_operand_write(ops[0], "(uint32_t)_t")))
+        return self._carry_rmw_close(ops, "adc", body, result)
+
+    @staticmethod
+    def _carry_rmw_load(ops, dst, src):
+        """adc/sbb on memory: the memory operand loaded once (_rmw_block).
+
+        Returns the declaration to open the block with, the expressions the
+        body reads the destination and the source through, and the result to
+        snapshot (None for a register destination, whose snapshot keeps its
+        plain form after the block)."""
+        if ops[0].type == "mem":
+            return f"uint32_t _d = {dst}; ", "_d", src, "(uint32_t)_t"
+        if ops[1].type == "mem":
+            return f"uint32_t _s = {src}; ", dst, "_s", None
+        return "", dst, src, None
+
+    def _carry_rmw_close(self, ops, m, body, result):
+        snap = self._result_snapshot(ops, m, value=result)
+        if result is None:
+            return [f"{body} }}  /* {m} */", snap]
+        # The snapshot reads _t, so it goes inside the block.
+        return [f"{body} {snap} }}  /* {m} */"]
 
     def _lift_double_shift(self, insn, ops, m):
         """SHLD/SHRD, with x86's count rules rather than C's.
@@ -2424,14 +2498,21 @@ class Lifter:
         src = _fmt_operand_read(ops[1])
         cnt = _fmt_operand_read(ops[2])
         w = (_operand_width(ops[0]) or 4) * 8
+        load = result = None
+        if ops[0].type == "mem":
+            # Read once, inside the guard, and snapshot the computed value.
+            load, dst, result = dst, "_d", "_r"
         expr = (f"({dst} << _c) | ({src} >> ({w} - _c))" if m == "shld"
                 else f"({dst} >> _c) | ({src} << ({w} - _c))")
+        if load:
+            load, expr = f"uint32_t _d = {load}, _r = {expr};", "_r"
         # A masked count of zero leaves the destination AND the flags alone,
         # so the result snapshot lives inside the guard with the write.
         return ["{ uint32_t _c = (uint32_t)(%s) & 31u; if (_c && _c < %uu) {"
-                " %s %s } }  /* %s */"
-                % (cnt, w, _fmt_operand_write(ops[0], expr),
-                   self._result_snapshot(ops, m), m)]
+                " %s%s %s } }  /* %s */"
+                % (cnt, w, f"{load} " if load else "",
+                   _fmt_operand_write(ops[0], expr),
+                   self._result_snapshot(ops, m, value=result), m)]
 
     def _lift_shld(self, insn, ops):
         return self._lift_double_shift(insn, ops, "shld")
@@ -2514,18 +2595,24 @@ class Lifter:
             return self._lift_product(ops, signed=False)
         if (_operand_width(ops[0]) or 4) < 4:
             return self._lift_narrow_muldiv(ops, m)
+        # The divisor is read once, before eax is written. Read per use, a
+        # memory divisor was two volatile loads that another thread could
+        # split, and `div eax` took the remainder against the quotient it
+        # had just stored in eax instead of against the divisor.
         src = _fmt_operand_read(ops[0])
         if m == "div":
             return [
-                f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)(_dividend / (uint32_t){src});",
-                f"  edx = (uint32_t)(_dividend % (uint32_t){src}); }}"
+                f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;"
+                f" uint32_t _dv = (uint32_t)({src});",
+                "  eax = (uint32_t)(_dividend / _dv);",
+                "  edx = (uint32_t)(_dividend % _dv); }"
             ]
         elif m == "idiv":
             return [
-                f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)((int32_t)(_dividend / (int32_t){src}));",
-                f"  edx = (uint32_t)((int32_t)(_dividend % (int32_t){src})); }}"
+                f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;"
+                f" int32_t _dv = (int32_t)({src});",
+                "  eax = (uint32_t)((int32_t)(_dividend / _dv));",
+                "  edx = (uint32_t)((int32_t)(_dividend % _dv)); }"
             ]
         return [f"/* {m}: unhandled */"]
 
@@ -2533,7 +2620,16 @@ class Lifter:
         if len(ops) < 2:
             return [f"/* shift: bad operands */"]
         dst = _fmt_operand_read(ops[0])
+        # x86 masks the count to five bits for every operand width, and C
+        # leaves a shift of 32 or more undefined, so the mask is emitted on
+        # every count, the immediate ones included.
         cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+        expr = f"(uint32_t)({dst}) {c_op} {cnt}"
+        decls = result = None
+        if ops[0].type == "mem":
+            # Read once, snapshot the computed value (_rmw_block).
+            decls = f"uint32_t _d = {dst}, _r = (uint32_t)(_d) {c_op} {cnt};"
+            dst, expr, result = "_d", "_r", "_r"
         out = []
         if self.needs_cf:
             w = (_operand_width(ops[0]) or 4) * 8
@@ -2541,9 +2637,9 @@ class Lifter:
             # must stay defined. A masked zero preserves the incoming carry.
             bit = f"(({cnt}) - 1) & 31u" if c_op == ">>" else f"({w} - ({cnt})) & 31u"
             out.append(f"if ({cnt}) _cf = (int)(((uint32_t)({dst}) >> ({bit})) & 1u);")
-        out.append(_fmt_operand_write(ops[0], f"(uint32_t)({dst}) {c_op} {cnt}"))
-        out.append(self._result_snapshot(ops, "shift"))
-        return out
+        out.append(_fmt_operand_write(ops[0], expr))
+        out.append(self._result_snapshot(ops, "shift", value=result))
+        return self._rmw_block(decls, out) if decls else out
 
     def _lift_sar(self, insn, ops):
         """Arithmetic shift right, at the operand's own width.
@@ -2578,13 +2674,21 @@ class Lifter:
         dst = _fmt_operand_read(ops[0])
         cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
         width = (_operand_width(ops[0]) or 4) * 8
+        load = decls = result = None
+        if ops[0].type == "mem":
+            # Read once, snapshot the computed value (_rmw_block).
+            load, dst = dst, "_d"
         signed = f"(int32_t)(int{width}_t)({dst})"
+        expr = f"(uint32_t)(({signed}) >> {cnt})"
+        if load:
+            decls = f"uint32_t _d = {load}, _r = {expr};"
+            expr = result = "_r"
         out = []
         if self.needs_cf:
             out.append(f"if ({cnt}) _cf = (int)(((uint32_t)({signed}) >> ((({cnt}) - 1) & 31u)) & 1);")
-        out.append(_fmt_operand_write(ops[0], f"(uint32_t)(({signed}) >> {cnt})"))
-        out.append(self._result_snapshot(ops, "sar"))
-        return out
+        out.append(_fmt_operand_write(ops[0], expr))
+        out.append(self._result_snapshot(ops, "sar", value=result))
+        return self._rmw_block(decls, out) if decls else out
 
     def _lift_rotate_carry(self, insn, ops, m):
         """rcl/rcr: the carry flag is one of the bits being rotated.
