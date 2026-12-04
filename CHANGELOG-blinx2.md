@@ -9,6 +9,46 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.3] - 2026-12-04
+
+### Added
+- Mod API v13: `host_image` and `file_read` hooks, so a mod can supply its
+  own image for a guest texture and filter a file's bytes as the game
+  reads them. Both follow the mod's on/off state, so stock is untouched
+  with the mod off, and the read filter runs before the guest sees the
+  read complete. The new members are appended, so v11 and v12 mods keep
+  their layout. Auto Modellista's JP handling mod uses them for its title
+  branding.
+- Run-time text at the render scale: a generic host-image hook answers a
+  guest texture upload with a high-res image ahead of the texture pack,
+  on Metal and D3D11 alike, and its first provider redraws the glyph
+  pages a game writes as it runs (Auto Modellista's text) from a glyph
+  file built by `xbr enhance glyphs`, keeping each text style's palette
+  and falling back to an integer xBR scaler for cells the file lacks.
+  Opt-in through `textures.glyphs` (`RECOMP_TEXTURES_GLYPHS`); unset is
+  stock.
+- Android: the runtime builds and runs as an arm64 APK on the CPU
+  renderer (Android 11+), with touch controls, guest RAM on memfd or
+  ASharedMemory, one mobile platform layer shared with iOS, and an APK
+  built without Gradle. Builds are for owners to make themselves.
+- A GPU backend this build lacks (D3D11 on a Mac without DXVK-native, for
+  instance) falls back to the CPU rasteriser with one log line instead of
+  failing.
+
+### Changed
+- The recompiler's `recomp_funcs.h` declares a wrapped function's wrapper
+  under the function's own name, so adding or removing a mod hook slot
+  recompiles only that function's chunk rather than the whole game. The
+  chunk and stub log lines say whether each file was written or
+  unchanged.
+
+### Fixed
+- Every overlay layer (the menu, toasts, stats) sits inside the window's
+  safe area, so an iPhone's Dynamic Island no longer covers the menu in
+  landscape. Hosts that report no inset are unchanged.
+- On Linux the 4 GB window's fixed mappings are made over the held span
+  in one step, closing a race that could lose RAM mirrors.
+
 ## [blinx2-v0.17.2] - 2026-12-03
 
 ### Added
