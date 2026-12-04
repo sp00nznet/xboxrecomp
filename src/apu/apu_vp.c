@@ -1802,6 +1802,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         next = voice_list_regs[list].next;
 
         d->regs[current] = d->regs[top];
+        uint16_t prev = 0xFFFF;
 
         for (int i = 0; d->regs[current] != 0xFFFF; i++) {
             if (i >= MCPX_HW_MAX_VOICES) {
@@ -1812,9 +1813,45 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             uint16_t v = (uint16_t)d->regs[current];
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
 
-            if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+            /* A voice linked to itself. DirectSound's idle-voice routine
+             * (JSRF sub_001A2E2E) takes a stopped buffer's voices out by
+             * pointing the voice before them past them and linking each to
+             * itself. When the voice before was not the one it took for the
+             * predecessor -- the list and DirectSound's own order had come
+             * apart -- the removed voice stayed reachable, and the walk went
+             * round it for ever: it was the only idle voice the trap ever
+             * reached, the idle voices behind it never reported, and the
+             * title spun waiting on one of them (JSRF froze after minutes of
+             * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
+             * cut out of the list here, as the routine meant; an active one
+             * ends the walk. */
+            if (d->regs[next] == v) {
+                d->regs[next] = 0xFFFF;
+                if (idle) {
+                    static unsigned healed;
+                    AcquireSRWLockExclusive(&s_fe_lock);
+                    if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == v) {
+                        if (prev == 0xFFFF)
+                            d->regs[top] = 0xFFFF;
+                        else
+                            voice_set_mask(d, prev, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                                           0xFFFF);
+                        if (++healed <= 20)
+                            fprintf(stderr, "[APU] list %d: idle voice %04X links to itself"
+                                            " but is still listed after %04X: unlinked (%u)\n",
+                                    list, v, prev, healed);
+                    }
+                    ReleaseSRWLockExclusive(&s_fe_lock);
+                    break;
+                }
+            }
+
+            if (idle) {
                 if (first_idle == 0xFFFF)
                     first_idle = v;
                 if (past_last && next_idle == 0xFFFF)
@@ -1827,6 +1864,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
             if (v == d->vp.idle_trap_last)
                 past_last = true;
+            prev = v;
             d->regs[current] = d->regs[next];
         }
     }
