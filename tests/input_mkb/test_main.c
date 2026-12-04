@@ -127,11 +127,52 @@ static void test_keys_off(void)
     mkb_note_mouse(0, 0, RI_MOUSE_LEFT_BUTTON_UP, 0);
 }
 
+static XBOX_GAMEPAD poll_at(double ms)
+{
+    XBOX_INPUT_STATE st;
+    memset(&st, 0, sizeof st);
+    mkb_poll_at(&st, ms);
+    return st.Gamepad;
+}
+
+static void test_smooth(void)
+{
+    XBOX_GAMEPAD g;
+    int first;
+
+    mkb_set_option("look_hold", "none");
+    mkb_set_option("smooth", "50");
+
+    /* One report, then polls without one: the stick stays pushed for the
+     * window instead of dropping to rest on the next poll. */
+    mkb_note_mouse(8, 0, 0, 0);
+    g = poll_at(1000.0);
+    first = g.sThumbRX;
+    CHECK(first > 0, "smooth: first poll RX %d", first);
+    g = poll_at(1004.0);
+    CHECK(g.sThumbRX == first, "smooth: poll with no report RX %d, want %d", g.sThumbRX, first);
+    g = poll_at(1040.0);
+    CHECK(g.sThumbRX == first, "smooth: inside the window RX %d, want %d", g.sThumbRX, first);
+    g = poll_at(1051.0);
+    CHECK(g.sThumbRX == 0, "smooth: after the window RX %d", g.sThumbRX);
+
+    /* Two reports in the window add up: twice the speed pushes further. */
+    mkb_note_mouse(8, 0, 0, 0);
+    poll_at(2000.0);
+    mkb_note_mouse(8, 0, 0, 0);
+    g = poll_at(2010.0);
+    CHECK(g.sThumbRX > first, "smooth: two reports RX %d, one gave %d", g.sThumbRX, first);
+
+    mkb_set_option("smooth", "0");
+    poll_at(3000.0);
+}
+
 int main(void)
 {
     test_held_buttons();
     test_look_hold();
     test_keys_off();
+    test_smooth();
     printf("input_mkb: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -27,6 +27,12 @@
  *                         made without it is dropped. For a title whose
  *                         aim stick switches the view, where a mouse
  *                         nudged in passing must not.
+ *   RECOMP_MKB_SMOOTH=ms  average the aim over the last ms (default 0,
+ *                         off). A mouse at slow speed reports less often
+ *                         than the pad is read, so the stick flickers
+ *                         between a push and rest; averaged, it shows the
+ *                         mouse's speed. RECOMP_MKB_FULL is then counts
+ *                         per 60 Hz frame rather than per poll.
  *   RECOMP_MKB_INI=path   config file (same keys, one per line)
  *
  * F9 toggles mouse/keyboard capture at runtime. Capture is only
@@ -68,6 +74,7 @@ void mkb_note_mouse(long dx, long dy, unsigned short flags, short wheel);
 void mkb_note_key(unsigned vk, int down);
 void mkb_set_option(const char *key, const char *value);
 int  mkb_poll(XBOX_INPUT_STATE *pState);
+int  mkb_poll_at(XBOX_INPUT_STATE *pState, double now_ms);   /* with a given clock */
 
 #ifdef __cplusplus
 }

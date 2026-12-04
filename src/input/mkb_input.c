@@ -49,9 +49,10 @@ typedef struct {
     int    swap_sticks; /* mouse aims with the left stick instead    */
     int    keys;        /* 0: mouse movement only, no keys/buttons   */
     int    look_vk;     /* aim only while this VK is held; 0: always */
+    int    smooth_ms;   /* average the aim over this window; 0: off  */
 } MkbConfig;
 
-static MkbConfig s_cfg = { 1.0, 0.18, 1.0, 8, 0, 0, 1, 0 };
+static MkbConfig s_cfg = { 1.0, 0.18, 1.0, 8, 0, 0, 1, 0, 0 };
 
 /* One "key=value" line; returns 1 when the key was recognised. */
 static int mkb_apply_kv(const char *key, const char *val)
@@ -73,6 +74,8 @@ static int mkb_apply_kv(const char *key, const char *val)
         s_cfg.swap_sticks = atoi(val) != 0;
     } else if (!strcmp(key, "keys")) {
         s_cfg.keys = atoi(val) != 0;
+    } else if (!strcmp(key, "smooth")) {
+        l = strtol(val, NULL, 0); if (l >= 0 && l <= 500) s_cfg.smooth_ms = (int)l;
     } else if (!strcmp(key, "look_hold")) {
         /* A key or mouse button by name ("mouse3", "v"); empty or "none"
          * aims all the time, as before. */
@@ -100,6 +103,7 @@ static void mkb_load_config(void)
         "RECOMP_MKB_SWAP_STICKS", "swap_sticks",
         "RECOMP_MKB_KEYS", "keys",
         "RECOMP_MKB_LOOK_HOLD", "look_hold",
+        "RECOMP_MKB_SMOOTH", "smooth",
         NULL
     };
     char path[MAX_PATH];
@@ -439,7 +443,65 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     return mkb_poll(pState);
 }
 
+/* smooth: the movement of the last smooth_ms, newest last. The title's pad
+ * is read more often than a mouse reports at slow speeds, so polls without
+ * movement fall between those with it, and the stick flickered between a
+ * push and rest several times a frame; a title that needs the stick held
+ * (JSRF enters its look mode on a steady push) never saw one. Averaged over
+ * a window the stick shows the mouse's speed instead. */
+#define MKB_RING 256                       /* a power of two */
+static struct { double t; long dx, dy; } s_ring[MKB_RING];
+static unsigned s_ring_head, s_ring_n;
+
+static double mkb_now_ms(void)
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+/* The movement to aim with: this poll's, or with smooth_ms the window's, as
+ * counts per 60 Hz frame (what RECOMP_MKB_FULL measures then). */
+static int mkb_aim_counts(long dx, long dy, double now, double *cx, double *cy)
+{
+    double frames;
+    long sx = 0, sy = 0;
+    unsigned i;
+
+    if (s_cfg.smooth_ms <= 0) {
+        *cx = (double)dx;
+        *cy = (double)dy;
+        return dx || dy;
+    }
+    if (dx || dy) {
+        unsigned k = s_ring_head++ & (MKB_RING - 1);
+        s_ring[k].t = now;
+        s_ring[k].dx = dx;
+        s_ring[k].dy = dy;
+        if (s_ring_n < MKB_RING)
+            s_ring_n++;
+    }
+    for (i = 0; i < s_ring_n; i++) {
+        unsigned k = (s_ring_head - 1 - i) & (MKB_RING - 1);
+        if (now - s_ring[k].t >= s_cfg.smooth_ms)
+            break;
+        sx += s_ring[k].dx;
+        sy += s_ring[k].dy;
+    }
+    s_ring_n = i;                          /* the rest are too old */
+    frames = s_cfg.smooth_ms / (1000.0 / 60.0);
+    *cx = (double)sx / frames;
+    *cy = (double)sy / frames;
+    return sx || sy;
+}
+
 int mkb_poll(XBOX_INPUT_STATE *pState)
+{
+    return mkb_poll_at(pState, mkb_now_ms());
+}
+
+int mkb_poll_at(XBOX_INPUT_STATE *pState, double now_ms)
 {
     SHORT aim_x = 0, aim_y = 0, mov_x = 0, mov_y = 0;
     WORD b = 0;
@@ -453,14 +515,27 @@ int mkb_poll(XBOX_INPUT_STATE *pState)
     wheel = InterlockedExchange(&s_wheel, 0);
     btn   = InterlockedExchange(&s_mouse_btn, 0) | s_mouse_held;
 
+    /* RECOMP_MKB_TRACE: what each poll drained, while anything moved or
+     * was held (first 200 such polls). */
+    {
+        static int trace = -1, n;
+        if (trace < 0) trace = getenv("RECOMP_MKB_TRACE") != NULL;
+        if (trace && (dx || dy || btn) && n++ < 200)
+            fprintf(stderr, "  [MKB] poll dx=%ld dy=%ld btn=%ld look_vk=%d keys=%d\n",
+                    (long)dx, (long)dy, (long)btn, s_cfg.look_vk, s_cfg.keys);
+    }
+
     memset(analog, 0, sizeof analog);
 
     /* ---- mouse: aim ---- */
-    if (dx || dy) {
-        double ax =  (double)dx / (double)s_cfg.full;
-        double ay = -(double)dy / (double)s_cfg.full;
-        if (s_cfg.invert_y) ay = -ay;
-        mkb_aim_vector(ax, ay, &aim_x, &aim_y);
+    {
+        double cx, cy;
+        if (mkb_aim_counts(dx, dy, now_ms, &cx, &cy)) {
+            double ax =  cx / (double)s_cfg.full;
+            double ay = -cy / (double)s_cfg.full;
+            if (s_cfg.invert_y) ay = -ay;
+            mkb_aim_vector(ax, ay, &aim_x, &aim_y);
+        }
     }
 
     /* keys=0: keys and mouse buttons belong to another layer (keyboard.c's
