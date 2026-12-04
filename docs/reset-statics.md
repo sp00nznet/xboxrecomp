@@ -662,6 +662,53 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_xbox.c | - | s_tz | file_static | constant | - | host time zone, read once |
 | src/kernel/kernel_xbox.c | tz_init | done | local_static | constant | - | time zone read-once guard |
 
+### src/kernel/nv2a_glyph_pages.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_glyph_pages.c | - | s_file | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_rows | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_count | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_page_w | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_page_h | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_fmt | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_cell_w | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_cell_h | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_gw | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_gh | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_max | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_nscales | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_scales | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_ramp | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_registered | once | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_trace | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_stats | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_slots | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_stamp | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_out | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_out_cap | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | cell_xbr | in | local_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | cell_xbr | tmp | local_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+
+### src/kernel/nv2a_host_image.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_host_image.c | - | s_prov | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_n | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_scale | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_answers | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+
+### src/kernel/nv2a_xbr.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_xbr.c | - | s_cut | file_static | keep | - | xBR coverage tables, constant once built |
+| src/kernel/nv2a_xbr.c | - | s_ncut | file_static | keep | - | xBR coverage tables, constant once built |
+| src/kernel/nv2a_xbr.c | - | s_tables_done | file_static | keep | - | xBR coverage tables, constant once built |
+| src/kernel/nv2a_xbr.c | - | s_scratch | file_static | keep | - | scratch planes, rewritten by every call |
+| src/kernel/nv2a_xbr.c | - | s_scratch_cap | file_static | keep | - | scratch planes, rewritten by every call |
+
 ### src/kernel/recomp_diff.c
 
 | file | scope | name | kind | class | hook | why |

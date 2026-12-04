@@ -92,6 +92,7 @@
 #include "nv2a_pb_cost.h"
 #include "nv2a_stats.h"
 #include "nv2a_tex_pack.h"
+#include "nv2a_host_image.h"
 #include "nv2a_tex_dump.h"
 #include "d3d8_msl.h"
 #include "nv2a_basic_msl.h"
@@ -1732,6 +1733,26 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
         s_tex_uploads++;
         nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
         return tex;
+    }
+    /* A provider's host image (nv2a_host_image.h: a texture the game
+     * writes as it runs, drawn at the render scale) comes before the pack,
+     * whose entries cannot key such a texture. A size the device refuses
+     * falls through to the pack and then the guest, as on D3D11.
+     * RECOMP_DEBUG=tex_dump writes the guest's texels, as under a pack
+     * hit. */
+    if (nv2a_host_image_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
+        struct nv2a_host_image hi;
+        if (nv2a_host_image_get(mem, t, hash, nv2a_host_render_scale(), &hi)
+                && (tex = tex_make(hi.width, hi.height, 1, hi.texels, 0))) {
+            s_up_scale = nv2a_stage_pack_scale(t->width, hi.width);
+            s_up_levels = 1;
+            if (nv2a_tex_dump_on())
+                nv2a_stage_dump_upload(mem, t, hash, nv2a_tex_dump_wants(t, hash)
+                                                     && tex_decode_guest(t, 1) ? s_texels : NULL);
+            s_tex_uploads++;
+            nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
+            return tex;
+        }
     }
     /* A pack entry holds RGB: a stage bound raw YUV goes up from the
      * guest. */

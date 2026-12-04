@@ -110,6 +110,7 @@ extern "C" {
     X(PRESENT_SHADER_LIB, CONFIG, "RECOMP_PRESENT_SHADER_LIB", NULL, "enhancements: present.shader_lib, the librashader library path (default: beside the executable)") \
     X(HOST_GAMESCOPE,    CONFIG, "RECOMP_HOST_GAMESCOPE",    NULL, "host: 1 when the launcher runs the game under gamescope (Steam Game Mode); present.surface=auto then means internal") \
     X(TEXTURES_PACK,     CONFIG, "RECOMP_TEXTURES_PACK",     NULL, "enhancements: textures.pack, a texture pack file (host-side texture replacements; unset = stock)") \
+    X(TEXTURES_GLYPHS,   CONFIG, "RECOMP_TEXTURES_GLYPHS",   NULL, "enhancements: textures.glyphs, a glyph file (.xrgl, xboxrecomp-cli enhance glyphs): glyph-cache pages the game writes as it runs drawn at render.scale (unset = stock)") \
     X(TEXTURES_EDITS,    CONFIG, "RECOMP_TEXTURES_EDITS",    NULL, "enhancements: textures.edits, an edit pack layered over textures.pack (its entries win, new hashes added; unset = stock)") \
     X(TEXTURES_ART,      CONFIG, "RECOMP_TEXTURES_ART",      NULL, "enhancements: textures.art, the pack's art entries (HUD pieces, other images), on (default) or off") \
     X(TEXTURES_FONT,     CONFIG, "RECOMP_TEXTURES_FONT",     NULL, "enhancements: textures.font, the pack's font-atlas entries, on (default) or off") \
@@ -227,6 +228,7 @@ extern "C" {
     X(TEX_STATE,         TRACE, "tex_state",       "RECOMP_TEX_STATE",         "texture-state methods seen, in the report") \
     X(BUMP_TRACE,        TRACE, "bump",            NULL,                       "[BUMP] line per distinct BUMPENVMAP stage setup (stage, input, matrix as stored, scale, offset, formats), with the flip; GPU backends") \
     X(TEX_PACK_TRACE,    TRACE, "tex_pack",        NULL,                       "texture pack misses every 600 flips: hash, size, format, count, candidate") \
+    X(GLYPHS_TRACE,      TRACE, "glyphs",          NULL,                       "textures.glyphs: one line per glyph-cache page composed at render.scale (cells found, unknown and scaled by xBR, empty)") \
     X(TEX_MAG_TRACE,     TRACE, "tex_mag",         NULL,                       "Metal and D3D11: host pixels per source texel of each texture hash, an upper bound (occluded fragments count), and the repeats each draw spans per axis, at exit and into the tex_dump sidecars") \
     X(CLIP_TRACE,        TRACE, "clip",            "RECOMP_CLIP_TRACE",        "near-plane clipping, per triangle") \
     X(ZPASS_TRACE,       TRACE, "zpass",           "RECOMP_ZPASS_TRACE",       "occlusion report writes") \

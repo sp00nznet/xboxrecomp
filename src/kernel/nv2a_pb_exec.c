@@ -57,6 +57,8 @@
 #include "nv2a_opts_at.h"
 #include "nv2a_scene_ao.h"
 #include "nv2a_tex_pack.h"
+#include "nv2a_glyph_pages.h"
+#include "nv2a_host_image.h"
 #include "nv2a_zbuf_cache.h"
 #include "../video/video_player.h"   /* xbox_FramebufferWindowFrameStats */
 #include "nv2a_stats.h"
@@ -7728,6 +7730,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
             fprintf(stderr, "[ENHANCE] textures.pack ignored: the CPU rasteriser"
                     " samples guest memory\n");
+        /* The same for the glyph pages, a host image at upload (a gap,
+         * as the pack's). */
+        if (nv2a_glyph_pages_count()
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[ENHANCE] textures.glyphs ignored: the CPU rasteriser"
+                    " samples guest memory\n");
         /* The texture dump hooks the GPU backends' uploads; the CPU path
          * keeps its first-use images under the same entry instead. */
         if (recomp_env(RENV_TEX_DUMP)
@@ -8157,6 +8165,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * times its volatile palettes. */
         nv2a_tex_pack_snapshot();
         nv2a_tex_pack_flip();
+        /* A provider's host images follow render.scale: a new one sends
+         * every cached texture up again (nv2a_host_image.h). */
+        nv2a_host_image_flip(nv2a_host_render_scale());
         nv2a_flip_hook_run();
         nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_HOOKS);
         /* The window title's FPS and draws: one call per flip, with the

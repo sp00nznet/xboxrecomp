@@ -197,6 +197,7 @@ the stock settings, `present.pacing = "spin"` included.
 | `textures.text` | string | `"on"`, `"off"`: the pack's baked-text entries | `"on"` | `RECOMP_TEXTURES_TEXT` |
 | `textures.world` | string | `"on"`, `"off"`: the pack's world entries (version 3) | `"on"` | `RECOMP_TEXTURES_WORLD` |
 | `textures.edits` | string | an edit pack layered over `textures.pack` ([texture-pack.md](../formats/texture-pack.md), "Edit pack"): its entries replace the pack's of the same hash and add new ones; resolved as `textures.pack`; ignored without a pack | none | `RECOMP_TEXTURES_EDITS` |
+| `textures.glyphs` | string | a glyph file ([glyph-pages.md](../formats/glyph-pages.md), built by `xbr enhance glyphs`): the glyph-cache pages a game writes as it runs drawn at `render.scale`; resolved as `textures.pack`; independent of the pack | none | `RECOMP_TEXTURES_GLYPHS` |
 | `textures.detile` | string | `"on"`, `"off"`: hex-tile sampling of the world entries the pack marks (version 4) | `"off"` | `RECOMP_TEXTURES_DETILE` |
 | `audio.volume` | int | the master volume, 0 to 100 percent, applied once to the final mix before the host output (SDL, XAudio2, waveOut) and the WAV dump, after the DSP and the software mixer, so every path takes it. The gain is the square of the fraction, close to how loudness is heard: 50 is -12 dB, 0 is silence. At 100 no sample is touched, so the stock output is bit-identical. Live from the menu's Audio page in 5% steps | `100` | `RECOMP_AUDIO_VOLUME` |
 | `overlay.stats` | bool | the stats strip in the window's top right corner: fps, frame ms (average and worst of the last second), pacing, scale and backend, at 2 Hz; never in a frame dump | `false` | `RECOMP_OVERLAY_STATS` |
@@ -932,6 +933,25 @@ declares `OriginalSize` in its uniform block) is not a read.
   startup and kept: the menu's picker layers it over the pack it loads
   (`[ENHANCE] textures.edits live: ...`). The golden check fails a run
   whose edit pack loaded, as it does a pack.
+- **`textures.glyphs = "<file>"`.** Text a game draws as it runs (each
+  new character's bitmap copied into the next cell of a texture page, each
+  character on screen a quad over its cell) has no fixed bytes, so no pack
+  entry can hold it. A glyph file ([glyph-pages.md](../formats/glyph-pages.md),
+  `xbr enhance glyphs`) describes such a page and holds every glyph the
+  game can show, redrawn from an outline font at one or more scales. Set,
+  the Metal and D3D11 uploads take a page of the file's shape, find each
+  cell's glyph by the hash of its bitmap and draw it at the live
+  `render.scale`, coloured with the palette the game has bound; a cell the
+  file lacks (or every cell, at a scale the file lacks) is scaled by the
+  integer xBR. A page of another shape, and every page at `render.scale` 1,
+  goes up as stock. The path resolves as `textures.pack`'s; the key is read
+  at startup. Unset (the default) is stock: nothing is opened and nothing
+  is logged. Set, the line is `[ENHANCE] textures.glyphs=<v> (N glyphs,
+  cell WxH, scales a,b)`, or `[ENHANCE] textures.glyphs=<v>: <reason>
+  (<resolved>); stock text`. `RECOMP_TRACE=glyphs` logs a line per page
+  composed (cells found, unknown, empty). The golden check fails a run
+  whose glyph file loaded. GLES has neither render scale nor packs yet and
+  ignores the key.
 - **`textures.detile` = `"on" | "off"`, default `"off"`.** A version 4 pack
   can mark world entries `detile = hex` (organic ground: rock, sand, grass;
   never bricks or planks, whose lines would break). With `on`, a combiner
@@ -2145,6 +2165,7 @@ exist only when the layer is built (`RECOMP_ENV_HAVE_ENHANCE_KEYS`):
 | `RECOMP_HOST_GAMESCOPE` | set by the SteamOS launcher (`1`) when it runs under gamescope; `present.surface = "auto"` then means `internal`. No file key binds it; a line in the bundle's `config/launch.env` overrides it |
 | `RECOMP_TEXTURES_PACK` | overrides `textures.pack` |
 | `RECOMP_TEXTURES_EDITS` | overrides `textures.edits` |
+| `RECOMP_TEXTURES_GLYPHS` | overrides `textures.glyphs` |
 | `RECOMP_TEXTURES_ART` | overrides `textures.art` |
 | `RECOMP_TEXTURES_FONT` | overrides `textures.font` |
 | `RECOMP_TEXTURES_TEXT` | overrides `textures.text` |

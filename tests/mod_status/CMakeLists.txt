@@ -95,6 +95,9 @@ add_executable(mod_status_test
     ${XR_SRC}/input/kbm_script.c
     ${XR_SRC}/kernel/nv2a_backend_common.c
     ${XR_SRC}/kernel/nv2a_tex_pack.c
+    ${XR_SRC}/kernel/nv2a_host_image.c
+    ${XR_SRC}/kernel/nv2a_glyph_pages.c
+    ${XR_SRC}/kernel/nv2a_xbr.c
     ${XR_SRC}/kernel/nv2a_overlay.c
     ${XR_SRC}/kernel/nv2a_overlay_ui.c
     ${XR_SRC}/kernel/nv2a_overlay_font.c

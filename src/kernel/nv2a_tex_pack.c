@@ -652,6 +652,16 @@ void nv2a_tex_pack_set_kind_enabled(uint32_t kind, int on)
     set_mask(on ? m | (1u << kind) : m & ~(1u << kind));
 }
 
+void nv2a_tex_pack_bump_gen(void)
+{
+    bump_gen();
+}
+
+FILE *nv2a_tex_pack_fopen(const char *path)
+{
+    return pack_fopen(path);
+}
+
 uint32_t nv2a_tex_pack_gen(void)
 {
     return atomic_load_explicit(&s_gen, memory_order_relaxed);

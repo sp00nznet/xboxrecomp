@@ -54,6 +54,9 @@ set(KERNEL_SOURCES
     nv2a_scene_ao.c
     nv2a_2d.c
     nv2a_tex_pack.c
+    nv2a_host_image.c
+    nv2a_glyph_pages.c
+    nv2a_xbr.c
     nv2a_tex_dump.c
     nv2a_vsh_cpu.c
     nv2a_vsh_ff.c

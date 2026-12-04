@@ -58,6 +58,7 @@
 #define NV2A_TEX_PACK_H
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -212,6 +213,14 @@ size_t nv2a_tex_pack_bc1_bytes(uint32_t w, uint32_t h, uint32_t levels);
 void nv2a_tex_pack_set_enabled(int on);
 void nv2a_tex_pack_set_kind_enabled(uint32_t kind, int on);
 uint32_t nv2a_tex_pack_gen(void);
+/* Every cached texture goes up again at its next bind, as after a load:
+ * for another source of host texels whose answer changed with the guest's
+ * bytes unchanged (nv2a_host_image.h: a provider added, a new
+ * render.scale). */
+void nv2a_tex_pack_bump_gen(void);
+/* fopen(path, "rb") with a UTF-8 path on every host (_wfopen on Windows),
+ * for the other host-side files read beside the pack (nv2a_glyph_pages). */
+FILE *nv2a_tex_pack_fopen(const char *path);
 /* Hits of nv2a_tex_pack_find, for the backends' statistics. */
 uint64_t nv2a_tex_pack_hits(void);
 

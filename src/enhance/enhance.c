@@ -31,6 +31,7 @@
 #include "nv2a_overlay.h"
 #include "nv2a_present_chain.h"
 #include "nv2a_scene_ao.h"
+#include "nv2a_glyph_pages.h"
 #include "nv2a_tex_pack.h"
 #include "recomp_env.h"
 #include "recomp_exe_dir.h"
@@ -302,6 +303,37 @@ static void load_tex_pack(const struct nv2a_host_opts *o)
                 nv2a_tex_pack_blend_count());
 }
 
+/* textures.glyphs (nv2a_glyph_pages.h), resolved as textures.pack: a
+ * glyph file registers the provider that draws the game's glyph-cache
+ * pages at render.scale; unset, or a file that fails, leaves the run
+ * stock. Independent of the pack: either can be on alone. */
+static void load_glyphs(void)
+{
+    const char *v = enhance_cfg_string("textures.glyphs", "");
+    char path[1024], err[128];
+    unsigned sc[NV2A_GLYPH_SCALES], ns, k;
+    uint32_t cw, ch;
+    int n, at;
+    char scales[48];
+
+    nv2a_glyph_pages_set_trace(recomp_env_on(RENV_GLYPHS_TRACE));
+    if (!xbox_enhance_pack_path(v, path, sizeof path)) {
+        nv2a_glyph_pages_unload();
+        return;     /* stock says nothing: the golden check's log stays */
+    }
+    n = nv2a_glyph_pages_load(path, err, sizeof err);
+    if (n < 0) {
+        fprintf(stderr, LOGP "textures.glyphs=%s: %s (%s); stock text\n", v, err, path);
+        return;
+    }
+    nv2a_glyph_pages_geometry(&cw, &ch);
+    ns = nv2a_glyph_pages_scales(sc, NV2A_GLYPH_SCALES);
+    for (k = 0, at = 0, scales[0] = 0; k < ns && at < (int)sizeof scales; k++)
+        at += snprintf(scales + at, sizeof scales - (size_t)at, k ? ",%u" : "%u", sc[k]);
+    fprintf(stderr, LOGP "textures.glyphs=%s (%d glyphs, cell %ux%u, scales %s)\n", v, n, cw,
+            ch, scales);
+}
+
 static const char *const s_filters[] = { "nearest", "linear", "integer", NULL };
 /* Indexes match XBOX_PACING_SPIN / XBOX_PACING_SLEEP. */
 static const char *const s_pacing[] = { "spin", "sleep", NULL };
@@ -559,6 +591,7 @@ int xbox_enhance_init(const char *root, const char *title)
         break;
     }
     load_tex_pack(&o);
+    load_glyphs();
     load_ao();
     enhance_input_init();
     /* The toolkit's host actions before the mods register theirs. */

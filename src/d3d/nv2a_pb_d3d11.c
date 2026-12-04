@@ -61,6 +61,7 @@
 #include "nv2a_pb_cost.h"
 #include "nv2a_stats.h"
 #include "nv2a_tex_pack.h"
+#include "nv2a_host_image.h"
 #include "nv2a_tex_dump.h"
 #ifdef XBOXRECOMP_ENHANCE
 #include "nv2a_dbg_draw.h"
@@ -2206,9 +2207,25 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
             s_tex_mip_uploads++;
         return 1;
     }
+    /* A provider's host image (nv2a_host_image.h: a texture the game
+     * writes as it runs, drawn at the render scale) comes before the pack,
+     * whose entries cannot key such a texture. Its buffer is the
+     * provider's, never s_texels. A size the device refuses falls through
+     * to the pack and then the guest, as on Metal (tex_alloc keeps the
+     * texture it made, so the upload below does not make it again). */
+    if (nv2a_host_image_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
+        struct nv2a_host_image hi;
+        if (nv2a_host_image_get(mem, t, hash, nv2a_host_render_scale(), &hi)
+                && tex_alloc(e, hi.width, hi.height, 1, XRTP_BC_NONE, 0)) {
+            src = hi.texels;
+            width = hi.width;
+            height = hi.height;
+            levels = 1;
+        }
+    }
     /* A pack entry holds RGB: a stage bound raw YUV goes up from the
      * guest. */
-    if (nv2a_tex_pack_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
+    if (!src && nv2a_tex_pack_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
         /* The exact entry, else a P8 plane's recolour entry under the
          * palette bound now (into the pack's buffer, never s_texels). */
         pe = nv2a_stage_pack_find(mem, t, hash);
@@ -2225,9 +2242,11 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
         /* A refused entry is a miss too, tagged so in the trace. A
          * recolour entry's output buffer is done with all the same: past
          * its threshold, release frees it. */
-        nv2a_tex_pack_miss(hash, t->width, t->height, t->color, t->levels);
-        if (pe->flags & XRTP_FLAG_RECOLOUR)
-            nv2a_tex_pack_release(pe);
+        if (pe) {
+            nv2a_tex_pack_miss(hash, t->width, t->height, t->color, t->levels);
+            if (pe->flags & XRTP_FLAG_RECOLOUR)
+                nv2a_tex_pack_release(pe);
+        }
         src = NULL;
         width = t->width;
         height = t->height;
