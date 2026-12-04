@@ -14,9 +14,15 @@
 #   3. javac --release 17 on XbrActivity.java against android.jar and SDL's
 #      jar, then d8 over both into classes.dex;
 #   4. classes.dex, then lib/arm64-v8a/libmain.so and libSDL3.so stored
-#      (zip -0: with extractNativeLibs=false the loader maps them from the
-#      APK);
+#      (jar --no-compress: with extractNativeLibs=false the loader maps
+#      them from the APK);
 #   5. zipalign -P 16 (16 KB-aligned libraries), apksigner sign, verify.
+#
+# Every step runs the same on a macOS, Windows or Linux host
+# (android-build-anywhere D4): d8 and apksigner run as `java -cp d8.jar`
+# and `java -jar apksigner.jar`, what the build-tools' shell and .bat
+# wrappers do, and the zip steps are the JDK's own `jar`, so no host shell
+# tool (zip, sh) is needed.
 #
 # LAUNCH_ENV goes into the APK's assets as launch.env.default,
 # CONFIG_DEFAULT as config.default.toml, and ASSETS under their own names;
@@ -35,8 +41,9 @@
 #                                     share/java/SDL3/SDL3-*.jar)
 #   XBOXRECOMP_ANDROID_KEYSTORE       the debug keystore (~/.android/
 #                                     debug.keystore; never in a repo)
-#   XBOXRECOMP_ANDROID_JAVA_HOME      the JDK the build tools run on
-#                                     (default: the one java on PATH is from)
+#   XBOXRECOMP_ANDROID_JAVA_HOME      the JDK the build tools run on: java,
+#                                     javac and jar (default: the one java
+#                                     on PATH is from)
 #   XBOXRECOMP_ANDROID_VERSION_CODE   versionCode (default 1; adb install -r
 #                                     takes an equal code)
 #   XBOXRECOMP_ANDROID_TARGET_SDK     targetSdkVersion (default 33)
@@ -79,11 +86,13 @@ function(xboxrecomp_android_app target)
     endif()
 
     set(bt ${XBOXRECOMP_ANDROID_SDK}/build-tools/${XBOXRECOMP_ANDROID_BUILD_TOOLS})
+    set(x "${CMAKE_HOST_EXECUTABLE_SUFFIX}")
     set(android_jar ${XBOXRECOMP_ANDROID_SDK}/platforms/${XBOXRECOMP_ANDROID_PLATFORM}/android.jar)
     set(sdl_so ${XBOXRECOMP_ANDROID_SDL3}/lib/libSDL3.so)
     file(GLOB sdl_jar ${XBOXRECOMP_ANDROID_SDL3}/share/java/SDL3/SDL3-*.jar)
     list(FILTER sdl_jar EXCLUDE REGEX "-(sources|javadoc)\\.jar$")
-    foreach(f ${bt}/aapt2 ${bt}/d8 ${bt}/zipalign ${bt}/apksigner ${android_jar} ${sdl_so})
+    foreach(f ${bt}/aapt2${x} ${bt}/lib/d8.jar ${bt}/zipalign${x} ${bt}/lib/apksigner.jar
+              ${android_jar} ${sdl_so})
         if(NOT EXISTS ${f})
             message(FATAL_ERROR "xboxrecomp_android_app(${target}): ${f} is missing; "
                 "run '<game> setup --android'")
@@ -94,7 +103,6 @@ function(xboxrecomp_android_app target)
         message(FATAL_ERROR "xboxrecomp_android_app(${target}): expected one SDL3-*.jar in "
             "${XBOXRECOMP_ANDROID_SDL3}/share/java/SDL3, found '${sdl_jar}'")
     endif()
-    find_program(XBOXRECOMP_ZIP zip REQUIRED)
     if(XBOXRECOMP_ANDROID_JAVA_HOME)
         set(jhome ${XBOXRECOMP_ANDROID_JAVA_HOME})
     else()
@@ -103,10 +111,28 @@ function(xboxrecomp_android_app target)
         get_filename_component(jhome ${jhome} DIRECTORY)
         get_filename_component(jhome ${jhome} DIRECTORY)
     endif()
-    set(javac ${jhome}/bin/javac)
-    # d8 and apksigner are shell scripts that run `java` from PATH or
-    # JAVA_HOME.
-    set(jenv ${CMAKE_COMMAND} -E env JAVA_HOME=${jhome} "PATH=${jhome}/bin:$ENV{PATH}")
+    file(TO_CMAKE_PATH "${jhome}" jhome)
+    set(javac ${jhome}/bin/javac${x})
+    set(jar ${jhome}/bin/jar${x})
+    # The build-tools' d8 and apksigner wrappers are shell scripts (.bat on
+    # Windows) that look for java on PATH; the JDK's java runs their jars
+    # directly, with the wrappers' heap.
+    set(d8 ${jhome}/bin/java${x} -Xmx2G -cp ${bt}/lib/d8.jar com.android.tools.r8.D8)
+    set(apksigner ${jhome}/bin/java${x} -Xmx2G -jar ${bt}/lib/apksigner.jar)
+    foreach(f ${javac} ${jar} ${jhome}/bin/java${x})
+        if(NOT EXISTS ${f})
+            message(FATAL_ERROR "xboxrecomp_android_app(${target}): ${f} is missing; "
+                "XBOXRECOMP_ANDROID_JAVA_HOME must be a JDK ('<game> setup --android')")
+        endif()
+    endforeach()
+    # javac's classpath separator is the host's. The custom commands are
+    # VERBATIM, so a build folder with spaces stays one argument on every
+    # host.
+    if(CMAKE_HOST_WIN32)
+        set(cpsep "$<SEMICOLON>")
+    else()
+        set(cpsep ":")
+    endif()
 
     # The library: SDL's Java side loads libmain.so and calls SDL_main.
     target_sources(${target} PRIVATE ${_host})
@@ -203,15 +229,17 @@ function(xboxrecomp_android_app target)
     # assets; no code yet).
     add_custom_command(
         OUTPUT ${w}/res.zip
-        COMMAND ${bt}/aapt2 compile --dir ${res} -o ${w}/res.zip
+        COMMAND ${bt}/aapt2${x} compile --dir ${res} -o ${w}/res.zip
         DEPENDS ${res_files}
-        COMMENT "${target}: aapt2 compile")
+        COMMENT "${target}: aapt2 compile"
+        VERBATIM)
     add_custom_command(
         OUTPUT ${w}/base.apk
-        COMMAND ${bt}/aapt2 link -o ${w}/base.apk -I ${android_jar}
+        COMMAND ${bt}/aapt2${x} link -o ${w}/base.apk -I ${android_jar}
                 --manifest ${w}/AndroidManifest.xml -A ${assets} ${w}/res.zip
         DEPENDS ${w}/res.zip ${w}/AndroidManifest.xml ${asset_paths} ${assets}/xbr-assets.txt
-        COMMENT "${target}: aapt2 link")
+        COMMENT "${target}: aapt2 link"
+        VERBATIM)
 
     # 3. The Java: XbrActivity against android.jar and SDL's jar; class
     # files at 17, which d8 reads whatever the JDK.
@@ -220,11 +248,12 @@ function(xboxrecomp_android_app target)
         COMMAND ${CMAKE_COMMAND} -E rm -rf ${w}/classes ${w}/dex
         COMMAND ${CMAKE_COMMAND} -E make_directory ${w}/classes ${w}/dex
         COMMAND ${javac} --release 17 -encoding utf-8 -nowarn
-                -cp ${android_jar}:${sdl_jar} -d ${w}/classes ${_dir}/XbrActivity.java
-        COMMAND ${jenv} ${bt}/d8 --release --min-api ${XBR_MIN_SDK} --lib ${android_jar}
+                -cp ${android_jar}${cpsep}${sdl_jar} -d ${w}/classes ${_dir}/XbrActivity.java
+        COMMAND ${d8} --release --min-api ${XBR_MIN_SDK} --lib ${android_jar}
                 --output ${w}/dex ${w}/classes/org/xboxrecomp/host/XbrActivity.class ${sdl_jar}
         DEPENDS ${_dir}/XbrActivity.java ${sdl_jar} ${android_jar}
-        COMMENT "${target}: javac and d8")
+        COMMENT "${target}: javac and d8"
+        VERBATIM)
 
     # 4. Code and native libraries into the APK; the libraries stored.
     set(lib ${w}/stage/lib/arm64-v8a)
@@ -236,11 +265,12 @@ function(xboxrecomp_android_app target)
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${target}> ${lib}/libmain.so
         COMMAND ${CMAKE_COMMAND} -E copy ${sdl_so} ${lib}/libSDL3.so
         COMMAND ${CMAKE_COMMAND} -E copy ${w}/dex/classes.dex ${w}/stage/classes.dex
-        COMMAND ${CMAKE_COMMAND} -E chdir ${w}/stage ${XBOXRECOMP_ZIP} -q -X ${w}/unaligned.apk classes.dex
-        COMMAND ${CMAKE_COMMAND} -E chdir ${w}/stage ${XBOXRECOMP_ZIP} -q -X -0
-                ${w}/unaligned.apk lib/arm64-v8a/libmain.so lib/arm64-v8a/libSDL3.so
+        COMMAND ${jar} --update --no-manifest --file ${w}/unaligned.apk -C ${w}/stage classes.dex
+        COMMAND ${jar} --update --no-manifest --no-compress --file ${w}/unaligned.apk
+                -C ${w}/stage lib/arm64-v8a/libmain.so -C ${w}/stage lib/arm64-v8a/libSDL3.so
         DEPENDS ${w}/base.apk ${w}/dex/classes.dex ${target} ${sdl_so}
-        COMMENT "${target}: classes.dex and the native libraries")
+        COMMENT "${target}: classes.dex and the native libraries"
+        VERBATIM)
 
     # 5. Align and sign. The key is the user's one debug keystore, so an
     # adb install -r from any tree replaces the app in place and keeps its
@@ -248,13 +278,14 @@ function(xboxrecomp_android_app target)
     set(apk ${CMAKE_CURRENT_BINARY_DIR}/${A_NAME}.apk)
     add_custom_command(
         OUTPUT ${apk}
-        COMMAND ${bt}/zipalign -P 16 -f 4 ${w}/unaligned.apk ${w}/aligned.apk
-        COMMAND ${jenv} ${bt}/apksigner sign --ks ${XBOXRECOMP_ANDROID_KEYSTORE}
+        COMMAND ${bt}/zipalign${x} -P 16 -f 4 ${w}/unaligned.apk ${w}/aligned.apk
+        COMMAND ${apksigner} sign --ks ${XBOXRECOMP_ANDROID_KEYSTORE}
                 --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android
                 --out ${apk} ${w}/aligned.apk
-        COMMAND ${jenv} ${bt}/apksigner verify ${apk}
+        COMMAND ${apksigner} verify ${apk}
         DEPENDS ${w}/unaligned.apk ${XBOXRECOMP_ANDROID_KEYSTORE}
-        COMMENT "${target}: zipalign, apksigner sign and verify -> ${A_NAME}.apk")
+        COMMENT "${target}: zipalign, apksigner sign and verify -> ${A_NAME}.apk"
+        VERBATIM)
     add_custom_target(${target}_apk ALL DEPENDS ${apk})
     set_property(TARGET ${target} PROPERTY XBOXRECOMP_ANDROID_APK ${apk})
 endfunction()
