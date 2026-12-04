@@ -200,8 +200,11 @@ def test_wrapped_function_body_is_gen_and_calls_reach_wrapper():
         header = open(os.path.join(output_dir, "recomp_funcs.h")).read()
         dispatch = open(os.path.join(output_dir, "recomp_dispatch.c")).read()
 
-    assert "void sub_001E9100_gen(void)" in header
-    assert "void sub_001E9100(void);" in header
+    # The header names the wrapper once, never the body: the wrapper files
+    # declare sub_X_gen themselves, and a header that changed per wrap would
+    # recompile every chunk.
+    assert "sub_001E9100_gen" not in header
+    assert header.count("void sub_001E9100(void);") == 1
     assert "(recomp_func_t)sub_001E9100 }" in dispatch
     assert "(recomp_func_t)sub_001E9100_gen" not in dispatch
 

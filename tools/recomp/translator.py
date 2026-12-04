@@ -4226,11 +4226,13 @@ class BatchTranslator:
                 stats["failed"] += 1
 
         # A wrapped function's body is sub_X_gen; the hand-written sub_X is
-        # what callers and indirect dispatch must reach, so declare it like
-        # any hand-written function.
-        for addr, func_info in func_list:
-            if func_info.get("wrapper_name"):
-                manual_decls[addr] = func_info["wrapper_name"]
+        # what callers and indirect dispatch must reach. The header names
+        # sub_X in the body's place, never sub_X_gen, so a wrap added or
+        # removed leaves it (and so every chunk) unchanged; the wrapper files
+        # declare sub_X_gen themselves.
+        wrapped = {addr: func_info["wrapper_name"]
+                   for addr, func_info in func_list
+                   if func_info.get("wrapper_name")}
 
         # Any address called but never defined needs a stub, or the link fails.
         # These are almost all mid-function entry points the function detector
@@ -4241,13 +4243,14 @@ class BatchTranslator:
         # translated chunks.
         defined = {name for _, name, _ in translations}
         defined |= set(manual_decls.values())   # hand-written, but defined
+        defined |= set(wrapped.values())
         unresolved = {
             addr: name
             for addr, name in self.translator.lifter.referenced_calls.items()
             if name not in defined
         }
         stats["unresolved_stubs"] = len(unresolved)
-        stats["manual_functions"] = len(manual_decls)
+        stats["manual_functions"] = len(manual_decls) + len(wrapped)
         # Instructions the lifter has no translation for become a comment, and
         # a comment is a silent no-op. Surfacing the tally is the difference
         # between "bsf is unimplemented" being a line of build output and being
@@ -4279,7 +4282,7 @@ class BatchTranslator:
         if self.trace_stores is not None:
             header_lines[-1:-1] = ['#include "recomp_store_trace.h"']
         for addr, name, _ in translations:
-            decl = self._make_declaration(addr, name)
+            decl = self._make_declaration(addr, wrapped.get(addr, name))
             header_lines.append(f"{decl};")
 
         if manual_decls:
@@ -4389,12 +4392,14 @@ class BatchTranslator:
             for addr, name, code in chunk:
                 c_lines.append(code)
 
-            write_if_changed(c_path, "\n".join(c_lines))
+            wrote = write_if_changed(c_path, "\n".join(c_lines))
             generated_files.append(c_path)
 
+            # An unchanged chunk keeps its mtime and does not recompile, so
+            # the log says which ones did: "Wrote" for every chunk hid that.
             if verbose:
-                print(f"  Wrote {c_path} ({len(chunk)} functions)",
-                      file=sys.stderr)
+                print(f"  {'Wrote' if wrote else 'unchanged'} {c_path} "
+                      f"({len(chunk)} functions)", file=sys.stderr)
 
         # Emit the stub bodies for call targets with no definition.
         stub_path = os.path.join(output_dir, f"{prefix}_stubs_unresolved.c")
@@ -4502,12 +4507,13 @@ class BatchTranslator:
                 )
             stub_lines.append("")
 
-            write_if_changed(stub_path, "\n".join(stub_lines))
+            wrote = write_if_changed(stub_path, "\n".join(stub_lines))
             generated_files.append(stub_path)
 
             if verbose:
-                print(f"  Wrote {stub_path} ({len(unresolved)} stubs, "
-                      f"{entry_n} entry)", file=sys.stderr)
+                print(f"  {'Wrote' if wrote else 'unchanged'} {stub_path} "
+                      f"({len(unresolved)} stubs, {entry_n} entry)",
+                      file=sys.stderr)
 
         # Generate dispatch table.
         #
@@ -4520,8 +4526,10 @@ class BatchTranslator:
         # _initterm and atexit. The header already declares them.
         # Sorted by address: recomp_lookup binary-searches this array, so an
         # appended entry would silently break every lookup past it.
+        # A wrapped address dispatches to its wrapper, never to sub_X_gen.
         dispatch_entries = sorted(
-            [entry for entry in translations if entry[0] not in manual_decls]
+            [(addr, wrapped.get(addr, name), code)
+             for addr, name, code in translations if addr not in manual_decls]
             + [(addr, name, None) for addr, name in manual_decls.items()],
             key=lambda e: e[0])
         dispatch_path = os.path.join(output_dir, f"{prefix}_dispatch.c")
