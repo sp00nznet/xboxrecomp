@@ -60,6 +60,28 @@ int pb_backend_is(const char *name);
  * executor to the CPU rasteriser if it was drawing on the GPU. */
 void pb_backend_demote(const char *why);
 
+/* What a backend draws of the host options (the enhancements): a bit per
+ * feature a menu row or a key turns on. Known before the backend
+ * registers, so the launch page (enhance_prelaunch.h) can ask before the
+ * guest starts. Metal and D3D11 draw them all; the CPU rasteriser (and
+ * null) none of them; the OpenGL ES backend the bits PB_GLES_CAPS gives,
+ * which its P6 work sets as each feature lands. */
+enum {
+    PB_CAP_SCALE    = 1u << 0,   /* render.scale */
+    PB_CAP_ASPECT   = 1u << 1,   /* display.aspect (Hor+) */
+    PB_CAP_ANISO    = 1u << 2,   /* render.aniso */
+    PB_CAP_SNAP_2D  = 1u << 3,   /* render.snap_2d */
+    PB_CAP_OVERSCAN = 1u << 4,   /* display.overscan */
+    PB_CAP_PACK     = 1u << 5,   /* textures.pack and its kinds */
+    PB_CAP_DETILE   = 1u << 6,   /* textures.detile */
+    PB_CAP_AO       = 1u << 7,   /* render.ao */
+    PB_CAP_ALL      = (1u << 8) - 1u
+};
+/* The caps of backend name (any case); an unknown name has none. Pure. */
+unsigned pb_backend_caps_of(const char *name);
+/* The caps of this run's backend (pb_backend). */
+unsigned pb_backend_caps(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -120,6 +120,7 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("touch.controls", RENV_TOUCH_CONTROLS);
     enhance_cfg_bind_env("touch.opacity", RENV_TOUCH_OPACITY);
     enhance_cfg_bind_env("touch.scale", RENV_TOUCH_SCALE);
+    enhance_cfg_bind_env("prelaunch.show", RENV_PRELAUNCH);
 #endif
 }
 

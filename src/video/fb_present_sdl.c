@@ -527,6 +527,13 @@ static Uint32 s_guest_done_event;
 static void *guest_thread(void *arg)
 {
     (void)arg;
+    /* The launch page (enhance_prelaunch.h), when one is set: the window
+     * is up and its loop draws the overlay over the black it shows before
+     * a first frame. The D3D11 swap chain draws the overlay in the
+     * backend's present, which no guest has started yet. */
+    recomp_prelaunch_run(s_swap_win ? "the D3D11 swap chain shows no overlay before the"
+                                      " game's first frame"
+                                    : NULL);
     s_guest_rc = s_guest_main();
     {
         SDL_Event ev;

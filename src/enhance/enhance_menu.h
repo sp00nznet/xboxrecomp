@@ -124,6 +124,25 @@ void enhance_menu_start(void);
 void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st,
                        uint64_t now_ms);
 
+/* The launch page (enhance_prelaunch.h), on the thread that steps the
+ * menu before the guest starts. begin opens the menu on its Start
+ * section, with the page's own switch (prelaunch.show) turned off as an
+ * unsaved change; 0 when the menu is not armed. running is 1 until the
+ * menu has closed (Start game saves and closes; Close and Cancel go
+ * through the unsaved-changes dialog). end leaves the launch page's
+ * mode and returns 1 when a Save wrote the config while it ran. begin
+ * returns 1 when open, 0 when the menu is not armed, -1 when its lock was
+ * held (a rebake at boot: try again). */
+int  enhance_menu_prelaunch_begin(uint64_t now_ms);
+int  enhance_menu_prelaunch_running(void);
+/* RECOMP_DEBUG=prelaunch_at: a row set as the player would (1 when the
+ * key has a row that takes it), then Start game (start 1: Save and close,
+ * closed even when the save failed, then -1) or Cancel (start 0: revert
+ * and close); -2 when the menu's lock was held (try again). */
+int  enhance_menu_prelaunch_set(const char *key, const char *value);
+int  enhance_menu_prelaunch_finish(int start);
+int  enhance_menu_prelaunch_end(void);
+
 /* ---- the state machine (the ctest drives it without a window) -------- */
 
 enum enhance_menu_event {

@@ -126,3 +126,27 @@ void pb_backend_demote(const char *why)
         fprintf(stderr, "[GPU] %s backend gave up (%s): drawing with the CPU"
                         " rasteriser instead\n", b, why ? why : "unknown");
 }
+
+/* The GLES backend's drawn options (gles-backend 7.1: scale, Hor+,
+ * snap_2d, aniso where the driver has the extension; no AO, pack,
+ * overscan or detile). nv2a_pb_gles.c turns off at its first
+ * draw what this leaves out (opts_drop) and the executor names the rest
+ * "ignored on gles" at start: a bit set here goes with the backend
+ * drawing it and opts_drop no longer dropping it. */
+#define PB_GLES_CAPS (PB_CAP_SCALE | PB_CAP_ASPECT | PB_CAP_ANISO | PB_CAP_SNAP_2D)
+
+unsigned pb_backend_caps_of(const char *name)
+{
+    if (!name)
+        return 0;
+    if (!pbb_strcasecmp(name, "metal") || !pbb_strcasecmp(name, "d3d11"))
+        return PB_CAP_ALL;
+    if (!pbb_strcasecmp(name, "gles"))
+        return PB_GLES_CAPS;
+    return 0;
+}
+
+unsigned pb_backend_caps(void)
+{
+    return pb_backend_caps_of(pb_backend());
+}

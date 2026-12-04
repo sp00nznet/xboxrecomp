@@ -40,6 +40,19 @@ void recomp_quit_set(recomp_quit_fn fn);
  * ends the run itself. */
 int recomp_quit_post(const char *why);
 
+/* Work a window runs on the guest's thread before the title's main: the
+ * enhancements layer's launch page (enhance_prelaunch.h), which the
+ * window shows over a frame the guest has not drawn yet. Lives here for
+ * the same reason as the exit hook: the video library does not link the
+ * enhancements layer. unsupported is NULL when the window can show the
+ * overlay before the game's first frame, else why not, and the hook only
+ * says so. NULL takes it away. Any thread. */
+typedef void (*recomp_prelaunch_fn)(const char *unsupported);
+void recomp_prelaunch_set(recomp_prelaunch_fn fn);
+
+/* Calls the hook, if one is set, and returns once it has. */
+void recomp_prelaunch_run(const char *unsupported);
+
 #ifdef __cplusplus
 }
 #endif

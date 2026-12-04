@@ -135,6 +135,7 @@ extern "C" {
     X(TOUCH_CONTROLS,    CONFIG, "RECOMP_TOUCH_CONTROLS",    NULL, "enhancements: touch.controls, the on-screen touch controls shown while no pad is connected: auto (default: on for iOS and Android, off elsewhere), on, off (iOS: the Connect a game controller banner instead)") \
     X(TOUCH_OPACITY,     CONFIG, "RECOMP_TOUCH_OPACITY",     NULL, "enhancements: touch.opacity, the idle touch controls' alpha, 0.1 to 1.0 (default 0.5)") \
     X(TOUCH_SCALE,       CONFIG, "RECOMP_TOUCH_SCALE",       NULL, "enhancements: touch.scale, the touch controls' size over their layout, 0.5 to 2.0 (default 1.0)") \
+    X(PRELAUNCH,         CONFIG, "RECOMP_PRELAUNCH",         NULL, "enhancements: prelaunch.show, the launch page: the menu on its Start section before the game starts, Start game saves and boots (1/0; default 1 on Android, 0 elsewhere; needs menu.enabled)") \
     X(MODS_DESCRIBE,     CONFIG, "RECOMP_MODS_DESCRIBE",     NULL, "mods: json writes every mod's descriptor and resolved settings and bindings as JSON (schema 1) before the game starts, then exits; no mod init runs. Any other value is logged and ignored") \
     X(MODS_DESCRIBE_OUT, CONFIG, "RECOMP_MODS_DESCRIBE_OUT", NULL, "mods: the file RECOMP_MODS_DESCRIBE=json writes (replaced); unset = stdout. A Windows or Proton launcher needs it: the game has no stdout there")
 #else
@@ -381,6 +382,7 @@ extern "C" {
     X(WINDOW_SHOT_PREFIX, DEBUG, "window_shot_prefix", "RECOMP_WINDOW_SHOT_PREFIX", "=prefix: window shot files") \
     X(RESET_PROBE,       DEBUG, "reset_probe",     NULL,                       "=flips (N, A-B or A-B/S, comma-separated): the stop probe (game-reset phase 0): at each flip, how long every guest thread takes to reach a point where a reset could stop it, one [RESET-PROBE] line per thread and a summary; nothing is stopped") \
     X(OPTS_AT,           DEBUG, "opts_at",         NULL,                       "=flip:key=value,...: live option requests at those flips, as the in-game menu makes them (scale, filter, fullscreen, aniso, movie, overscan, snap_2d, pacing)") \
+    X(PRELAUNCH_AT,      DEBUG, "prelaunch_at",    NULL,                       "=ms[,key=value...][,start|cancel]: the launch page (prelaunch.show) set those rows ms after it opens, then Start game (default) or Cancel, as a player would; for the Mac checks") \
     X(MOD_SET_AT,        DEBUG, "mod_set_at",      NULL,                       "=frame:key=value,...: mod settings changed live from the flip tick once the guest reaches that xbox_mod_frame count, as the Mods page does (needs the menu armed)") \
     X(TEX_DUMP,          DEBUG, "tex_dump",        "RECOMP_TEX_DUMP",          "=dir: Metal and D3D11 write each uploaded texture once per texel hash as <hash>.xtd and <hash>.json, the hash a texture pack matches (docs/formats/texture-dump.md); the CPU rasteriser writes first-use images with it as a file prefix instead") \
     X(TEX_PACK_KEEP,     DEBUG, "tex_pack_keep",   NULL,                       "keep a pack entry's payload in RAM after its GPU upload, under the resident budget, for A/B") \

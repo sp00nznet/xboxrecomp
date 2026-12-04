@@ -38,6 +38,8 @@
 #include "enhance_menu_layout.h"
 #include "enhance_osk.h"
 #include "enhance_padrec.h"
+#include "enhance_prelaunch.h"
+#include "host_mobile.h"
 #include "pad_script.h"
 #include "recomp_exe_dir.h"
 #include "saves_sign.h"
@@ -93,11 +95,14 @@
 
 enum page {
     PAGE_RENDER, PAGE_SHADERS, PAGE_PACK, PAGE_AUDIO, PAGE_GAME, PAGE_MODS, PAGE_STATS,
-    PAGE_CONTROLS, PAGE_DEBUG, PAGE_SAVES, PAGE_RECORDINGS, PAGE_FILES, PAGE_COUNT
+    PAGE_CONTROLS, PAGE_DEBUG, PAGE_SAVES, PAGE_RECORDINGS, PAGE_FILES,
+    /* The launch page's (enhance_prelaunch.h): shown only while it runs.
+     * Last, so the sections before keep their numbers. */
+    PAGE_START, PAGE_COUNT
 };
 static const char *const s_page_name[PAGE_COUNT] = {
     "Render", "Shaders", "Pack", "Audio", "Game", "Mods", "Stats", "Controls", "Debug", "Saves",
-    "Recordings", "Files"
+    "Recordings", "Files", "Start"
 };
 /* Each section's intro line (A.8): the toolkit's below, a title's through
  * enhance_menu_page_intro. Held for the section header to draw. */
@@ -115,6 +120,7 @@ static const char *const k_page_intro[PAGE_COUNT] = {
     "This game's saves: export them to a zip, or import one from another computer.",
     "Record what the pad does and play it back, to show a bug or repeat a run.",
     "Where the settings are saved, and the way back to the defaults.",
+    "Before you play: the settings most players change first. Start game saves them.",
 };
 
 /* ---- the toolkit's items ------------------------------------------------ */
@@ -557,6 +563,18 @@ static const char *get_volume(const struct enhance_item *it, char *b, size_t n)
     return b;
 }
 
+/* The D3D11 windows draw the overlay in the backend's present, which no
+ * guest has started before the launch page; the Win32 window has no hook. */
+static const char *prelaunch_unavailable(const struct enhance_item *it)
+{
+    (void)it;
+#ifdef _WIN32
+    return "No launch page on Windows yet";
+#else
+    return pb_backend_is("d3d11") ? "No launch page with the Direct3D 11 renderer yet" : NULL;
+#endif
+}
+
 static const struct enhance_item k_items[] = {
     { ITEM("render.scale", "Render scale", "Render", ENHANCE_ITEM_RANGE), .lo = 1, .hi = 4,
       .step = 1, .set = set_scale, .get = get_scale, .live = ENHANCE_LIVE_FLUSH, .def = "1",
@@ -673,6 +691,13 @@ static const struct enhance_item k_items[] = {
     { ITEM("overlay.padrec_hud", "Strip", "Recordings", ENHANCE_ITEM_CHOICE),
       .choices = k_padrec_hud, .set = set_padrec, .def = "auto",
       .help = "The strip over the game while a record or playback runs" },
+    /* The launch page (enhance_prelaunch.h): read once at start, so a
+     * change shows at the next launch. Its rows are placed by hand (the
+     * Start and Files sections), never by slot_rows. */
+    { ITEM("prelaunch.show", "Launch page", "Start", ENHANCE_ITEM_TOGGLE),
+      .live = ENHANCE_LIVE_RESTART, .def = "false", .unavailable = prelaunch_unavailable,
+      .help = "Opens the menu's Start section before the game starts, to set the picture, "
+              "sound and controls first" },
 };
 #define N_ITEMS ((int)(sizeof k_items / sizeof k_items[0]))
 
@@ -972,6 +997,11 @@ static struct slot *slot_add(const struct enhance_item *it, int page, int mod)
     s->mod = mod;
     s->env = enhance_cfg_source_of(s->key) == ENHANCE_SRC_ENV;
     s->off = !s->env && it->unavailable ? it->unavailable(it) : NULL;
+    /* An option the OpenGL ES backend does not draw yet is read only and
+     * says so, rather than a switch that does nothing (its caps grow with
+     * gles-backend P6). The CPU path keeps its notes (ao_items). */
+    if (!s->off && !s->env && pb_backend_is("gles"))
+        s->off = enhance_backend_ignores(s->key, pb_backend_caps(), "gles");
     slot_read(s);
     memcpy(s->base, s->cur, sizeof s->base);
     return s;
@@ -1475,7 +1505,8 @@ enum row_type {
     R_FBNAME,           /* "Export here as": the name's text entry */
     R_FBASK,            /* "Replace <name>?": ref 0 No, 1 Yes */
     R_FBPREV,           /* an import's preview: ref 0 Apply, 1 Cancel */
-    R_PADREC            /* Recordings: PR_*, or PR_FILE + a file's index */
+    R_PADREC,           /* Recordings: PR_*, or PR_FILE + a file's index */
+    R_START             /* the launch page's Start game: Save, then close */
 };
 enum { TINT_NONE, TINT_BAD, TINT_WARN };
 enum { FIO_IMPORT, FIO_EXPORT_CFG, FIO_EXPORT_SHADER, FIO_OPEN_DIR, FIO_SAVES_EXPORT,
@@ -1518,9 +1549,31 @@ static int s_sel[PAGE_COUNT];
 static int s_shaders_off;
 static int s_shaders_said;
 
+/* The launch page is up (enhance_menu_prelaunch_begin until _end), and
+ * a Save wrote the config while it was. */
+static int s_prelaunch, s_pl_saved, s_pl_started;
+/* The size the player keeps (overlay.menu_size) while the launch page
+ * shows expanded, -1 once the player picked one there. */
+static int s_pl_size = -1;
+
 static int page_shown(int p)
 {
+    if (p == PAGE_START)
+        return s_prelaunch;
+    /* Before the game: no live numbers, renderer state or pad to record. */
+    if (s_prelaunch && (p == PAGE_STATS || p == PAGE_DEBUG || p == PAGE_RECORDINGS))
+        return 0;
     return p != PAGE_SHADERS || !s_shaders_off;
+}
+
+/* Whether a change to it waits for the next start. On the launch page the
+ * language does not: the title asks for it once it boots, after the page
+ * (enhance_prelaunch.c tells the kernel). */
+static int item_restart(const struct enhance_item *it)
+{
+    if (it->live != ENHANCE_LIVE_RESTART)
+        return 0;
+    return !(s_prelaunch && it->key && !strcmp(it->key, "system.language"));
 }
 
 static void shaders_check(void)
@@ -1809,7 +1862,8 @@ static void slot_rows(int page, int mod)
 static const uint32_t k_page_icon[PAGE_COUNT] = {
     NV2A_OVL_ICON_SLIDERS, NV2A_OVL_ICON_SPARKLES, NV2A_OVL_ICON_PACKAGE, NV2A_OVL_ICON_VOLUME,
     NV2A_OVL_ICON_GAMEPAD, NV2A_OVL_ICON_PUZZLE, NV2A_OVL_ICON_ACTIVITY, NV2A_OVL_ICON_KEYBOARD,
-    NV2A_OVL_ICON_BUG, NV2A_OVL_ICON_DOWNLOAD, NV2A_OVL_ICON_RESET, NV2A_OVL_ICON_FOLDER
+    NV2A_OVL_ICON_BUG, NV2A_OVL_ICON_DOWNLOAD, NV2A_OVL_ICON_RESET, NV2A_OVL_ICON_FOLDER,
+    NV2A_OVL_ICON_CHECK
 };
 
 /* Q11: the footer's buttons carry the shortcut that presses them. */
@@ -3100,6 +3154,82 @@ static int row_is(int i, int type, int ref, const char *label)
         && !strcmp(s_row[i].label, label);
 }
 
+/* The rows of a group the backend does not draw, named in one row. */
+static void start_gone(const char *gone, const char *why)
+{
+    if (!gone[0])
+        return;
+    info("Not on this renderer yet", "%s", gone);
+    if (s_nrow && why)
+        snprintf(s_row[s_nrow - 1].help, sizeof s_row[s_nrow - 1].help, "%s: %s", gone, why);
+}
+
+/* The launch page (enhance_prelaunch.h): Start game, then the rows the
+ * run can honour by group, a group left out when none of its rows shows.
+ * What the backend does not draw is named in one row, not offered. */
+static void start_rows(void)
+{
+    const struct enhance_prelaunch_row *pl = enhance_prelaunch_rows();
+    unsigned caps = pb_backend_caps();
+    int touch = xbox_TouchOffered(), hdr = -1;
+    char gone[VAL_MAX] = "";
+    const char *why = NULL;
+    size_t gn = 0;
+    struct row *r = row_add(R_START, -1, 1, "Start game");
+    if (r)
+        snprintf(r->help, sizeof r->help,
+                 "Saves these settings and starts the game. Mods, controls and every other "
+                 "setting are in the sections beside this one, here and in the game's menu");
+    for (; pl->key || pl->label; pl++) {
+        enum enhance_pl_state st = enhance_prelaunch_row_state(pl, caps, XBOX_HOST_MOBILE, touch);
+        int i;
+        if (pl->flags & ENHANCE_PL_HEADER) {
+            start_gone(gone, why);  /* in the group they belong to */
+            gn = 0;
+            gone[0] = 0;
+            if (hdr >= 0 && hdr == s_nrow - 1)
+                s_nrow--;           /* the group before had no row */
+            hdr = -1;
+            if (st != ENHANCE_PL_SHOWN)
+                continue;
+            header(pl->label);
+            hdr = s_nrow - 1;
+            if (pl->flags & ENHANCE_PL_GAME)
+                slot_rows(PAGE_GAME, -1);
+            continue;
+        }
+        if (hdr < 0 || (i = slot_find(pl->key)) < 0 || st == ENHANCE_PL_HOST)
+            continue;
+        if (st == ENHANCE_PL_BACKEND) {
+            why = enhance_backend_ignores(pl->key, caps, pb_backend());
+            if (gn < sizeof gone)
+                gn += (size_t)snprintf(gone + gn, sizeof gone - gn, "%s%s", gn ? ", " : "",
+                                       s_slot[i].it->label);
+            continue;
+        }
+        slot_row(pl->key);
+        if (s_nrow && s_row[s_nrow - 1].type == R_SLOT
+            && enhance_prelaunch_hint(pl->key, pb_backend())) {
+            struct row *h = &s_row[s_nrow - 1];
+            size_t n = strlen(h->help);
+            snprintf(h->help + n, sizeof h->help - n, "%s%s", n ? ". " : "",
+                     enhance_prelaunch_hint(pl->key, pb_backend()));
+        }
+    }
+    start_gone(gone, why);
+    if (hdr >= 0 && hdr == s_nrow - 1)
+        s_nrow--;
+    header("This screen");
+    slot_row("prelaunch.show");
+    if (s_nrow && s_row[s_nrow - 1].type == R_SLOT) {
+        snprintf(s_row[s_nrow - 1].label, sizeof s_row[s_nrow - 1].label,
+                 "Show this screen at launch");
+        snprintf(s_row[s_nrow - 1].help, sizeof s_row[s_nrow - 1].help,
+                 "Off: the next launches go straight to the game. On: this screen at every "
+                 "launch. The game's menu turns it back on (Files, Launch page)");
+    }
+}
+
 static void build_rows(void)
 {
     char buf[VAL_MAX];
@@ -3129,6 +3259,9 @@ static void build_rows(void)
     switch (s_page) {
     case PAGE_RENDER:
         slot_rows(PAGE_RENDER, -1);
+        break;
+    case PAGE_START:
+        start_rows();
         break;
     case PAGE_PACK: {
         unsigned n = nv2a_tex_pack_count();
@@ -3339,6 +3472,8 @@ static void build_rows(void)
             snprintf(r->help, sizeof r->help,
                      "Every setting, binding and shader back to stock; Save keeps it");
         }
+        /* The way back to the launch page once its own switch turned it off. */
+        slot_row("prelaunch.show");
         files_rows();
         break;
     }
@@ -3754,6 +3889,7 @@ static int save(void)
     s_rw_done = 1;
     s_nkept = 0;
     if (rc > 0) {
+        s_pl_saved |= s_prelaunch;
         fprintf(stderr, LOGP "menu: saved to %s, %d key%s left out: %s\n", path, rc,
                 rc == 1 ? "" : "s", err);
         /* The status line is short: the count, and the log has the rest. */
@@ -3761,6 +3897,7 @@ static int save(void)
                rc == 1 ? "" : "s", rc == 1 ? "it" : "them");
         return 0;
     }
+    s_pl_saved |= s_prelaunch;
     fprintf(stderr, LOGP "menu: saved %d key%s to %s\n", n, n == 1 ? "" : "s", path);
     if (renamed && edits)
         status("Saved %d change%s, %d renamed key%s", edits, edits == 1 ? "" : "s", renamed,
@@ -3770,6 +3907,22 @@ static int save(void)
     else
         status("Saved %d change%s", edits, edits == 1 ? "" : "s");
     return 0;
+}
+
+/* The launch page's Start game: Save, and the boot goes on whatever the
+ * Save says. 0 saved, -1 not (the status, a toast and the log name why). */
+static int pl_start_game(void)
+{
+    int rc = save();
+    /* Only a kept Start game marks the first launch done: a failed save
+     * (a shader profile, the folder) must not write prelaunch.seen
+     * without the switch it goes with. The game starts either way. */
+    s_pl_started = rc >= 0;
+    if (rc < 0) {
+        fprintf(stderr, LOGP "menu: Start game: the settings were not saved; the game starts\n");
+        nv2a_overlay_toast("Settings not saved (see the log); the game starts");
+    }
+    return rc;
 }
 
 static const char *const k_menu_size[] = {"compact", "expanded", NULL};
@@ -3795,6 +3948,7 @@ static void layout_key_write(const char *key, const char *value, const char *wha
 
 static void size_toggle(void)
 {
+    s_pl_size = -1;     /* the player's pick stays after the launch page */
     s_size = s_size == MENU_SIZE_EXPANDED ? MENU_SIZE_COMPACT : MENU_SIZE_EXPANDED;
     layout_key_write("overlay.menu_size", k_menu_size[s_size], "Size");
 }
@@ -6740,7 +6894,7 @@ static void change_slot(struct slot *s, int dir, int ok)
     default:
         break;
     }
-    if (it->live == ENHANCE_LIVE_RESTART && it->kind != ENHANCE_ITEM_ACTION)
+    if (item_restart(it) && it->kind != ENHANCE_ITEM_ACTION)
         status("%s applies at restart", it->label);
 }
 
@@ -7792,6 +7946,16 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
                 status("Press a key or hold a pad chord (Esc cancels)");
             }
             break;
+        case R_START:
+            /* Save, then close: the window's guest thread sees the menu
+             * closed and the boot goes on. A failed save (a folder that
+             * cannot be written) does not keep the player from the game:
+             * it starts, and a toast and the log say what was not kept. */
+            if (ok) {
+                pl_start_game();
+                enhance_menu_close();
+            }
+            break;
         case R_RESET:
             /* D7: the modal dialog asks, Go Back focused. */
             if (ok)
@@ -8550,7 +8714,7 @@ static void drag_to(int ri, int x)
         }
         snprintf(v, sizeof v, "%g", want);
         slot_set(sl, v);
-        if (it->live == ENHANCE_LIVE_RESTART)
+        if (item_restart(it))
             status("%s applies at restart", it->label);
     } else {
         return;
@@ -9318,7 +9482,8 @@ static void row_lead(const struct row *rw, const char **cls, const char **note, 
             else
                 snprintf(forced, n, "(environment)");
             *cls = forced;
-        } else if (it->live == ENHANCE_LIVE || it->live == ENHANCE_LIVE_FLUSH) {
+        } else if (it->live == ENHANCE_LIVE || it->live == ENHANCE_LIVE_FLUSH
+                   || (it->live == ENHANCE_LIVE_RESTART && !item_restart(it))) {
             /* Applies now: no mark (D10 keeps the dot for "unsaved"). */
         } else {
             *cls = it->live == ENHANCE_LIVE_RESTART ? "applies at restart"
@@ -9536,7 +9701,7 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         cls = note = NULL;
     if (cls) {
         text_on(ctx, fs, cls, x, base,
-                !ro && it && it->live == ENHANCE_LIVE_RESTART ? t->warn : t->text_dim);
+                !ro && it && item_restart(it) ? t->warn : t->text_dim);
         room -= text_w(fs, cls) + MENU_U_GAP * u;
         x += text_w(fs, cls) + MENU_U_GAP * u;
     }
@@ -10531,6 +10696,131 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
             enhance_actions_mask_until_release(p, 0xFFFFFFFFu);
 }
 
+/* ---- the launch page (enhance_prelaunch.h) ---------------------------------- */
+
+int enhance_menu_prelaunch_begin(uint64_t now_ms)
+{
+    int i;
+    if (!nv2a_overlay_layer_armed(NV2A_OVL_MENU))
+        return 0;
+    if (!nv2a_overlay_menu_trylock())
+        return -1;      /* held a moment (a rebake at boot): the caller retries */
+    s_now = now_ms;
+    s_prelaunch = 1;
+    s_pl_saved = s_pl_started = 0;
+    enhance_menu_open(now_ms);
+    /* As the hook's open: what is held now (a key from the launch) is no
+     * press. */
+    {
+        uint32_t all = 0;
+        for (int p = 0; p < PORTS; p++)
+            all |= s_held[p];
+        s_prev_held = all;
+    }
+    s_dir = -1;
+    s_rs_dir = -1;
+    keys_latch();
+    page_to(PAGE_START);
+    s_sel[PAGE_START] = 0;
+    /* The launch page is the screen, not a panel beside a game: expanded,
+     * without writing overlay.menu_size (R3 still picks and keeps one). */
+    s_pl_size = s_size;
+    s_size = MENU_SIZE_EXPANDED;
+    s_rail_cur = PAGE_START;
+    /* The first launch (no prelaunch.seen, the switch on by a default):
+     * the switch starts off as a change, so Start game writes
+     * prelaunch.show = false. After it, a switch the player turned back on
+     * stays on: the page at every launch. */
+    i = slot_find("prelaunch.show");
+    if (i >= 0 && !s_slot[i].env && !s_slot[i].off && on_text(s_slot[i].cur)
+        && enhance_prelaunch_first(enhance_cfg_bool("prelaunch.seen", 0),
+                                   enhance_cfg_source_of("prelaunch.show") == ENHANCE_SRC_FILE))
+        slot_set(&s_slot[i], "false");
+    s_need_draw = 1;
+    nv2a_overlay_menu_unlock();
+    return 1;
+}
+
+int enhance_menu_prelaunch_set(const char *key, const char *value)
+{
+    int i, ok = 0;
+    if (!s_prelaunch || !key || !value || !nv2a_overlay_menu_trylock())
+        return 0;
+    i = slot_find(key);
+    /* As the page offers it: not a row the backend does not draw. */
+    if (i >= 0 && !s_slot[i].env && !s_slot[i].off && slot_saveable(&s_slot[i])
+        && !enhance_backend_ignores(key, pb_backend_caps(), pb_backend())) {
+        slot_set(&s_slot[i], value);
+        s_need_draw = 1;
+        ok = 1;
+    }
+    nv2a_overlay_menu_unlock();
+    return ok;
+}
+
+int enhance_menu_prelaunch_finish(int start)
+{
+    int rc = 0;
+    if (!s_prelaunch)
+        return 0;
+    if (!nv2a_overlay_menu_trylock())
+        return -2;      /* held a moment: the caller retries */
+    if (s_state == ST_OPEN) {
+        if (start)
+            rc = pl_start_game();
+        else
+            enhance_menu_revert();
+        enhance_menu_close();
+    }
+    nv2a_overlay_menu_unlock();
+    return rc;
+}
+
+int enhance_menu_prelaunch_running(void)
+{
+    return s_prelaunch && __atomic_load_n(&s_state, __ATOMIC_RELAXED) != ST_CLOSED;
+}
+
+/* prelaunch.seen = true, once: the player has been through the page.
+ * Written apart from the rows (it has none), straight to the user file. */
+static void pl_mark_seen(void)
+{
+    static const char *const key[] = { "prelaunch.seen" }, *const val[] = { "true" };
+    const char *path = enhance_cfg_user_path();
+    char err[512];
+    int i = slot_find("prelaunch.show"), own = 0;
+    if (!path || enhance_cfg_bool("prelaunch.seen", 0))
+        return;
+    /* RECOMP_PRELAUNCH drives the switch for this run only (no auto-off,
+     * nothing saved): the run says nothing of the player's first launch,
+     * unless their own file holds the switch too. */
+    for (int f = 0; f < 2; f++)
+        if (enhance_cfg_file(f) && recomp_cfg_type_of(enhance_cfg_file(f), "prelaunch.show")
+                                       != RCFG_NONE)
+            own = 1;
+    if (i >= 0 && s_slot[i].env && !own)
+        return;
+    mkdir_parent(path);
+    if (enhance_cfg_patch(path, key, val, 1, err, sizeof err) < 0)
+        fprintf(stderr, LOGP "menu: writing prelaunch.seen to %s failed: %s\n", path, err);
+}
+
+int enhance_menu_prelaunch_end(void)
+{
+    int saved = s_pl_saved;
+    if (s_prelaunch && (s_pl_saved || s_pl_started))
+        pl_mark_seen();
+    s_prelaunch = 0;
+    s_pl_saved = s_pl_started = 0;
+    if (s_pl_size >= 0)
+        s_size = s_pl_size;
+    s_pl_size = -1;
+    if (s_page == PAGE_START)
+        s_page = PAGE_RENDER;
+    s_rail_cur = s_page;
+    return saved;
+}
+
 /* ---- start ------------------------------------------------------------------ */
 
 void enhance_menu_start(void)
@@ -10845,6 +11135,8 @@ void enhance_menu_reset_for_test(void)
     if (s_stats_on)
         nv2a_stats_use(NV2A_STATS_PAGE, 0);
     s_snap_on = s_stats_on = 0;
+    s_prelaunch = s_pl_saved = s_pl_started = 0;
+    s_pl_size = -1;
     enhance_input_menu_hold(0);
     s_state = ST_CLOSED;
     s_page = 0;

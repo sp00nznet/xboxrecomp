@@ -53,6 +53,8 @@
 #include "enhance_menu_layout.h"
 #include "enhance_osk.h"
 #include "enhance_padrec.h"
+#include "enhance_prelaunch.h"
+#include "pb_backend.h"
 #include "enhance_text.h"
 #include "file_browser.h"
 #include "host_open.h"
@@ -546,7 +548,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_is_open());
     CHECK(enhance_menu_page() == 0);
     CHECK(!strcmp(enhance_menu_page_name(enhance_menu_page()), "Render"));
-    CHECK(enhance_menu_page_count() == 12);
+    CHECK(enhance_menu_page_count() == 13);   /* Start: the launch page's */
 
     /* The title: no buttons, one packet number while the pad changes. A
      * trigger: the menu reads none, so the press does nothing there. */
@@ -3091,10 +3093,12 @@ static void test_pages(void)
      * cpu. Debug lists every RECOMP_TRACE channel, so a new channel moves
      * its sum alone (overlay-menu-rework P4's `overlay`, gles-backend P0's
      * `pb_census`, the glyph pages' `glyphs`). P4's Menu colours
-     * row lengthens Render: its scrollbar's thumb is shorter. */
+     * row lengthens Render: its scrollbar's thumb is shorter. Files gains the
+     * launch page's switch (prelaunch-screen). The Start section shows only
+     * while the launch page runs: not drawn here. */
     static const uint32_t k_sum[12] = {
         0xACCF3EE9u, 0x06666EC1u, 0xFDDBD811u, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x1C0AFDF0u, 0x7150CC35u, 0xCEA46CABu, 0x22F25482u };
+        0xA245D296u, 0x6C8FE4B8u, 0x1C0AFDF0u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -3106,7 +3110,10 @@ static void test_pages(void)
     CHECK(enhance_menu_is_open());
     for (int p = 0; p < enhance_menu_page_count(); p++) {
         const struct nv2a_ovl_list *l;
-        uint32_t want = p < 12 ? k_sum[p] : 0;  /* a thirteenth page lands unpinned */
+        uint32_t want = p < 12 ? k_sum[p] : 0;  /* a page after Start lands unpinned */
+        /* Start shows only while the launch page runs (test_prelaunch). */
+        if (!enhance_menu_page_shown(p))
+            continue;
         CHECK(enhance_menu_set_page(enhance_menu_page_name(p)));
         enhance_menu_draw(100000);
         l = nv2a_overlay_acquire(NV2A_OVL_MENU);
@@ -4925,7 +4932,8 @@ static void test_pad_regions(void)
     press_analog(XBOX_BUTTON_RTRIGGER);
     CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
     press_a();
-    CHECK(enhance_menu_page() == enhance_menu_page_count() - 1);
+    /* The last shown: Start is the launch page's only. */
+    CHECK(enhance_menu_page() == page_of("Files"));
     pad_b();
     press_analog(XBOX_BUTTON_BLACK);        /* wraps to the first */
     CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
@@ -9553,6 +9561,251 @@ static void test_padrec_report(void)
     free(m);
 }
 
+/* ---- the launch page (enhance_prelaunch.h) -------------------------------- */
+
+/* A row with this label among the page's rows. */
+static int has_row(const char *label)
+{
+    return row_value(label) != NULL;
+}
+
+static void test_prelaunch(void)
+{
+    const char *out, *f, *v;
+    char was[64];
+    int start;
+
+    /* Stock (a desktop): no key, no hook, no line; no Start section. */
+    out = start_with(ARMED, NULL);
+    CHECK(!strstr(out, "prelaunch"));
+    CHECK(!enhance_prelaunch_wanted());
+    start = page_of("Start");
+    CHECK(start >= 0);
+    open_menu();
+    CHECK(!enhance_menu_page_shown(start));
+    CHECK(enhance_menu_page_shown(page_of("Stats")));
+    CHECK(!enhance_menu_set_page("Start") || enhance_menu_page() != start);
+    /* Files keeps the switch, off on a desktop. */
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(row_value("Launch page") && !strcmp(row_value("Launch page"), "false"));
+    esc_leave();
+
+    /* Android's default (the code default the toolkit sets there): on,
+     * logged, the hook set. */
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", "true"));
+    out = start_with(ARMED, NULL);
+    CHECK(strstr(out, "[ENHANCE] prelaunch.show=on: the launch page opens before the game\n"));
+    CHECK(enhance_prelaunch_wanted());
+    /* Without the menu it says why and stays out of the way. */
+    out = start_with(NULL, NULL);
+    CHECK(strstr(out, "prelaunch.show=on but the menu is off (menu.enabled)"));
+    CHECK(!enhance_prelaunch_wanted());
+    CHECK(!enhance_menu_prelaunch_begin(f_clock()));
+
+    /* The menu's lock held (an overlay rebake at boot): begin says so
+     * (-1) for the caller to retry, and opens once it is free. */
+    start_with(ARMED, NULL);
+    CHECK(nv2a_overlay_menu_trylock());
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == -1);
+    CHECK(!enhance_menu_is_open());
+    nv2a_overlay_menu_unlock();
+
+    /* The page: Start section, Start game focused, its switch already off
+     * and unsaved; no Stats, Debug or Recordings before the game. The CPU
+     * backend (this test's default) draws no scale, aspect, aniso or AO:
+     * named in one row, not offered. */
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()));
+    CHECK(enhance_menu_is_open() && enhance_menu_prelaunch_running());
+    CHECK(enhance_menu_page() == start && enhance_menu_page_shown(start));
+    CHECK(enhance_menu_size() == 1);                /* expanded */
+    CHECK(!strcmp(selected_label(), "Start game"));
+    CHECK(!enhance_menu_page_shown(page_of("Stats")));
+    CHECK(!enhance_menu_page_shown(page_of("Debug")));
+    CHECK(!enhance_menu_page_shown(page_of("Recordings")));
+    CHECK(enhance_menu_page_shown(page_of("Mods")));
+    v = row_value("Show this screen at launch");
+    CHECK(v && !strcmp(v, "false"));
+    CHECK(enhance_menu_unsaved() == 1);
+    CHECK(!has_row("Render scale") && !has_row("Aspect ratio") && !has_row("Ambient occlusion"));
+    v = row_value("Not on this renderer yet");
+    CHECK(v && strstr(v, "Render scale") && strstr(v, "Aspect ratio"));
+    CHECK(has_row("Scaling filter") && has_row("Stats strip") && has_row("Master volume"));
+    CHECK(has_row("Fullscreen"));                   /* a desktop window */
+    CHECK(!has_row("Game"));                        /* no game rows: the group goes */
+    shot("prelaunch-cpu", 1920, 1080);
+
+    /* A setting, then Start game: one Save writes both, the menu closes
+     * once A is let go, and the page's mode ends saved. */
+    CHECK(enhance_menu_select_row("Master volume"));
+    tap(0x25);                                      /* Left: 95 */
+    CHECK(enhance_menu_select_row("Start game"));
+    press_a();
+    poll0();
+    CHECK(!enhance_menu_is_open());
+    CHECK(!enhance_menu_prelaunch_running());
+    CHECK(enhance_menu_prelaunch_end() == 1);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "[prelaunch]") && strstr(f, "show = false"));
+    CHECK(strstr(f, "seen = true"));                /* the first-launch marker */
+    CHECK(strstr(f, "volume = 95"));
+    CHECK(enhance_menu_page() != start);
+    CHECK(enhance_menu_size() == 0);                /* the player's size again */
+
+    /* The next launch: the key says false, so no page and no line. */
+    {
+        char keep[sizeof s_file];
+        snprintf(keep, sizeof keep, "%s", f);
+        out = start_with(keep, NULL);
+    }
+    CHECK(!strstr(out, "prelaunch"));
+    CHECK(!enhance_prelaunch_wanted());
+    /* Files > Launch page back on: the default again, so Save removes it. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Launch page"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Launch page"), "true"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "show =") && strstr(f, "seen = true"));
+    esc_leave();
+
+    /* Turned back on, it shows at every launch: the marker says this is no
+     * first launch, so the switch opens on and Start game keeps it. */
+    {
+        char keep[sizeof s_file];
+        snprintf(keep, sizeof keep, "%s", f);
+        for (int launch = 0; launch < 2; launch++) {
+            out = start_with(keep, NULL);
+            CHECK(enhance_prelaunch_wanted());
+            CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+            v = row_value("Show this screen at launch");
+            CHECK(v && !strcmp(v, "true"));
+            CHECK(enhance_menu_unsaved() == 0);
+            CHECK(enhance_menu_prelaunch_finish(1) == 0);
+            poll0();
+            enhance_menu_prelaunch_end();
+            f = read_file("config/config.toml");
+            CHECK(!strstr(f, "show =") && strstr(f, "seen = true"));
+        }
+    }
+    /* A player's own file that turns it on (a desktop opt-in) is no first
+     * launch either: the switch opens on. */
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", NULL));
+    start_with(ARMED "[prelaunch]\nshow = true\n", NULL);
+    CHECK(enhance_prelaunch_wanted());
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+    v = row_value("Show this screen at launch");
+    CHECK(v && !strcmp(v, "true"));
+    CHECK(enhance_menu_prelaunch_finish(0) == 0);
+    poll0();
+    enhance_menu_prelaunch_end();
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", "true"));
+
+    /* A config that cannot be written: Start game still starts the game
+     * (the page closes), the save's failure in the log and a toast. */
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+    remove("config/config.toml");
+    MKDIR("config/config.toml");
+    CHECK(enhance_menu_prelaunch_finish(1) == -1);
+    poll0();
+    CHECK(!enhance_menu_prelaunch_running());
+    /* The folder writable again before the page's end, as when the save
+     * failed elsewhere (a shader profile): nothing was kept, so no marker
+     * either, and the next launch is still the first one. */
+    rmdir("config/config.toml");
+    enhance_menu_prelaunch_end();
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "seen"));
+    /* RECOMP_PRELAUNCH on a phone's first launch: the env drives the
+     * switch (read only, not turned off, not saved), so Start game writes
+     * no marker either; the first launch without it is still to come. */
+    set_env("RECOMP_PRELAUNCH", "1");
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+    v = row_value("Show this screen at launch");
+    CHECK(v && !strcmp(v, "true"));
+    CHECK(enhance_menu_prelaunch_finish(1) == 0);
+    poll0();
+    enhance_menu_prelaunch_end();
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "seen"));
+    set_env("RECOMP_PRELAUNCH", NULL);
+    /* RECOMP_CONFIG=none: nothing could be kept, so no page, one line. */
+    set_env("RECOMP_CONFIG", "none");
+    set_env("RECOMP_MENU", "1");    /* no file armed the menu: the env does */
+    out = start_with(ARMED, NULL);
+    CHECK(strstr(out, "prelaunch.show=on but RECOMP_CONFIG=none saves nothing"));
+    CHECK(!enhance_prelaunch_wanted());
+    set_env("RECOMP_CONFIG", NULL);
+    set_env("RECOMP_MENU", NULL);
+
+    /* Cancel saves nothing: the page shows again next launch. */
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()));
+    CHECK(enhance_menu_prelaunch_set("audio.volume", "50"));
+    CHECK(!enhance_menu_prelaunch_set("render.scale", "2"));   /* not on the CPU path */
+    CHECK(!enhance_menu_prelaunch_set("no.such", "1"));
+    CHECK(enhance_menu_prelaunch_finish(0) == 0);
+    poll0();
+    CHECK(!enhance_menu_prelaunch_running());
+    CHECK(enhance_menu_prelaunch_end() == 0);
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "prelaunch") && !strstr(f, "volume"));
+
+    /* GLES by its caps (7.1: scale, Hor+, aniso; no AO): scale and aspect
+     * offered, AO named, and the Render section marks AO read only with
+     * the reason. */
+    set_env("RECOMP_PB_BACKEND", "gles");
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()));
+    CHECK(has_row("Render scale") && has_row("Aspect ratio")
+          && has_row("Anisotropic filtering"));
+    v = row_value("Not on this renderer yet");
+    CHECK(v && strstr(v, "Ambient occlusion") && !strstr(v, "Render scale"));
+    shot("prelaunch-gles", 1920, 1080);
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("Ambient occlusion"));
+    CHECK(enhance_menu_row_help(enhance_menu_selected())
+          && strstr(enhance_menu_row_help(enhance_menu_selected()), "OpenGL ES"));
+    snprintf(was, sizeof was, "%s", row_value("Ambient occlusion"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Ambient occlusion"), was));  /* refused */
+    CHECK(enhance_menu_prelaunch_finish(1) == 0);
+    poll0();
+    enhance_menu_prelaunch_end();
+
+    /* Metal draws them all: offered, no "not on this renderer" row. */
+    set_env("RECOMP_PB_BACKEND", "metal");
+    if (pb_backend_is("metal")) {
+        remove("config/config.toml");
+        start_with(ARMED, NULL);
+        CHECK(enhance_menu_prelaunch_begin(f_clock()));
+        CHECK(has_row("Render scale") && has_row("Aspect ratio") && has_row("Ambient occlusion"));
+        CHECK(!has_row("Not on this renderer yet"));
+        shot("prelaunch-metal", 1920, 1080);
+        CHECK(enhance_menu_prelaunch_set("render.scale", "2"));
+        CHECK(enhance_menu_prelaunch_finish(1) == 0);
+        poll0();
+        CHECK(enhance_menu_prelaunch_end() == 1);
+        f = read_file("config/config.toml");
+        CHECK(strstr(f, "scale = 2"));
+    }
+    set_env("RECOMP_PB_BACKEND", NULL);
+
+    /* RECOMP_PRELAUNCH over the default: forced off, no page. */
+    set_env("RECOMP_PRELAUNCH", "0");
+    start_with(ARMED, NULL);
+    CHECK(!enhance_prelaunch_wanted());
+    set_env("RECOMP_PRELAUNCH", NULL);
+
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", NULL));
+    remove("config/config.toml");
+    start_with(ARMED, NULL);
+}
+
 int main(int argc, char **argv)
 {
     s_pin = argc > 1 && !strcmp(argv[1], "--pin");
@@ -9682,6 +9935,7 @@ int main(int argc, char **argv)
     test_padrec_setups();
     test_padrec_requires_mod();
     test_shots();
+    test_prelaunch();
     /* Last: its requests move the host options gen the Debug page's pinned
      * sum draws. */
     test_pack_picker();

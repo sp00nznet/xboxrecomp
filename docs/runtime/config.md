@@ -214,6 +214,8 @@ the stock settings, `present.pacing = "spin"` included.
 | `touch.controls` | string | the on-screen touch controls ([Touch controls](#touch-controls)): `"auto"` (on on iOS and Android, off elsewhere), `"on"` (elsewhere it still needs a touch screen, or `RECOMP_DEBUG=touch_test`) or `"off"` (the iOS "Connect a game controller" banner as before). Menu: Controls | `"auto"` | `RECOMP_TOUCH_CONTROLS` |
 | `touch.opacity` | number | how solid the idle controls are, `0.1` to `1.0` (outside: held to the range, with a line). Menu: Controls | `0.5` | `RECOMP_TOUCH_OPACITY` |
 | `touch.scale` | number | every control's size, `0.5` to `2.0` (held to the range). Menu: Controls ("Touch size") | `1.0` | `RECOMP_TOUCH_SCALE` |
+| `prelaunch.show` | bool | the launch page ([Launch page](#launch-page-prelaunchshow)): the menu on its Start section before the game starts; Start game saves and boots. On the first launch the page turns this off for the player; turned back on, the page shows at every launch. Needs `menu.enabled`. Menu: Files ("Launch page") | `false`; `true` on Android, iOS and iPadOS | `RECOMP_PRELAUNCH` |
+| `prelaunch.seen` | bool | the launch page's first-launch marker: the page writes `true` once the player has been through it (Start game, or a Save while it shows), so a later page opens with its switch as saved. No menu row | `false` | none |
 | `touch.hide` | array of strings | controls left out: the control names of [Touch controls](#touch-controls), or `a`, `b`, `x`, `y` alone; `menu` is refused (the touch player's only way into the menu) | `[]` | none |
 | `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)) | the default layout | none |
 | `storage.ram_cache` | bool | the title's cache partition (`Z:`, `Partition3`-`5`) lives in memory: capped at the stock 750 MB (a full one answers `STATUS_DISK_FULL`, as FATX does), seeded read-only from `<hdd>/Cache` at the first file call, never written back. For a title that rewrites its cache all the time (BLiNX 1: about 7 GB an hour); the console clears these partitions anyway. On by default for every title; `false` puts the files in `<hdd>/Cache` as stock. Read before the guest starts | `true` | `RECOMP_STORAGE_RAM_CACHE` |
@@ -1897,6 +1899,74 @@ and the re-sign: each recipe bound, the C port against Python's `hmac`
 on BLiNX 2's layout over a synthetic file, the derived archive and its
 import), `tests/saves_keys` (the keys stay zero), `tests/kernel_directory_posix` (the busy table and the
 generation), `tests/enhance_menu` (the page).
+
+### Launch page (prelaunch.show)
+
+`prelaunch.show = true` opens the in-game menu before the game starts, on
+its **Start** section ("Before you play"), expanded over a black screen.
+It is on by default on Android, iOS and iPadOS, where the app has no
+launcher and the player no config file at hand, and off everywhere else, so
+a desktop start is unchanged until a player turns it on. On iOS it comes
+after the host's own notices, not in their place: the first-run screen
+(the game files not copied in yet) shows first and the page once the
+files are there, and the "Connect a game controller" banner shows over the
+page as over the game. It needs the menu
+(`menu.enabled`) and a file to save to; without the menu, or under
+`RECOMP_CONFIG=none`, one line says so and the game starts.
+
+The window is up and the guest not started: the window's guest thread
+steps the menu itself, as the flip tick does while a title does not poll,
+and the game boots in the same process once the menu has closed. Pads,
+keys, the mouse and touch work it as they work the in-game menu.
+
+The section holds:
+
+- **Start game**, focused: Save (as the footer's Save), then the boot.
+  When the config cannot be written the game starts all the same; a toast
+  and the log say the settings were not saved.
+- The settings players change first, by group, each only when the run can
+  honour it: Picture (render scale, aspect ratio, scaling filter,
+  anisotropic filtering, ambient occlusion, fullscreen on a desktop), On
+  screen (the stats strip, the overlay scale), Touch controls (where they
+  are offered), Sound (master volume), Game (the title's own rows). A row
+  the renderer does not draw is not offered: one "Not on this renderer
+  yet" row names them. Which ones is the backend's capability
+  (`pb_backend_caps`): Metal and Direct3D 11 draw all, the CPU renderer
+  none of them, OpenGL ES render scale, aspect ratio and anisotropic
+  filtering (not ambient occlusion). On the OpenGL ES renderer (Android)
+  the render scale and aspect ratio rows say what they cost on a phone:
+  1x is the one to pick, 16:9 costs about a seventh more GPU time, and 2x
+  with 16:9 is too slow on a mid-range phone. Metal (iPhone, iPad, Mac)
+  gets no such note.
+- **Show this screen at launch**. On the first launch (no
+  `prelaunch.seen`, and the switch on by the host's default) it is already
+  off as an unsaved change: Start game writes `prelaunch.show = false` and
+  `prelaunch.seen = true`, so the next launches go straight to the game.
+  Turning it on there, or later on the Files section's "Launch page" row,
+  and saving brings the page back at every launch until it is turned off:
+  with the marker written, the page opens with the switch as saved. A
+  switch the player's own file or `RECOMP_PRELAUNCH` turns on (a desktop
+  opt-in) is never turned off for them.
+
+The other sections stay in the rail (Mods, Controls, Files, ...); Stats,
+Debug and Recordings wait for the game. Close and Cancel ask as in the game
+when something is unsaved; Cancel saves nothing, so the page shows again
+next launch. A key the boot has already read applies at the next start, as
+in the game (aspect ratio, present surface, a mod's switch without live
+toggling); the language applies at once, since the title asks for it when
+it boots. Windows and the Direct3D 11 window on Linux have no launch page
+yet: the key says so in one line, and the Files row is read only there.
+
+`RECOMP_DEBUG=prelaunch_at=<ms>[,<key>=<value>...][,start|cancel]` drives
+the page for tests: ms after it opens, those rows are set as a player sets
+them (a read-only or missing row is named in the log), then Start game
+(the default) or Cancel.
+
+```
+[ENHANCE] prelaunch.show=on: the launch page opens before the game
+[ENHANCE] prelaunch: launch page up, the guest waits
+[ENHANCE] prelaunch: closed after 4.2 s (saved); the game starts
+```
 
 ### Started outside Steam on a Steam Deck
 

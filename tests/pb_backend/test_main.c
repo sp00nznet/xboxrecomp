@@ -112,6 +112,21 @@ int main(void)
     CHECK(pb_backend_is("cpu"));
 #endif
 
+    /* The caps (the launch page's row filter): by name, any case, before
+     * any backend registers. GLES has what PB_GLES_CAPS gives it, never
+     * more than the GPU backends. */
+    CHECK(pb_backend_caps_of("metal") == PB_CAP_ALL);
+    CHECK(pb_backend_caps_of("D3D11") == PB_CAP_ALL);
+    CHECK(pb_backend_caps_of("cpu") == 0 && pb_backend_caps_of("null") == 0);
+    CHECK(pb_backend_caps_of("vulkan") == 0 && pb_backend_caps_of(NULL) == 0);
+    CHECK((pb_backend_caps_of("gles") & ~PB_CAP_ALL) == 0);
+#ifdef XBOXRECOMP_PB_GLES
+    /* gles-backend 7.1: scale, Hor+, snap_2d and aniso; not AO. */
+    CHECK(pb_backend_caps_of("gles")
+          == (PB_CAP_SCALE | PB_CAP_ASPECT | PB_CAP_ANISO | PB_CAP_SNAP_2D));
+#endif
+    CHECK(pb_backend_caps() == pb_backend_caps_of(pb_backend()));
+
     printf("pb_backend: ok (default %s)\n", dflt);
     return 0;
 }

@@ -21,6 +21,7 @@
 #include "enhance_display.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
+#include "enhance_prelaunch.h"
 #include "enhance_touch.h"
 #include "hud_anchor.h"
 #include "kernel_language.h"
@@ -652,6 +653,9 @@ int xbox_enhance_init(const char *root, const char *title)
     /* The touch controls after the menu's arm (their glyphs ride its
      * atlas) and before the window loop, which reads their config. */
     enhance_touch_start();
+    /* The launch page (prelaunch.show) once the menu and the touch
+     * controls are armed: it is the menu, and its rows ask for touch. */
+    enhance_prelaunch_start();
     /* After the toast layer's arm, so the warning shows as well as logs. */
     enhance_display_steam_hint();
     /* No enhance_cfg_report_unused() here: the title reads its own keys

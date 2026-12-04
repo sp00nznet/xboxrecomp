@@ -3390,6 +3390,7 @@ gap in the row.
 | src/platform/recomp_exit_hook.c | - | s_hook | file_static | keep | - | host exit hooks |
 | src/platform/recomp_exit_hook.c | - | s_more | file_static | keep | - | host exit hooks |
 | src/platform/recomp_exit_hook.c | - | s_quit | file_static | keep | - | host exit hooks |
+| src/platform/recomp_exit_hook.c | - | s_prelaunch | file_static | keep | - | launch page hook, run once before the first boot |
 
 ### src/platform/recomp_fatal.c
 
@@ -3905,6 +3906,10 @@ gap in the row.
 | src/enhance/enhance_menu.c | - | s_draw_t | file_static | keep | - | last draw time |
 | src/enhance/enhance_menu.c | - | s_extra_t | file_static | keep | - | per-source repeat times |
 | src/enhance/enhance_menu.c | - | s_snap_on | file_static | keep | - | snapshot toggle on |
+| src/enhance/enhance_menu.c | - | s_prelaunch | file_static | keep | - | launch page mode, over before the first boot |
+| src/enhance/enhance_menu.c | - | s_pl_saved | file_static | keep | - | launch page saved the config |
+| src/enhance/enhance_menu.c | - | s_pl_started | file_static | keep | - | launch page closed by Start game |
+| src/enhance/enhance_menu.c | - | s_pl_size | file_static | keep | - | menu size kept while the launch page shows expanded |
 | src/enhance/enhance_menu.c | - | s_stats_on | file_static | keep | - | stats toggle on |
 | src/enhance/enhance_menu.c | - | s_draw_w | file_static | keep | - | last draw width |
 | src/enhance/enhance_menu.c | - | s_draw_h | file_static | keep | - | last draw height |
@@ -4047,6 +4052,13 @@ gap in the row.
 | src/enhance/enhance_text.c | key_namer | s_hkl | local_static | keep | - | host keyboard layout the names were built for |
 | src/enhance/enhance_text.c | key_namer | s_name | local_static | keep | - | host key name cache, keyed by layout |
 | src/enhance/enhance_text.c | key_namer | s_have | local_static | keep | - | host key name cache valid bits |
+
+### src/enhance/enhance_prelaunch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_prelaunch.c | - | s_wanted | file_static | keep | - | prelaunch.show decided at start |
+| src/enhance/enhance_prelaunch.c | - | s_lang | file_static | keep | - | system.language as the start read it |
 
 ### src/enhance/enhance_touch.c
 

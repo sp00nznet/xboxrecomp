@@ -60,6 +60,9 @@
 #   enhance_touch.c the [touch] keys into the on-screen touch controls
 #                  (src/input/touch.h), their overlay layer and menu rows
 #                  (enhance_touch.h)
+#   enhance_prelaunch.c the launch page: the menu on its Start section
+#                  before the guest starts (prelaunch.show, enhance_prelaunch.h);
+#                  enhance_prelaunch_rows.c its rows and decision, pure
 # docs/runtime/config.md has the file format and the keys.
 #
 # The layer links the runtime (xbox_kernel, for nv2a_host_opts_set; xbox_apu,
@@ -94,6 +97,7 @@ if(XBOXRECOMP_OVERLAY_THEME)
 endif()
 target_sources(xbox_enhance PRIVATE enhance_padrec.c)
 target_sources(xbox_enhance PRIVATE enhance_touch.c)
+target_sources(xbox_enhance PRIVATE enhance_prelaunch.c enhance_prelaunch_rows.c)
 # audio.volume sets the APU's master gain (apu_gain.h).
 target_link_libraries(xbox_enhance PUBLIC xbox_apu)
 if(WIN32)

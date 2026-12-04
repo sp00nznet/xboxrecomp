@@ -68,3 +68,17 @@ int recomp_quit_post(const char *why)
         return 0;
     return fn(why) ? 1 : 0;
 }
+
+static recomp_prelaunch_fn volatile s_prelaunch;
+
+void recomp_prelaunch_set(recomp_prelaunch_fn fn)
+{
+    __atomic_store_n(&s_prelaunch, fn, __ATOMIC_RELEASE);
+}
+
+void recomp_prelaunch_run(const char *unsupported)
+{
+    recomp_prelaunch_fn fn = __atomic_load_n(&s_prelaunch, __ATOMIC_ACQUIRE);
+    if (fn != NULL)
+        fn(unsupported);
+}

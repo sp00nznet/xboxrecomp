@@ -77,6 +77,9 @@ add_executable(enhance_menu_test
     ${XR_SRC}/enhance/enhance_padrec.c
     # The touch controls' keys, model and layer (the Controls page rows).
     ${XR_SRC}/enhance/enhance_touch.c
+    # The launch page (enhance_prelaunch.h): xbox_enhance_init reads its key.
+    ${XR_SRC}/enhance/enhance_prelaunch.c
+    ${XR_SRC}/enhance/enhance_prelaunch_rows.c
     ${XR_SRC}/input/touch.c
     ${XR_SRC}/kernel/nv2a_overlay_touch.c
     # The pad session's menu side, without a pad (mod.c asks padrec_playing).
@@ -147,3 +150,7 @@ target_compile_definitions(enhance_menu_test PRIVATE
 enable_testing()
 add_test(NAME enhance_menu COMMAND enhance_menu_test
          WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+# The launch page's GLES rows: gles counts as built here (pb_backend.c
+# alone), so RECOMP_PB_BACKEND=gles reaches the caps as on a phone.
+set_source_files_properties(${XR_SRC}/platform/pb_backend.c PROPERTIES
+    COMPILE_DEFINITIONS XBOXRECOMP_PB_GLES)
