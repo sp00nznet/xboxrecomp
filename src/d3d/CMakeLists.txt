@@ -106,7 +106,9 @@ else()
         # and its EGL host, over the vendored glad loaders and Khronos
         # headers; EGL and GLES are dlopen()ed, never linked.
         set(_glad ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/glad)
-        target_sources(xbox_d3d8 PRIVATE nv2a_pb_gles.c gles_host.c
+        # gles_warm.c: the shader warm-up's compile thread and warm list
+        # (no GL; tests/gles_warm).
+        target_sources(xbox_d3d8 PRIVATE nv2a_pb_gles.c gles_host.c gles_warm.c
             ${_glad}/src/gles2.c ${_glad}/src/egl.c)
         target_include_directories(xbox_d3d8 PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/../kernel ${CMAKE_CURRENT_SOURCE_DIR}/..

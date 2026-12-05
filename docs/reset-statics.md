@@ -2662,6 +2662,19 @@ gap in the row.
 | src/d3d/nv2a_pb_gles.c | - | s_life_served | file_static | keep | - | lifecycle hook handshake (host) |
 | src/d3d/nv2a_pb_gles.c | - | s_released | file_static | keep | - | backend up or failed, host mode |
 | src/d3d/nv2a_pb_gles.c | - | s_gpu_stuck | file_static | keep | - | backend up or failed, host mode (a fence wait gave up; cleared by loss_rebuild) |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_hits | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_wait | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_mode | file_static | keep | - | log-once guard or cached env read (RECOMP_GLES_WARM) |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_path | file_static | keep | - | warm list path, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_open | file_static | keep | - | warm list read once the HDD root is known, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_dead | file_static | keep | - | backend up or failed, host mode (no compile thread) |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_share | file_static | keep | - | the compile thread's shared GL context, host |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_sig | file_static | keep | - | settings the warm list was last queued for, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_wpbc | file_static | keep | - | program-binary cache directory, host mode (the compile thread's handle) |
+| src/d3d/nv2a_pb_gles.c | warm_text_leaf | w | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | warm_text_leaf | parsed | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | salted | read | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | salted | salt | local_static | keep | - | log-once guard or cached env read |
 | src/d3d/nv2a_pb_gles.c | - | s_rt | file_static | reset | - | render targets keyed by guest surface; no gles reset hook yet (game reset on gles: P6) |
 | src/d3d/nv2a_pb_gles.c | - | s_dt | file_static | reset | - | depth targets keyed by guest zeta offset; no gles reset hook yet (game reset on gles: P6) |
 | src/d3d/nv2a_pb_gles.c | - | s_tick | file_static | reset | - | target LRU clock; no gles reset hook yet (game reset on gles: P6) |
@@ -2812,6 +2825,42 @@ gap in the row.
 | src/d3d/nv2a_pb_gles.c | host_dump_due | every | local_static | keep | - | cached env read |
 
 ## Devices: APU, DSP, audio, input, USB, video, platform
+
+
+### src/d3d/gles_warm.c
+
+The GLES shader warm-up's queue, compile thread and warm list (openspec
+gles-warmup): programs and identities keyed by shader content and the
+game's own vertex programs and combiner keys, which a reset does not
+change.
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/gles_warm.c | - | s_mu | file_static | keep | - | host lock guarding the warm queue, never held at a stop point |
+| src/d3d/gles_warm.c | - | s_work | file_static | keep | - | host condition of the compile thread |
+| src/d3d/gles_warm.c | - | s_done | file_static | keep | - | host condition of the compile thread |
+| src/d3d/gles_warm.c | - | s_thread | file_static | keep | - | handle of the compile thread (host; a context loss stops and restarts it) |
+| src/d3d/gles_warm.c | - | s_started | once | keep | - | compile thread up, host mode |
+| src/d3d/gles_warm.c | - | s_stop | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_paused | file_static | keep | - | compile thread state, host mode (suspend) |
+| src/d3d/gles_warm.c | - | s_dead | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_busy | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_stuck | file_static | keep | - | compile thread state, host mode (cleared by the stop at a context loss) |
+| src/d3d/gles_warm.c | - | s_last | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_full_said | file_static | keep | - | log-once guard or cached env read |
+| src/d3d/gles_warm.c | - | s_ops | file_static | keep | - | function table chosen at start, host |
+| src/d3d/gles_warm.c | - | s_jobs | file_static | keep | - | programs keyed by shader content |
+| src/d3d/gles_warm.c | - | s_njobs | file_static | keep | - | programs keyed by shader content |
+| src/d3d/gles_warm.c | - | s_next | file_static | keep | - | programs keyed by shader content |
+| src/d3d/gles_warm.c | - | s_st | file_static | keep | - | stats totals |
+| src/d3d/gles_warm.c | - | s_lpath | file_static | keep | - | warm list path, host mode |
+| src/d3d/gles_warm.c | - | s_lheader | file_static | keep | - | warm list file state, host |
+| src/d3d/gles_warm.c | - | s_lv | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_lf | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_lh | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_ln | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_lrewrite | file_static | keep | - | warm list file state, host |
+| src/d3d/gles_warm.c | - | s_lfresh | file_static | keep | - | warm list file state, host |
 
 ### src/apu/apu_core.c
 

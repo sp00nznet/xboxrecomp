@@ -63,6 +63,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <pthread.h>
 
 #include "recomp_env.h"
 #include "pb_backend.h"
@@ -77,6 +78,7 @@
 #include "nv2a_census.h"
 #include "nv2a_pb_cost.h"
 #include "shader_cache.h"
+#include "gles_warm.h"
 #include "nv2a_stats.h"
 #include "nv2a_scene_ao.h"
 #include "d3d8_glsl.h"
@@ -658,7 +660,7 @@ static void opts_drop(int say)
 
 /* ---- init ---------------------------------------------------------------------- */
 
-static GLuint compile_sh(GLenum type, const char *src, const char *what);
+static GLuint compile_sh(GLenum type, const char *src, const char *what, const char *desc);
 static void gl_errors_clear(void);
 
 /* The objects every draw needs, made again after a loss. */
@@ -675,9 +677,9 @@ static int base_objects(void)
     glDisable(GL_DITHER);
     gl_errors_clear();
     s_vs_pass = compile_sh(GL_VERTEX_SHADER, s_clip01 ? s_vs_pass_src01 : s_vs_pass_src,
-                           "vs_pass");
-    s_fs_basic = compile_sh(GL_FRAGMENT_SHADER, s_fs_basic_src, "fs_basic");
-    s_fs_kill = compile_sh(GL_FRAGMENT_SHADER, s_fs_kill_src, "fs_basic_kill");
+                           "vs_pass", "pass");
+    s_fs_basic = compile_sh(GL_FRAGMENT_SHADER, s_fs_basic_src, "fs_basic", "b0");
+    s_fs_kill = compile_sh(GL_FRAGMENT_SHADER, s_fs_kill_src, "fs_basic_kill", "b1");
     if (!s_vs_pass || !s_fs_basic || !s_fs_kill) {
         snprintf(s_why, sizeof s_why, "the basic shaders do not compile");
         return 0;
@@ -782,6 +784,17 @@ static void life_service(void)
         return;
     s_life_served = seq;
     if (!s_released) {
+        /* No compiles while Android has the app paused: the worker's
+         * program in hand ends first, then its GPU work with the fence it
+         * flushed behind it (glFinish covers this context only). */
+        GLsync wf;
+        if (!gles_warm_pause(1) && !s_gpu_stuck) {
+            fprintf(stderr, LOGP "suspend: the warm-up's compile did not end in %d s: a new"
+                    " context at resume\n", FENCE_WAIT_TRIES);
+            s_gpu_stuck = 1;
+        }
+        if (!s_gpu_stuck && (wf = (GLsync)gles_warm_last_fence()) != NULL)
+            fence_wait(wf);
         glFinish();
         gles_host_release();
         s_released = 1;
@@ -808,6 +821,7 @@ static int ready(void)
             loss_rebuild("the context could not be made current again");
             return !s_failed;
         }
+        gles_warm_pause(0);
         fprintf(stderr, LOGP "resume: context current again\n");
     }
     return 1;
@@ -2063,7 +2077,9 @@ static GLuint sampler(const Stage *t, int bump_source)
  * A text with no marker compiles at once, as before, so a bad text still
  * takes its fallback at the same point. */
 #define SHS_MAX 4096
-static struct { GLuint sh; char *src; int pending; } s_shs[SHS_MAX];
+/* desc: the text's settings-independent identity for the warm list
+ * (gles-warmup D3), NULL when it has none. */
+static struct { GLuint sh; char *src; int pending; char *desc; } s_shs[SHS_MAX];
 static int          s_shs_n;
 static shader_cache s_pbc;           /* dir "" = off */
 static char         s_pbc_id[256];
@@ -2137,7 +2153,7 @@ static int sh_find(GLuint sh)
     return -1;
 }
 
-static void sh_note(GLuint sh, const char *src, int pending)
+static void sh_note(GLuint sh, const char *src, int pending, const char *desc)
 {
     size_t n = strlen(src) + 1;
     char *c;
@@ -2146,14 +2162,17 @@ static void sh_note(GLuint sh, const char *src, int pending)
     memcpy(c, src, n);
     s_shs[s_shs_n].sh = sh;
     s_shs[s_shs_n].src = c;
+    s_shs[s_shs_n].desc = desc ? strdup(desc) : NULL;
     s_shs[s_shs_n++].pending = pending;
 }
 
 static void sh_forget_all(void)
 {
     int i;
-    for (i = 0; i < s_shs_n; i++)
+    for (i = 0; i < s_shs_n; i++) {
         free(s_shs[i].src);
+        free(s_shs[i].desc);
+    }
     s_shs_n = 0;
 }
 
@@ -2189,20 +2208,72 @@ static int sh_compile_now(GLuint sh)
     return ok != 0;
 }
 
-static GLuint compile_sh(GLenum type, const char *src, const char *what)
+static int warm_on(void);
+
+/* RECOMP_DEBUG=gles_salt=<word>: a comment line after #version in every
+ * text, so neither the program cache nor the driver's own cache (Android's
+ * EGL blob cache, keyed by text) has it: a first-time compile at will, to
+ * measure the warm-up on a device that has compiled the stock texts. The
+ * line goes in once (a counting variant of a salted text keeps its one).
+ * NULL when off or already salted; else the salted copy, malloc'd. */
+static char *salted(const char *src)
+{
+    static int read;
+    static const char *salt;
+    const char *nl;
+    char *t;
+    size_t n;
+    if (!read) {
+        read = 1;
+        salt = recomp_env(RENV_GLES_SALT);
+        if (salt && (!*salt || strchr(salt, '\n')))
+            salt = NULL;
+        if (salt)
+            fprintf(stderr, LOGP "gles_salt=%s: every shader text salted (no cache has it)\n",
+                    salt);
+    }
+    if (!salt || strstr(src, "// xbr-salt ") || !(nl = strchr(src, '\n')))
+        return NULL;
+    n = strlen(src) + strlen(salt) + 16;
+    if (!(t = (char *)malloc(n)))
+        return NULL;
+    snprintf(t, n, "%.*s// xbr-salt %s\n%s", (int)(nl - src + 1), src, salt, nl + 1);
+    return t;
+}
+
+static GLuint compile_sh_body(GLenum type, const char *src, const char *what, const char *desc);
+
+static GLuint compile_sh(GLenum type, const char *src, const char *what, const char *desc)
+{
+    char *own = salted(src);
+    GLuint sh = compile_sh_body(type, own ? own : src, what, desc);
+    free(own);
+    return sh;
+}
+
+static GLuint compile_sh_body(GLenum type, const char *src, const char *what, const char *desc)
 {
     double t0 = gles_host_now_ms();
     GLuint sh = glCreateShader(type);
     GLint ok = 0;
     glShaderSource(sh, 1, &src, NULL);
     GLCK(GK_COMPILE, 2);
+    if (!warm_on())
+        desc = NULL;
+    /* A text the warm-up's worker compiled here is deferred as a marked
+     * one: a program from the worker needs no compile of its own. */
+    if (desc && gles_warm_text_ok(src)) {
+        sh_note(sh, src, 1, desc);
+        s_comp_flip += gles_host_now_ms() - t0;
+        return sh;
+    }
     if (pbc_on()) {
         shader_cache_key k = pbc_key(sh_target(type), src, strlen(src));
         size_t len = 0;
         void *mark = shader_cache_load(&s_pbc, &k, &len);
         if (mark) {
             free(mark);
-            sh_note(sh, src, 1);
+            sh_note(sh, src, 1, desc);
             s_comp_flip += gles_host_now_ms() - t0;
             return sh;
         }
@@ -2212,7 +2283,7 @@ static GLuint compile_sh(GLenum type, const char *src, const char *what)
     GLCK(GK_COMPILE, 2);
     s_comp_flip += gles_host_now_ms() - t0;
     if (ok) {
-        sh_note(sh, src, 0);
+        sh_note(sh, src, 0, desc);
         if (s_pbc.dir[0]) {
             shader_cache_key k = pbc_key(sh_target(type), src, strlen(src));
             shader_cache_store(&s_pbc, &k, "1", 1);
@@ -2224,6 +2295,21 @@ static GLuint compile_sh(GLenum type, const char *src, const char *what)
         return 0;
     }
     return sh;
+}
+
+/* A warm-list identity (gles-warmup D3): tag, then 8 lower-case hex
+ * digits a word. Malloc'd; NULL when out of memory. */
+static char *desc_words(const char *tag, const uint32_t *w, size_t n)
+{
+    size_t t = strlen(tag), i;
+    char *d = (char *)malloc(t + n * 8 + 1);
+    if (!d)
+        return NULL;
+    memcpy(d, tag, t);
+    for (i = 0; i < n; i++)
+        snprintf(d + t + i * 8, 9, "%08x", (unsigned)w[i]);
+    d[t + n * 8] = 0;
+    return d;
 }
 
 #define VS_MAX 512
@@ -2243,7 +2329,7 @@ static VsEntry *vs_cache(void)
     static char glsl[65536];
     static struct { int valid; uint32_t dwords, start; unsigned gen; VsEntry *e; } memo;
     const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
-    uint32_t hash;
+    uint32_t hash, slots = 0;
     VsEntry *e = NULL;
     char what[32];
     int i;
@@ -2251,7 +2337,7 @@ static VsEntry *vs_cache(void)
     if (memo.valid && memo.dwords == v->prog_dwords && memo.start == v->start
             && memo.gen == s_ctx_gen)
         return memo.e;
-    hash = nv2a_vsh_program_hash(v, NULL);
+    hash = nv2a_vsh_program_hash(v, &slots);
     if (!hash)
         hash = 1;
     for (i = 0; i < VS_MAX; i++)
@@ -2268,6 +2354,7 @@ static VsEntry *vs_cache(void)
         e->used = 1;
         e->hash = hash;
         e->bad = 1;
+        e->sh = 0;
         e->hp.two_d = -1;
         e->hp.n = 0;
         d3d8_vsh_parse(&v->prog[v->start][0], NV2A_VSH_SLOTS - (int)v->start, &parsed);
@@ -2277,7 +2364,14 @@ static VsEntry *vs_cache(void)
                                    glsl, (int)sizeof glsl) <= 0) {
             s_compile_errors++;
             fprintf(stderr, LOGP "%s: no GLSL\n", what);
-        } else if ((e->sh = compile_sh(GL_VERTEX_SHADER, glsl, what)) != 0) {
+        } else {
+            /* Its identity: the microcode up to FINAL, what parse reads. */
+            char *desc = warm_on() ? desc_words("v", &v->prog[v->start][0], (size_t)slots * 4u)
+                                   : NULL;
+            e->sh = compile_sh(GL_VERTEX_SHADER, glsl, what, desc);
+            free(desc);
+        }
+        if (e->sh) {
             e->inputs = parsed.inputs_read;
             e->bad = 0;
             s_vs_compiled++;
@@ -2328,7 +2422,8 @@ static GLuint fs_basic(const GlPsConsts *pc)
     if (nv2a_snap_2d_on(nv2a_host_render_scale())) {
         if (!s_fs_snap[kill]) {
             GLuint sh = compile_sh(GL_FRAGMENT_SHADER, kill ? s_fs_snapk_src : s_fs_snap_src,
-                                   kill ? "fs_basic_snap_kill" : "fs_basic_snap");
+                                   kill ? "fs_basic_snap_kill" : "fs_basic_snap",
+                                   kill ? "b1" : "b0");
             s_fs_snap[kill] = sh ? sh : 0xFFFFFFFFu;
         }
         if (s_fs_snap[kill] != 0xFFFFFFFFu)
@@ -2417,6 +2512,7 @@ static GLuint fs_select_body(const struct nv2a_pb_vsh *v, int w, const GlPsConst
         e->flags = flags;
         e->st = st;
         e->bad = 1;
+        e->sh = 0;
         if (st.csc)
             nv2a_csc_note("gles", v->control0,
                           nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt, v->rc_fcw0,
@@ -2425,7 +2521,22 @@ static GLuint fs_select_body(const struct nv2a_pb_vsh *v, int w, const GlPsConst
         if (d3d8_combiners_generate_glsl(&st, flags, glsl, (int)sizeof glsl) <= 0) {
             s_compile_errors++;
             fprintf(stderr, LOGP "%s: no GLSL\n", what);
-        } else if ((e->sh = compile_sh(GL_FRAGMENT_SHADER, glsl, what)) != 0) {
+        } else {
+            /* Its identity: the flags and the key without the settings'
+             * bits, which the warm-up sets again from the settings it
+             * compiles for. */
+            char *desc = NULL;
+            if (warm_on()) {
+                uint32_t w[1 + NV2A_PS_KEY_WORDS];
+                w[0] = flags;
+                memcpy(w + 1, key, sizeof key);
+                w[1 + 36] &= ~NV2A_PS_KEY_SETTINGS;
+                desc = desc_words("c", w, 1 + NV2A_PS_KEY_WORDS);
+            }
+            e->sh = compile_sh(GL_FRAGMENT_SHADER, glsl, what, desc);
+            free(desc);
+        }
+        if (e->sh) {
             e->bad = 0;
             s_fs_compiled++;
         }
@@ -2469,15 +2580,17 @@ static char *prog_key_src(GLuint vs, GLuint fs, size_t *len)
 }
 
 /* A cached binary for the pair, loaded into a new program; 0 if none or
- * the driver refused it (a new driver, a damaged entry). */
-static GLuint prog_from_cache(const char *ksrc, size_t klen)
+ * the driver refused it (a new driver, a damaged entry). No counters: the
+ * warm-up's worker loads through it too, with its own cache handle. */
+static GLuint prog_load(shader_cache *c, const char *ksrc, size_t klen, int *refused)
 {
     shader_cache_key k = pbc_key("gles-program", ksrc, klen);
     size_t len = 0;
-    uint8_t *blob = (uint8_t *)shader_cache_load(&s_pbc, &k, &len);
+    uint8_t *blob = (uint8_t *)shader_cache_load(c, &k, &len);
     GLuint p;
     GLint ok = 0;
     uint32_t fmt;
+    *refused = 0;
     if (!blob)
         return 0;
     if (len <= 4) {
@@ -2488,36 +2601,53 @@ static GLuint prog_from_cache(const char *ksrc, size_t klen)
     p = glCreateProgram();
     glProgramBinary(p, (GLenum)fmt, blob + 4, (GLsizei)(len - 4));
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    GLCK(GK_COMPILE, 3);
     free(blob);
     gl_errors_clear();   /* a refused binary may leave an error */
     if (!ok) {
         glDeleteProgram(p);
-        s_pbc_refused++;
+        *refused = 1;
         return 0;
     }
     return p;
 }
 
-static void prog_to_cache(GLuint p, const char *ksrc, size_t klen)
+static GLuint prog_from_cache(const char *ksrc, size_t klen)
+{
+    int refused;
+    GLuint p = prog_load(&s_pbc, ksrc, klen, &refused);
+    GLCK(GK_COMPILE, 3);
+    if (refused)
+        s_pbc_refused++;
+    return p;
+}
+
+static void prog_store(shader_cache *c, GLuint p, const char *ksrc, size_t klen)
 {
     shader_cache_key k = pbc_key("gles-program", ksrc, klen);
     GLint n = 0;
     GLenum fmt = 0;
     uint8_t *blob;
     glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &n);
-    GLCK(GK_COMPILE, 1);
     if (n <= 0 || !(blob = (uint8_t *)malloc((size_t)n + 4)))
         return;
     glGetProgramBinary(p, n, &n, &fmt, blob + 4);
-    GLCK(GK_COMPILE, 1);
     if (n > 0) {
         uint32_t f = (uint32_t)fmt;
         memcpy(blob, &f, 4);
-        shader_cache_store(&s_pbc, &k, blob, (size_t)n + 4);
+        shader_cache_store(c, &k, blob, (size_t)n + 4);
     }
     free(blob);
 }
+
+static void prog_to_cache(GLuint p, const char *ksrc, size_t klen)
+{
+    prog_store(&s_pbc, p, ksrc, klen);
+    GLCK(GK_COMPILE, 2);
+}
+
+static unsigned s_warm_hits;
+static double   s_warm_wait;
+static void warm_record(GLuint vs, GLuint fs);
 
 static GLuint program(GLuint vs, GLuint fs)
 {
@@ -2538,7 +2668,34 @@ static GLuint program(GLuint vs, GLuint fs)
     if (s_prog_n == PROG_MAX)
         return 0;
     t0 = gles_host_now_ms();
-    if (s_pbc.dir[0] && (ksrc = prog_key_src(vs, fs, &klen)) != NULL) {
+    if (s_pbc.dir[0] || warm_on())
+        ksrc = prog_key_src(vs, fs, &klen);
+    /* The warm-up's program for these two texts: made already (or being
+     * made, then waited for), the same program a link here would make. */
+    if (ksrc && warm_on()) {
+        unsigned wp = 0;
+        void *wf = NULL;
+        double wms = 0.0;
+        int took = gles_warm_take(ksrc, ksrc + strlen(ksrc) + 1, &wp, &wf, &wms);
+        if (took == GLES_WARM_STUCK && !s_gpu_stuck) {
+            /* Linked here as before; the worker's context goes with this one
+             * at the next flip (loss_rebuild joins the worker). */
+            fprintf(stderr, LOGP "warm-up: a compile did not end in %d s: a new context at"
+                    " the next flip\n", FENCE_WAIT_TRIES);
+            s_gpu_stuck = 1;
+        }
+        if (took == GLES_WARM_READY) {
+            if (wf) {
+                fence_wait((GLsync)wf);   /* its link, flushed on the worker */
+                glDeleteSync((GLsync)wf);
+            }
+            p = wp;
+            ok = 1;
+            s_warm_hits++;
+            s_warm_wait += wms;
+        }
+    }
+    if (!p && ksrc && s_pbc.dir[0]) {
         p = prog_from_cache(ksrc, klen);
         if (p) {
             s_pbc_hits++;
@@ -2561,12 +2718,12 @@ static GLuint program(GLuint vs, GLuint fs)
         p = glCreateProgram();
         glAttachShader(p, vs);
         glAttachShader(p, fs);
-        if (ksrc)
+        if (ksrc && s_pbc.dir[0])
             glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
         glLinkProgram(p);
         glGetProgramiv(p, GL_LINK_STATUS, &ok);
         GLCK(GK_COMPILE, 5);
-        if (ok && ksrc)
+        if (ok && ksrc && s_pbc.dir[0])
             prog_to_cache(p, ksrc, klen);
     }
     free(ksrc);
@@ -2603,7 +2760,389 @@ static GLuint program(GLuint vs, GLuint fs)
     s_prog[i].fs = fs;
     s_prog[i].prog = p;
     s_prog_last = i;
+    if (p)
+        warm_record(vs, fs);
     return p;
+}
+
+/* ---- shader warm-up (gles-warmup) ----------------------------------------------------
+ *
+ * The program-binary cache spares a later launch at the same settings; a
+ * first launch, a settings change (render.scale, render.snap_2d: other
+ * texts) and a new area still compiled and linked on the ack thread, a
+ * 75-194 ms flip per program on Mali and 2.1 s at a cold stage entry
+ * (the phone's profile). So (gles_warm.h):
+ *
+ * - every program the game links is noted in the warm list by its two
+ *   identities (settings-independent: the vertex microcode, the combiner
+ *   key without the settings' bits, "pass", "b0"/"b1", "o" for a counting
+ *   variant), beside the program cache, driver-independent;
+ * - at the first flip, and again when the settings' part of the texts
+ *   changes (warm_sig), each listed program's texts are made at the
+ *   settings in force and queued for the compile thread, which loads or
+ *   compiles and links them in a context of this one's share group (and
+ *   stores the binaries and markers in the cache as program() does);
+ * - program() takes a made program for its two texts, waits for one being
+ *   made, and otherwise links as before. A program is the same whichever
+ *   thread linked it, so frames do not change, and nothing is skipped.
+ *
+ * RECOMP_GLES_WARM=off leaves all of it out (the path before, exactly). */
+static int   s_warm_mode = -1;   /* -1 unread, 0 off, 1 on */
+static char  s_warm_path[1024];
+static int   s_warm_open;        /* the list is read (once the HDD root is known) */
+static int   s_warm_dead;        /* no compile thread: the list is still kept */
+static void *s_warm_share;
+static uint32_t     s_warm_sig = 0xFFFFFFFFu;
+static shader_cache s_wpbc;      /* the worker's handle on the program cache */
+
+static int warm_on(void)
+{
+    if (s_warm_mode < 0) {
+        const char *e = recomp_env(RENV_GLES_WARM);
+        shader_cache_env_kind kind = shader_cache_env(e);
+        s_warm_mode = 1;
+        if (kind == SHADER_CACHE_ENV_OFF || kind == SHADER_CACHE_ENV_RELATIVE) {
+            s_warm_mode = 0;
+            fprintf(stderr, LOGP "warm-up: off (RECOMP_GLES_WARM=%s%s)\n", e,
+                    kind == SHADER_CACHE_ENV_RELATIVE ? " is not an absolute path" : "");
+        } else if (kind == SHADER_CACHE_ENV_DIR) {
+            snprintf(s_warm_path, sizeof s_warm_path, "%s", e);
+        }
+    }
+    return s_warm_mode > 0;
+}
+
+/* ---- the compile thread (gles_warm_ops) ---- */
+
+static int warm_bind(void *ctx)
+{
+#if defined(__linux__) || defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "gles-warm");
+#endif
+    return gles_host_share_bind(ctx);
+}
+
+static void warm_unbind(void *ctx)
+{
+    gles_host_share_unbind(ctx);
+}
+
+static GLuint warm_compile(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+    GLint ok = 0;
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        glDeleteShader(sh);
+        return 0;
+    }
+    if (s_wpbc.dir[0]) {
+        shader_cache_key k = pbc_key(sh_target(type), src, strlen(src));
+        shader_cache_store(&s_wpbc, &k, "1", 1);
+    }
+    return sh;
+}
+
+/* On the worker: the program of vs and fs, as program() makes it (from
+ * the cache, else compiled and linked, then stored), with a fence after
+ * it. A failure is only counted: program() fails the text again with its
+ * own log and fallback. Uniform bindings are program state program() sets
+ * on the ack thread, after the fence. */
+static unsigned warm_build(void *ctx, const char *vs, const char *fs, void **fence,
+                           int *from_cache)
+{
+    size_t la = strlen(vs), lb = strlen(fs);
+    char *k = NULL;
+    GLuint p = 0, a, b;
+    GLint ok = 0;
+    int refused;
+    (void)ctx;
+    *from_cache = 0;
+    if (s_wpbc.dir[0] && (k = (char *)malloc(la + lb + 2)) != NULL) {
+        memcpy(k, vs, la + 1);
+        memcpy(k + la + 1, fs, lb + 1);
+        if ((p = prog_load(&s_wpbc, k, la + lb + 1, &refused)) != 0)
+            *from_cache = 1;
+    }
+    if (!p) {
+        a = warm_compile(GL_VERTEX_SHADER, vs);
+        b = a ? warm_compile(GL_FRAGMENT_SHADER, fs) : 0;
+        if (a && b) {
+            p = glCreateProgram();
+            glAttachShader(p, a);
+            glAttachShader(p, b);
+            if (k)
+                glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+            glLinkProgram(p);
+            glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                glDeleteProgram(p);
+                p = 0;
+            } else if (k) {
+                prog_store(&s_wpbc, p, k, la + lb + 1);
+            }
+        }
+        if (a)
+            glDeleteShader(a);   /* a linked program keeps what it needs */
+        if (b)
+            glDeleteShader(b);
+    }
+    free(k);
+    gl_errors_clear();
+    if (p)
+        *fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();   /* the link and the fence reach the share group */
+    return p;
+}
+
+/* ---- identities to texts, at the settings in force ---- */
+
+static int hex_words(const char *h, uint32_t *w, size_t max, size_t *n)
+{
+    size_t len = strlen(h), i, j;
+    if (!len || len % 8u || len / 8u > max)
+        return 0;
+    for (i = 0; i < len / 8u; i++) {
+        uint32_t v = 0;
+        for (j = 0; j < 8; j++) {
+            char c = h[i * 8u + j];
+            v <<= 4;
+            if (c >= '0' && c <= '9')
+                v |= (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                v |= (uint32_t)(c - 'a' + 10);
+            else
+                return 0;
+        }
+        w[i] = v;
+    }
+    *n = len / 8u;
+    return 1;
+}
+
+static char *occ_text(GLenum type, const char *src);
+
+/* The text an identity stands for now (malloc'd), NULL when it does not
+ * parse or the emitter makes none: the text vs_cache, fs_select and
+ * occ_variant would make at these settings. */
+static char *warm_text_leaf(const char *d, GLenum type);
+
+static char *warm_text(const char *d, GLenum type)
+{
+    char *t, *s;
+    if (d[0] == 'o') {
+        /* From the salted base, as occ_variant reads the base's source. */
+        if (!(t = warm_text(d + 1, type)))
+            return NULL;
+        s = occ_text(type, t);
+        free(t);
+        return s;
+    }
+    if ((t = warm_text_leaf(d, type)) != NULL && (s = salted(t)) != NULL) {
+        free(t);
+        return s;
+    }
+    return t;
+}
+
+static char *warm_text_leaf(const char *d, GLenum type)
+{
+    static uint32_t w[NV2A_VSH_SLOTS * 4];
+    char *glsl;
+    size_t n;
+    if (type == GL_VERTEX_SHADER && !strcmp(d, "pass"))
+        return strdup(s_clip01 ? s_vs_pass_src01 : s_vs_pass_src);
+    if (type == GL_FRAGMENT_SHADER && (!strcmp(d, "b0") || !strcmp(d, "b1"))) {
+        int kill = d[1] == '1';
+        if (nv2a_snap_2d_on(nv2a_host_render_scale()))
+            return strdup(kill ? s_fs_snapk_src : s_fs_snap_src);
+        return strdup(kill ? s_fs_kill_src : s_fs_basic_src);
+    }
+    if (!(glsl = (char *)malloc(65536)))
+        return NULL;
+    if (type == GL_VERTEX_SHADER && d[0] == 'v' && hex_words(d + 1, w, NV2A_VSH_SLOTS * 4, &n)
+            && !(n % 4u)) {
+        static NV2AVshProgram parsed;
+        d3d8_vsh_parse(w, (int)(n / 4u), &parsed);
+        if (d3d8_vsh_generate_glsl(&parsed, D3D8_GLSL_SCREEN_SPACE | D3D8_GLSL_VIN_SWZ
+                                   | (s_clip01 ? D3D8_GLSL_CLIP01 : 0u), glsl, 65536) > 0)
+            return glsl;
+    } else if (type == GL_FRAGMENT_SHADER && d[0] == 'c'
+               && hex_words(d + 1, w, 1 + NV2A_PS_KEY_WORDS, &n) && n == 1 + NV2A_PS_KEY_WORDS) {
+        NV2ACombinerState st;
+        w[1 + 36] = (w[1 + 36] & ~NV2A_PS_KEY_SETTINGS) | nv2a_ps_key_settings();
+        nv2a_ps_key_state(w + 1, &st);
+        if (d3d8_combiners_generate_glsl(&st, w[0], glsl, 65536) > 0)
+            return glsl;
+    }
+    free(glsl);
+    return NULL;
+}
+
+/* A program the game linked, into the list (new ones only reach the
+ * file). Before the list is open, warm_flip notes the table instead. */
+static void warm_record(GLuint vs, GLuint fs)
+{
+    int a, b;
+    if (!s_warm_open || !warm_on())
+        return;
+    a = sh_find(vs);
+    b = sh_find(fs);
+    if (a >= 0 && b >= 0 && s_shs[a].desc && s_shs[b].desc)
+        gles_warm_list_note(s_shs[a].desc, s_shs[b].desc);
+}
+
+/* A program the worker made for texts of the old settings, never taken:
+ * its link done, then gone. */
+static void warm_free(void *arg, unsigned prog, void *fence)
+{
+    (void)arg;
+    if (fence) {
+        if (!s_gpu_stuck)
+            fence_wait((GLsync)fence);
+        glDeleteSync((GLsync)fence);
+    }
+    glDeleteProgram(prog);
+}
+
+static void warm_down(void)
+{
+    gles_warm_stop();
+    gles_host_share_free(s_warm_share);
+    s_warm_share = NULL;
+    s_warm_dead = 0;
+    s_warm_sig = 0xFFFFFFFFu;   /* the next flip queues the list again */
+}
+
+/* At each flip, on the ack thread with the context current: the list read
+ * once the HDD root is known, the worker up, and the list queued when the
+ * settings' part of the texts moved. */
+/* A program the ack thread already has, made from these two texts: the list
+ * repeats the programs linked before it opened, and a settings change back
+ * to an earlier signature repeats every one. */
+static int warm_have(const char *tv, const char *tf)
+{
+    int i, a, b;
+    for (i = 0; i < s_prog_n; i++) {
+        if (!s_prog[i].prog || (a = sh_find(s_prog[i].vs)) < 0 || (b = sh_find(s_prog[i].fs)) < 0)
+            continue;
+        if (!strcmp(s_shs[a].src, tv) && !strcmp(s_shs[b].src, tf))
+            return 1;
+    }
+    return 0;
+}
+
+/* The warm list's format word (gles_warm_list_open): the combiner key's
+ * size and the identity version. Bump WARM_ID_VERSION when an identity's
+ * encoding or meaning changes (desc_words, the key's settings bits); a
+ * list of another format is replaced whole. The texts are made from the
+ * identities at every launch, so an emitter change needs no bump. */
+#define WARM_ID_VERSION 1
+#define WARM_STR_(x) #x
+#define WARM_STR(x) WARM_STR_(x)
+#define WARM_FORMAT "k" WARM_STR(NV2A_PS_KEY_WORDS) " i" WARM_STR(WARM_ID_VERSION)
+
+static void warm_flip(void)
+{
+    static const struct gles_warm_ops ops0 = { warm_bind, warm_unbind, warm_build, NULL };
+    uint32_t sig;
+    int i, n = 0, bad = 0;
+    double t0;
+
+    if (!warm_on() || !s_up || s_released || s_failed)
+        return;
+    if (!s_warm_open) {
+        if (!s_warm_path[0]) {
+            char dir[1024];
+            if (!xbox_path_shader_cache(dir, sizeof dir - 16))
+                return;   /* no HDD root yet */
+            snprintf(s_warm_path, sizeof s_warm_path, "%s/gles-warm.txt", dir);
+        }
+        n = gles_warm_list_open(s_warm_path, WARM_FORMAT);
+        s_warm_open = 1;
+        for (i = 0; i < s_prog_n; i++)
+            if (s_prog[i].prog)
+                warm_record(s_prog[i].vs, s_prog[i].fs);
+        fprintf(stderr, LOGP "warm-up: list %s, %d programs\n", s_warm_path, n);
+    }
+    if (!s_warm_dead && !s_warm_share) {
+        struct gles_warm_ops ops = ops0;
+        s_warm_share = gles_host_share_new();
+        ops.ctx = s_warm_share;
+        if (!s_warm_share || !gles_warm_start(&ops)) {
+            fprintf(stderr, LOGP "warm-up: no compile thread (%s): programs are made at"
+                    " their first draw, the list is still kept\n",
+                    s_warm_share ? "no thread" : "no shared context");
+            gles_host_share_free(s_warm_share);
+            s_warm_share = NULL;
+            s_warm_dead = 1;
+            return;
+        }
+    } else if (!s_warm_dead && !gles_warm_running()) {
+        /* The thread could not make its context current: it has ended. */
+        fprintf(stderr, LOGP "warm-up: the compile thread's context cannot be made current:"
+                " programs are made at their first draw, the list is still kept\n");
+        gles_warm_stop();
+        gles_host_share_free(s_warm_share);
+        s_warm_share = NULL;
+        s_warm_dead = 1;
+        return;
+    }
+    sig = nv2a_ps_key_settings() | (s_clip01 ? 0x100u : 0u);
+    if (sig == s_warm_sig || s_warm_dead)
+        return;
+    /* The old settings' programs: made but unused ones freed, queued ones
+     * dropped. */
+    if (s_warm_sig != 0xFFFFFFFFu && !gles_warm_drop(warm_free, NULL) && !s_gpu_stuck) {
+        fprintf(stderr, LOGP "warm-up: a compile did not end in %d s: a new context at the"
+                " next flip\n", FENCE_WAIT_TRIES);
+        s_gpu_stuck = 1;
+        return;
+    }
+    s_warm_sig = sig;
+    if (pbc_on() && !s_wpbc.dir[0] && shader_cache_init(&s_wpbc, s_pbc.dir))
+        s_wpbc.seq = 0x40000000u;   /* its temporaries never meet the ack thread's */
+    t0 = gles_host_now_ms();
+    n = 0;
+    for (i = 0; i < gles_warm_list_count(); i++) {
+        const char *dv, *df;
+        char *tv, *tf;
+        if (!gles_warm_list_get(i, &dv, &df))
+            break;
+        tv = warm_text(dv, GL_VERTEX_SHADER);
+        tf = warm_text(df, GL_FRAGMENT_SHADER);
+        if (tv && tf) {
+            if (!warm_have(tv, tf))
+                n += gles_warm_submit(tv, tf);
+        } else {
+            /* An identity this build cannot read: off the list. */
+            gles_warm_list_drop(i--);
+            bad++;
+        }
+        free(tv);
+        free(tf);
+    }
+    if (n || bad)
+        fprintf(stderr, LOGP "warm-up: %d programs queued for the compile thread (render"
+                " scale class %u, hor+ %u, snap_2d %u)%s%.1f ms\n", n, sig & 1u, sig >> 1 & 1u,
+                sig >> 2 & 1u, bad ? ", some identities not readable; " : "; ",
+                gles_host_now_ms() - t0);
+}
+
+static void warm_log(void)
+{
+    struct gles_warm_stats w;
+    if (!warm_on() || !s_warm_open)
+        return;
+    gles_warm_stats_get(&w);
+    fprintf(stderr, LOGP "present #%llu: warm-up %u queued (%u waiting), %u made on the"
+            " compile thread (%u from the cache, %u failed, %.0f ms), %u handed to draws"
+            " (%u waited for, %.1f ms), %u made here instead; list %d programs\n",
+            (unsigned long long)s_presents, w.submitted, w.pending, w.built + w.cached,
+            w.cached, w.failed, w.work_ms, s_warm_hits, w.waited, s_warm_wait, w.claimed,
+            gles_warm_list_count());
 }
 
 /* ---- exact visibility counts (gles-backend 4.2a) ----------------------------------
@@ -2633,7 +3172,10 @@ typedef struct {
 static OccVariant s_ovar[OVAR_MAX];
 static int        s_ovar_n;
 
-static const OccVariant *occ_variant(GLuint base, GLenum type)
+/* The counting variant's text of src (malloc'd), NULL when src is not one
+ * of the emitters' texts; also what the warm-up compiles for an "o"
+ * identity. */
+static char *occ_text(GLenum type, const char *src)
 {
     static const char ver[] = D3D8_GLSL_VERSION;
     static const char fs_head[] = "#version 310 es\n#define main nv2a_occ_main\n";
@@ -2642,10 +3184,24 @@ static const OccVariant *occ_variant(GLuint base, GLenum type)
         "layout(early_fragment_tests) in;\n"
         "layout(std430, binding = 0) buffer NvOcc { highp uint nv2a_occ_n; };\n"
         "void main()\n{\n    nv2a_occ_main();\n    atomicAdd(nv2a_occ_n, 1u);\n}\n";
+    size_t vl = sizeof ver - 1, len = strlen(src);
+    char *txt;
+    if (len <= vl || strncmp(src, ver, vl))
+        return NULL;
+    if (!(txt = (char *)malloc(len + sizeof fs_head + sizeof fs_tail)))
+        return NULL;
+    if (type == GL_FRAGMENT_SHADER)
+        sprintf(txt, "%s%s%s", fs_head, src + vl, fs_tail);
+    else
+        sprintf(txt, "#version 310 es\n%s", src + vl);
+    return txt;
+}
+
+static const OccVariant *occ_variant(GLuint base, GLenum type)
+{
     OccVariant *e;
     GLint len = 0;
-    char *src, *txt;
-    size_t vl = sizeof ver - 1;
+    char *src, *txt, *desc = NULL;
     int i;
 
     for (i = 0; i < s_ovar_n; i++)
@@ -2658,23 +3214,24 @@ static const OccVariant *occ_variant(GLuint base, GLenum type)
     e->base = base;
     glGetShaderiv(base, GL_SHADER_SOURCE_LENGTH, &len);
     GLCK(GK_COMPILE, 1);
-    if (len <= (GLint)vl || !(src = (char *)malloc((size_t)len + 1)))
+    if (len <= 1 || !(src = (char *)malloc((size_t)len + 1)))
         return e;
     glGetShaderSource(base, len, NULL, src);
     GLCK(GK_COMPILE, 1);
     src[len] = 0;
-    txt = (char *)malloc((size_t)len + sizeof fs_head + sizeof fs_tail);
-    if (txt && !strncmp(src, ver, vl)) {
+    if ((txt = occ_text(type, src)) != NULL) {
         if (type == GL_FRAGMENT_SHADER) {
             e->kills = strstr(src, "discard") != NULL;
             e->fdepth = strstr(src, "gl_FragDepth") != NULL;
-            sprintf(txt, "%s%s%s", fs_head, src + vl, fs_tail);
-        } else {
-            sprintf(txt, "#version 310 es\n%s", src + vl);
         }
+        if ((i = sh_find(base)) >= 0 && s_shs[i].desc
+                && (desc = (char *)malloc(strlen(s_shs[i].desc) + 2)) != NULL)
+            sprintf(desc, "o%s", s_shs[i].desc);
         e->var = compile_sh(type, txt, type == GL_FRAGMENT_SHADER ? "counting fragment variant"
-                                                                  : "counting vertex variant");
+                                                                  : "counting vertex variant",
+                            desc);
     }
+    free(desc);
     free(txt);
     free(src);
     return e;
@@ -4866,6 +5423,7 @@ static void flip_times_log(void)
             (unsigned long long)s_presents, 1000.0 * s_ft.n / sum, sum / s_ft.n, p95,
             s_ft.ms[s_ft.n - 1], s_ft.reads ? s_ft.read_ms / s_ft.reads : 0.0, s_ft.read_max,
             s_ft.reads, s_ft.comp_ms, s_ft.comp_max, s_pbc_hits, s_pbc_misses, s_pbc_refused);
+    warm_log();
     if (nv2a_pb_cost_on) {
         fprintf(stderr, LOGP "present #%llu: vertex streams a flip: %.1f one copy (%.1f with"
                 " inputs decoded after it), %.1f packed, %.1f constant only; %.0f vertices (%.0f KB) for %.0f indices\n",
@@ -5002,6 +5560,7 @@ static void loss_rebuild(const char *why)
     s_gpu_stuck = 0;
     fprintf(stderr, LOGP "context lost (%s) at flip %llu: %u drawn targets lost, making a new"
             " one\n", why, (unsigned long long)s_presents, lost_dirty);
+    warm_down();   /* its context shares with the old one: a new one at the next flip */
     gles_backend_objects_forget();
     if (!gles_host_recreate() || !base_objects()) {
         fprintf(stderr, LOGP "no new context: back to the CPU rasteriser\n");
@@ -5162,6 +5721,8 @@ static void gles_on_flip(uint32_t surface_offset, uint32_t pitch)
     opts_drop(1);
     if ((changed & NV2A_OPT_SCALE) && s_up && !s_failed && ready())
         scale_drop();
+    /* After the options: the list is queued at the settings drawn next. */
+    warm_flip();
 }
 
 /* ---- the 2D engine ------------------------------------------------------------------ */

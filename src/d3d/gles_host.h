@@ -11,9 +11,11 @@
  * reason and the run stays on the CPU rasteriser.
  *
  * The context is surfaceless (EGL_KHR_surfaceless_context), or current on a
- * 1x1 pbuffer where that is missing, and shares with nothing. Every call is
- * made on the thread that called gles_host_init (the NV2A ack thread, or a
- * test's main thread), except gles_host_caps, which only reads.
+ * 1x1 pbuffer where that is missing, and shares only with the warm-up's
+ * compile context (gles_host_share_*). Every call is made on the thread
+ * that called gles_host_init (the NV2A ack thread, or a test's main
+ * thread), except gles_host_caps, which only reads, and the share
+ * context's bind and unbind, which run on the compile thread.
  */
 #ifndef GLES_HOST_H
 #define GLES_HOST_H
@@ -75,6 +77,20 @@ void gles_host_force_loss(void);
 /* A new context after a loss, current on this thread, the caps read again.
  * Every GL name of the old one is gone. 0 when none can be made. */
 int  gles_host_recreate(void);
+
+/* ---- a second context for a compile thread (gles-warmup D1) ------------ *
+ *
+ * A context in the backend context's share group, so programs linked on
+ * another thread are the backend's to draw with. Made on the backend's
+ * thread, while its context is up; bound and released on the worker,
+ * surfaceless or on its own 1x1 pbuffer as the first one; freed on the
+ * backend's thread once the worker has released it (and before
+ * gles_host_recreate: a new context is a new share group). NULL when the
+ * driver will not make one. */
+void *gles_host_share_new(void);
+int   gles_host_share_bind(void *share);
+void  gles_host_share_unbind(void *share);
+void  gles_host_share_free(void *share);
 
 /* ---- clocks ---------------------------------------------------------- */
 

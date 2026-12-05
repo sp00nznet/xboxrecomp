@@ -342,6 +342,77 @@ int gles_host_recreate(void)
     return 1;
 }
 
+/* ---- the compile thread's context (gles-warmup D1) ------------------------ */
+
+struct gles_share {
+    EGLContext ctx;
+    EGLSurface pbuf;
+};
+
+void *gles_host_share_new(void)
+{
+    EGLint robust[] = {
+        EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0,
+        EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT, EGL_LOSE_CONTEXT_ON_RESET_EXT,
+        EGL_NONE
+    };
+    EGLint plain[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE };
+    struct gles_share *sh;
+
+    if (s_state <= 0 || s_lost || s_ctx == EGL_NO_CONTEXT)
+        return NULL;
+    if (!(sh = (struct gles_share *)calloc(1, sizeof *sh)))
+        return NULL;
+    /* EXT_create_context_robustness: contexts of one share group must ask
+     * for the same reset strategy, so this one asks as the first did. */
+    sh->ctx = eglCreateContext(s_dpy, s_cfg, s_ctx, s_caps.robust_ctx ? robust : plain);
+    sh->pbuf = EGL_NO_SURFACE;
+    if (sh->ctx == EGL_NO_CONTEXT) {
+        free(sh);
+        return NULL;
+    }
+    if (s_pbuf != EGL_NO_SURFACE) {
+        /* A pbuffer is current on one thread at a time: its own. */
+        static const EGLint pb[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        sh->pbuf = eglCreatePbufferSurface(s_dpy, s_cfg, pb);
+        if (sh->pbuf == EGL_NO_SURFACE) {
+            eglDestroyContext(s_dpy, sh->ctx);
+            free(sh);
+            return NULL;
+        }
+    }
+    return sh;
+}
+
+int gles_host_share_bind(void *share)
+{
+    struct gles_share *sh = (struct gles_share *)share;
+    if (!sh)
+        return 0;
+    /* The bound API is per thread. */
+    if (!eglBindAPI(EGL_OPENGL_ES_API))
+        return 0;
+    return eglMakeCurrent(s_dpy, sh->pbuf, sh->pbuf, sh->ctx) == EGL_TRUE;
+}
+
+void gles_host_share_unbind(void *share)
+{
+    (void)share;
+    eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglReleaseThread();
+}
+
+void gles_host_share_free(void *share)
+{
+    struct gles_share *sh = (struct gles_share *)share;
+    if (!sh)
+        return;
+    if (sh->pbuf != EGL_NO_SURFACE)
+        eglDestroySurface(s_dpy, sh->pbuf);
+    eglDestroyContext(s_dpy, sh->ctx);
+    free(sh);
+}
+
 uint64_t gles_host_now_us(void)
 {
     struct timespec ts;

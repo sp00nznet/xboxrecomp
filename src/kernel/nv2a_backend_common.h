@@ -2615,6 +2615,17 @@ struct nv2a_ps_key_var {
     uint32_t sraw;   /* the signed stages bound as the stock bytes, a bit each */
 };
 
+/* key[36]'s bits that come from the settings, not the game's state: render
+ * scale above 1, hor+ and render.snap_2d. A key without them names the same
+ * combiner setup at every setting (the GLES warm list, gles-warmup D3). */
+#define NV2A_PS_KEY_SETTINGS 7u
+static inline uint32_t nv2a_ps_key_settings(void)
+{
+    /* render.scale changes at run time: each scale class has its own text */
+    return (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
+         | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u);
+}
+
 static inline void nv2a_ps_key_build(uint32_t key[NV2A_PS_KEY_WORDS],
                                      const struct nv2a_pb_vsh *v,
                                      const struct nv2a_stage st[4],
@@ -2630,9 +2641,7 @@ static inline void nv2a_ps_key_build(uint32_t key[NV2A_PS_KEY_WORDS],
     key[33] = v->rc_fcw0;
     key[34] = v->rc_fcw1;
     key[35] = modes;
-    /* render.scale changes at run time: each scale class has its own text */
-    key[36] = (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
-            | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u)
+    key[36] = nv2a_ps_key_settings()
             | (var->w ? 8u : 0u)
             | (var->mag ? 16u : 0u)
             | (var->hex ? 32u : 0u)
