@@ -2674,13 +2674,14 @@ class Lifter:
         # x86 masks the count to five bits for every operand width, and C
         # leaves a shift of 32 or more undefined, so the mask is emitted on
         # every count, the immediate ones included.
-        cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+        cnt, count = self._shift_count(ops)
         expr = f"(uint32_t)({dst}) {c_op} {cnt}"
         decls = result = None
         if ops[0].type == "mem":
             # Read once, snapshot the computed value (_rmw_block).
             decls = f"uint32_t _d = {dst}, _r = (uint32_t)(_d) {c_op} {cnt};"
             dst, expr, result = "_d", "_r", "_r"
+        decls = self._with_count(count, decls)
         out = []
         if self.needs_cf:
             w = (_operand_width(ops[0]) or 4) * 8
@@ -2689,8 +2690,43 @@ class Lifter:
             bit = f"(({cnt}) - 1) & 31u" if c_op == ">>" else f"({w} - ({cnt})) & 31u"
             out.append(f"if ({cnt}) _cf = (int)(((uint32_t)({dst}) >> ({bit})) & 1u);")
         out.append(_fmt_operand_write(ops[0], expr))
-        out.append(self._result_snapshot(ops, "shift", value=result))
+        out.append(self._count_guarded(
+            count, self._result_snapshot(ops, "shift", value=result)))
         return self._rmw_block(decls, out) if decls else out
+
+    @staticmethod
+    def _shift_count(ops):
+        """The masked count of shl/shr/sar, and its run-time load if any.
+
+        x86 leaves every flag alone on a masked count of zero, so a shift by
+        cl that comes to 0 at run time must not replace the snapshot an
+        earlier flag setter left behind. The snapshot was written
+        unconditionally. This keeps the snapshot STATE only: a consumer is
+        still decoded at lift time with the shift as its setter, so it reads
+        the kept state right only when the earlier setter also left its
+        result in _fa (and/or/xor/sub/inc/dec before jz/js), never a cmp's
+        lhs-against-rhs; shld/shrd share that gap. shld/shrd already keep theirs inside the count guard,
+        and these follow them: the count is taken into _c before the write,
+        since `shl ecx, cl` replaces the count with the result and a guard
+        that re-read cl after the write would test the wrong value.
+
+        An immediate count is known at lift time and stays inline. Returns
+        (the C count, the declaration of _c or None).
+        """
+        cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+        if ops[1].type == "imm":
+            return cnt, None
+        return "_c", f"uint32_t _c = {cnt};"
+
+    @staticmethod
+    def _with_count(count, decls):
+        if count is None:
+            return decls
+        return f"{count} {decls}" if decls else count
+
+    @staticmethod
+    def _count_guarded(count, snap):
+        return f"if (_c) {{ {snap} }}" if count else snap
 
     def _lift_sar(self, insn, ops):
         """Arithmetic shift right, at the operand's own width.
@@ -2723,7 +2759,7 @@ class Lifter:
         if len(ops) < 2:
             return ["/* sar: bad operands */"]
         dst = _fmt_operand_read(ops[0])
-        cnt = f"(({_fmt_operand_read(ops[1])}) & 31u)"
+        cnt, count = self._shift_count(ops)
         width = (_operand_width(ops[0]) or 4) * 8
         load = decls = result = None
         if ops[0].type == "mem":
@@ -2734,11 +2770,13 @@ class Lifter:
         if load:
             decls = f"uint32_t _d = {load}, _r = {expr};"
             expr = result = "_r"
+        decls = self._with_count(count, decls)
         out = []
         if self.needs_cf:
             out.append(f"if ({cnt}) _cf = (int)(((uint32_t)({signed}) >> ((({cnt}) - 1) & 31u)) & 1);")
         out.append(_fmt_operand_write(ops[0], expr))
-        out.append(self._result_snapshot(ops, "sar", value=result))
+        out.append(self._count_guarded(
+            count, self._result_snapshot(ops, "sar", value=result)))
         return self._rmw_block(decls, out) if decls else out
 
     def _lift_rotate_carry(self, insn, ops, m):
