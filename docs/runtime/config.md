@@ -197,6 +197,7 @@ the stock settings, `present.pacing = "spin"` included.
 | `textures.text` | string | `"on"`, `"off"`: the pack's baked-text entries | `"on"` | `RECOMP_TEXTURES_TEXT` |
 | `textures.world` | string | `"on"`, `"off"`: the pack's world entries (version 3) | `"on"` | `RECOMP_TEXTURES_WORLD` |
 | `textures.edits` | string | an edit pack layered over `textures.pack` ([texture-pack.md](../formats/texture-pack.md), "Edit pack"): its entries replace the pack's of the same hash and add new ones; resolved as `textures.pack`; ignored without a pack | none | `RECOMP_TEXTURES_EDITS` |
+| `textures.stock` | string | a stock transcode cache ([texture-pack.md](../formats/texture-pack.md), "Stock transcode cache"): the game's own textures re-encoded as ASTC for a GPU without BC, uploaded by the GLES backend in place of the CPU decode; resolved as `textures.pack`; independent of the pack and its switches | none | `RECOMP_TEXTURES_STOCK` |
 | `textures.glyphs` | string | a glyph file ([glyph-pages.md](../formats/glyph-pages.md), built by `xbr enhance glyphs`): the glyph-cache pages a game writes as it runs drawn at `render.scale`; resolved as `textures.pack`; independent of the pack | none | `RECOMP_TEXTURES_GLYPHS` |
 | `textures.detile` | string | `"on"`, `"off"`: hex-tile sampling of the world entries the pack marks (version 4) | `"off"` | `RECOMP_TEXTURES_DETILE` |
 | `audio.volume` | int | the master volume, 0 to 100 percent, applied once to the final mix before the host output (SDL, XAudio2, waveOut) and the WAV dump, after the DSP and the software mixer, so every path takes it. The gain is the square of the fraction, close to how loudness is heard: 50 is -12 dB, 0 is silence. At 100 no sample is touched, so the stock output is bit-identical. Live from the menu's Audio page in 5% steps | `100` | `RECOMP_AUDIO_VOLUME` |
@@ -935,6 +936,21 @@ declares `OriginalSize` in its uniform block) is not a read.
   startup and kept: the menu's picker layers it over the pack it loads
   (`[ENHANCE] textures.edits live: ...`). The golden check fails a run
   whose edit pack loaded, as it does a pack.
+- **`textures.stock = "<file>"`.** The stock transcode cache
+  ([texture-pack.md](../formats/texture-pack.md), "Stock transcode cache";
+  `xbr enhance textures stock`): the game's own DXT textures as ASTC, at
+  their own size. On a GPU without BC (a Mali phone) the GLES backend
+  uploads a hit's blocks instead of decoding the texture to RGBA8 on the
+  CPU, a quarter of the bytes or less in video memory and in each sample;
+  a miss, and every other backend, decodes as before. Unset (the default)
+  is stock: nothing is opened or logged. Set, a line follows the pack's:
+  `[ENHANCE] textures.stock=<v> (N entries; v7; ASTC a 4x4, b 5x5, c 6x6,
+  d 8x8)`, or `[ENHANCE] textures.stock=<v>: <reason> (<resolved>);
+  textures decoded as stock`. The GLES backend's 300-flip line counts its
+  hits (`textures.stock N hits (M by level 0), U ASTC uploads (X MB), R
+  refused`); a GPU without ASTC says so once and decodes. The key is read
+  at startup. The golden check fails a run whose cache loaded: ASTC is
+  lossy.
 - **`textures.glyphs = "<file>"`.** Text a game draws as it runs (each
   new character's bitmap copied into the next cell of a texture page, each
   character on screen a quad over its cell) has no fixed bytes, so no pack

@@ -73,6 +73,7 @@
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_tex_pack.h"
 #include "nv2a_census.h"
 #include "nv2a_pb_cost.h"
 #include "shader_cache.h"
@@ -153,6 +154,9 @@ static uint64_t s_presents, s_clears, s_draws, s_draws_skipped, s_draws_prog,
                 s_pitch_alias_binds, s_compile_errors, s_vs_compiled, s_fs_compiled,
                 s_progs_linked, s_ring_waits, s_losses, s_window_presents,
                 s_draws_stretch;   /* hor+: batches placed off-centre (nv2a_aspect_place) */
+/* textures.stock: uploads from the transcode cache, their payload bytes, and
+ * entries found but not uploaded (no ASTC, a footprint or size refused). */
+static uint64_t s_stock_uploads, s_stock_bytes, s_stock_refused;
 
 static void gles_backend_objects_forget(void);
 
@@ -987,22 +991,31 @@ static void gl_errors_clear(void)
 }
 
 /* An RGBA8 texture holding BGRA bytes (D4): the R and B swizzle. */
-static GLuint tex_new(GLenum tgt, uint32_t w, uint32_t h, uint32_t levels)
+/* `fmt` storage; the A8R8G8B8 texels (fmt GL_RGBA8) are BGRA bytes, read
+ * back in order by the swizzle, while a compressed payload is RGBA. */
+static GLuint tex_new_fmt(GLenum tgt, uint32_t w, uint32_t h, uint32_t levels, GLenum fmt)
 {
     GLuint t = 0;
     gl_errors_clear();
     glGenTextures(1, &t);
     st_unit(UNIT_UPLOAD);
     glBindTexture(tgt, t);
-    glTexStorage2D(tgt, (GLsizei)levels, GL_RGBA8, (GLsizei)w, (GLsizei)h);
-    glTexParameteri(tgt, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
-    glTexParameteri(tgt, GL_TEXTURE_SWIZZLE_B, GL_RED);
+    glTexStorage2D(tgt, (GLsizei)levels, fmt, (GLsizei)w, (GLsizei)h);
+    if (fmt == GL_RGBA8) {
+        glTexParameteri(tgt, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+        glTexParameteri(tgt, GL_TEXTURE_SWIZZLE_B, GL_RED);
+    }
     GLCK(GK_UPLOAD, 5);
     if (glGetError() != GL_NO_ERROR) {
         glDeleteTextures(1, &t);
         return 0;
     }
     return t;
+}
+
+static GLuint tex_new(GLenum tgt, uint32_t w, uint32_t h, uint32_t levels)
+{
+    return tex_new_fmt(tgt, w, h, levels, GL_RGBA8);
 }
 
 /* twin of nv2a_pb_metal.m rt_texture_new: the texture and its framebuffer,
@@ -1711,13 +1724,95 @@ static int tex_decode_guest(const Stage *t, uint32_t faces)
     return 1;
 }
 
-/* twin of nv2a_pb_metal.m tex_upload_body: the guest's texels (no pack on
- * gles, P6). */
-static GLuint tex_upload(const Stage *t, int cube)
+/* The GL format of an ASTC footprint's side, 0 for none. */
+static GLenum astc_format(uint32_t side)
+{
+    switch (side) {
+    case 4:  return GL_COMPRESSED_RGBA_ASTC_4x4;
+    case 5:  return GL_COMPRESSED_RGBA_ASTC_5x5;
+    case 6:  return GL_COMPRESSED_RGBA_ASTC_6x6;
+    case 8:  return GL_COMPRESSED_RGBA_ASTC_8x8;
+    default: return 0;
+    }
+}
+
+/* The stock transcode cache's entry for t (textures.stock), uploaded as its
+ * ASTC blocks: no CPU decode, and a quarter of the RGBA8 bytes or less in
+ * video memory and per sample. The guest's own levels, at most: a level-0
+ * entry carries the file's whole chain, and the draw may bind fewer. 0 when
+ * there is none, or it cannot go up (the guest texels then do). */
+static GLuint tex_stock(const Stage *t, uint64_t hash)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    struct nv2a_tex_pack_entry *e;
+    const uint8_t *p;
+    GLenum fmt;
+    GLuint tex;
+    uint32_t l, levels;
+    size_t bytes = 0;
+
+    if (!gles_host_caps()->astc) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, LOGP "textures.stock: this GPU has no ASTC; the guest's textures"
+                                 " are decoded as without it\n");
+        return 0;
+    }
+    if (!(e = nv2a_stage_stock_find(mem, t, hash)))
+        return 0;
+    fmt = e->bc == XRTP_BC_ASTC ? astc_format(e->astc) : 0;
+    if (!fmt || (int)e->width > gles_host_caps()->max_tex
+            || (int)e->height > gles_host_caps()->max_tex
+            || !(p = (const uint8_t *)nv2a_tex_pack_texels(e))) {
+        s_stock_refused++;
+        return 0;
+    }
+    /* find_stock passed over a shorter chain than the guest binds, so this
+     * is the guest's own count; a longer one goes up cut to it. */
+    levels = e->levels < t->levels ? e->levels : t->levels;
+    if (!levels)
+        levels = 1;
+    tex = tex_new_fmt(GL_TEXTURE_2D, e->width, e->height, levels, fmt);
+    if (tex) {
+        for (l = 0; l < levels; l++) {
+            uint32_t w = nv2a_tex_level_dim(e->width, l), h = nv2a_tex_level_dim(e->height, l);
+            size_t n = (size_t)((w + e->astc - 1u) / e->astc) * ((h + e->astc - 1u) / e->astc)
+                       * 16u;
+            glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)l, 0, 0, (GLsizei)w, (GLsizei)h, fmt,
+                                      (GLsizei)n, p);
+            p += n;
+            bytes += n;
+        }
+        GLCK(GK_UPLOAD, levels);
+        if (glGetError() != GL_NO_ERROR) {
+            tex_delete(tex);
+            tex = 0;
+        }
+    }
+    nv2a_tex_pack_release(e);
+    if (!tex) {
+        s_stock_refused++;
+        return 0;
+    }
+    s_stock_uploads++;
+    s_stock_bytes += bytes;
+    return tex;
+}
+
+/* twin of nv2a_pb_metal.m tex_upload_body: the guest's texels, or the stock
+ * transcode cache's blocks (no HD pack on gles yet, P6). */
+static GLuint tex_upload(const Stage *t, int cube, uint64_t hash)
 {
     GLuint tex;
     uint32_t faces = cube ? 6u : 1u;
     s_up_biased = 0;
+    /* Unsigned RGB only: the signed bias and raw YUV work on decoded
+     * texels. */
+    if (!cube && !s_tex_sgn && nv2a_tex_pack_stock_count() && (tex = tex_stock(t, hash))) {
+        s_tex_uploads++;
+        nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
+        return tex;
+    }
     if (!tex_decode_guest(t, faces))
         return 0;
     nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(t->width, t->height, t->levels) * faces,
@@ -1803,7 +1898,7 @@ static GLuint tex_bind_body(const Stage *t, int cube)
             s_tex_rehash++;
             e->gen = g->flips;
             if (h != e->hash) {
-                GLuint nt = tex_upload(t, cube);
+                GLuint nt = tex_upload(t, cube, h);
                 s_tex_changed++;
                 if (!nt)
                     return s_black;
@@ -1820,7 +1915,7 @@ static GLuint tex_bind_body(const Stage *t, int cube)
         tex_delete(e->tex);
         e->tex = 0;
         e->live = 0;
-        nt = tex_upload(t, cube);
+        nt = tex_upload(t, cube, h);
         if (!nt)
             return s_black;
         e->offset = t->offset;
@@ -4861,6 +4956,15 @@ static void flip_log(uint32_t surface_offset, RenderTarget *rt)
             (unsigned long long)s_losses);
     glc0 = s_glc;
     glk_log(s_presents == 1 ? 1.0 : 300.0);
+    if (nv2a_tex_pack_stock_count())
+        fprintf(stderr, LOGP "present #%llu: textures.stock %llu hits (%llu by level 0),"
+                " %llu ASTC uploads (%.1f MB), %llu refused, %llu short chains decoded\n",
+                (unsigned long long)s_presents,
+                (unsigned long long)nv2a_tex_pack_stock_hits(),
+                (unsigned long long)nv2a_tex_pack_stock_top_hits(),
+                (unsigned long long)s_stock_uploads, (double)s_stock_bytes / 1048576.0,
+                (unsigned long long)s_stock_refused,
+                (unsigned long long)nv2a_tex_pack_stock_short());
     if (s_blits_gpu || s_blits_guest)
         fprintf(stderr, LOGP "present #%llu: 2D blits %llu target copies, %llu in guest"
                 " memory\n", (unsigned long long)s_presents, (unsigned long long)s_blits_gpu,

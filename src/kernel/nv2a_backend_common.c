@@ -1497,6 +1497,26 @@ struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struc
     return e;
 }
 
+struct nv2a_tex_pack_entry *nv2a_stage_stock_find(const uint8_t *mem, const struct nv2a_stage *t,
+                                                  uint64_t hash)
+{
+    struct nv2a_tex_pack_entry *e;
+    uint64_t top;
+    if (!nv2a_tex_pack_stock_count() || t->cube || t->color == NV2A_TEX_P8
+            || !(d3d8_format_dxt_block_bytes(t->color) || d3d8_format_is_swizzled(t->color)))
+        return NULL;
+    if ((e = nv2a_tex_pack_find_stock(hash, t->width, t->height, t->levels)) != NULL)
+        return e;
+    /* The cache is built from the game's files, so most of its keys are
+     * level 0's: the rebuilt small levels are the same story as the pack's
+     * (nv2a_stage_pack_find). */
+    if (nv2a_tex_pack_exact_only() || !(top = nv2a_stage_top_hash(mem, t)))
+        return NULL;
+    if ((e = nv2a_tex_pack_find_stock(top, t->width, t->height, t->levels)) != NULL)
+        nv2a_tex_pack_count_stock_top_hit();
+    return e;
+}
+
 const uint32_t *nv2a_stage_pack_texels(const uint8_t *mem, const struct nv2a_stage *t,
                                        struct nv2a_tex_pack_entry *e)
 {

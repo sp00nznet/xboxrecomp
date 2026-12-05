@@ -305,6 +305,34 @@ static void load_tex_pack(const struct nv2a_host_opts *o)
                 nv2a_tex_pack_blend_count());
 }
 
+/* textures.stock (nv2a_tex_pack_load_stock), resolved as textures.pack:
+ * the game's own textures re-encoded for a GPU without the guest's codec
+ * (ASTC for a phone without BC), at their own size. Independent of the
+ * pack and its switches; only the GLES backend reads it. Unset, nothing is
+ * opened or said. */
+static void load_tex_stock(void)
+{
+    const char *v = enhance_cfg_string("textures.stock", "");
+    char path[1024], err[128];
+    int n;
+
+    if (!xbox_enhance_pack_path(v, path, sizeof path)) {
+        nv2a_tex_pack_unload_stock();
+        return;
+    }
+    n = nv2a_tex_pack_load_stock(path, err, sizeof err);
+    if (n < 0)
+        fprintf(stderr, LOGP "textures.stock=%s: %s (%s); textures decoded as stock\n", v, err,
+                path);
+    else
+        fprintf(stderr, LOGP "textures.stock=%s (%d entries; v%u; ASTC %u 4x4, %u 5x5, %u 6x6,"
+                " %u 8x8)\n", v, n, nv2a_tex_pack_stock_version(),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_4X4),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_5X5),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_6X6),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_8X8));
+}
+
 /* textures.glyphs (nv2a_glyph_pages.h), resolved as textures.pack: a
  * glyph file registers the provider that draws the game's glyph-cache
  * pages at render.scale; unset, or a file that fails, leaves the run
@@ -593,6 +621,7 @@ int xbox_enhance_init(const char *root, const char *title)
         break;
     }
     load_tex_pack(&o);
+    load_tex_stock();
     load_glyphs();
     load_ao();
     enhance_input_init();

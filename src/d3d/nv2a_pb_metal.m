@@ -1766,7 +1766,14 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
          * palette bound now. */
         struct nv2a_tex_pack_entry *pe = nv2a_stage_pack_find(mem, t, hash);
         const uint32_t *src = NULL;
-        if (pe && pe->bc && !s_bc) {
+        /* ASTC entries (pack v7) are for the GLES phones; Apple GPUs have
+         * ASTC too, but this backend does not upload it yet. */
+        if (pe && pe->bc == XRTP_BC_ASTC) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, LOGP "textures.pack: ASTC entries go up from the guest on"
+                                     " Metal\n");
+        } else if (pe && pe->bc && !s_bc) {
             static int said;
             if (!said++)
                 fprintf(stderr, LOGP "textures.pack: this GPU has no BC textures; BC1 and BC3"

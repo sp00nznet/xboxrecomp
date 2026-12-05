@@ -9,7 +9,7 @@
  * view, and a texture the game rewrites stops matching.
  *
  * File format (docs/formats/texture-pack.md), little-endian:
- *   header  "XRTP", u32 version (1 to 5), u32 count, u32 scale,
+ *   header  "XRTP", u32 version (1 to 7), u32 count, u32 scale,
  *           u64 index offset, v1: u64 reserved; v2: u32 text scale,
  *           u32 reserved; v3 to v5: u32 text scale, u32 classes
  *   index   count x 32 bytes, sorted by hash: u64 hash, u32 width,
@@ -66,7 +66,7 @@ extern "C" {
 #endif
 
 #define NV2A_TEX_PACK_MAGIC   "XRTP"
-#define NV2A_TEX_PACK_VERSION 6u   /* the newest read; 1 to 5 are read too */
+#define NV2A_TEX_PACK_VERSION 7u   /* the newest read; 1 to 6 are read too */
 #define NV2A_TEX_PACK_HDR     32u
 #define NV2A_TEX_PACK_ENTRY   32u
 #define NV2A_TEX_PACK_MAX_DIM 16384u   /* D3D11 and Metal texture limit */
@@ -120,15 +120,31 @@ extern "C" {
  * (nv2a_stage_lod). Meaningless on an entry of one level. */
 #define XRTP_FLAG_MIP_BLEND 0x100u
 #define XRTP_FLAGS_KNOWN_V6 (XRTP_FLAGS_KNOWN_V5 | XRTP_FLAG_MIP_BLEND)
+/* v7: the payload is ASTC LDR blocks, 16 bytes each, of the footprint in
+ * bits 10-12 (XRTP_ASTC_*), for GPUs with ASTC and no BC (Mali, Adreno,
+ * Apple): the stock transcode cache (textures.stock) holds these. Never
+ * with BC1, BC3 or recolour. The entry's sides need not be whole blocks:
+ * ASTC pads the last block of a row or column. A footprint field without
+ * the flag is refused. */
+#define XRTP_FLAG_ASTC        0x200u
+#define XRTP_ASTC_SHIFT       10u
+#define XRTP_ASTC_MASK        (0x7u << XRTP_ASTC_SHIFT)
+#define XRTP_ASTC_4X4         0u
+#define XRTP_ASTC_5X5         1u
+#define XRTP_ASTC_6X6         2u
+#define XRTP_ASTC_8X8         3u
+#define XRTP_FLAGS_KNOWN_V7 (XRTP_FLAGS_KNOWN_V6 | XRTP_FLAG_ASTC | XRTP_ASTC_MASK)
 
 /* nv2a_tex_pack_entry.bc: the payload's block format. */
 #define XRTP_BC_NONE 0
 #define XRTP_BC_1    1
 #define XRTP_BC_3    3
+#define XRTP_BC_ASTC 4   /* v7: ASTC blocks of nv2a_tex_pack_entry.astc texels a side */
 
 /* nv2a_tex_pack_entry.src: the file an entry was read from. */
 #define NV2A_TEX_PACK_BASE  0u
 #define NV2A_TEX_PACK_EDITS 1u
+#define NV2A_TEX_PACK_STOCK 2u   /* the stock transcode cache (textures.stock) */
 
 struct nv2a_tex_pack_entry {
     uint64_t  hash;
@@ -139,6 +155,7 @@ struct nv2a_tex_pack_entry {
     size_t    bytes;          /* of the payload: texels * 4, or the blocks */
     uint32_t  kind;           /* XRTP_KIND_* */
     int       bc;             /* XRTP_BC_*: the payload's block format */
+    uint32_t  astc;           /* XRTP_BC_ASTC: the block's side in texels (4, 5, 6 or 8) */
     uint32_t *data;           /* read on use; NULL until then or once freed */
     /* Read entries, most recently used first (the resident budget). */
     struct nv2a_tex_pack_entry *lru_prev, *lru_next;
@@ -203,6 +220,50 @@ unsigned nv2a_tex_pack_text_scale(void);
 size_t nv2a_tex_pack_bc3_bytes(uint32_t w, uint32_t h, uint32_t levels);
 /* Bytes of a BC1 payload: 8 per 4x4 block. */
 size_t nv2a_tex_pack_bc1_bytes(uint32_t w, uint32_t h, uint32_t levels);
+/* Bytes of an ASTC payload of `side` x `side` blocks: 16 per block, each
+ * level's last row and column of blocks padded. */
+size_t nv2a_tex_pack_astc_bytes(uint32_t w, uint32_t h, uint32_t levels, uint32_t side);
+/* The side of an XRTP_ASTC_* footprint, 0 for one this reader does not
+ * define. */
+uint32_t nv2a_tex_pack_astc_side(uint32_t footprint);
+
+/* ---- The stock transcode cache (textures.stock) ---------------------------
+ *
+ * A file of this same format whose entries are the game's own textures at
+ * their own size, re-encoded for a GPU that cannot sample the guest's
+ * format: DXT on a GPU without BC (a Mali phone), as ASTC. The backend
+ * otherwise decodes such a texture to A8R8G8B8 on the CPU at every upload;
+ * an entry goes up as it is, a quarter of the bytes or less, and is sampled
+ * from a compressed texture. It is the guest's texture in another codec,
+ * not a replacement: it answers only where textures.pack and textures.edits
+ * have no entry, only at the guest's own size, and the pack switches (the
+ * pack and its kinds) do not touch it, since turning the HD world off must
+ * still leave the world drawn. It is loaded and unloaded apart from the
+ * pack, has its own hit counts, and shares the payload reads, the resident
+ * budget and the stale check (nv2a_tex_pack_texels, _release). Unloaded,
+ * nothing of it runs. */
+int nv2a_tex_pack_load_stock(const char *path, char *err, size_t errlen);
+void nv2a_tex_pack_unload_stock(void);
+unsigned nv2a_tex_pack_stock_count(void);
+unsigned nv2a_tex_pack_stock_version(void);
+/* Stock entries of an ASTC footprint (XRTP_ASTC_*), for the log line. */
+unsigned nv2a_tex_pack_stock_astc_count(uint32_t footprint);
+/* The stock entry for a texel hash at exactly guest_w x guest_h, or NULL.
+ * Counts a stock hit. A recolour entry is never returned. An entry with
+ * fewer levels than the guest binds (guest_levels; 0 is taken as 1) is not
+ * returned either and is counted as short: uploading it would cut the
+ * guest's mip chain, and the far minification would sample a larger level
+ * than stock, aliasing where the guest's own chain filters. That happens
+ * when a level-0 key of a one-level file matches a mipped upload, or the
+ * CLI kept fewer levels than the load builds. */
+struct nv2a_tex_pack_entry *nv2a_tex_pack_find_stock(uint64_t hash, uint32_t guest_w,
+                                                     uint32_t guest_h, uint32_t guest_levels);
+uint64_t nv2a_tex_pack_stock_hits(void);
+/* Stock entries passed over for a short chain (find_stock). */
+uint64_t nv2a_tex_pack_stock_short(void);
+/* Of those, the hits by the hash of level 0 alone (nv2a_stage_stock_find). */
+uint64_t nv2a_tex_pack_stock_top_hits(void);
+void nv2a_tex_pack_count_stock_top_hit(void);
 
 /* Turn the whole pack, or one kind of entry, off and on: find then
  * returns NULL for it, and the guest texture is uploaded as without a

@@ -2229,6 +2229,10 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
         /* The exact entry, else a P8 plane's recolour entry under the
          * palette bound now (into the pack's buffer, never s_texels). */
         pe = nv2a_stage_pack_find(mem, t, hash);
+        /* D3D11 has no ASTC (a pack v7 entry for GLES phones): the guest
+         * texels go up, the entry counted refused. */
+        if (pe && pe->bc == XRTP_BC_ASTC)
+            pe = NULL;
         if (pe && (src = nv2a_stage_pack_texels(mem, t, pe)) != NULL) {
             width = pe->width;
             height = pe->height;

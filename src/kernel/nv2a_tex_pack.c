@@ -99,12 +99,13 @@ static struct nv2a_tex_pack_entry *s_lru_head, *s_lru_tail;
 static size_t s_resident, s_resident_max = NV2A_TEX_PACK_RESIDENT_MAX;
 static int s_keep;        /* RECOMP_DEBUG=tex_pack_keep */
 static uint64_t s_freed;   /* payloads freed for the budget, for the trace */
-/* The files as loaded, the base and the edit pack (nv2a_tex_pack_entry.src).
+/* The files as loaded, the base, the edit pack and the stock transcode
+ * cache (nv2a_tex_pack_entry.src).
  * A payload is read later, at offsets checked against its file; a pack
  * rebuilt in place since then (a new `enhance hud` or repack while the game
  * runs) would give other bytes there, so a read from a file of another size
  * or mtime is refused and the guest texels go up instead. */
-#define PACK_FILES 2u
+#define PACK_FILES 3u
 static char     *s_path[PACK_FILES];
 static uint64_t  s_file_size[PACK_FILES];
 static long long s_file_mtime[PACK_FILES];
@@ -115,6 +116,12 @@ static char     *s_edits_want;
 static int       s_edits_loaded;
 static unsigned  s_edits_count, s_edits_replaced;
 static char      s_edits_err[128];
+/* The stock transcode cache (nv2a_tex_pack_load_stock): an index of its
+ * own, loaded and unloaded apart from the pack's. */
+static struct nv2a_tex_pack_entry *s_stock;
+static unsigned  s_stock_count, s_stock_version;
+static unsigned  s_stock_astc[4];
+static uint64_t  s_stock_hits, s_stock_top_hits, s_stock_short;
 
 /* What find matches: bit k for kind k, PACK_ON for the whole pack.
  * Kept across unload and load, since the toggles belong to the player,
@@ -206,22 +213,57 @@ size_t nv2a_tex_pack_bc1_bytes(uint32_t w, uint32_t h, uint32_t levels)
     return block_bytes(w, h, levels, 8u);
 }
 
+uint32_t nv2a_tex_pack_astc_side(uint32_t footprint)
+{
+    static const uint32_t side[4] = {4u, 5u, 6u, 8u};
+    return footprint < 4u ? side[footprint] : 0u;
+}
+
+size_t nv2a_tex_pack_astc_bytes(uint32_t w, uint32_t h, uint32_t levels, uint32_t side)
+{
+    size_t n = 0;
+    uint32_t l;
+    if (!side)
+        return 0;
+    for (l = 0; l < levels; l++) {
+        n += (size_t)((w + side - 1u) / side) * ((h + side - 1u) / side) * 16u;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    return n;
+}
+
 static void fail(char *err, size_t errlen, const char *msg)
 {
     if (err && errlen)
         snprintf(err, errlen, "%s", msg);
 }
 
+static void lru_unlink(struct nv2a_tex_pack_entry *e);
+
+/* Frees the held payloads of n entries, out of the LRU and the resident
+ * bytes, so the other index's held entries stay as they are. */
+static void drop_entries(struct nv2a_tex_pack_entry *entries, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < n; i++) {
+        struct nv2a_tex_pack_entry *e = &entries[i];
+        if (e->data) {
+            lru_unlink(e);
+            s_resident -= e->bytes;
+            free(e->data);
+        }
+        free(e->pal);
+    }
+    free(entries);
+}
+
 void nv2a_tex_pack_unload(void)
 {
     unsigned i;
-    for (i = 0; i < s_count; i++) {
-        free(s_entries[i].data);
-        free(s_entries[i].pal);
-    }
-    free(s_entries);
+    drop_entries(s_entries, s_count);
     s_entries = NULL;
-    for (i = 0; i < PACK_FILES; i++) {
+    for (i = 0; i < NV2A_TEX_PACK_STOCK; i++) {
         free(s_path[i]);
         s_path[i] = NULL;
         s_file_size[i] = 0;
@@ -231,9 +273,6 @@ void nv2a_tex_pack_unload(void)
     s_edits_loaded = 0;
     s_edits_count = s_edits_replaced = 0;
     s_edits_err[0] = 0;
-    s_lru_head = s_lru_tail = NULL;
-    s_resident = 0;
-    s_freed = 0;
     s_count = 0;
     s_scale = 0;
     s_text_scale = 0;
@@ -243,9 +282,17 @@ void nv2a_tex_pack_unload(void)
     s_detile_count = 0;
     s_recolour_count = 0;
     s_blend_count = 0;
+    s_resident -= s_recolour_cap * 4u;
     free(s_recolour_buf);
     s_recolour_buf = NULL;
     s_recolour_cap = 0;
+    /* The stock cache's payloads stay held; with none loaded the budget
+     * restarts from zero, as before it existed. */
+    if (!s_stock_count) {
+        s_lru_head = s_lru_tail = NULL;
+        s_resident = 0;
+        s_freed = 0;
+    }
     s_volatile = 0;
     s_rc_set = 0;
     s_bc3_count = 0;
@@ -330,6 +377,9 @@ static int pack_parse(const char *path, unsigned src, struct pack_file *out, cha
     } else if (version == 6u) {
         known = XRTP_FLAGS_KNOWN_V6;
         kinds_read = 4u;
+    } else if (version == 7u) {
+        known = XRTP_FLAGS_KNOWN_V7;
+        kinds_read = 4u;
     }
     if (version < 1u || version > NV2A_TEX_PACK_VERSION)
         why = "unsupported pack version";
@@ -394,8 +444,16 @@ static int pack_parse(const char *path, unsigned src, struct pack_file *out, cha
             why = "detile mark on a non-world entry";
         else if ((e->flags & XRTP_FLAG_BC3) && (e->flags & XRTP_FLAG_BC1))
             why = "entry with two block formats";
+        else if ((e->flags & XRTP_FLAG_ASTC) && (e->flags & (XRTP_FLAG_BC3 | XRTP_FLAG_BC1)))
+            why = "entry with two block formats";
+        else if (!(e->flags & XRTP_FLAG_ASTC) && (e->flags & XRTP_ASTC_MASK))
+            why = "ASTC footprint without an ASTC payload";
+        else if ((e->flags & XRTP_FLAG_ASTC)
+                 && !nv2a_tex_pack_astc_side((e->flags & XRTP_ASTC_MASK) >> XRTP_ASTC_SHIFT))
+            why = "entry with an unknown ASTC footprint";
         /* Index pairs are per texel: a block format would blend indices. */
-        else if ((e->flags & XRTP_FLAG_RECOLOUR) && (e->flags & (XRTP_FLAG_BC3 | XRTP_FLAG_BC1)))
+        else if ((e->flags & XRTP_FLAG_RECOLOUR)
+                 && (e->flags & (XRTP_FLAG_BC3 | XRTP_FLAG_BC1 | XRTP_FLAG_ASTC)))
             why = "recolour entry with a block format";
         /* D3D11 refuses a block-compressed texture whose top level is not
          * whole blocks; the CLI writes blocks only for such sizes. */
@@ -406,10 +464,16 @@ static int pack_parse(const char *path, unsigned src, struct pack_file *out, cha
         else {
             e->kind = e->flags & XRTP_KIND_MASK;
             e->bc = (e->flags & XRTP_FLAG_BC3) ? XRTP_BC_3
-                  : (e->flags & XRTP_FLAG_BC1) ? XRTP_BC_1 : XRTP_BC_NONE;
+                  : (e->flags & XRTP_FLAG_BC1) ? XRTP_BC_1
+                  : (e->flags & XRTP_FLAG_ASTC) ? XRTP_BC_ASTC : XRTP_BC_NONE;
+            e->astc = e->bc == XRTP_BC_ASTC
+                    ? nv2a_tex_pack_astc_side((e->flags & XRTP_ASTC_MASK) >> XRTP_ASTC_SHIFT)
+                    : 0u;
             e->texels = level_texels(e->width, e->height, e->levels);
             e->bytes = e->bc == XRTP_BC_3 ? nv2a_tex_pack_bc3_bytes(e->width, e->height, e->levels)
                      : e->bc == XRTP_BC_1 ? nv2a_tex_pack_bc1_bytes(e->width, e->height, e->levels)
+                     : e->bc == XRTP_BC_ASTC
+                         ? nv2a_tex_pack_astc_bytes(e->width, e->height, e->levels, e->astc)
                      :                      e->texels * 4u;
             if (e->offset < NV2A_TEX_PACK_HDR || e->offset > (uint64_t)size
                     || (uint64_t)e->bytes > (uint64_t)size - e->offset)
@@ -690,18 +754,19 @@ uint32_t nv2a_tex_pack_gen(void)
     return atomic_load_explicit(&s_gen, memory_order_relaxed);
 }
 
-/* The entry for (hash, aspect) whatever the switches say. */
-static struct nv2a_tex_pack_entry *lookup(uint64_t hash, uint32_t guest_w, uint32_t guest_h)
+/* The entry of a sorted index for (hash, aspect). */
+static struct nv2a_tex_pack_entry *lookup_in(struct nv2a_tex_pack_entry *entries, unsigned n,
+                                             uint64_t hash, uint32_t guest_w, uint32_t guest_h)
 {
-    unsigned lo = 0, hi = s_count;
+    unsigned lo = 0, hi = n;
     while (lo < hi) {
         unsigned mid = lo + (hi - lo) / 2;
-        if (s_entries[mid].hash < hash)
+        if (entries[mid].hash < hash)
             lo = mid + 1;
-        else if (s_entries[mid].hash > hash)
+        else if (entries[mid].hash > hash)
             hi = mid;
         else {
-            struct nv2a_tex_pack_entry *e = &s_entries[mid];
+            struct nv2a_tex_pack_entry *e = &entries[mid];
             /* The hash covers the bytes, not the shape: a 64x16 and a 32x32
              * texture of the same bytes (a uniform fill) hash alike, so an
              * entry of another aspect is some other texture. */
@@ -711,6 +776,115 @@ static struct nv2a_tex_pack_entry *lookup(uint64_t hash, uint32_t guest_w, uint3
         }
     }
     return NULL;
+}
+
+/* The pack's entry for (hash, aspect) whatever the switches say. */
+static struct nv2a_tex_pack_entry *lookup(uint64_t hash, uint32_t guest_w, uint32_t guest_h)
+{
+    return lookup_in(s_entries, s_count, hash, guest_w, guest_h);
+}
+
+/* ---- The stock transcode cache ------------------------------------------ */
+
+void nv2a_tex_pack_unload_stock(void)
+{
+    if (!s_stock && !s_path[NV2A_TEX_PACK_STOCK])
+        return;
+    drop_entries(s_stock, s_stock_count);
+    s_stock = NULL;
+    free(s_path[NV2A_TEX_PACK_STOCK]);
+    s_path[NV2A_TEX_PACK_STOCK] = NULL;
+    s_file_size[NV2A_TEX_PACK_STOCK] = 0;
+    s_file_mtime[NV2A_TEX_PACK_STOCK] = 0;
+    s_file_changed[NV2A_TEX_PACK_STOCK] = 0;
+    s_stock_count = 0;
+    s_stock_version = 0;
+    memset(s_stock_astc, 0, sizeof s_stock_astc);
+    s_stock_hits = 0;
+    s_stock_top_hits = 0;
+    s_stock_short = 0;
+    /* Uploads it served go up again, from the guest. */
+    bump_gen();
+}
+
+int nv2a_tex_pack_load_stock(const char *path, char *err, size_t errlen)
+{
+    struct pack_file f;
+    unsigned i;
+
+    nv2a_tex_pack_unload_stock();
+    if (pack_parse(path, NV2A_TEX_PACK_STOCK, &f, err, errlen) < 0)
+        return -1;
+    s_path[NV2A_TEX_PACK_STOCK] = dup_str(path);
+    if (!s_path[NV2A_TEX_PACK_STOCK]) {
+        free(f.entries);
+        fail(err, errlen, "out of memory");
+        return -1;
+    }
+    for (i = 0; i < f.count; i++)
+        if (f.entries[i].bc == XRTP_BC_ASTC)
+            s_stock_astc[(f.entries[i].flags & XRTP_ASTC_MASK) >> XRTP_ASTC_SHIFT]++;
+    s_stock = f.entries;
+    s_stock_count = f.count;
+    s_stock_version = f.version;
+    s_file_size[NV2A_TEX_PACK_STOCK] = f.size;
+    s_file_mtime[NV2A_TEX_PACK_STOCK] = f.mtime;
+    bump_gen();
+    return (int)f.count;
+}
+
+unsigned nv2a_tex_pack_stock_count(void)
+{
+    return s_stock_count;
+}
+
+unsigned nv2a_tex_pack_stock_version(void)
+{
+    return s_stock_version;
+}
+
+unsigned nv2a_tex_pack_stock_astc_count(uint32_t footprint)
+{
+    return footprint < 4u ? s_stock_astc[footprint] : 0u;
+}
+
+/* At the guest's own size only: a stock entry is the guest texture in
+ * another codec, and the samplers keep the guest's levels and clamps. */
+struct nv2a_tex_pack_entry *nv2a_tex_pack_find_stock(uint64_t hash, uint32_t guest_w,
+                                                     uint32_t guest_h, uint32_t guest_levels)
+{
+    struct nv2a_tex_pack_entry *e;
+    if (!s_stock_count)
+        return NULL;
+    e = lookup_in(s_stock, s_stock_count, hash, guest_w, guest_h);
+    if (!e || e->width != guest_w || e->height != guest_h || (e->flags & XRTP_FLAG_RECOLOUR))
+        return NULL;
+    if (e->levels < (guest_levels ? guest_levels : 1u)) {
+        s_stock_short++;
+        return NULL;
+    }
+    s_stock_hits++;
+    return e;
+}
+
+uint64_t nv2a_tex_pack_stock_short(void)
+{
+    return s_stock_short;
+}
+
+uint64_t nv2a_tex_pack_stock_hits(void)
+{
+    return s_stock_hits;
+}
+
+uint64_t nv2a_tex_pack_stock_top_hits(void)
+{
+    return s_stock_top_hits;
+}
+
+void nv2a_tex_pack_count_stock_top_hit(void)
+{
+    s_stock_top_hits++;
 }
 
 /* A plane hash and a full hash are both nv2a_tex_hash values, so one could
@@ -927,7 +1101,8 @@ static void read_failed(const struct nv2a_tex_pack_entry *e)
 {
     static unsigned said;
     if (said++ < 4)
-        fprintf(stderr, "[ENHANCE] textures.pack: cannot read entry %016llX from %s\n",
+        fprintf(stderr, "[ENHANCE] textures.%s: cannot read entry %016llX from %s\n",
+                e->src == NV2A_TEX_PACK_STOCK ? "stock" : "pack",
                 (unsigned long long)e->hash,
                 e->src < PACK_FILES && s_path[e->src] ? s_path[e->src] : "?");
 }
@@ -962,7 +1137,8 @@ const uint32_t *nv2a_tex_pack_texels(struct nv2a_tex_pack_entry *e)
                 || mtime != s_file_mtime[e->src]) {
             fprintf(stderr, "[ENHANCE] textures.%s: %s changed since it was loaded; "
                             "entries not held go up from the guest until it is loaded again\n",
-                    e->src == NV2A_TEX_PACK_EDITS ? "edits" : "pack", s_path[e->src]);
+                    e->src == NV2A_TEX_PACK_EDITS   ? "edits"
+                    : e->src == NV2A_TEX_PACK_STOCK ? "stock" : "pack", s_path[e->src]);
             s_file_changed[e->src] = 1;
             fclose(f);
             return NULL;

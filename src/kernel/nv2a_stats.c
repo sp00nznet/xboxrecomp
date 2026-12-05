@@ -66,6 +66,8 @@ void nv2a_stats_read(struct nv2a_stats_snap *s, uint64_t now_ns)
     s->pack_top_hits = nv2a_tex_pack_top_hits();
     /* The total, not the ring: the ring is the walker's, unlocked. */
     s->pack_misses = nv2a_tex_pack_miss_total();
+    s->stock_hits = nv2a_tex_pack_stock_hits();
+    s->stock_top_hits = nv2a_tex_pack_stock_top_hits();
 
     /* The newest entries that ended within the last second. */
     for (i = 0; i < RING && i < n; i++) {

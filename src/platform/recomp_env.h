@@ -137,6 +137,7 @@ extern "C" {
     X(TEXTURES_PACK,     CONFIG, "RECOMP_TEXTURES_PACK",     NULL, "enhancements: textures.pack, a texture pack file (host-side texture replacements; unset = stock)") \
     X(TEXTURES_GLYPHS,   CONFIG, "RECOMP_TEXTURES_GLYPHS",   NULL, "enhancements: textures.glyphs, a glyph file (.xrgl, xboxrecomp-cli enhance glyphs): glyph-cache pages the game writes as it runs drawn at render.scale (unset = stock)") \
     X(TEXTURES_EDITS,    CONFIG, "RECOMP_TEXTURES_EDITS",    NULL, "enhancements: textures.edits, an edit pack layered over textures.pack (its entries win, new hashes added; unset = stock)") \
+    X(TEXTURES_STOCK,    CONFIG, "RECOMP_TEXTURES_STOCK",    NULL, "enhancements: textures.stock, a stock transcode cache (the game's own textures as ASTC, for GPUs without BC; GLES only); unset = stock decode") \
     X(TEXTURES_ART,      CONFIG, "RECOMP_TEXTURES_ART",      NULL, "enhancements: textures.art, the pack's art entries (HUD pieces, other images), on (default) or off") \
     X(TEXTURES_FONT,     CONFIG, "RECOMP_TEXTURES_FONT",     NULL, "enhancements: textures.font, the pack's font-atlas entries, on (default) or off") \
     X(TEXTURES_TEXT,     CONFIG, "RECOMP_TEXTURES_TEXT",     NULL, "enhancements: textures.text, the pack's baked-text entries, on (default) or off") \

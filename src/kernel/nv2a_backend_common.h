@@ -2381,6 +2381,15 @@ struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struc
  * (the guest texels go up). */
 const uint32_t *nv2a_stage_pack_texels(const uint8_t *mem, const struct nv2a_stage *t,
                                        struct nv2a_tex_pack_entry *e);
+/* The stock transcode cache's entry for stage t (textures.stock,
+ * nv2a_tex_pack_load_stock), for a backend that cannot sample the guest's
+ * format: by the full hash, then by level 0's (as nv2a_stage_pack_find;
+ * the level-0 hit counted by nv2a_tex_pack_stock_top_hits, off under
+ * RECOMP_DEBUG=tex_pack_exact). Never a cube map, a P8 texture (the cache
+ * holds no palette) or a linear one. Call it after the pack missed: the
+ * pack answers first. NULL when none or none loaded. */
+struct nv2a_tex_pack_entry *nv2a_stage_stock_find(const uint8_t *mem, const struct nv2a_stage *t,
+                                                  uint64_t hash);
 
 unsigned nv2a_stage_aniso(const struct nv2a_stage *t, int mip, int min_linear,
                           int bump_source);

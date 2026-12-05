@@ -81,15 +81,27 @@ All fields little-endian. Version 2 adds entry kinds, BC3 payloads and a
 text scale. Version 3 adds kind 3 (world), BC1 payloads and the `classes`
 word. Version 4 adds the `XRTP_FLAG_DETILE_HEX` mark on world entries
 (`textures.detile`). Version 5 adds `XRTP_FLAG_RECOLOUR` entries. Version 6
-adds the `XRTP_FLAG_MIP_BLEND` mark. The reader takes all six, each by its
-own rules. A writer uses v5 only for a pack that holds a recolour entry, and
-v6 only for one that holds a mip blend mark, so every other pack stays
-readable by older runtimes.
+adds the `XRTP_FLAG_MIP_BLEND` mark. Version 7 adds `XRTP_FLAG_ASTC`
+payloads and their footprint field. The reader takes all seven, each by its
+own rules. A writer uses v5 only for a pack that holds a recolour entry, v6
+only for one that holds a mip blend mark, and v7 only for one that holds
+ASTC (the stock transcode cache, below), so every other pack stays readable
+by older runtimes.
+
+| Version | Adds |
+|---|---|
+| 1 | texels only, no flags |
+| 2 | kinds 0-2, `XRTP_FLAG_BC3`, the text scale |
+| 3 | kind 3 (world), `XRTP_FLAG_BC1`, chains of blocks, `classes` |
+| 4 | `XRTP_FLAG_DETILE_HEX` |
+| 5 | `XRTP_FLAG_RECOLOUR` |
+| 6 | `XRTP_FLAG_MIP_BLEND` |
+| 7 | `XRTP_FLAG_ASTC` and the footprint in bits 10-12 |
 
 ```
 offset  size  field
 0       4     magic "XRTP"
-4       4     version, 1 to 6
+4       4     version, 1 to 7
 8       4     count
 12      4     scale: the factor the art entries were made at (informational;
               logged as "scale N")
@@ -107,7 +119,7 @@ index: count entries of 32 bytes, sorted by hash, strictly increasing
 8       4     width  (1..16384)
 12      4     height (1..16384)
 16      4     levels (1 .. 1 + floor(log2(max(w, h))))
-20      4     flags: v1 0; v2 to v6 below (a reader refuses any other value)
+20      4     flags: v1 0; v2 to v7 below (a reader refuses any other value)
 24      8     payload offset (>= 32)
 
 payload: per entry, every level, level 0 first, each further level
@@ -121,6 +133,12 @@ halving width and height (floor, minimum 1):
                          blocks by row, 8 bytes per 4x4 block
   XRTP_FLAG_RECOLOUR (v5) one u32 per pixel: bits 0-7 i0, 8-15 i1, 16-23 w,
                          24-31 zero (as bytes: i0, i1, w, 0)
+  XRTP_FLAG_ASTC (v7)    the level's ASTC LDR blocks of the footprint's
+                         side S, row of blocks by row, 16 bytes per block,
+                         ceil(w / S) * ceil(h / S) blocks (the last row and
+                         column padded): what glCompressedTexSubImage2D
+                         takes, an .astc file without its 16-byte header.
+                         Colours are RGBA in channel order, not A8R8G8B8
 ```
 
 Entry flags:
@@ -133,12 +151,15 @@ Entry flags:
 | 6 | `XRTP_FLAG_DETILE_HEX` | v4 to v6, world entries only (a reader refuses it on another kind): with `textures.detile` on, the entry samples hex-tiled (`src/d3d/nv2a_hex_tile.h`). The payload is unchanged; a writer marks only organic tiles, never bricks or planks. Only a stage that wraps on both axes samples hex-tiled (`nv2a_hex_wrap_ok`); clamp, mirror and border keep the stock read. If the hex shader does not compile, the draw keeps the stock shader |
 | 7 | `XRTP_FLAG_RECOLOUR` | v5 and v6: a P8 index plane's entry (see Recolour entries); never with bit 4 or 5 (a reader refuses the file) |
 | 8 | `XRTP_FLAG_MIP_BLEND` | v6: under a guest texture of one level, sample the entry's chain linearly between levels with a LOD bias, instead of the nearest level (see below). The payload is unchanged; any kind |
+| 9 | `XRTP_FLAG_ASTC` | v7: the payload is ASTC blocks of the footprint in bits 10-12; never with bit 4, 5 or 7. The sides need not be whole blocks. Only the GLES backend uploads ASTC (under ES 3.2 or `GL_KHR_texture_compression_astc_ldr`); D3D11 and Metal take such an entry as refused, and the guest's texels go up |
+| 10-12 | footprint | v7, with bit 9 only (a field without it is refused): `0` 4x4, `1` 5x5, `2` 6x6, `3` 8x8; any other value is refused |
 
 Each version refuses what it does not define (a v2 file with kind 3 or bit 5,
 any file with another bit), so a later meaning is never misread by this
 reader. A runtime from before v4 refuses a v4 pack whole (bit 6 is a flag it
 does not know), so a toolkit that reads v4 must ship before, or with, the
-tool that writes it; the same holds for v5 and bit 7, and v6 and bit 8. The kind is the unit a player turns off (`textures.font`,
+tool that writes it; the same holds for v5 and bit 7, v6 and bit 8, and v7
+and bits 9-12. The kind is the unit a player turns off (`textures.font`,
 `textures.text`, `textures.world`, [config.md](../runtime/config.md)): a
 turned-off entry is not found, and the guest texture goes up as without a
 pack. The header scale describes the art; each entry carries its own size,
@@ -213,6 +234,46 @@ A sidecar `hud-pack.toml` written by the CLI beside the pack describes
 the entries for people (archive entry names, kinds, hashes, sizes, the
 scales and kernel, the languages, the game's XBE sha256); the runtime never
 reads it.
+
+## Stock transcode cache (v7)
+
+A GPU that cannot sample the guest's format makes the backend decode the
+texture to A8R8G8B8 on the CPU at every upload: a Mali phone has no BC, so
+each of the game's DXT textures goes up at four to eight times its bytes, and
+is sampled at that size. The stock transcode cache is a pack of this format
+whose entries are the game's own textures in a codec the GPU has, at their
+own size and levels: ASTC (v7). It is not a replacement and holds no
+upscale. `xbr enhance textures stock` makes one from the game's files
+(xboxrecomp-cli `docs/texture-pack.md`), keyed as a pack from the files is:
+the hash of level 0 (above), which for a one-level file is its full hash.
+
+The runtime loads it from `textures.stock` ([config.md](../runtime/config.md))
+into an index of its own (`nv2a_tex_pack_load_stock`), apart from
+`textures.pack` and `textures.edits`:
+
+- the GLES backend asks it only after the pack missed, so an HD entry of
+  the texture still wins (no HD pack loads on GLES yet: gles-backend P6);
+- `nv2a_stage_stock_find` looks up the upload's full hash, then its level 0's
+  (off under `RECOMP_DEBUG=tex_pack_exact`), never for a cube map, a P8 or a
+  linear texture, and a hit counts apart (`nv2a_tex_pack_stock_hits`, of them
+  `_stock_top_hits`; the GLES 300-flip `textures.stock` line, `nv2a_stats`);
+- an entry serves only an upload of its own width and height; its levels go
+  up to the guest's count at most, so a level-0 entry with the file's whole
+  chain serves a draw that binds fewer. An entry with fewer levels than the
+  guest binds is passed over and the texture decoded as stock (counted as
+  `_stock_short`, "short chains" in the GLES line): cutting the chain would
+  sample a larger level than stock in the distance, aliasing;
+- the pack's switches (`textures.art` to `textures.world`, the menu's Pack
+  page) do not touch it: turning the HD world off still draws the world;
+- it shares the payload reads, the resident budget, the release and the
+  stale check with the pack (`src` 2), and the pack's load and unload leave
+  its held payloads alone;
+- a signed or raw-YUV stage and a GPU without ASTC go up from the guest as
+  before (said once). Unset, nothing of it runs.
+
+Its texels differ from the guest's decode by the codec's loss (ASTC 4x4 on
+BLiNX 1's DXT: mean error 0.2 a channel; 6x6: 1.0), so a golden run never
+sets it, and the CLI's golden check fails a run whose cache loaded.
 
 ## Edit pack
 

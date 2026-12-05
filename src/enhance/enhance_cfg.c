@@ -97,6 +97,7 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("present.profile", RENV_PRESENT_PROFILE);
     enhance_cfg_bind_env("textures.pack", RENV_TEXTURES_PACK);
     enhance_cfg_bind_env("textures.edits", RENV_TEXTURES_EDITS);
+    enhance_cfg_bind_env("textures.stock", RENV_TEXTURES_STOCK);
     enhance_cfg_bind_env("textures.glyphs", RENV_TEXTURES_GLYPHS);
     enhance_cfg_bind_env("textures.art", RENV_TEXTURES_ART);
     enhance_cfg_bind_env("textures.font", RENV_TEXTURES_FONT);

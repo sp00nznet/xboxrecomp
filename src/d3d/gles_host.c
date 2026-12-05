@@ -114,6 +114,7 @@ static void caps_read(void)
     }
     c.fb_fetch = has_ext("GL_EXT_shader_framebuffer_fetch")
                  || has_ext("GL_ARM_shader_framebuffer_fetch");
+    c.astc = GLAD_GL_ES_VERSION_3_2 || has_ext("GL_KHR_texture_compression_astc_ldr");
     if (GLAD_GL_ES_VERSION_3_2 && glGetGraphicsResetStatus)
         c.robustness = 1;
     else if (GLAD_GL_KHR_robustness && glGetGraphicsResetStatusKHR)
@@ -137,7 +138,7 @@ static void caps_read(void)
         c.mask = "floor";
         c.copy_image = c.border_clamp = c.clip_control = c.aniso = 0;
         c.buffer_storage = c.timer_query = c.parallel_compile = 0;
-        c.color_buffer_float = c.frag_ssbo = c.fb_fetch = 0;
+        c.color_buffer_float = c.frag_ssbo = c.fb_fetch = c.astc = 0;
     } else if (m && *m) {
         fprintf(stderr, LOGP "gles_caps=%s: not mali or floor, ignored\n", m);
     }

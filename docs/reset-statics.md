@@ -1637,6 +1637,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_pack.c | - | s_rc_hash | file_static | keep | - | last recolour lookup, for the miss tag |
 | src/kernel/nv2a_tex_pack.c | - | s_rc_why | file_static | keep | - | last recolour lookup, for the miss tag |
 | src/kernel/nv2a_tex_pack.c | - | s_rc_kind | file_static | keep | - | last recolour lookup, for the miss tag |
+| src/kernel/nv2a_tex_pack.c | - | s_stock | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_count | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_version | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_astc | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_hits | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_top_hits | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_short | file_static | keep | - | stock transcode cache (textures.stock), host-side |
 
 ### src/kernel/nv2a_vsh_cpu.c
 
@@ -2604,6 +2611,10 @@ gap in the row.
 | src/d3d/nv2a_pb_gles.c | - | s_draws_culled | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_draws_tex | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_tex_uploads | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stock_uploads | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stock_bytes | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stock_refused | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | tex_stock | said | local_static | keep | - | once-per-process log flag |
 | src/d3d/nv2a_pb_gles.c | - | s_tex_rehash | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_tex_changed | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_writebacks | file_static | keep | - | stats totals |

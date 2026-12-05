@@ -1476,6 +1476,93 @@ static void test_top(void)
     remove("tex_dump_top.pack");
 }
 
+/* A v7 stock cache of one 8x8 ASTC 4x4 entry of `levels`, keyed by `key`. */
+static size_t build_stock(uint8_t *buf, uint64_t key, uint32_t levels)
+{
+    size_t ix = NV2A_TEX_PACK_HDR, pay = ix + NV2A_TEX_PACK_ENTRY;
+    size_t end = pay + nv2a_tex_pack_astc_bytes(8, 8, levels, 4);
+    unsigned i;
+    memset(buf, 0, end);
+    memcpy(buf, NV2A_TEX_PACK_MAGIC, 4);
+    buf[4] = 7;
+    buf[8] = 1;
+    buf[12] = 1;
+    buf[16] = (uint8_t)ix;
+    for (i = 0; i < 8; i++)
+        buf[ix + i] = (uint8_t)(key >> (i * 8));
+    buf[ix + 8] = 8; buf[ix + 12] = 8; buf[ix + 16] = (uint8_t)levels;
+    buf[ix + 20] = XRTP_KIND_WORLD;
+    buf[ix + 21] = XRTP_FLAG_ASTC >> 8;   /* footprint 0: 4x4 */
+    buf[ix + 24] = (uint8_t)pay;
+    return end;
+}
+
+/* nv2a_stage_stock_find: the full hash, then level 0's as the pack does,
+ * counted apart; never a P8, cube or linear stage; the HD pack's own entry
+ * of the texture is the backend's to try first, so the stock lookup is
+ * unaffected by one. */
+static void test_stock_find(void)
+{
+    static uint8_t mem[0x2000];
+    uint8_t buf[NV2A_TEX_PACK_HDR + NV2A_TEX_PACK_ENTRY + 512];
+    struct nv2a_stage t = stage(0x1000, 0x0C, 8, 8, 3), one = stage(0x1000, 0x0C, 8, 8, 1);
+    struct nv2a_stage p8 = stage(0x1000, NV2A_TEX_P8, 8, 8, 1);
+    struct nv2a_stage cube = stage(0x1000, 0x0C, 8, 8, 3);
+    struct nv2a_tex_pack_entry *e;
+    uint64_t top, full;
+    char err[128] = "";
+    unsigned i;
+    FILE *f;
+
+    cube.cube = 1;
+    for (i = 0; i < 48; i++)
+        mem[0x1000 + i] = (uint8_t)(i * 31 + 5);
+    top = nv2a_stage_top_hash(mem, &t);
+    full = nv2a_stage_hash(mem, &t, 48);
+    CHECK(nv2a_stage_stock_find(mem, &t, full) == NULL);   /* none loaded */
+    f = fopen("tex_dump_stock.pack", "wb");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fwrite(buf, 1, build_stock(buf, top, 4), f);
+    fclose(f);
+    CHECK(nv2a_tex_pack_load_stock("tex_dump_stock.pack", err, sizeof err) == 1);
+    /* The one-level upload is the exact key. */
+    e = nv2a_stage_stock_find(mem, &one, top);
+    CHECK(e && e->bc == XRTP_BC_ASTC && e->astc == 4 && e->levels == 4);
+    CHECK(nv2a_tex_pack_stock_hits() == 1 && nv2a_tex_pack_stock_top_hits() == 0);
+    /* The chain's full hash misses; its level 0 is the file's. */
+    CHECK(nv2a_stage_stock_find(mem, &t, full) == e);
+    CHECK(nv2a_tex_pack_stock_hits() == 2 && nv2a_tex_pack_stock_top_hits() == 1);
+    /* The pack's counters are its own. */
+    CHECK(nv2a_tex_pack_hits() == 0 && nv2a_tex_pack_top_hits() == 0);
+    CHECK(nv2a_stage_stock_find(mem, &p8, top) == NULL);
+    CHECK(nv2a_stage_stock_find(mem, &cube, full) == NULL);
+    nv2a_tex_pack_set_exact_only(1);
+    CHECK(nv2a_stage_stock_find(mem, &t, full) == NULL);
+    nv2a_tex_pack_set_exact_only(0);
+    /* A changed level 0 misses. */
+    mem[0x1000] ^= 1;
+    CHECK(nv2a_stage_stock_find(mem, &t, nv2a_stage_hash(mem, &t, 48)) == NULL);
+    mem[0x1000] ^= 1;
+    /* A one-level file's entry, matched by level 0 from a three-level
+     * upload, would cut the guest's chain: decoded instead, counted short. */
+    nv2a_tex_pack_unload_stock();
+    f = fopen("tex_dump_stock.pack", "wb");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fwrite(buf, 1, build_stock(buf, top, 1), f);
+    fclose(f);
+    CHECK(nv2a_tex_pack_load_stock("tex_dump_stock.pack", err, sizeof err) == 1);
+    CHECK(nv2a_stage_stock_find(mem, &t, full) == NULL);
+    CHECK(nv2a_tex_pack_stock_short() == 1 && nv2a_tex_pack_stock_top_hits() == 0);
+    CHECK(nv2a_stage_stock_find(mem, &one, top) != NULL);
+    nv2a_tex_pack_unload_stock();
+    CHECK(nv2a_stage_stock_find(mem, &t, full) == NULL);
+    remove("tex_dump_stock.pack");
+}
+
 /* Two 8x8 one-level entries, sorted by hash: an exact (text) and a level-0
  * (world) one, as a pack holds a dump's chain beside its file's key. */
 static size_t build_two(uint8_t *buf, uint64_t exact, uint64_t top)
@@ -1562,6 +1649,7 @@ int main(void)
     test_recolour();
     test_recolour_mips();
     test_top();
+    test_stock_find();
     test_exact_wins();
 #ifndef _WIN32
     test_retry();   /* rename onto a directory fails the POSIX way */

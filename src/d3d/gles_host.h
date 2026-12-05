@@ -41,6 +41,7 @@ struct gles_caps {
     int color_buffer_float;    /* EXT_color_buffer_float (P6's AO) */
     int frag_ssbo;             /* ES 3.1 with fragment SSBOs (P3's exact counts) */
     int fb_fetch;              /* EXT_ or ARM_shader_framebuffer_fetch (P4) */
+    int astc;                  /* ASTC LDR textures: 3.2 core or KHR (textures.stock) */
     int robustness;            /* glGetGraphicsResetStatus: 3.2 core, KHR or EXT */
     int ubo_align;             /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */
     int max_tex;               /* GL_MAX_TEXTURE_SIZE */

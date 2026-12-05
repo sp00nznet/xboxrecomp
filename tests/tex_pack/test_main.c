@@ -245,7 +245,7 @@ static void test_refuse(void)
     buf[0] = 'Y';
     refuse("magic.pack", buf, n, "magic");
 
-    n = build_pack(buf, HASH_A, HASH_B, 7);
+    n = build_pack(buf, HASH_A, HASH_B, 8);
     refuse("version.pack", buf, n, "version");
 
     n = build_pack(buf, HASH_A, HASH_B, 1);
@@ -665,8 +665,8 @@ static void test_v4(void)
     wr32(buf + 4, 4);
     refuse("v4_recolour.pack", buf, n, "unknown flags");
     n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_DETILE_HEX, 8, 4);
-    wr32(buf + 4, 7);
-    refuse("v7.pack", buf, n, "version");
+    wr32(buf + 4, 8);
+    refuse("v8.pack", buf, n, "version");
 }
 
 /* texture-pack.md's vector: bytes i0, i1, w, 0 under FF000000, FFFFFFFF,
@@ -1344,6 +1344,159 @@ static void test_edits(void)
     remove("ebase.pack");
 }
 
+/* One ASTC entry of HASH_C, v7: w x h over `levels`, the footprint field
+ * and flags as given (XRTP_FLAG_ASTC and the side's field for a good one),
+ * blocks of byte k at block k. */
+static size_t build_v7(uint8_t *buf, uint32_t flags, uint32_t w, uint32_t h, uint32_t levels,
+                       uint32_t side)
+{
+    size_t idx = NV2A_TEX_PACK_HDR, pay = idx + NV2A_TEX_PACK_ENTRY;
+    size_t bytes = nv2a_tex_pack_astc_bytes(w, h, levels, side), i;
+    memset(buf, 0, pay + bytes);
+    memcpy(buf, NV2A_TEX_PACK_MAGIC, 4);
+    wr32(buf + 4, 7);
+    wr32(buf + 8, 1);
+    wr32(buf + 12, 1);
+    wr64(buf + 16, idx);
+    wr32(buf + 28, 1u << XRTP_KIND_WORLD);
+    wr64(buf + idx, HASH_C);
+    wr32(buf + idx + 8, w);
+    wr32(buf + idx + 12, h);
+    wr32(buf + idx + 16, levels);
+    wr32(buf + idx + 20, flags);
+    wr64(buf + idx + 24, pay);
+    for (i = 0; i < bytes; i++)
+        buf[pay + i] = (uint8_t)(i / 16u);
+    return pay + bytes;
+}
+
+#define ASTC6 (XRTP_KIND_WORLD | XRTP_FLAG_ASTC | (XRTP_ASTC_6X6 << XRTP_ASTC_SHIFT))
+
+static void test_v7(void)
+{
+    static uint8_t buf[4096];
+    char err[256] = "";
+    struct nv2a_tex_pack_entry *e;
+    size_t n;
+
+    /* The sizes: 16 bytes a block, each level's last row and column padded. */
+    CHECK(nv2a_tex_pack_astc_bytes(10, 6, 1, 6) == 2 * 1 * 16, "10x6 at 6x6");
+    CHECK(nv2a_tex_pack_astc_bytes(16, 16, 5, 4) == (16 + 4 + 1 + 1 + 1) * 16, "16x16 chain");
+    CHECK(nv2a_tex_pack_astc_bytes(13, 7, 2, 8) == (2 + 1) * 16, "13x7 at 8x8");
+    CHECK(nv2a_tex_pack_astc_side(XRTP_ASTC_4X4) == 4 && nv2a_tex_pack_astc_side(XRTP_ASTC_8X8) == 8
+          && nv2a_tex_pack_astc_side(4) == 0, "footprint sides");
+
+    /* Sides that are not whole blocks are fine for ASTC. */
+    n = build_v7(buf, ASTC6, 10, 6, 2, 6);
+    write_file("v7_astc.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v7_astc.pack", err, sizeof err) == 1, "v7: '%s'", err);
+    CHECK(nv2a_tex_pack_version() == 7, "v7 version %u", nv2a_tex_pack_version());
+    e = nv2a_tex_pack_find(HASH_C, 10, 6);
+    CHECK(e && e->bc == XRTP_BC_ASTC && e->astc == 6 && e->bytes == (2 + 1) * 16u,
+          "v7 entry bc %d side %u bytes %zu", e ? e->bc : -1, e ? e->astc : 0, e ? e->bytes : 0);
+    if (e) {
+        const uint8_t *p = (const uint8_t *)nv2a_tex_pack_texels(e);
+        CHECK(p && p[0] == 0 && p[16] == 1 && p[32] == 2, "v7 payload");
+    }
+    nv2a_tex_pack_unload();
+
+    /* What a v7 reader refuses, and what an older version does not know. */
+    n = build_v7(buf, ASTC6, 10, 6, 1, 6);
+    wr32(buf + 4, 6);
+    refuse("v6_astc.pack", buf, n, "unknown flags");
+    n = build_v7(buf, XRTP_KIND_WORLD | (XRTP_ASTC_6X6 << XRTP_ASTC_SHIFT), 8, 8, 1, 4);
+    refuse("v7_nofl.pack", buf, n, "ASTC footprint without");
+    n = build_v7(buf, XRTP_KIND_WORLD | XRTP_FLAG_ASTC | (4u << XRTP_ASTC_SHIFT), 8, 8, 1, 4);
+    refuse("v7_fp.pack", buf, n, "unknown ASTC footprint");
+    n = build_v7(buf, ASTC6 | XRTP_FLAG_BC1, 8, 8, 1, 6);
+    refuse("v7_two.pack", buf, n, "two block formats");
+    n = build_v7(buf, XRTP_KIND_ART | XRTP_FLAG_ASTC | XRTP_FLAG_RECOLOUR, 8, 8, 1, 4);
+    refuse("v7_rc.pack", buf, n, "recolour entry with a block format");
+    n = build_v7(buf, ASTC6, 10, 6, 2, 6);
+    refuse("v7_short.pack", buf, n - 1, "outside the file");
+}
+
+/* The stock transcode cache: its own index beside the pack, found only at
+ * the guest's size, untouched by the pack's switches and its unload, and
+ * sharing the payload reads and the resident budget. */
+static void test_stock(void)
+{
+    static uint8_t buf[4096], base[512];
+    char err[256] = "";
+    struct nv2a_tex_pack_entry *e, *a;
+    size_t n, nb, astc = nv2a_tex_pack_astc_bytes(16, 8, 2, 4);
+
+    n = build_v7(buf, XRTP_KIND_WORLD | XRTP_FLAG_ASTC, 16, 8, 2, 4);
+    write_file("stock.pack", buf, n);
+    CHECK(nv2a_tex_pack_load_stock("stock.pack", err, sizeof err) == 1, "stock: '%s'", err);
+    CHECK(nv2a_tex_pack_stock_count() == 1 && nv2a_tex_pack_count() == 0,
+          "stock count %u, pack %u", nv2a_tex_pack_stock_count(), nv2a_tex_pack_count());
+    CHECK(nv2a_tex_pack_stock_version() == 7 && nv2a_tex_pack_stock_astc_count(XRTP_ASTC_4X4) == 1,
+          "stock version and counts");
+    /* Not the pack's: the pack's find never sees it. */
+    CHECK(nv2a_tex_pack_find(HASH_C, 16, 8) == NULL, "pack find saw a stock entry");
+    /* The guest's own size only: an aspect match at another size is not
+     * this texture in another codec. */
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 8, 4, 2) == NULL, "stock at half size");
+    CHECK(nv2a_tex_pack_stock_hits() == 0, "stock hits %llu",
+          (unsigned long long)nv2a_tex_pack_stock_hits());
+    e = nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2);
+    CHECK(e && e->src == NV2A_TEX_PACK_STOCK && e->bytes == astc, "stock entry");
+    CHECK(nv2a_tex_pack_stock_hits() == 1, "stock hit counted");
+    /* A shorter chain than the guest binds would cut its mips: passed
+     * over and counted as short, not as a hit. 0 levels is taken as 1. */
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 16, 8, 3) == NULL, "short chain returned");
+    CHECK(nv2a_tex_pack_stock_short() == 1 && nv2a_tex_pack_stock_hits() == 1,
+          "short %llu, hits %llu", (unsigned long long)nv2a_tex_pack_stock_short(),
+          (unsigned long long)nv2a_tex_pack_stock_hits());
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 16, 8, 0) == e
+          && nv2a_tex_pack_find_stock(HASH_C, 16, 8, 1) == e, "a longer chain serves");
+    CHECK(nv2a_tex_pack_stock_hits() == 3, "stock hits %llu",
+          (unsigned long long)nv2a_tex_pack_stock_hits());
+    /* The pack's switches belong to the HD pack. */
+    nv2a_tex_pack_set_enabled(0);
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 0);
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2) != NULL, "stock off with the pack");
+    nv2a_tex_pack_set_enabled(1);
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 1);
+
+    /* A base pack loads and unloads beside it; a held stock payload stays
+     * held and counted. */
+    nv2a_tex_pack_set_keep(1);
+    CHECK(e && nv2a_tex_pack_texels(e) != NULL, "stock read");
+    nb = build_pack(base, HASH_A, HASH_B, 1);
+    write_file("stock_base.pack", base, nb);
+    CHECK(nv2a_tex_pack_load("stock_base.pack", err, sizeof err) == 2, "base: '%s'", err);
+    a = nv2a_tex_pack_find(HASH_A, 2, 2);
+    CHECK(a && nv2a_tex_pack_texels(a) != NULL, "base read");
+    CHECK(nv2a_tex_pack_resident_bytes() == astc + TEXELS_A * 4, "both held: %zu",
+          nv2a_tex_pack_resident_bytes());
+    CHECK(nv2a_tex_pack_stock_count() == 1, "pack load dropped the stock cache");
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_resident_bytes() == astc, "unload left %zu bytes, want %zu",
+          nv2a_tex_pack_resident_bytes(), astc);
+    CHECK(e && e->data != NULL && nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2) == e,
+          "stock entry after the pack's unload");
+    nv2a_tex_pack_set_keep(0);
+    nv2a_tex_pack_release(e);
+    CHECK(nv2a_tex_pack_resident_bytes() == 0, "release left %zu",
+          nv2a_tex_pack_resident_bytes());
+    nv2a_tex_pack_unload_stock();
+    CHECK(nv2a_tex_pack_stock_count() == 0 && nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2) == NULL
+          && nv2a_tex_pack_stock_hits() == 0 && nv2a_tex_pack_stock_short() == 0,
+          "stock unload");
+
+    /* A bad file is refused whole, by the pack's own checks. */
+    n = build_v7(buf, XRTP_KIND_WORLD | XRTP_FLAG_ASTC, 16, 8, 2, 4);
+    write_file("stock_short.pack", buf, n - 1);
+    CHECK(nv2a_tex_pack_load_stock("stock_short.pack", err, sizeof err) == -1
+          && strstr(err, "outside the file") && nv2a_tex_pack_stock_count() == 0,
+          "short stock: '%s'", err);
+    remove("stock.pack");
+    remove("stock_base.pack");
+    remove("stock_short.pack");
+}
+
 int main(void)
 {
     test_write();
@@ -1362,6 +1515,8 @@ int main(void)
     test_misses();
     test_resident();
     test_edits();
+    test_v7();
+    test_stock();
     if (fails) {
         printf("tex_pack: %d failure(s)\n", fails);
         return 1;
