@@ -1797,6 +1797,94 @@ static void vp_trace_positions(MCPXAPUState *d)
     }
 }
 
+/* Voices that fell out of their list. DirectSound's idle-voice routine
+ * (JSRF sub_001A2E2E) unlinks a stopped buffer's voices by its own idea of
+ * the list order and links each removed voice to itself. Its order runs
+ * ahead of the hardware's: a buffer started while the front end is trapped
+ * is in DirectSound's list at once, but its VOICE_ON waits in the method
+ * queue (mcpx_apu_vp_write). If the routine removes the voice behind such a
+ * buffer, it writes the new voice's link, which nothing points at yet; the
+ * voice really before the removed one keeps pointing at it, the queued
+ * VOICE_ON then puts the new voice on top, and every voice after the removed
+ * one is cut off. The walk's self-link repair ends the loop but cannot know
+ * where the rest went, so they stay out: never processed, never idle, never
+ * trapped, and DirectSound waits on them for ever (JSRF froze after minutes
+ * of play, voice 0x52 active in no list). A voice the walk saw in a list,
+ * missing from it for two frames in a row while the front end runs, and not
+ * removed by DirectSound (removed ones link to themselves and are idle) is
+ * put back at the end of its list. RECOMP_APU_ORPHANS=0 leaves them out. */
+static int8_t  s_last_list[MCPX_HW_MAX_VOICES];   /* list the walk last saw a voice in, -1 none */
+static uint8_t s_orphan_frames[MCPX_HW_MAX_VOICES];
+static int     s_orphan_fix = -1;
+
+static void vp_orphans_reset(void)
+{
+    memset(s_last_list, 0xFF, sizeof(s_last_list));
+    memset(s_orphan_frames, 0, sizeof(s_orphan_frames));
+}
+
+static void vp_orphans(MCPXAPUState *d, const bool *seen)
+{
+    static unsigned relinked;
+
+    if (s_orphan_fix < 0) {
+        const char *e = getenv("RECOMP_APU_ORPHANS");
+        s_orphan_fix = !(e && e[0] == '0');
+        vp_orphans_reset();
+    }
+    if (!s_orphan_fix)
+        return;
+    AcquireSRWLockExclusive(&s_fe_lock);
+    if (fe_trapped(d)) {
+        /* DirectSound's routine may be halfway through its links. */
+        ReleaseSRWLockExclusive(&s_fe_lock);
+        return;
+    }
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+        int list = s_last_list[v];
+        uint16_t link, t, tail = 0xFFFF;
+        bool active;
+        int i;
+
+        if (seen[v] || list < 0) {
+            s_orphan_frames[v] = 0;
+            continue;
+        }
+        link = (uint16_t)voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                        NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+        active = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
+                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE) != 0;
+        if (link == v && !active) {
+            s_last_list[v] = -1;            /* taken out by DirectSound */
+            s_orphan_frames[v] = 0;
+            continue;
+        }
+        if (++s_orphan_frames[v] < 2)
+            continue;
+        s_orphan_frames[v] = 0;
+        t = (uint16_t)d->regs[voice_list_regs[list].top];
+        for (i = 0; t != 0xFFFF && t != v && i < MCPX_HW_MAX_VOICES; i++) {
+            tail = t;
+            t = (uint16_t)voice_get_mask(d, t, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                         NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+        }
+        if (t != 0xFFFF)
+            continue;                       /* back in the list already, or a loop to mend first */
+        voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+        if (tail == 0xFFFF)
+            d->regs[voice_list_regs[list].top] = v;
+        else
+            voice_set_mask(d, tail, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, (uint32_t)v);
+        if (++relinked <= 20)
+            fprintf(stderr, "[APU] list %d: %s voice %04X fell out of the list"
+                            " (link %04X): put back after %04X (%u)\n",
+                    list, active ? "active" : "idle", v, link, tail, relinked);
+    }
+    ReleaseSRWLockExclusive(&s_fe_lock);
+}
+
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
@@ -1804,6 +1892,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
      * after the voice trapped last time. */
     uint16_t first_idle = 0xFFFF, next_idle = 0xFFFF;
     bool past_last = d->vp.idle_trap_last == 0xFFFF;
+    bool seen[MCPX_HW_MAX_VOICES] = {0};    /* walked this frame (vp_orphans) */
 
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
@@ -1823,6 +1912,10 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             }
 
             uint16_t v = (uint16_t)d->regs[current];
+            if (v < MCPX_HW_MAX_VOICES) {
+                seen[v] = true;
+                s_last_list[v] = (int8_t)list;
+            }
             d->regs[next] = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
             bool idle = !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
@@ -1880,6 +1973,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             d->regs[current] = d->regs[next];
         }
     }
+
+    vp_orphans(d, seen);
 
     /* One trap at a time: a second idle voice in the same frame would
      * overwrite FEDECPARAM before the ISR has read the first; the rest trap
@@ -1969,6 +2064,7 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset((void *)d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
     d->vp.idle_trap_last = 0xFFFF;
+    vp_orphans_reset();
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }
