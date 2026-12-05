@@ -29,7 +29,9 @@ ptrdiff_t g_xbox_mem_offset;
 #define ITERS 200000u
 #define LOCK_VA 0x2A1D30u   /* where BLiNX 2's CRI try-lock word lives */
 
-static uint8_t guest_mem[0x10];
+/* Aligned so the lock word never straddles a 16-byte granule: arm64
+ * atomics on a split word fault or lose atomicity. */
+static _Alignas(16) uint8_t guest_mem[0x10];
 static volatile uint32_t counter;
 static int width;           /* 8, 16 or 32: which macro the threads use */
 
