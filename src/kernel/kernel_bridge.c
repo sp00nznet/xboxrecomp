@@ -4763,8 +4763,22 @@ static void bridge_NtReadFile(void)
         off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
         poff = &off;
     }
-    g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
-                XBOX_TO_NATIVE(buffer_va), length, poff);
+    /* The kernel keeps a file's current byte offset only for a synchronous
+     * file object; a read on an asynchronous one leaves it where it was. The
+     * host read below moves it to the end of the read, so a title that keeps
+     * its own cursor and moves the pointer itself once the read completes
+     * would advance twice and skip every other chunk. */
+    {
+        int keep_pos = poff && bridge_async_io_enabled() &&
+                       bridge_handle_is_async(STACK_ARG(0));
+        LARGE_INTEGER zero = {0}, pos;
+        if (keep_pos && !SetFilePointerEx(handle, zero, &pos, FILE_CURRENT))
+            keep_pos = 0;
+        g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
+                    XBOX_TO_NATIVE(buffer_va), length, poff);
+        if (keep_pos)
+            SetFilePointerEx(handle, pos, NULL, FILE_BEGIN);
+    }
 
     /* What a read actually delivered. A decoder that rejects its input cannot
      * say whether the bytes were wrong or the read was, and the two look
