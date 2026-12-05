@@ -5,9 +5,9 @@ is its own load. `add [mem], eax` used to load the destination for the carry,
 again for the sum and a third time, after the store, for the flag snapshot;
 `sub eax, [mem]` loaded its source for _fb, the carry and the difference,
 and `sbb eax, [mem]` for the result and the overflow; a 32-bit `div [mem]`
-loaded the divisor for the quotient and again for the remainder. Another guest thread, or a trapped hardware register, could hand
-each load a different value, and the flags then described a result that was
-never stored. The lifts now load once into a local and take the carry, the
+loaded the divisor for the quotient and again for the remainder. Another
+guest thread, or a trapped hardware register, could hand each load a different
+value, and the flags then described a result that was never stored. The lifts now load once into a local and take the carry, the
 stored value and the snapshot from it (Lifter._rmw_block).
 
 The fixture counts every MEMn access: a memory destination must cost exactly
@@ -93,10 +93,11 @@ def _build_and_run(source):
         c, exe = os.path.join(tmp, "t.c"), os.path.join(tmp, "t.exe")
         with open(c, "w") as f:
             f.write(source)
-        built = subprocess.run(command(cc, [c], exe),
+        built = subprocess.run(command(cc, [c], exe), check=False,
                                capture_output=True, text=True)
         assert built.returncode == 0, built.stdout + built.stderr + source
-        return subprocess.run([exe], capture_output=True, text=True)
+        return subprocess.run([exe], check=False, capture_output=True,
+                              text=True)
 
 
 # (mnemonic, width, second operand or None, "dst" for a memory destination
@@ -266,6 +267,71 @@ int main(void) {
 """
     ran = _build_and_run(PRELUDE + funcs + main)
     assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def _double_shift_source(mutate=lambda text: text):
+    """shld/shrd [m16/m32], bx/ebx, cl beside the dx/edx register form.
+
+    mutate rewrites the memory form's lifted text, so the harness can be shown
+    to reject a lift that wires _d and _r the wrong way round."""
+    funcs, calls = [], []
+    for width in (2, 4):
+        bits = width * 8
+        mask = f"0x{_MASK[width]:X}u"
+        src = _reg("bx" if width == 2 else "ebx")
+        for m in ("shld", "shrd"):
+            name = f"{m}_{width}"
+            mem_text = mutate(_lift(m, [_mem(width), src, _reg("cl")]))
+            reg_text = _lift(m, [_reg(_DREG[width]), src, _reg("cl")])
+            funcs.append(f"static void {name}_mem(void) {{\n    {mem_text}\n}}\n"
+                         f"static void {name}_reg(void) {{\n    {reg_text}\n}}")
+            calls.append(f"""
+    for (unsigned i = 0; i < NV; i++) for (unsigned j = 0; j < NV; j += 3)
+    for (uint32_t cnt = 0; cnt < 40; cnt++) {{
+        uint32_t v = vals[i] & {mask}, b = vals[j], c = cnt & 31u;
+        /* a masked count of 0, or one past the 16-bit width, does nothing:
+           no load, no store, no flags */
+        unsigned want = (c && c < {bits}) ? 2 : 0;
+        memset(ram, 0, sizeof ram); memcpy(ram, &v, {width});
+        ebx = b; ecx = 0xABCDEF00u | cnt; _fa = 0xA5A5A5A5u; _fas = 0;
+        touches = 0; {name}_mem();
+        unsigned t = touches;
+        uint32_t m_out = 0; memcpy(&m_out, ram, {width});
+        uint32_t m_fa = _fa; int32_t m_fas = _fas;
+        ebx = b; ecx = 0xABCDEF00u | cnt; _fa = 0xA5A5A5A5u; _fas = 0;
+        edx = (0xCAFEF00Du & ~{mask}) | v;
+        {name}_reg();
+        if (t != want || m_out != (edx & {mask}) || m_fa != _fa
+            || m_fas != _fas || (!want && (m_out != v || m_fa != 0xA5A5A5A5u))) {{
+            printf("{name} v=0x%X b=0x%X cnt=%u: %u accesses (want %u),"
+                   " mem 0x%X fa 0x%X / reg 0x%X fa 0x%X\\n", v, b, cnt, t,
+                   want, m_out, m_fa, edx & {mask}, _fa);
+            return 1;
+        }}
+    }}""")
+    return (PRELUDE + "\n".join(funcs) + "\nint main(void) {"
+            + "".join(calls) + '\n    printf("OK\\n");\n    return 0;\n}\n')
+
+
+def test_double_shift_on_memory_reads_once_and_matches_the_register():
+    """shld/shrd [mem]: one load and one store inside the count guard, the
+    register form's value and flags, and nothing at all for a masked count of
+    zero or a count at or past the operand width."""
+    ran = _build_and_run(_double_shift_source())
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+@pytest.mark.parametrize("old, new", (
+    ("_fa = (uint32_t)(_r)", "_fa = (uint32_t)(_d)"),   # flags from the input
+    ("(0) = _r;", "(0) = _d;"),                          # stores the input
+    ("_fa = (uint32_t)(_r)", "_fa = (uint32_t)(MEM32(0))"),  # reads again
+))
+def test_double_shift_harness_rejects_miswired_locals(old, new):
+    def mutate(text):
+        assert old in text, text
+        return text.replace(old, new)
+    ran = _build_and_run(_double_shift_source(mutate))
+    assert ran.returncode != 0, ran.stdout
 
 
 @pytest.mark.parametrize("mnemonic", ("shl", "sal", "shr"))
