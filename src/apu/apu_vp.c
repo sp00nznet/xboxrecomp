@@ -1811,8 +1811,9 @@ static void vp_trace_positions(MCPXAPUState *d)
  * trapped, and DirectSound waits on them for ever (JSRF froze after minutes
  * of play, voice 0x52 active in no list). A voice the walk saw in a list,
  * missing from it for two frames in a row while the front end runs, and not
- * removed by DirectSound (removed ones link to themselves and are idle) is
- * put back at the end of its list. RECOMP_APU_ORPHANS=0 leaves them out. */
+ * removed by DirectSound (removed ones link to themselves, active or not)
+ * is put back at the end of its list, a lost chain whole and in its own
+ * order. RECOMP_APU_ORPHANS=0 leaves them out. */
 static int8_t  s_last_list[MCPX_HW_MAX_VOICES];   /* list the walk last saw a voice in, -1 none */
 static uint8_t s_orphan_frames[MCPX_HW_MAX_VOICES];
 static int     s_orphan_fix = -1;
@@ -1823,9 +1824,17 @@ static void vp_orphans_reset(void)
     memset(s_orphan_frames, 0, sizeof(s_orphan_frames));
 }
 
+static uint16_t vp_link(MCPXAPUState *d, uint16_t v)
+{
+    return (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                    NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+}
+
 static void vp_orphans(MCPXAPUState *d, const bool *seen)
 {
     static unsigned relinked;
+    bool lost[MCPX_HW_MAX_VOICES] = {0}, pointed[MCPX_HW_MAX_VOICES] = {0};
+    int any = 0;
 
     if (s_orphan_fix < 0) {
         const char *e = getenv("RECOMP_APU_ORPHANS");
@@ -1840,47 +1849,68 @@ static void vp_orphans(MCPXAPUState *d, const bool *seen)
         ReleaseSRWLockExclusive(&s_fe_lock);
         return;
     }
+    /* Lost: walked before, missing for two frames, and not linked to itself.
+     * DirectSound links every voice it takes out to itself -- all of a
+     * stopped buffer's voices, the ones still active too -- so those stay
+     * out. */
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
-        int list = s_last_list[v];
-        uint16_t link, t, tail = 0xFFFF;
-        bool active;
-        int i;
+        if (seen[v] || s_last_list[v] < 0) {
+            s_orphan_frames[v] = 0;
+            continue;
+        }
+        if (vp_link(d, (uint16_t)v) == v) {
+            s_last_list[v] = -1;
+            s_orphan_frames[v] = 0;
+            continue;
+        }
+        if (s_orphan_frames[v] < 2 && ++s_orphan_frames[v] < 2)
+            continue;
+        lost[v] = true;
+        any = 1;
+    }
+    if (any)
+        for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+            uint16_t n = lost[v] ? vp_link(d, (uint16_t)v) : 0xFFFF;
+            if (n < MCPX_HW_MAX_VOICES && lost[n] && s_last_list[n] == s_last_list[v])
+                pointed[n] = true;
+        }
+    /* Each lost chain goes back whole, in its own link order, after the end
+     * of its list: DirectSound's routine reads the order the voices were in,
+     * and putting them back one by one turned a chain round, so the next
+     * stop unlinked the wrong voice again. */
+    for (int head = 0; any && head < MCPX_HW_MAX_VOICES; head++) {
+        int list = s_last_list[head];
+        uint16_t t, tail = 0xFFFF, v, last = 0xFFFF;
+        int i, n = 0;
 
-        if (seen[v] || list < 0) {
-            s_orphan_frames[v] = 0;
+        if (!lost[head] || pointed[head])
             continue;
-        }
-        link = (uint16_t)voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                        NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
-        active = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
-                                NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE) != 0;
-        if (link == v && !active) {
-            s_last_list[v] = -1;            /* taken out by DirectSound */
-            s_orphan_frames[v] = 0;
-            continue;
-        }
-        if (++s_orphan_frames[v] < 2)
-            continue;
-        s_orphan_frames[v] = 0;
         t = (uint16_t)d->regs[voice_list_regs[list].top];
-        for (i = 0; t != 0xFFFF && t != v && i < MCPX_HW_MAX_VOICES; i++) {
+        for (i = 0; t != 0xFFFF && i < MCPX_HW_MAX_VOICES; i++) {
             tail = t;
-            t = (uint16_t)voice_get_mask(d, t, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                                         NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+            t = vp_link(d, t);
         }
         if (t != 0xFFFF)
-            continue;                       /* back in the list already, or a loop to mend first */
-        voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+            continue;                       /* a loop for the walk to mend first */
         if (tail == 0xFFFF)
-            d->regs[voice_list_regs[list].top] = v;
+            d->regs[voice_list_regs[list].top] = (uint16_t)head;
         else
             voice_set_mask(d, tail, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, (uint32_t)v);
+                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, (uint32_t)head);
+        for (v = (uint16_t)head; v < MCPX_HW_MAX_VOICES && lost[v]
+                                 && s_last_list[v] == list; v = vp_link(d, v)) {
+            lost[v] = false;
+            s_orphan_frames[v] = 0;
+            last = v;
+            n++;
+        }
+        if (v != 0xFFFF)                    /* ends in a voice still listed, or one taken out */
+            voice_set_mask(d, last, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
         if (++relinked <= 20)
-            fprintf(stderr, "[APU] list %d: %s voice %04X fell out of the list"
-                            " (link %04X): put back after %04X (%u)\n",
-                    list, active ? "active" : "idle", v, link, tail, relinked);
+            fprintf(stderr, "[APU] list %d: %d voice(s) from %04X to %04X fell out of"
+                            " the list: put back after %04X (%u)\n",
+                    list, n, head, last, tail, relinked);
     }
     ReleaseSRWLockExclusive(&s_fe_lock);
 }
