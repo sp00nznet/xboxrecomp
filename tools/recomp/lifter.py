@@ -1668,7 +1668,7 @@ class Lifter:
             return self._lift_movsx(insn, ops)
         if m == "lea":
             return self._lift_lea(insn, ops)
-        if m == "xchg":
+        if m in ("xchg", "lock xchg"):
             return self._lift_xchg(insn, ops)
 
         # ── Stack ──
@@ -2215,6 +2215,10 @@ class Lifter:
     def _lift_xchg(self, insn, ops):
         if len(ops) < 2:
             return [f"/* xchg: bad operands */"]
+        mem_i = next((i for i in (0, 1) if ops[i].type == "mem"), None)
+        if (mem_i is not None and ops[1 - mem_i].type == "reg"
+                and (_operand_width(ops[mem_i]) or 4) in (1, 2, 4)):
+            return self._lift_xchg_mem(insn, ops[mem_i], ops[1 - mem_i])
         a = _fmt_operand_read(ops[0])
         b = _fmt_operand_read(ops[1])
         return [
@@ -2222,6 +2226,53 @@ class Lifter:
             _fmt_operand_write(ops[0], b),
             _fmt_operand_write(ops[1], "_tmp") + " }",
         ]
+
+    def _lift_xchg_mem(self, insn, mem, reg):
+        """xchg with a memory operand is locked whether or not it says so.
+
+        The CPU asserts LOCK for it implicitly, which is why it is the x86
+        test-and-set: CRI's ADX try-lock (BLiNX 2's sub_002A1720) takes its
+        lock with `xchg [mem], reg` and no prefix. Lifted as a load then a
+        store, two host threads could both read the lock free and both take
+        it; RECOMP_GUEST_LOCK hid that by running one guest thread at a time.
+
+        Below 0xFD000000 it goes through RECOMP_ATOMIC_XCHG*. The hardware
+        windows above stay a plain load and store, which is what the MMIO
+        fault decoders understand: a host atomic there (lock xchg, SWPAL,
+        an LDAXR/STLXR loop) is an instruction they do not decode, and the
+        same split already keeps rep movs/stos off those pages. A device
+        register exchanged from two threads at once is not a thing the XDK
+        does, so nothing is lost there. A constant address picks its arm
+        here, which keeps a constant APU access on the fault path verbatim.
+        """
+        width = _operand_width(mem) or 4
+        bits = width * 8
+        ctype = f"uint{bits}_t"
+        acc = _mem_accessor(width)
+        val = _fmt_operand_read(reg)
+        limit = 0xFD000000 - width
+        atomic = (f"_xv = ({ctype})RECOMP_ATOMIC_XCHG{bits}("
+                  f"XBOX_PTR(_xa), _xv);")
+        plain = f"{{ {ctype} _xo = {acc}(_xa); {acc}(_xa) = _xv; _xv = _xo; }}"
+        const = None
+        if (not mem.mem_base and not mem.mem_index
+                and getattr(mem, "mem_seg", None) != "fs"):
+            const = mem.mem_disp & 0xFFFFFFFF
+        if const is not None:
+            addr = _fmt_imm(const)
+            if const <= limit:
+                body = [f"  {{ uint32_t _xa = {addr};",
+                        f"    {atomic} }}"]
+            else:
+                body = [f"  {{ {ctype} _xo = {acc}({addr});"
+                        f" {acc}({addr}) = _xv; _xv = _xo; }}"]
+        else:
+            body = [f"  {{ uint32_t _xa = {_fmt_mem(mem)};",
+                    f"    if (_xa <= 0x{limit:08X}u) {atomic}",
+                    f"    else {plain} }}"]
+        return [f"{{ {ctype} _xv = ({ctype})({val});",
+                *body,
+                "  " + _fmt_set_reg(reg.reg, "_xv") + f" }} /* {insn.mnemonic} */"]
 
     # ── Stack ──
 

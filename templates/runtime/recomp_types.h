@@ -237,7 +237,8 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
  * for a buffer that has no native counterpart, leaving the caller to fall back
  * to the guest's own longjmp.
  */
-/* Atomic read-modify-write, for the lock-prefixed instructions.
+/* Atomic read-modify-write, for the lock-prefixed instructions and for
+ * xchg with a memory operand, which the CPU locks without a prefix.
  *
  * "lock xadd" and "lock cmpxchg" are what InterlockedIncrement and
  * InterlockedCompareExchange compile to, so they carry a title's reference
@@ -254,9 +255,17 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
 #include <intrin.h>
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p),                                            (long)(val), (long)(cmp)))
+#define RECOMP_ATOMIC_XCHG32(p, v)    ((uint32_t)_InterlockedExchange((volatile long *)(p), (long)(v)))
+#define RECOMP_ATOMIC_XCHG16(p, v)    ((uint16_t)_InterlockedExchange16((volatile short *)(p), (short)(v)))
+#define RECOMP_ATOMIC_XCHG8(p, v)     ((uint8_t)_InterlockedExchange8((volatile char *)(p), (char)(v)))
 #else
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)__sync_fetch_and_add((volatile uint32_t *)(p), (uint32_t)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)__sync_val_compare_and_swap((volatile uint32_t *)(p),                                            (uint32_t)(cmp), (uint32_t)(val)))
+/* __atomic_exchange_n, not __sync_lock_test_and_set: the latter is only an
+ * acquire barrier, and some targets may store nothing but 1 through it. */
+#define RECOMP_ATOMIC_XCHG32(p, v)    ((uint32_t)__atomic_exchange_n((volatile uint32_t *)(p), (uint32_t)(v), __ATOMIC_SEQ_CST))
+#define RECOMP_ATOMIC_XCHG16(p, v)    ((uint16_t)__atomic_exchange_n((volatile uint16_t *)(p), (uint16_t)(v), __ATOMIC_SEQ_CST))
+#define RECOMP_ATOMIC_XCHG8(p, v)     ((uint8_t)__atomic_exchange_n((volatile uint8_t *)(p), (uint8_t)(v), __ATOMIC_SEQ_CST))
 #endif
 
 #include <setjmp.h>
