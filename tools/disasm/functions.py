@@ -58,6 +58,22 @@ class Function:
         }
 
 
+class _Proven:
+    """Known functions, alias entries and the entries one probe proves, for
+    `in` only: a copy of every known start per probe cost more than the
+    probe."""
+
+    def __init__(self, *known):
+        self._known = known
+        self._added = set()
+
+    def add(self, addr):
+        self._added.add(addr)
+
+    def __contains__(self, addr):
+        return addr in self._added or any(addr in k for k in self._known)
+
+
 class FunctionDetector:
     """
     Multi-pass function boundary detector.
@@ -928,7 +944,7 @@ class FunctionDetector:
 
     def _probes_as_tail_body(self, target, starts, sections, *, entry_frame=False) -> bool:
         """Prove a callback's direct tail dependencies in their bounded gaps."""
-        proven = set(self.functions) | self._alias_entries.keys()
+        proven = _Proven(self.functions, self._alias_entries)
         pending = [target]
         visiting = set()
         while pending:
