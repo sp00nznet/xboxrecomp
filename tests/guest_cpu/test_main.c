@@ -219,8 +219,16 @@ static LONG run_rmw(void)
 
     s_shared = 0;
     s_rmw_started = 0;
+    /* Lock on: hold the CPU until all four have queued, or a loaded host
+     * can run them one after another and none ever waits. */
+    if (xbox_GuestCpuOn())
+        xbox_GuestCpuJoin();
     for (i = 0; i < RMW_THREADS; i++)
         t[i] = CreateThread(NULL, 0, rmw_thread, NULL, 0, NULL);
+    if (xbox_GuestCpuOn()) {
+        wait_waiting(RMW_THREADS, 5000);
+        xbox_GuestCpuPart();
+    }
     for (i = 0; i < RMW_THREADS; i++)
         join(t[i]);
     return s_shared;
@@ -330,11 +338,15 @@ static void kernel_call(void)
 /* ── A short kernel call, and the quantum ─────────────────────────── */
 
 static volatile LONG s_short_ran;
+static HANDLE s_short_go;
 
 static DWORD WINAPI short_waiter(LPVOID p)
 {
     (void)p;
     xbox_GuestCpuJoin();
+    /* Got in on its poll during the short call (a loaded host): keep the
+     * CPU until the test has read the release's counts. */
+    WaitForSingleObject(s_short_go, 10000);
     InterlockedExchange(&s_short_ran, 1);
     xbox_GuestCpuPart();
     return 0;
@@ -347,17 +359,32 @@ static void short_call(void)
     XboxGuestCpuStats st;
 
     set_lock("1");
+    /* Inside the quantum however slow the host is in getting here. */
+    set_env("RECOMP_GUEST_QUANTUM", "1000");
     s_short_ran = 0;
+    s_short_go = CreateEventA(NULL, TRUE, FALSE, NULL);
     xbox_GuestCpuJoin();
     t = CreateThread(NULL, 0, short_waiter, NULL, 0, NULL);
     check(wait_waiting(1, 5000),
           "short call: a waiter is queued");
-    /* KfRaiseIrql, say: returns at once. The caller barges back; the waiter
-     * is still queued. */
+    /* KfRaiseIrql, say: returns at once. The call soft-releases without
+     * waking the waiter and the caller barges back. The counts tell the
+     * choice; who runs does not: a caller descheduled for 2 ms lets the
+     * waiter's poll find the CPU free. */
+    xbox_GuestCpuStatsGet(&st, 1);
     held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161);
+    xbox_GuestCpuStatsGet(&st, 0);
+    SetEvent(s_short_go);
     xbox_GuestCpuAcquire();
-    check(held && xbox_GuestCpuHeld() && !s_short_ran && xbox_GuestCpuWaiting() == 1,
+    check(held && xbox_GuestCpuHeld() && st.releases == 1 && st.turns == 0,
           "short call: a call that returns at once switches nobody");
+    if (s_short_ran) {
+        /* The waiter got in on its poll and has left: queue another. */
+        join(t);
+        s_short_ran = 0;
+        t = CreateThread(NULL, 0, short_waiter, NULL, 0, NULL);
+        check(wait_waiting(1, 5000), "short call: a second waiter is queued");
+    }
     /* NtYieldExecution hands over whatever the quantum. */
     xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 238);
     xbox_GuestCpuAcquire();
@@ -382,6 +409,7 @@ static void short_call(void)
           "quantum 0: the longest turn names the ordinal");
     xbox_GuestCpuPart();
     join(t);
+    CloseHandle(s_short_go);
     set_env("RECOMP_GUEST_QUANTUM", NULL);
 }
 
@@ -589,12 +617,16 @@ static void wake(void)
 /* ── A kernel call at DISPATCH never hands over ───────────────────── */
 
 static volatile LONG s_dp_ran;
+static HANDLE s_dp_go;
 
+/* Keeps the CPU, once it has it, until the test has looked: its leaving is a
+ * hand-off, which would lower the flag the test reads. */
 static DWORD WINAPI dispatch_waiter(LPVOID p)
 {
     (void)p;
     xbox_GuestCpuJoin();
     InterlockedExchange(&s_dp_ran, 1);
+    WaitForSingleObject(s_dp_go, 10000);
     xbox_GuestCpuPart();
     return 0;
 }
@@ -602,16 +634,24 @@ static DWORD WINAPI dispatch_waiter(LPVOID p)
 /* The thunk releases at every ordinal, KfLowerIrql and KeReleaseSpinLock
  * included, with the caller still holding the DISPATCH gate: the call must
  * soft-release and barge back, flag or quantum notwithstanding, or the gate
- * holder queues behind waiters whose next KfRaiseIrql blocks on the gate. */
+ * holder queues behind waiters whose next KfRaiseIrql blocks on the gate.
+ *
+ * What is checked is the choice, not who ran: while the CPU is let go of, a
+ * waiter's own 2 ms look may find it free and take it, when the host
+ * scheduler holds this thread up in between (a loaded machine). A soft
+ * release counts as a release and leaves the flag up; a hand-off counts
+ * none and lowers it. */
 static void dispatch_call(void)
 {
     HANDLE t;
     XboxGuestCpuStats st;
     int saved, held;
+    int32_t flag;
 
     set_lock("1");
     set_env("RECOMP_GUEST_QUANTUM", "0");
     s_dp_ran = 0;
+    s_dp_go = CreateEventA(NULL, TRUE, FALSE, NULL);
     xbox_GuestCpuJoin();
     xbox_GuestCpuStatsGet(&st, 1);
     t = CreateThread(NULL, 0, dispatch_waiter, NULL, 0, NULL);
@@ -622,9 +662,11 @@ static void dispatch_call(void)
     preempt_flag_set(1);
     Sleep(5);                           /* past the 0 ms quantum, flag up */
     held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161 /* KfLowerIrql */);
+    flag = preempt_flag();
+    SetEvent(s_dp_go);                  /* a waiter that got in leaves now */
     xbox_GuestCpuAcquire();
     xbox_GuestCpuStatsGet(&st, 0);
-    check(held && xbox_GuestCpuHeld() && st.turns == 0 && st.releases == 1,
+    check(held && flag == 1 && st.releases == 1 && xbox_GuestCpuHeld(),
           "dispatch: the call soft-released and barged back, no hand-off");
     xbox_IrqlLeaveInterrupt(saved);
     preempt_flag_set(0);
@@ -634,6 +676,7 @@ static void dispatch_call(void)
     check(held && wait_for(&s_dp_ran, 1, 5000) && st.turns >= 1,
           "dispatch: below DISPATCH the same call past the quantum hands over");
     join(t);
+    CloseHandle(s_dp_go);
     xbox_GuestCpuPart();
     set_env("RECOMP_GUEST_QUANTUM", NULL);
     set_lock("0");
