@@ -3960,7 +3960,7 @@ uint32_t xbox_AllocThreadTib(void)
     thread_data = block + total;
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
-     * in are inherited, then the two that must not be. */
+     * in are inherited, then the three that must not be. */
     memcpy(TIB_VA(tib), TIB_VA(XBOX_TIB_MAIN), tib_size);
     memcpy(TIB_VA(block), TIB_VA(g_tls_template_va), total);
     memset(TIB_VA(thread_data), 0, g_tls_thread_size);
@@ -3968,6 +3968,10 @@ uint32_t xbox_AllocThreadTib(void)
     *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain    */
     *(uint32_t *)TIB_VA(block)      = thread_data;   /* slot 0           */
     *(uint32_t *)TIB_VA(tib + 0x04) = block + total; /* fs:[4], see above*/
+    /* KPCR.Irql is this thread's level, not the main thread's at the copy:
+     * it is only rewritten when the level changes, so a thread that never
+     * raises kept a raised level and CRT checks at fs:[0x24] bug-checked. */
+    *(uint8_t  *)TIB_VA(tib + 0x24) = (uint8_t)xbox_IrqlCurrent();
 
     return tib;
     #undef TIB_VA
