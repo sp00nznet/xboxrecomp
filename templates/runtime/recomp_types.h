@@ -196,6 +196,16 @@ extern uint32_t g_xbox_code_hi;
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
 
+/* Chunks of a function split by --split-functions: inlining them back into
+ * their dispatcher would rebuild the huge function the split avoids. */
+#if defined(_MSC_VER)
+#  define RECOMP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define RECOMP_NOINLINE __attribute__((noinline))
+#else
+#  define RECOMP_NOINLINE
+#endif
+
 /* x87 stack. Per-thread for the same reason the integer registers are:
  * arguments are passed in st(0)/st(1) across call boundaries. */
 extern RECOMP_TLS double g_fp_stack[8];
