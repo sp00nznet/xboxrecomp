@@ -14,9 +14,12 @@
  *                transformed batches through vs_pass, the register
  *                combiners as GLSL ES (d3d8_combiners_glsl.c) or fs_basic
  *                (nv2a_basic_glsl.h); textures from the shared CPU decode
- *   on_flip   -> the frame read back through two pixel buffers, a frame
- *                late, for the SDL presenter (xbox_FramebufferWindowPresentPixels;
- *                RECOMP_DEBUG=gles_present=sync reads it at its own flip)
+ *   on_flip   -> on Android the frame blitted into an image the SDL
+ *                presenter samples itself, a frame late (window_present_image);
+ *                else, or with RECOMP_DEBUG=gles_present set, read
+ *                back through two images or pixel buffers, a frame late, for
+ *                it (xbox_FramebufferWindowPresentPixels; gles_present=sync
+ *                reads it at its own flip)
  *   sync_guest -> the lazy write-back of a target into guest memory, as
  *                Metal's: only what something is about to read
  *
@@ -95,6 +98,10 @@ extern void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch);
 extern int  xbox_FramebufferWindowRunning(void);
 extern void xbox_FramebufferWindowPresentPixels(const void *px, uint32_t w, uint32_t h,
                                                 uint32_t pitch, uint32_t bpp);
+/* The presenter slot for the next window image, -1 when the window takes
+ * none, -2 when an image could not be imported (the readback from then). */
+extern int  xbox_FramebufferWindowImageSlot(void);
+extern void xbox_FramebufferWindowImagePublish(int k, void *buf, uint32_t w, uint32_t h);
 
 /* ---- shader ABI --------------------------------------------------------------
  *
@@ -207,8 +214,9 @@ static uint64_t s_glk[GK_N];
 static double   s_comp_flip;   /* ms in shader compiles and links this flip */
 static double   s_rd_ms[3];    /* the window readback's read, map and hand-off, ms */
 /* RECOMP_TRACE=pb_cost: the visibility tests' own GL time, in cycle-counter
- * ticks (begin, close, result, report flush, settle wait), on the GPU line. */
-enum { OT_BEGIN, OT_CLOSE, OT_RESULT, OT_FLUSH, OT_WAIT, OT_N };
+ * ticks (begin, close, fence, result, report flush, settle wait), on the GPU
+ * line. close is the GL query's end, fence the barrier and fence after it. */
+enum { OT_BEGIN, OT_CLOSE, OT_FENCE, OT_RESULT, OT_FLUSH, OT_WAIT, OT_N };
 static uint64_t s_ot[OT_N];
 #define GLCK(k, n) (s_glc += (n), s_glk[k] += (n))
 
@@ -261,9 +269,12 @@ static void st_prog(GLuint p)
     }
 }
 
+static void occ_pass_end(void);
+
 static void st_draw_fbo(GLuint f)
 {
     if (s_st.draw_fbo != f) {
+        occ_pass_end();
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f);
         s_st.draw_fbo = f;
         GLCK(GK_FBO, 1);
@@ -3692,6 +3703,18 @@ static void ub_bind(int b, uint32_t off, uint32_t size)
     }
 }
 
+static int draw_range(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = recomp_env(RENV_GLES_DRAW);
+        on = !(e && !strcasecmp(e, "elements"));
+        if (!on)
+            fprintf(stderr, LOGP "gles_draw=elements: draws without their index range\n");
+    }
+    return on;
+}
+
 /* twin of nv2a_pb_metal.m metal_on_draw, without its render.ao,
  * texture-pack, tex_mag and tex_dump steps (P6) */
 static void gles_on_draw(const struct nv2a_pb_draw *d)
@@ -4404,7 +4427,15 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
         nv2a_census_draw(d, s_census_rc ? s_census_key : NULL, ve ? ve->hash : 0,
                          s_occ_q != NULL);
         nv2a_pb_cost_mark(&ct, NV2A_COST_BIND);
-        glDrawElements(mode, (GLsizei)nidx, GL_UNSIGNED_INT, (const void *)(uintptr_t)ioff);
+        /* The indices' range, which the ring holds exactly (base .. base +
+         * count - 1): without it a driver finds it by reading the indices,
+         * and on Mali they sit in a persistent mapping it cannot cache a
+         * range for. RECOMP_DEBUG=gles_draw=elements for A/B. */
+        if (draw_range())
+            glDrawRangeElements(mode, base, base + count - 1u, (GLsizei)nidx, GL_UNSIGNED_INT,
+                                (const void *)(uintptr_t)ioff);
+        else
+            glDrawElements(mode, (GLsizei)nidx, GL_UNSIGNED_INT, (const void *)(uintptr_t)ioff);
         GLCK(GK_DRAW, 1);
         nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
     }
@@ -4682,7 +4713,7 @@ uint64_t nv2a_pb_gles_losses(void) { return s_losses; }
  * queries: GL_ANY_SAMPLES_PASSED_CONSERVATIVE, the only kind GLES 3.0 has,
  * so a query says visible or not, never how many samples. A query spans
  * framebuffer changes, and a clear is no sample, so a query is one GL query,
- * its fence put down at its end for the settle's wait.
+ * with a fence after it for the settle's wait.
  *
  * With fragment SSBOs (s_occ_count, 4.2a) each query also owns a counter
  * slot in s_occ_buf, zeroed at its begin; its draws run the counting
@@ -4698,21 +4729,51 @@ uint64_t nv2a_pb_gles_losses(void) { return s_losses; }
  * on the draws still using the buffer, about 10 ms a demo flip apiece
  * (p4-prof1). The client only reads, after the test's fence and a
  * client-mapped barrier; a test dropped unread leaves its slot's base
- * unknown, and the next begin there reads it after the old fence. */
+ * unknown, and the next begin there reads it after the old fence.
+ *
+ * The fence. Put down at each test's end, the barrier and fence
+ * cut Mali's render pass at every report: rd12 reports 42 times a flip, and
+ * the test ends cost 5.8 ms of walker time a flip at 1x and 9.8 at 2x
+ * (the phone's profile), each also a tile store and reload on the GPU. So a
+ * test's end may only close its GL query (occ_close), and one barrier and
+ * one fence (OccFence, shared and counted) then cover every test ended
+ * since the last: put down where the pass ends anyway (a framebuffer
+ * change, the flip) or where a result is waited for (the settle's wait,
+ * occ_wait). The count read is the same, after the same barrier; only how
+ * soon it can be read moves. That is the default when nothing waits for a
+ * result (occ_settle_us 0, Android's default): a report there is settled
+ * from its address's last count at the walk end whether or not its result
+ * could have landed, and the late result amends it (nv2a_occ_settle).
+ * With a settle budget the fence stays at each test's end, as before.
+ * RECOMP_DEBUG=gles_occ_fence=test|pass|flip picks either way, or only the
+ * flip and the waits. */
 #define OCC_POOL (NV2A_OCC_PENDING * 3 + NV2A_OCC_SEG)
+typedef struct OccFence {
+    GLsync s;
+    int    refs;          /* the tests whose fence or old fence it is */
+    int    done;          /* seen signalled */
+} OccFence;
 typedef struct OccQuery {
     GLuint q;
-    GLsync fence;
+    OccFence *fence;      /* the barrier and fence after its draws; NULL: not down yet */
     int    active, ended, lost;
     int    inexact;       /* a draw of it could not count (occ_program) */
     uint32_t base;        /* persistent counters: the slot's value before this test */
     int    base_ok;
-    GLsync old;           /* persistent counters: a dropped test's fence */
+    OccFence *old;        /* persistent counters: a dropped test's fence */
     struct OccQuery *next;
 } OccQuery;
 static OccQuery  s_qpool[OCC_POOL];
 static OccQuery *s_qfree;
 static int       s_qmade;
+/* A test holds at most two references (fence, old), so 2 * OCC_POOL fences
+ * are never all in use at once. */
+static OccFence  s_ofence[OCC_POOL * 2 + 1];
+static OccQuery *s_unfenced[OCC_POOL];   /* ended, no fence down after them yet */
+static int       s_nunfenced;
+enum { OCC_FENCE_TEST, OCC_FENCE_PASS, OCC_FENCE_FLIP };
+static int       s_occ_fence = -1;
+static int       s_occ_budget;   /* a settle budget is set: someone waits */
 static GLuint    s_occ_buf;     /* OCC_POOL counters, s_occ_stride apart */
 static const volatile GLuint *s_occ_map;   /* the persistent read mapping, or NULL */
 static uint32_t  s_occ_stride;
@@ -4727,6 +4788,87 @@ static void ot_add(int k, uint64_t t0)
 static uint32_t occ_slot(const OccQuery *q)
 {
     return (uint32_t)(q - s_qpool) * s_occ_stride;
+}
+
+/* Where the fence goes, picked at the first test (occ_ready_on): the
+ * tracker's settle budget is set by then. */
+static void occ_fence_pick(uint64_t settle_us)
+{
+    const char *e = recomp_env(RENV_GLES_OCC_FENCE);
+    if (e && !strcasecmp(e, "test"))
+        s_occ_fence = OCC_FENCE_TEST;
+    else if (e && !strcasecmp(e, "pass"))
+        s_occ_fence = OCC_FENCE_PASS;
+    else if (e && !strcasecmp(e, "flip"))
+        s_occ_fence = OCC_FENCE_FLIP;
+    else
+        s_occ_fence = settle_us ? OCC_FENCE_TEST : OCC_FENCE_PASS;
+    s_occ_budget = settle_us != 0;
+    fprintf(stderr, LOGP "visibility tests: fenced %s%s\n",
+            s_occ_fence == OCC_FENCE_TEST ? "at each test's end"
+            : s_occ_fence == OCC_FENCE_PASS ? "at the pass end, the flip or a wait"
+                                            : "at the flip or a wait",
+            e ? " (gles_occ_fence)" : "");
+}
+
+static void of_unref(OccFence *f)
+{
+    if (f && --f->refs == 0) {
+        if (f->s)
+            glDeleteSync(f->s);
+        f->s = 0;
+        f->done = 0;
+        GLCK(GK_QUERY, 1);
+    }
+}
+
+/* 1 when the fence has signalled; waits up to `ns` (flushing with
+ * GL_SYNC_FLUSH_COMMANDS_BIT in `flags`). */
+static int of_done(OccFence *f, GLbitfield flags, uint64_t ns)
+{
+    GLenum r;
+    if (f->done)
+        return 1;
+    r = glClientWaitSync(f->s, flags, ns);
+    GLCK(GK_QUERY, 1);
+    if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED)
+        f->done = 1;
+    return f->done;
+}
+
+/* One barrier and fence after every test ended since the last. */
+static void occ_fence_now(void)
+{
+    OccFence *f = NULL;
+    uint64_t t0;
+    size_t i;
+    if (!s_nunfenced)
+        return;
+    t0 = nv2a_pb_cost_start();
+    for (i = 0; i < sizeof s_ofence / sizeof s_ofence[0] && !f; i++)
+        if (!s_ofence[i].refs)
+            f = &s_ofence[i];
+    if (s_occ_count) {
+        glMemoryBarrier(s_occ_map ? GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT
+                                  : GL_BUFFER_UPDATE_BARRIER_BIT);
+        GLCK(GK_QUERY, 1);
+    }
+    f->s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    f->done = 0;
+    f->refs = s_nunfenced;
+    GLCK(GK_QUERY, 1);
+    for (i = 0; i < (size_t)s_nunfenced; i++)
+        s_unfenced[i]->fence = f;
+    s_nunfenced = 0;
+    ot_add(OT_FENCE, t0);
+}
+
+/* A pass ends (another draw framebuffer): its tests' fence, under
+ * gles_occ_fence=pass. */
+static void occ_pass_end(void)
+{
+    if (s_nunfenced && s_occ_fence == OCC_FENCE_PASS)
+        occ_fence_now();
 }
 
 /* The counters, made with the context (and again after a loss). */
@@ -4756,7 +4898,7 @@ static int occ_buf(void)
         for (i = 0; i < OCC_POOL; i++) {
             s_qpool[i].base = 0;
             s_qpool[i].base_ok = 1;
-            s_qpool[i].old = 0;
+            s_qpool[i].old = NULL;
         }
         if (!s_occ_map)
             fprintf(stderr, LOGP "visibility counters: no persistent map, zeroed per test\n");
@@ -4781,22 +4923,20 @@ static void occ_inexact(const char *why)
                 " (once)\n", why);
 }
 
-/* A query's end: the counters' writes made visible to the map, then the
- * fence the settle waits on. */
+/* A query's end; its barrier and fence now under gles_occ_fence=test,
+ * else later (occ_fence_now). */
 static void occ_close(OccQuery *q)
 {
     uint64_t t0 = nv2a_pb_cost_start();
     glEndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
-    if (s_occ_count) {
-        glMemoryBarrier(s_occ_map ? GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT
-                                  : GL_BUFFER_UPDATE_BARRIER_BIT);
-        GLCK(GK_QUERY, 1);
-    }
+    GLCK(GK_QUERY, 1);
     q->active = 0;
     q->ended = 1;
-    q->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    GLCK(GK_QUERY, 2);
+    q->fence = NULL;
+    s_unfenced[s_nunfenced++] = q;
     ot_add(OT_CLOSE, t0);
+    if (s_occ_fence == OCC_FENCE_TEST)
+        occ_fence_now();
 }
 
 static uint64_t occ_now_us(void *ctx)
@@ -4822,7 +4962,7 @@ static void *occ_get(void *ctx)
         glGenQueries(1, &q->q);
         GLCK(GK_QUERY, 1);
     }
-    q->fence = 0;
+    q->fence = NULL;
     q->active = q->ended = q->lost = q->inexact = 0;
     return q;
 }
@@ -4835,27 +4975,33 @@ static void occ_put(void *ctx, void *qv)
         return;
     if (q == s_occ_q) {
         if (q->active && !q->lost) {
-            if (s_occ_map)
+            if (s_occ_map) {
                 occ_close(q);   /* a fence for the next begin's base read */
-            else
+            } else {
                 glEndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
+                GLCK(GK_QUERY, 1);
+                q->active = 0;
+            }
         }
         s_occ_q = NULL;
     }
+    /* Not left in s_unfenced once free: a fence for it now (a dropped or
+     * overflowed test only; a read one had its fence). */
+    if (!q->lost && q->ended && !q->fence)
+        occ_fence_now();
     if (s_occ_map && !q->lost && q->ended && q->base_ok == 2) {
         /* read: the base is the value read */
         q->base_ok = 1;
     } else if (s_occ_map && !q->lost && q->ended) {
         /* dropped unread: its draws may still be counting */
         q->base_ok = 0;
-        if (q->old)
-            glDeleteSync(q->old);
+        of_unref(q->old);
         q->old = q->fence;
-        q->fence = 0;
+        q->fence = NULL;
     }
     if (q->fence && !q->lost)
-        glDeleteSync(q->fence);
-    q->fence = 0;
+        of_unref(q->fence);
+    q->fence = NULL;
     q->active = 0;
     q->next = s_qfree;
     s_qfree = q;
@@ -4882,10 +5028,11 @@ static void occ_begin(void *ctx, void *qv)
             GLCK(GK_QUERY, 1);
         } else if (!q->base_ok) {
             if (q->old) {
-                fence_wait(q->old);
-                glDeleteSync(q->old);
-                q->old = 0;
-                GLCK(GK_QUERY, 2);
+                if (!q->old->done)
+                    fence_wait(q->old->s);
+                of_unref(q->old);
+                q->old = NULL;
+                GLCK(GK_QUERY, 1);
             }
             q->base = s_occ_map[occ_slot(q) / 4u];
             q->base_ok = 1;
@@ -4910,50 +5057,57 @@ static void occ_end(void *ctx, void *qv)
     occ_close(q);
 }
 
+/* A result once the query's fence has signalled: its commands are done, so
+ * the GL query's own result is in too, and is read only where the count
+ * needs it (no counters, or an inexact test). A test whose fence is not
+ * down yet is pending, flush or not: what waits for it puts it down
+ * (occ_wait). */
 static int occ_result(void *ctx, void *qv, int flush_gpu, uint64_t *count)
 {
     OccQuery *q = (OccQuery *)qv;
-    GLuint avail = 0, r = 0;
+    GLuint r = 0;
+    uint64_t t0;
     (void)ctx;
     if (q->lost || !q->ended) {
         /* gone with its context, or never begun: visible, as a fallback */
         *count = q->lost ? NV2A_OCC_VISIBLE : 0;
         return q->lost || !q->active;
     }
-    glGetQueryObjectuiv(q->q, GL_QUERY_RESULT_AVAILABLE, &avail);
-    GLCK(GK_QUERY, 1);
-    if (!avail) {
+    if (!q->fence) {
+        /* Ended but not fenced yet (pass or flip placement). With a settle
+         * budget the tracker polls with flush and then waits: a fence now,
+         * or the test would stay pending until the pass end. Without one
+         * nothing waits, and the pass end fences it. */
+        if (!flush_gpu || !s_occ_budget)
+            return 0;
+        occ_fence_now();
+        if (!q->fence)
+            return 0;
+    }
+    t0 = nv2a_pb_cost_start();
+    if (!of_done(q->fence, 0, 0)) {
         if (flush_gpu) {
             glFlush();
             GLCK(GK_QUERY, 1);
         }
+        ot_add(OT_RESULT, t0);
         return 0;
     }
-    glGetQueryObjectuiv(q->q, GL_QUERY_RESULT, &r);
-    GLCK(GK_QUERY, 1);
+    if (!(s_occ_count && s_occ_buf && s_occ_map) || q->inexact) {
+        glGetQueryObjectuiv(q->q, GL_QUERY_RESULT, &r);
+        GLCK(GK_QUERY, 1);
+    }
     *count = r ? 1u : 0u;
     if (s_occ_count && s_occ_buf && s_occ_map) {
-        uint64_t t0 = nv2a_pb_cost_start();
-        GLenum fr = glClientWaitSync(q->fence, 0, 0);
-        uint32_t now;
-        GLCK(GK_QUERY, 1);
-        if (fr != GL_ALREADY_SIGNALED && fr != GL_CONDITION_SATISFIED) {
-            ot_add(OT_RESULT, t0);
-            return 0;   /* the barrier's fence: the counts not yet visible */
-        }
-        now = s_occ_map[occ_slot(q) / 4u];
-        {
-            uint64_t c = (uint32_t)(now - q->base);
-            if (q->inexact && r && !c)
-                c = NV2A_OCC_VISIBLE;   /* as the map path: a floor */
-            *count = c;
-        }
+        uint32_t now = s_occ_map[occ_slot(q) / 4u];
+        uint64_t c = (uint32_t)(now - q->base);
+        if (q->inexact && r && !c)
+            c = NV2A_OCC_VISIBLE;   /* as the map path: a floor */
+        *count = c;
         q->base = now;
         q->base_ok = 2;   /* read; occ_put keeps it */
-        ot_add(OT_RESULT, t0);
     } else if (s_occ_count && s_occ_buf) {
-        uint64_t t0 = nv2a_pb_cost_start();
-        /* The draws are done (the query's result is in), so the map waits
+        /* The draws are done (the fence is past them), so the map waits
          * on nothing. An inexact test's count is a floor: when only its
          * uncounted draws passed, it reads visible, the boolean answer. */
         const GLuint *n;
@@ -4969,28 +5123,29 @@ static int occ_result(void *ctx, void *qv, int flush_gpu, uint64_t *count)
         if (!n || (q->inexact && r && !c))
             c = r ? NV2A_OCC_VISIBLE : 0;
         *count = c;
-        ot_add(OT_RESULT, t0);
     }
+    ot_add(OT_RESULT, t0);
     return 1;
 }
 
-/* The settle's wait: the query's fence, with a timeout. */
+/* The settle's wait: the query's fence (put down now if it is not yet),
+ * with a timeout. */
 static int occ_wait(void *ctx, void *qv, uint64_t us)
 {
     OccQuery *q = (OccQuery *)qv;
-    GLenum r;
+    uint64_t t0;
+    int ok;
     (void)ctx;
     if (q->lost)
         return 1;
-    if (!q->fence)
+    if (!q->ended)
         return -1;
-    {
-        uint64_t t0 = nv2a_pb_cost_start();
-        r = glClientWaitSync(q->fence, GL_SYNC_FLUSH_COMMANDS_BIT, us * 1000u);
-        ot_add(OT_WAIT, t0);
-    }
-    GLCK(GK_QUERY, 1);
-    return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
+    if (!q->fence)
+        occ_fence_now();
+    t0 = nv2a_pb_cost_start();
+    ok = of_done(q->fence, GL_SYNC_FLUSH_COMMANDS_BIT, us * 1000u);
+    ot_add(OT_WAIT, t0);
+    return ok;
 }
 
 static const struct nv2a_occ_ops s_occ_ops = {
@@ -5011,7 +5166,9 @@ static int occ_ready_on(void)
     if (!s_occ.ops) {
         nv2a_occ_init(&s_occ, &s_occ_ops, (uint8_t *)xbox_GetMemoryOffset());
         nv2a_occ_set_delay(&s_occ, occ_env_us(RENV_OCC_DELAY_US, 0));
-        nv2a_occ_set_settle(&s_occ, occ_env_us(RENV_OCC_SETTLE_US, NV2A_OCC_SETTLE_US_HOST));
+        uint64_t settle = occ_env_us(RENV_OCC_SETTLE_US, NV2A_OCC_SETTLE_US_HOST);
+        nv2a_occ_set_settle(&s_occ, settle);
+        occ_fence_pick(settle);
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
         /* RECOMP_DEBUG=occ_bool: the boolean answers on purpose, as on Metal
@@ -5049,13 +5206,16 @@ static void gles_on_zpass_clear(void)
 }
 
 /* twin of nv2a_pb_metal.m metal_on_report: a flush, so the result can land
- * within the frame. */
+ * within the frame, when the test's fence is down already
+ * (gles_occ_fence=test); else the flush would only cut the pass. */
 static int gles_on_report(uint32_t va)
 {
     if (!occ_ready_on())
         return 0;
     uint64_t t0;
     nv2a_occ_report(&s_occ, va, 0);
+    if (s_occ_fence != OCC_FENCE_TEST)
+        return 1;
     t0 = nv2a_pb_cost_start();
     glFlush();
     ot_add(OT_FLUSH, t0);
@@ -5221,6 +5381,132 @@ static int window_present_cpu(RenderTarget *rt, uint32_t cw, uint32_t ch)
     return 1;
 }
 
+/* The window's frame without a readback (gles-backend 6.1): one
+ * GPU-only image per presenter slot (gles_host_gpu_image_new), the frame
+ * blitted into the back slot's at this flip and published there at the
+ * next, its fence passed, as window_present_cpu hands its copy over a flip
+ * late. The presenter's own GLES context samples the image
+ * (fb_present_gles.c) and fences its draws, which ImageSlot waits for
+ * before the slot is drawn into again. Android only; a presenter that takes
+ * no images, or any RECOMP_DEBUG=gles_present value, keeps a readback. */
+typedef struct {
+    GLuint   tex, fbo;
+    void    *img;
+    uint32_t w, h;
+    GLsync   fence;
+} WinImage;
+static WinImage s_wimg[3];
+static int      s_wimg_pend = -1;   /* the slot drawn at the last flip, not yet published */
+static int      s_wimg_on = -1;
+
+static void wimg_free(WinImage *c, int gl)
+{
+    if (gl) {
+        if (c->fence)
+            glDeleteSync(c->fence);
+        fbo_delete(c->fbo);
+        tex_delete(c->tex);
+    }
+    gles_host_cpu_image_free(c->img);
+    memset(c, 0, sizeof *c);
+}
+
+static int wimg_make(WinImage *c, uint32_t w, uint32_t h)
+{
+    wimg_free(c, 1);
+    glGenTextures(1, &c->tex);
+    st_unit(UNIT_UPLOAD);
+    glBindTexture(GL_TEXTURE_2D, c->tex);
+    GLCK(GK_PRESENT, 2);
+    if (!(c->img = gles_host_gpu_image_new(w, h))) {
+        wimg_free(c, 1);
+        return 0;
+    }
+    glGenFramebuffers(1, &c->fbo);
+    st_draw_fbo(c->fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->tex, 0);
+    GLCK(GK_PRESENT, 2);
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        wimg_free(c, 1);
+        return 0;
+    }
+    c->w = w;
+    c->h = h;
+    return 1;
+}
+
+static void wimg_off(const char *why)
+{
+    int i;
+    fprintf(stderr, LOGP "window images off (%s): the frame is read back\n", why);
+    s_wimg_on = 0;
+    for (i = 0; i < 3; i++)
+        wimg_free(&s_wimg[i], 1);
+    s_wimg_pend = -1;
+}
+
+/* 1 when the frame went this way (and the previous one to the window). */
+static int window_present_image(RenderTarget *rt, uint32_t cw, uint32_t ch)
+{
+    double t0 = gles_host_now_ms(), t1;
+    WinImage *c;
+    int k;
+
+    if (s_wimg_on < 0)
+        s_wimg_on = !recomp_env(RENV_GLES_PRESENT);
+    if (!s_wimg_on)
+        return 0;
+    if (s_wimg_pend >= 0) {
+        WinImage *p = &s_wimg[s_wimg_pend];
+        if (p->fence) {
+            fence_wait(p->fence);
+            glDeleteSync(p->fence);
+            p->fence = 0;
+            GLCK(GK_PRESENT, 2);
+        }
+        t1 = gles_host_now_ms();
+        s_rd_ms[1] += t1 - t0;
+        xbox_FramebufferWindowImagePublish(s_wimg_pend, gles_host_image_buffer(p->img), p->w,
+                                           p->h);
+        s_rd_ms[2] += gles_host_now_ms() - t1;
+        s_window_presents++;
+        s_wimg_pend = -1;
+        t0 = gles_host_now_ms();
+    }
+    k = xbox_FramebufferWindowImageSlot();
+    if (k == -2) {
+        /* The presenter could not import an image: the readback from here. */
+        wimg_off("the presenter could not import one");
+        return 0;
+    }
+    if (k < 0 || k > 2) {
+        /* The first answer decides: a presenter that takes none never will;
+         * later, the window is closing. */
+        if (!s_window_presents) {
+            wimg_off("the window takes none");
+            return 0;
+        }
+        return 1;
+    }
+    c = &s_wimg[k];
+    if ((c->w != cw || c->h != ch || !c->img) && !wimg_make(c, cw, ch)) {
+        wimg_off("no GPU image");
+        return 0;
+    }
+    st_read_fbo(rt->fbo);
+    st_draw_fbo(c->fbo);
+    st_scissor(NULL);
+    glBlitFramebuffer(0, 0, (GLint)cw, (GLint)ch, 0, 0, (GLint)cw, (GLint)ch,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (c->fence)
+        glDeleteSync(c->fence);
+    c->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    GLCK(GK_PRESENT, 2);
+    s_wimg_pend = k;
+    s_rd_ms[0] += gles_host_now_ms() - t0;
+    return 1;
+}
+
 static void window_present(RenderTarget *rt, uint32_t cw, uint32_t ch)
 {
     size_t need = (size_t)cw * ch * 4u;
@@ -5242,7 +5528,7 @@ static void window_present(RenderTarget *rt, uint32_t cw, uint32_t ch)
         s_window_presents++;
         return;
     }
-    if (window_present_cpu(rt, cw, ch))
+    if (window_present_image(rt, cw, ch) || window_present_cpu(rt, cw, ch))
         return;
     if (!s_pbo[0]) {
         glGenBuffers(2, s_pbo);
@@ -5443,10 +5729,11 @@ static void flip_times_log(void)
                                                              : 0.0;
         int k;
         fprintf(stderr, LOGP "present #%llu: GPU %.2f ms a flip (max %.2f, %u flips,"
-                " %u disjoint); visibility tests ms a flip: begin %.2f close %.2f result %.2f"
+                " %u disjoint); visibility tests ms a flip: begin %.2f close %.2f fence %.2f result %.2f"
                 " report flush %.2f settle wait %.2f; readback read %.2f map %.2f hand-off %.2f\n", (unsigned long long)s_presents,
                 s_ft.gpu_n ? s_ft.gpu_ms / s_ft.gpu_n : 0.0, s_ft.gpu_max, s_ft.gpu_n,
                 s_ft.gpu_disjoint, s_ot[OT_BEGIN] * per / s_ft.n, s_ot[OT_CLOSE] * per / s_ft.n,
+                s_ot[OT_FENCE] * per / s_ft.n,
                 s_ot[OT_RESULT] * per / s_ft.n, s_ot[OT_FLUSH] * per / s_ft.n,
                 s_ot[OT_WAIT] * per / s_ft.n, s_rd_ms[0] / s_ft.n, s_rd_ms[1] / s_ft.n,
                 s_rd_ms[2] / s_ft.n);
@@ -5637,6 +5924,7 @@ static void gles_flip(uint32_t surface_offset, uint32_t pitch)
         }
         win = rt && xbox_FramebufferWindowRunning();
         gpu_timer_flip();
+        occ_fence_now();   /* the frame's last tests (gles_occ_fence=pass, flip) */
         glFlush();
         GLCK(GK_OTHER, 1);
         occ_settle(1);
@@ -5887,6 +6175,9 @@ static void gles_backend_objects_forget(void)
     memset(s_pbo_full, 0, sizeof s_pbo_full);
     cpu_slot_free(&s_cpu[0], 0);   /* the images outlive the context; their names do not */
     cpu_slot_free(&s_cpu[1], 0);
+    for (i = 0; i < 3; i++)
+        wimg_free(&s_wimg[i], 0);
+    s_wimg_pend = -1;
     s_vc1.ok = 0;
     s_pc_memo.ok = 0;
     s_vp_memo.ok = 0;
@@ -5894,14 +6185,16 @@ static void gles_backend_objects_forget(void)
     s_ctx_gen++;   /* vs_cache's and fs_select's memos name the old shaders */
     for (i = 0; i < s_qmade; i++) {
         s_qpool[i].lost = 1;
-        s_qpool[i].fence = 0;
+        s_qpool[i].fence = NULL;
         s_qpool[i].active = 0;
     }
     s_occ_q = NULL;
     s_occ_buf = 0;
     s_occ_map = NULL;
     for (i = 0; i < OCC_POOL; i++)
-        s_qpool[i].old = 0;
+        s_qpool[i].old = NULL;
+    memset(s_ofence, 0, sizeof s_ofence);   /* the syncs went with the context */
+    s_nunfenced = 0;
     s_ovar_n = 0;
     memset(s_gt_q, 0, sizeof s_gt_q);
     memset(s_gt_open, 0, sizeof s_gt_open);

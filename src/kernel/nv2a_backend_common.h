@@ -2042,7 +2042,10 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
  * 8 ms went whole into every heavy flip (BLiNX 1's snow stage 25.7 -> 29.9
  * flips/s without it), and the trade is a late test reading its address's
  * last count, so a flare reacts about a frame late. Desktop hosts keep the
- * full budget; deterministic and golden runs name theirs explicitly. */
+ * full budget; golden runs, and deterministic runs meant to be exact, name
+ * theirs (occ_settle_us), since deterministic mode alone does not set one:
+ * an Android deterministic run without it answers by timing, and its GLES
+ * backend fences tests at the pass end (gles_occ_fence) as a player's does. */
 #if defined(__ANDROID__)
 #define NV2A_OCC_SETTLE_US_HOST 0u
 #else

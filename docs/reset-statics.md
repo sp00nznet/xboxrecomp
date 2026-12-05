@@ -2748,6 +2748,11 @@ gap in the row.
 | src/d3d/nv2a_pb_gles.c | - | s_qpool | file_static | reset | - | queries of pending guest reports; no gles reset hook yet (game reset on gles: P6) |
 | src/d3d/nv2a_pb_gles.c | - | s_qfree | file_static | reset | - | free list into s_qpool; no gles reset hook yet (game reset on gles: P6) |
 | src/d3d/nv2a_pb_gles.c | - | s_qmade | file_static | reset | - | queries made from s_qpool; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_ofence | file_static | reset | - | shared fences of pending guest reports' queries; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_unfenced | file_static | reset | - | ended queries of pending guest reports without a fence yet; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_nunfenced | file_static | reset | - | count of s_unfenced; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_fence | file_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_budget | file_static | keep | - | log-once guard or cached env read |
 | src/d3d/nv2a_pb_gles.c | - | s_occ_buf | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_occ_map | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_ring_ptr | file_static | keep | - | host GL buffers |
@@ -2757,12 +2762,16 @@ gap in the row.
 | src/d3d/nv2a_pb_gles.c | - | s_pbo | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_cpu | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_cpu_on | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_wimg | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_wimg_pend | file_static | reset | - | the window image published at the next flip; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_wimg_on | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_pbo_cap | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_pbo_w | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_pbo_h | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | - | s_pbo_full | file_static | reset | - | a read frame waits in a PBO (guest frame); no gles reset hook yet (game reset on gles: P6) |
 | src/d3d/nv2a_pb_gles.c | - | s_pbo_i | file_static | keep | - | host GL buffers |
 | src/d3d/nv2a_pb_gles.c | present_sync | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | draw_range | on | local_static | keep | - | log-once guard or cached env read |
 | src/d3d/nv2a_pb_gles.c | window_present | px | local_static | keep | - | scratch buffer reused each call |
 | src/d3d/nv2a_pb_gles.c | window_present | cap | local_static | keep | - | scratch buffer reused each call |
 | src/d3d/nv2a_pb_gles.c | flip_trace | on | local_static | keep | - | log-once guard or cached env read |
@@ -3678,6 +3687,12 @@ change.
 | src/video/fb_present.c | xbox_FramebufferWindowStart | said | local_static | keep | - | host window or present stats |
 | src/video/fb_present.c | - | s_present_lock | file_static | keep | - | host lock guarding module state |
 
+### src/video/fb_present_gles.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/video/fb_present_gles.c | - | s_g | file_static | keep | - | entry points resolved once, process-wide |
+
 ### src/video/fb_present_metal.m
 
 | file | scope | name | kind | class | hook | why |
@@ -3732,6 +3747,10 @@ change.
 | src/video/fb_present_sdl.c | - | s_wake_pending | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_in_present | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_layer | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_glimg | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_glimg_bad | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_glgen | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | xbox_FramebufferWindowImageSlot | said | local_static | keep | - | host window or present stats |
 | src/video/fb_present_sdl.c | - | s_flips | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_copy_ns | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_tex_t0 | file_static | keep | - | host present slots and window |

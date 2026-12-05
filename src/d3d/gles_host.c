@@ -501,7 +501,7 @@ static int ahb_up(void)
     return s_ahb.ok;
 }
 
-void *gles_host_cpu_image_new(unsigned w, unsigned h)
+static void *image_new(unsigned w, unsigned h, int cpu_read)
 {
     static const EGLint attrs[] = { GLES_EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
     AHardwareBuffer_Desc d;
@@ -516,7 +516,7 @@ void *gles_host_cpu_image_new(unsigned w, unsigned h)
     d.layers = 1;
     d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
     d.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
-              | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+              | (cpu_read ? AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN : 0u);
     if (s_ahb.alloc(&d, &c->buf) != 0 || !c->buf) {
         free(c);
         return NULL;
@@ -537,6 +537,22 @@ void *gles_host_cpu_image_new(unsigned w, unsigned h)
         return NULL;
     }
     return c;
+}
+
+void *gles_host_cpu_image_new(unsigned w, unsigned h)
+{
+    return image_new(w, h, 1);
+}
+
+void *gles_host_gpu_image_new(unsigned w, unsigned h)
+{
+    return image_new(w, h, 0);
+}
+
+void *gles_host_image_buffer(void *img)
+{
+    struct cpu_image *c = (struct cpu_image *)img;
+    return c ? (void *)c->buf : NULL;
 }
 
 const void *gles_host_cpu_image_lock(void *img, uint32_t *pitch)
@@ -571,6 +587,17 @@ void *gles_host_cpu_image_new(unsigned w, unsigned h)
 {
     (void)w;
     (void)h;
+    return NULL;
+}
+void *gles_host_gpu_image_new(unsigned w, unsigned h)
+{
+    (void)w;
+    (void)h;
+    return NULL;
+}
+void *gles_host_image_buffer(void *img)
+{
+    (void)img;
     return NULL;
 }
 const void *gles_host_cpu_image_lock(void *img, uint32_t *pitch)

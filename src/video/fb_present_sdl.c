@@ -115,6 +115,7 @@
 #include "present_sdl_quit.h"
 #include "present_sdl_output.h"
 #include "fb_present_swap.h"
+#include "fb_present_gles.h"
 #ifdef XBOXRECOMP_ENHANCE
 #include "kernel/nv2a_overlay.h"
 #include "kernel/nv2a_overlay_glyph.h"   /* the touch controls' glyphs */
@@ -139,6 +140,14 @@ struct fb_slot {
      * display.overscan's crop (1 and 0 for an uploaded guest-size frame). */
     unsigned n;
     uint32_t pad;
+    /* GL image mode (Android, GLES backend; fb_present_gles.c): the
+     * AHardwareBuffer the frame is in, a reference the slot holds, else
+     * NULL (the frame is px); and the release fence of the main thread's
+     * last draw of it, which the ack thread waits for before the backend
+     * draws into the slot's image again. */
+    void    *buf;
+    void    *release;
+    uint32_t release_gen;   /* s_glgen when release was put down */
 };
 
 static struct fb_slot  s_slot[3];
@@ -153,6 +162,15 @@ static volatile int    s_in_present;         /* ack thread inside Present */
  * SDL_Renderer, and a slot is a GPU texture in fb_present_metal.m (indexed by
  * slot number) rather than bytes. Set once before the guest starts. */
 static int             s_layer;
+/* GL image mode: the SDL renderer's context samples the GLES backend's
+ * window images (fb_present_gles.c). Set once before the guest starts. */
+static int             s_glimg;
+/* An image the main thread could not import (atomic): the backend falls back
+ * to the readback at its next flip (xbox_FramebufferWindowImageSlot). */
+static int             s_glimg_bad;
+/* Renderer device resets so far (atomic): a release fence put down before
+ * one is freed without a wait, its context gone. */
+static uint32_t        s_glgen;
 /* Swap mode (dxvk-native): the window the D3D11 backend's swap chain
  * presents to, or NULL. Set once before the guest starts. Its drawable and
  * display in pixels, and a client size the backend asked for (0: none),
@@ -333,7 +351,81 @@ static void present_pixels(const uint8_t *src, uint32_t w, uint32_t h,
     for (y = 0; y < h; y++)
         memcpy(s->px + (size_t)y * w * bpp, src + (size_t)y * pitch,
                (size_t)w * bpp);
+    if (s->buf) {                      /* bytes now: the main thread uploads them */
+        fbg_buf_release(s->buf);
+        s->buf = NULL;
+    }
     publish(w, h, bpp, t0);
+}
+
+/* ── GL image mode: the GLES backend's side (nv2a-ack thread) ────────────
+ *
+ * Android only (fb_present_gles.c). The backend keeps one image per slot
+ * and draws the frame into the back slot's at a flip; a flip later, its
+ * pixels finished, it publishes the buffer there. */
+
+/* The back slot for the backend's next frame, once the main thread's last
+ * draw of its image has finished (its release fence); -1 when the window
+ * takes no images. */
+int xbox_FramebufferWindowImageSlot(void)
+{
+    static int said;
+    struct fb_slot *s;
+    int k;
+
+    if (!s_glimg || s_swap_win || !__atomic_load_n(&s_running, __ATOMIC_SEQ_CST))
+        return -1;
+    if (__atomic_load_n(&s_glimg_bad, __ATOMIC_ACQUIRE))
+        return -2;   /* the readback from now on */
+#if XBOX_HOST_ANDROID
+    xbox_HostGate();   /* as xbox_FramebufferWindowPresent */
+#endif
+    __atomic_add_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s_running, __ATOMIC_SEQ_CST)) {
+        __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+        return -1;
+    }
+    k = s_back;
+    s = &s_slot[k];
+    if (s->release) {
+        /* A second at most: a presenter context lost with the fence
+         * unsignalled draws nothing from the image any more. */
+        if (s->release_gen == __atomic_load_n(&s_glgen, __ATOMIC_ACQUIRE)
+                && !fbg_wait(s->release, 1000000000ull) && !said++)
+            fprintf(stderr, "[PRESENT] a window image's release fence timed out (once)\n");
+        fbg_fence_free(s->release);
+        s->release = NULL;
+    }
+    __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+    return k;
+}
+
+/* Slot k (the back slot ImageSlot gave) holds `buf`, w x h X8R8G8B8 in an
+ * RGBA8 image, its pixels finished: publish it. */
+void xbox_FramebufferWindowImagePublish(int k, void *buf, uint32_t w, uint32_t h)
+{
+    struct fb_slot *s;
+    uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+
+    if (!s_glimg || s_swap_win || !__atomic_load_n(&s_running, __ATOMIC_SEQ_CST) || !buf
+            || !w || !h)
+        return;
+#if XBOX_HOST_ANDROID
+    xbox_HostGate();
+#endif
+    __atomic_add_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_running, __ATOMIC_SEQ_CST) && k == s_back) {
+        s = &s_slot[k];
+        if (s->buf != buf) {
+            fbg_buf_acquire(buf);
+            fbg_buf_release(s->buf);
+            s->buf = buf;
+        }
+        s->n = 1;
+        s->pad = 0;
+        publish(w, h, 4, t0);
+    }
+    __atomic_sub_fetch(&s_in_present, 1, __ATOMIC_SEQ_CST);
 }
 
 /* ── Swap mode: the D3D11 backend's side (nv2a-ack thread) ─────────────── */
@@ -1247,6 +1339,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     SDL_Window *win;
     SDL_Renderer *ren = NULL;
     SDL_Texture *tex = NULL;
+    SDL_Texture *frame = NULL;   /* what is drawn: tex, or a slot's image (s_imp) */
+    struct fbg_import imp[3];    /* GL image mode: each slot's image, imported */
     uint32_t tex_w = 0, tex_h = 0, tex_bpp = 0;
     uint64_t shown_seq = 0, presents = 0, dropped_base = 0;
     uint64_t t_start, cpu_start, t_stat, cpu_stat, pres_stat = 0, flips_stat = 0;
@@ -1273,6 +1367,8 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                       ? atof(recomp_env(RENV_WINDOW_QUIT_AFTER)) : 0.0;
     uint32_t shown_flip = 0;
     const struct nv2a_host_opts *eo = nv2a_host_opts();
+
+    memset(imp, 0, sizeof imp);
     int filter = eo->present_filter;
     int full = eo->fullscreen;   /* present.fullscreen as last applied here */
 #if defined(__APPLE__)
@@ -1418,6 +1514,16 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         const char *rn = SDL_GetRendererName(ren);
         fprintf(stderr, "[PRESENT] window up: SDL %s renderer, vsync %s;"
                 " guest runs on a pthread\n", rn ? rn : "?", vsync ? "on" : "off");
+#if XBOX_HOST_ANDROID
+        {
+            /* The GLES backend's frames without a readback;
+             * the backend decides whether it sends images. */
+            char why[96];
+            s_glimg = fbg_init(ren, why, sizeof why);
+            if (!s_glimg)
+                fprintf(stderr, "[PRESENT] window images off: %s\n", why);
+        }
+#endif
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         SDL_RenderPresent(ren);
@@ -1555,7 +1661,15 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     if (tex)
                         SDL_DestroyTexture(tex);
                     tex = NULL;
+                    frame = NULL;
                     tex_w = tex_h = tex_bpp = 0;
+                    if (ev.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+                        int k;
+                        for (k = 0; k < 3; k++)
+                            fbg_drop(&imp[k], 0);   /* GL names gone with the context */
+                        /* Fences of the old context are not waited for. */
+                        __atomic_add_fetch(&s_glgen, 1, __ATOMIC_RELEASE);
+                    }
                     remake = 1;
 #ifdef XBOXRECOMP_ENHANCE
                     ovl_drop_textures();
@@ -1611,7 +1725,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             opts_gen = nv2a_host_opts_gen();   /* acquire: the fields below are new */
             if (eo->present_filter != filter) {
                 filter = eo->present_filter;
-                present_filter_set(ren, tex, tex_w, tex_h, filter);
+                present_filter_set(ren, frame, tex_w, tex_h, filter);
                 dst_ok = 0;
                 dirty = 1;
             }
@@ -1680,6 +1794,59 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             shoot |= s_shot_n && shot_due(shown_flip);
             shown_seq = seq;
             dirty = 1;
+        } else if ((seq != shown_seq || (remake && shown_seq)) && s_slot[s_front].buf) {
+            /* GL image mode: the slot's image itself, imported once per
+             * buffer; no upload. */
+            struct fb_slot *f = &s_slot[s_front];
+            uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+            SDL_Texture *t, *gone;
+
+            if (seq != shown_seq)
+                dropped_base += seq - shown_seq - 1;
+            remake = 0;
+            shown_flip = f->flip;
+            shoot = s_shot_n && shot_due(shown_flip);
+            shown_seq = seq;
+            gone = NULL;
+            t = NULL;
+            if (!__atomic_load_n(&s_glimg_bad, __ATOMIC_RELAXED)) {
+                gone = imp[s_front].stex;
+                t = fbg_import(ren, &imp[s_front], f->buf, f->w, f->h);
+            }
+            if (!t) {
+                /* The backend reads back from its next flip on; until then
+                 * the last frame shown stays, unless the import that failed
+                 * dropped its texture. */
+                if (!__atomic_exchange_n(&s_glimg_bad, 1, __ATOMIC_RELEASE))
+                    fprintf(stderr, "[PRESENT] window images off: an import failed;"
+                            " the readback from the next frame\n");
+                if (frame && frame == gone)
+                    frame = NULL;
+            }
+            /* Each slot's texture keeps its own scale mode: set it on the
+             * switch, as integer placement does on its next pass. */
+            if (t && t != frame && filter == NV2A_PRESENT_INTEGER)
+                dst_ok = 0;
+            else if (t && t != frame)
+                SDL_SetTextureScaleMode(t, filter == NV2A_PRESENT_LINEAR ? SDL_SCALEMODE_LINEAR
+                                                                         : SDL_SCALEMODE_NEAREST);
+            if (t && (f->w != tex_w || f->h != tex_h || tex_bpp != 4)) {
+                tex_w = f->w;
+                tex_h = f->h;
+                tex_bpp = 4;
+                if (tex)
+                    SDL_DestroyTexture(tex);   /* the next bytes frame makes its own */
+                tex = NULL;
+                if (filter == NV2A_PRESENT_INTEGER)
+                    dst_ok = 0;
+                else
+                    SDL_SetRenderLogicalPresentation(ren, (int)f->w, (int)f->h,
+                                                     SDL_LOGICAL_PRESENTATION_LETTERBOX);
+            }
+            if (t)
+                frame = t;
+            upload_ns += now_ns(CLOCK_MONOTONIC) - t0;
+            dirty = 1;
         } else if (seq != shown_seq || (remake && shown_seq)) {
             struct fb_slot *f = &s_slot[s_front];
             uint64_t t0 = now_ns(CLOCK_MONOTONIC);
@@ -1714,6 +1881,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             }
             if (tex)
                 SDL_UpdateTexture(tex, NULL, f->px, (int)(f->w * f->bpp));
+            frame = tex;
             upload_ns += now_ns(CLOCK_MONOTONIC) - t0;
             dirty = 1;
         }
@@ -1776,7 +1944,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         if (dirty && !s_layer && !s_swap_win) {
             dirty = 0;
             SDL_RenderClear(ren);
-            if (tex && filter == NV2A_PRESENT_INTEGER) {
+            if (frame && filter == NV2A_PRESENT_INTEGER) {
                 int ow = 0, oh = 0;
                 if (xbox_PresentOutputSize(ren, &ow, &oh)
                         && (!dst_ok || ow != out_w || oh != out_h)) {
@@ -1793,12 +1961,12 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     /* A frame that does not fit even at 1x is shrunk:
                      * linear there, nearest for whole multiples. Set on
                      * every placement: a new texture starts nearest. */
-                    SDL_SetTextureScaleMode(tex, whole ? SDL_SCALEMODE_NEAREST
-                                                       : SDL_SCALEMODE_LINEAR);
+                    SDL_SetTextureScaleMode(frame, whole ? SDL_SCALEMODE_NEAREST
+                                                         : SDL_SCALEMODE_LINEAR);
                 }
-                SDL_RenderTexture(ren, tex, NULL, &dst);
-            } else if (tex)
-                SDL_RenderTexture(ren, tex, NULL, NULL);
+                SDL_RenderTexture(ren, frame, NULL, &dst);
+            } else if (frame)
+                SDL_RenderTexture(ren, frame, NULL, NULL);
 #ifdef XBOXRECOMP_ENHANCE
             if (nv2a_overlay_visible()) {
                 /* The whole output, not the frame's rectangle, as D3D11 and
@@ -1833,6 +2001,14 @@ int xbox_HostWindowMain(int (*guest_main)(void))
             }
             SDL_RenderPresent(ren);
             presents++;
+            if (frame && frame == imp[s_front].stex) {
+                /* The ack thread waits on this before the slot's image is
+                 * drawn into again (xbox_FramebufferWindowImageSlot). */
+                struct fb_slot *f = &s_slot[s_front];
+                fbg_fence_free(f->release);
+                f->release = fbg_fence();
+                f->release_gen = __atomic_load_n(&s_glgen, __ATOMIC_RELAXED);
+            }
 #ifdef XBOXRECOMP_ENHANCE
             nv2a_stats_add(NV2A_STAT_PRESENTS, 1);
 #endif
@@ -1932,6 +2108,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     }
     if (tex)
         SDL_DestroyTexture(tex);
+    {
+        int k;
+        for (k = 0; k < 3; k++)
+            fbg_drop(&imp[k], 1);
+    }
     close_present(ren);
     SDL_DestroyWindow(win);
     /* The main pump flag stays set: guest and OHCI threads keep running

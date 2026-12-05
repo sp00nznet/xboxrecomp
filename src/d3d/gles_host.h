@@ -123,6 +123,12 @@ void        gles_host_cpu_image_unlock(void *img);
 /* Frees the image (its texture is the caller's to delete). Safe after a
  * context loss: the buffer and the EGLImage are the display's. */
 void        gles_host_cpu_image_free(void *img);
+/* The same image for the GPU only (no CPU read usage), for the window's
+ * zero-copy present: another context samples it through an
+ * EGLImage of its own. Freed with gles_host_cpu_image_free. */
+void       *gles_host_gpu_image_new(unsigned w, unsigned h);
+/* The image's AHardwareBuffer (NULL when none). */
+void       *gles_host_image_buffer(void *img);
 
 #ifdef __cplusplus
 }

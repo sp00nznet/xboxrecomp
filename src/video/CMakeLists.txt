@@ -14,7 +14,9 @@ if(WIN32)
     target_link_libraries(xbox_video PUBLIC xbox_input)
 else()
     find_package(SDL3 3.2 CONFIG REQUIRED)
-    target_sources(xbox_video PRIVATE fb_present_sdl.c)
+    # fb_present_gles.c: the GLES backend's zero-copy window present on
+    # Android (stubs elsewhere).
+    target_sources(xbox_video PRIVATE fb_present_sdl.c fb_present_gles.c)
     target_link_libraries(xbox_video PUBLIC SDL3::SDL3 xbox_input)
     # The overlay's placement is the window's whole output, letterbox or
     # not (present_sdl_output.h): a wide window and resizes, on SDL's

@@ -18,5 +18,19 @@ add_test(NAME nv2a_backend_smoke_guard COMMAND nv2a_backend_smoke guard)
 add_test(NAME nv2a_backend_smoke_noalias COMMAND nv2a_backend_smoke noalias)
 # gles only: a context loss mid-run (RECOMP_DEBUG=gles_lose), then every scene again.
 add_test(NAME nv2a_backend_smoke_lose COMMAND nv2a_backend_smoke lose)
+# gles only: the visibility-test fence placements and the plain draw call
+# (gles-perf), and a context loss with tests fenced at the pass end.
+add_test(NAME nv2a_backend_smoke_occ_pass COMMAND nv2a_backend_smoke)
+add_test(NAME nv2a_backend_smoke_occ_flip COMMAND nv2a_backend_smoke)
+add_test(NAME nv2a_backend_smoke_lose_pass COMMAND nv2a_backend_smoke lose)
+add_test(NAME nv2a_backend_smoke_draw_elements COMMAND nv2a_backend_smoke)
+set_tests_properties(nv2a_backend_smoke_occ_pass nv2a_backend_smoke_lose_pass PROPERTIES
+    ENVIRONMENT "RECOMP_SMOKE_BACKEND=gles;RECOMP_DEBUG=gles_occ_fence=pass")
+set_tests_properties(nv2a_backend_smoke_occ_flip PROPERTIES
+    ENVIRONMENT "RECOMP_SMOKE_BACKEND=gles;RECOMP_DEBUG=gles_occ_fence=flip")
+set_tests_properties(nv2a_backend_smoke_draw_elements PROPERTIES
+    ENVIRONMENT "RECOMP_SMOKE_BACKEND=gles;RECOMP_DEBUG=gles_draw=elements")
 set_tests_properties(nv2a_backend_smoke nv2a_backend_smoke_guard nv2a_backend_smoke_noalias
-    nv2a_backend_smoke_lose PROPERTIES SKIP_RETURN_CODE 77)
+    nv2a_backend_smoke_lose nv2a_backend_smoke_occ_pass nv2a_backend_smoke_occ_flip
+    nv2a_backend_smoke_lose_pass nv2a_backend_smoke_draw_elements
+    PROPERTIES SKIP_RETURN_CODE 77)
