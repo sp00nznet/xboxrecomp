@@ -266,7 +266,16 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_guest_cpu.c | - | g_xbox_guest_cpu_waiters | global | reset | kernel | guest CPU lock waiter count and preempt request |
 | src/kernel/kernel_guest_cpu.c | - | g_xbox_guest_cpu_preempt | global | reset | kernel | guest CPU lock waiter count and preempt request |
 | src/kernel/kernel_guest_cpu.c | - | s_lock | file_static | keep | - | host lock and CV for the guest CPU lock |
-| src/kernel/kernel_guest_cpu.c | - | s_cv | file_static | keep | - | host lock and CV for the guest CPU lock |
+| src/kernel/kernel_guest_cpu.c | - | t_cv | tls | keep | - | per-thread host CV a waiter sleeps on, never destroyed |
+| src/kernel/kernel_guest_cpu.c | - | t_cv_ready | tls | keep | - | per-thread host CV a waiter sleeps on, never destroyed |
+| src/kernel/kernel_guest_cpu.c | - | s_rewake | file_static | reset | kernel | guest CPU lock state: a wake since the last take |
+| src/kernel/kernel_guest_cpu.c | - | s_wakes | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_vain | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_kicks_kept | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_wakes_total | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_vain_total | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_kicks_kept_total | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_poll_ms | file_static | keep | - | waiter poll period, a ctest knob (xbox_GuestCpuTestPoll) |
 | src/kernel/kernel_guest_cpu.c | - | s_once | once | keep | - | no rerun: env config read only |
 | src/kernel/kernel_guest_cpu.c | - | s_on | file_static | keep | - | guest CPU lock config |
 | src/kernel/kernel_guest_cpu.c | - | s_trace_ns | file_static | keep | - | guest CPU lock config |

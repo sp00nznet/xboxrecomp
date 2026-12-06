@@ -164,6 +164,11 @@ fi
 if [ -f "$here/pad_session/CMakeLists.txt" ]; then
     build_one pad_session_tsan pad_session -DPAD_SESSION_TSAN=ON >>"$built"
 fi
+# guest_lock_wake the same way: the guest CPU's wakes, hand-offs, priority
+# changes and suspends from six threads and a host thread.
+if [ -f "$here/guest_lock_wake/CMakeLists.txt" ]; then
+    build_one guest_lock_wake_tsan guest_lock_wake -DGUEST_LOCK_WAKE_TSAN=ON >>"$built"
+fi
 for d in "$here"/*/; do
     [ -f "$d/CMakeLists.txt" ] || echo "n/a   $(basename "$d"): no CMakeLists.txt, not a ctest"
 done >>"$built"

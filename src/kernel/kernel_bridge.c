@@ -37,6 +37,7 @@
 #include "platform/host_time.h"
 #include "platform/host_prof.h"
 #include "platform/mem_stats.h"
+#include "platform/thread_place.h"
 #include "recomp_exit_hook.h"
 #include "guest_vmem.h"
 #include "xbe_sections.h"
@@ -608,41 +609,62 @@ static void host_cpus_from_env(void)
  * 30.0 flips/s, the game's cap (gles-backend P4 continued). Forcing the
  * walker or guest-main onto the big cores did worse (27.3, 27.0): the
  * scheduler places them well once the workers are out of the way.
- * RECOMP_DEBUG=thread_place=<role>:big|little[+<role>:...] sets it (roles
- * as logged here: guest-main, guest-worker, nv2a-ack, sdl-main, ...);
- * =none places nothing. Default: guest-worker:little on Android, nothing
- * elsewhere. */
-static void thread_place(const char *role)
+ *
+ * Under the guest CPU lock the guest threads run one at a time, and every
+ * hand-off between them is a host wake: on the little cores Auto
+ * Modellista's CRI ADX workers spent 70-80% of their time in the kernel and
+ * the intro ran at 16-25 flips/s. So with the lock on, the guest
+ * threads go to the first big core, and the APU frame thread, about 75% of
+ * a big core there, to the second (THREAD_PLACE_LOCKED). On a SoC with one
+ * prime core the APU frame thread stays unplaced (thread_place.h).
+ *
+ * RECOMP_DEBUG=thread_place=<role>:big|bigN|little[+<role>:...] sets it
+ * (roles as logged here: guest-main, guest-worker, apu-frame, nv2a-ack,
+ * sdl-main, ...; bigN: the n-th big core, in cpu order, and the role
+ * unplaced when there are fewer); =none places nothing. Default on
+ * Android: THREAD_PLACE_LOCKED with RECOMP_GUEST_LOCK=1,
+ * guest-worker:little without; nothing elsewhere. */
+#define THREAD_PLACE_LOCKED "guest-main:big0+guest-worker:big0+apu-frame:big1"
+
+static void thread_place(const char *role, uint32_t routine)
 {
 #if defined(__linux__)
-    const char *e = recomp_env(RENV_THREAD_PLACE), *at;
-    size_t n = strlen(role);
-    DWORD_PTR set;
-    int big;
+    const char *e = recomp_env(RENV_THREAD_PLACE);
+    uintptr_t set;
+    int big, got;
 
 #if defined(__ANDROID__)
-    if (!e)
-        e = "guest-worker:little";
+    if (!e) {
+        /* Read at each placement, not cached: a game may set the lock in
+         * its main, after the host's first threads are placed. */
+        const char *lock = recomp_env(RENV_GUEST_LOCK);
+        e = lock && *lock == '1' ? THREAD_PLACE_LOCKED : "guest-worker:little";
+    }
 #endif
     if (!e)
         return;
-    for (at = strstr(e, role); at; at = strstr(at + 1, role))
-        if ((at == e || at[-1] == '+') && at[n] == ':')
-            break;
-    if (!at)
+    /* The host's main logs guest-main before the title's entry point
+     * (routine 0) and then starts host threads: placed then, a thread it
+     * starts with pthread_create would inherit the place. */
+    if (!routine && !strcmp(role, "guest-main"))
         return;
-    big = !strncmp(at + n + 1, "big", 3);
-    set = xbox_host_cpus_by_capacity(big);
-    if (!set)
+    got = thread_place_pick(e, role, (uintptr_t)xbox_host_cpus_by_capacity(1),
+                            (uintptr_t)xbox_host_cpus_by_capacity(0), &set, &big);
+    if (got == THREAD_PLACE_NONE)
+        return;
+    if (got == THREAD_PLACE_NO_CORES)
         fprintf(stderr, "[THREAD] thread_place %s: no %s cores here\n", role,
                 big ? "big" : "little");
-    else if (!SetThreadAffinityMask(GetCurrentThread(), set))
+    else if (got == THREAD_PLACE_NO_NTH)
+        fprintf(stderr, "[THREAD] thread_place %s: fewer big cores here; unplaced\n", role);
+    else if (!SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)set))
         fprintf(stderr, "[THREAD] thread_place %s: refused\n", role);
     else
         fprintf(stderr, "[THREAD] thread_place %s: cpus 0x%lX (%s)\n", role,
                 (unsigned long)set, big ? "big" : "little");
 #else
     (void)role;
+    (void)routine;
 #endif
 }
 
@@ -665,10 +687,17 @@ void xbox_log_thread_role(const char *role, uint32_t routine)
         mem_stats_start_from_env();
     }
     /* Not the initial thread: on Linux (Wine included) its name is the
-     * process comm, so renaming it to guest-main breaks pgrep and ps. */
-    if (GetCurrentThreadId() != main_tid)
+     * process comm, so renaming it to guest-main breaks pgrep and ps. On
+     * Windows the APU frame thread keeps the name its creator gave it,
+     * mcpx.apu_thread, which is how the audio spec finds it under Wine;
+     * elsewhere it has none of its own (it inherits its creator's). */
+    if (GetCurrentThreadId() != main_tid
+#ifdef _WIN32
+        && strcmp(role, "apu-frame")
+#endif
+    )
         thread_set_os_name(os);
-    thread_place(role);
+    thread_place(role, routine);
     if (routine)
         fprintf(stderr, "[THREAD] tid=%lu role=%s routine=0x%08X\n",
                 (unsigned long)GetCurrentThreadId(), role, routine);

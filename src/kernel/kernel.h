@@ -1000,6 +1000,13 @@ int      xbox_GuestSchedSuspend(uint32_t obj, int delta, ULONG *prev);
  * and read how often the valve fired in the run. */
 void     xbox_GuestSchedTestWindows(uint64_t soft_ns, uint64_t valve_ns);
 long     xbox_GuestSchedValves(void);
+/* The run's wakes of guest CPU waiters (one per hand-off): signals
+ * sent, wakes that found the CPU not the waiter's, and priority changes or
+ * suspends that changed no turn and woke nobody. For the ctests. */
+void     xbox_GuestCpuWakeStats(long *sent, long *vain, long *kept);
+/* The ctests: a waiter's own look at a free CPU every ms (0 = the 2 ms
+ * default); a long one makes a lost wake a hang. */
+void     xbox_GuestCpuTestPoll(DWORD ms);
 
 /* The deterministic guest scheduler (kernel_guest_det.c): with the virtual
  * clock (RECOMP_DEBUG=deterministic) and the guest CPU lock on, the guest

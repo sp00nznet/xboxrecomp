@@ -59,6 +59,13 @@
  * below): the queue is ordered by priority, then by ticket, and every
  * hand-off above asks first whether the waiter outranks or equals the
  * holder. Off, none of it runs and the guest CPU is the FIFO described here.
+ *
+ * Each waiter sleeps on a condition variable of its own, and a hand-off
+ * wakes only the one that can take the CPU (wake_next). One shared variable
+ * woken whole cost Auto Modellista's four CRI ADX workers, which pass the
+ * CPU around 14,000 times a second, 70-80% of their time in the kernel on
+ * a phone's little cores: every waiter woke, found the CPU not its own and
+ * slept again.
  */
 #include "kernel.h"
 #include "recomp_env.h"
@@ -92,7 +99,6 @@ static void preempt_set(int32_t v)
 #define GUEST_CPU_POLL_MS 2             /* a waiter's own look at a free CPU */
 
 static CRITICAL_SECTION s_lock;
-static CONDITION_VARIABLE s_cv;
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 static int s_on = -1;
 static uint64_t s_trace_ns;                 /* guest_cpu=ms; 0 = off */
@@ -105,7 +111,25 @@ static int s_sched;                         /* guest_sched: priorities order the
  * free CPU for the head, so a returning caller may not barge. */
 static int s_free = 1;
 static int s_granted;
-static unsigned s_next_ticket, s_head, s_waiting;
+static unsigned s_next_ticket, s_head;
+/* Changed under s_lock, read without it on the hand-off paths' fast checks
+ * (waiting_peek): so every change is atomic, as is the flag the generated
+ * code reads. The peek is a load, not a compare-exchange: a CAS of 0 for 0
+ * stores, and that store raced the plain reads under s_lock (TSan). */
+static volatile LONG s_waiting;
+
+static LONG waiting_peek(void)
+{
+    return __atomic_load_n(&s_waiting, __ATOMIC_SEQ_CST);
+}
+
+/* Under s_lock: the waiter count moves by d, and the flag follows. */
+static void waiting_add(LONG d)
+{
+    LONG n = InterlockedExchangeAdd(&s_waiting, d) + d;
+    InterlockedExchange((volatile LONG *)&g_xbox_guest_cpu_waiters,
+                        (LONG)((int)n | (int)g_xbox_reset_pending));
+}
 static volatile LONG s_owner_tid;
 
 static XBOX_THREAD_LOCAL int t_guest;       /* this host thread runs a guest thread */
@@ -230,11 +254,15 @@ typedef struct {
     int gone;                           /* the object was freed while its thread was queued or held */
 } GuestSchedThread;
 
+/* A thread waiting for the guest CPU, in either queue: the list is in
+ * ticket order, so the FIFO's head ticket is the list's head. */
 typedef struct GuestSchedWaiter {
     unsigned ticket;
-    GuestSchedThread *t;
+    GuestSchedThread *t;                /* guest_sched: its record; FIFO: NULL */
     int barge;
     uint64_t t0;
+    unsigned long tid;
+    CONDITION_VARIABLE *cv;             /* its own wake */
     struct GuestSchedWaiter *next;
 } GuestSchedWaiter;
 
@@ -399,13 +427,137 @@ static int sched_best_level(void)
     return b ? sched_level(b->t) : -1;
 }
 
+/* ── One wake per waiter ─────────────────────────────────────
+ *
+ * A waiter sleeps on its own thread's condition variable, with s_lock and
+ * the 2 ms poll, and re-checks its condition under s_lock before each sleep.
+ * Every change its condition reads (s_free, s_granted, the list, a level, a
+ * suspend count, the soft release, the valve) is made under s_lock and
+ * followed by wake_next, which signals the one waiter that can take the
+ * CPU: sched_best() with guest_sched, the list's head (the next ticket)
+ * without. So no wake is lost: a waiter not asleep at the signal (between
+ * waking and re-locking, or printing a line) checks again before it sleeps,
+ * and one not chosen cannot take the CPU until a later change chooses it.
+ * What time alone changes (the soft window's end, the quantum, the valve)
+ * the poll finds, as it did when a soft release woke nobody.
+ *
+ * A broadcast also made every waiter that found the CPU held raise the
+ * preempt request again if it wanted the CPU. The thread that takes the CPU
+ * after a wake (s_rewake), and sched_kick while the CPU is held, raise it
+ * for them with the waiters' own tests (wait_raise_for_waiters). */
+static XBOX_THREAD_LOCAL CONDITION_VARIABLE t_cv;
+static XBOX_THREAD_LOCAL int t_cv_ready;
+static int s_rewake;                        /* a wake since the last take */
+/* Signals sent, wakes that found the CPU not the waiter's, and priority
+ * changes or suspends that changed no turn and woke nobody: the window's
+ * (the report resets them) and the run's (the ctest). */
+static volatile LONG s_wakes, s_vain, s_kicks_kept;
+static volatile LONG s_wakes_total, s_vain_total, s_kicks_kept_total;
+
+static void wait_link(GuestSchedWaiter *w)
+{
+    if (!t_cv_ready) {
+        InitializeConditionVariable(&t_cv);
+        t_cv_ready = 1;
+    }
+    w->cv = &t_cv;
+    w->tid = (unsigned long)GetCurrentThreadId();
+    w->next = NULL;
+    if (s_wait_tail)
+        s_wait_tail->next = w;
+    else
+        s_wait_head = w;
+    s_wait_tail = w;
+}
+
+static void wait_unlink(GuestSchedWaiter *w)
+{
+    GuestSchedWaiter **pp = &s_wait_head, *prev = NULL;
+    while (*pp != w) {
+        prev = *pp;
+        pp = &(*pp)->next;
+    }
+    *pp = w->next;
+    if (s_wait_tail == w)
+        s_wait_tail = prev;
+}
+
+/* Sleep on this waiter's own wake; 1 when a signal (not the poll) ended
+ * it. */
+static DWORD s_poll_ms = GUEST_CPU_POLL_MS;  /* xbox_GuestCpuTestPoll */
+
+static int wait_sleep(GuestSchedWaiter *w)
+{
+    return SleepConditionVariableCS(w->cv, &s_lock, s_poll_ms) != 0;
+}
+
+static void wait_count(volatile LONG *win, volatile LONG *total)
+{
+    InterlockedIncrement(win);
+    InterlockedIncrement(total);
+}
+
+/* Wake the waiter that takes the free CPU next, when it can take it now:
+ * with guest_sched the best one, if the valve's turn is its own or the last
+ * soft release lets its level in (sched_take's own test); without, the
+ * next ticket. Nobody otherwise (every waiter suspended, or a lower one
+ * kept out by a short call): a wake there would find the CPU not its own,
+ * and what lets it in later wakes it then, or the soft window's end its
+ * poll. Under s_lock, the CPU free. */
+static int sched_soft_ok_for(int lvl, unsigned long me, uint64_t now);
+
+static void wake_next(void)
+{
+    GuestSchedWaiter *w;
+
+    if (!s_waiting)
+        return;
+    s_rewake = 1;
+    w = s_sched ? sched_best() : s_wait_head;
+    if (!w || (s_sched && s_valve != w
+               && !sched_soft_ok_for(sched_level(w->t), w->tid, xbox_HostNowNs())))
+        return;
+    wait_count(&s_wakes, &s_wakes_total);
+    WakeConditionVariable(w->cv);
+}
+
+static int sched_wants_cpu(const GuestSchedWaiter *w, uint64_t now);
+
+/* Raise the preempt request for every waiter that would have raised it
+ * itself when a broadcast woke it with the CPU held: guest_sched, the
+ * valve's waiter or one sched_wants_cpu says should run; FIFO, a barger or
+ * one past the quantum. Under s_lock, the CPU held. */
+static void wait_raise_for_waiters(uint64_t now)
+{
+    GuestSchedWaiter *w;
+
+    if (preempt_get())
+        return;
+    for (w = s_wait_head; w; w = w->next) {
+        if (s_sched ? (s_valve == w || sched_wants_cpu(w, now))
+                    : (w->barge || now - w->t0 >= s_quantum_ns)) {
+            preempt_set(1);
+            return;
+        }
+    }
+}
+
+/* At every take of the CPU: the waiters a broadcast would have woken since
+ * the last take ask for it now (under s_lock, the taker the holder). */
+static void wait_took(uint64_t now)
+{
+    if (s_rewake) {
+        s_rewake = 0;
+        if (s_waiting)
+            wait_raise_for_waiters(now);
+    }
+}
+
 /* May a thread at lvl take a free CPU the last soft release left? Not
  * while the valve's turn runs, unless that thread blocked: the starved
  * thread gets its quantum, not one kernel call. */
-static int sched_soft_ok(int lvl, uint64_t now)
+static int sched_soft_ok_for(int lvl, unsigned long me, uint64_t now)
 {
-    unsigned long me = (unsigned long)GetCurrentThreadId();
-
     if (s_soft_tid && s_soft_tid == s_valve_tid && now < s_valve_until_ns
         && s_soft_tid != me && !s_soft_blocking)
         return 0;
@@ -413,6 +565,11 @@ static int sched_soft_ok(int lvl, uint64_t now)
         || s_soft_tid == me
         || lvl >= s_soft_level
         || now - s_soft_at_ns >= s_soft_ns;
+}
+
+static int sched_soft_ok(int lvl, uint64_t now)
+{
+    return sched_soft_ok_for(lvl, (unsigned long)GetCurrentThreadId(), now);
 }
 
 /* Only the soft window let lvl in: the releaser's call is not on the
@@ -471,17 +628,29 @@ static int sched_wants_cpu(const GuestSchedWaiter *w, uint64_t now)
 }
 
 /* After a priority or a suspend count changed: the holder may now be
- * outranked or suspended, and a waiter may now be the one to run. */
+ * outranked or suspended, and a waiter may now be the one to run. A held
+ * CPU wakes nobody (the holder gives way at its next hand-off point, which
+ * wakes the waiter then); a free one wakes the best waiter only when it
+ * can take the CPU now (wake_next). CRI ADX raises and lowers its own
+ * priority around every hand-off inside a short call, where a lower waiter
+ * may not take the CPU: the broadcast there woke every waiter for nothing. */
 static void sched_kick(void)
 {
+    long sent = s_wakes_total;
+
+    if (!s_waiting)
+        return;
     if (!s_free) {
         GuestSchedWaiter *b = sched_best();
         if (sched_suspended(s_holder)
             || (b && sched_level(b->t) > sched_level(s_holder)))
             preempt_set(1);
+        wait_raise_for_waiters(xbox_HostNowNs());
+    } else {
+        wake_next();    /* the waiters' preempt requests follow at the take */
     }
-    if (s_waiting)
-        WakeAllConditionVariable(&s_cv);
+    if (s_wakes_total == sent)
+        wait_count(&s_kicks_kept, &s_kicks_kept_total);
 }
 
 /* The holder's question at a hand-off point: give way? Yes when it is
@@ -519,6 +688,7 @@ static void sched_took(uint64_t now)
     s_holder = t_sched;
     s_soft_tid = 0;
     s_sched_takes++;
+    wait_took(now);
 }
 
 /* guest_cpu_acquire's body under s_lock with guest_sched on; the start of
@@ -561,16 +731,8 @@ static int sched_holder_level(void)
 
 static void sched_unlink(GuestSchedWaiter *w)
 {
-    GuestSchedWaiter **pp = &s_wait_head, *prev = NULL;
-    while (*pp != w) {
-        prev = *pp;
-        pp = &(*pp)->next;
-    }
-    *pp = w->next;
-    if (s_wait_tail == w)
-        s_wait_tail = prev;
-    s_waiting--;
-    g_xbox_guest_cpu_waiters = (int)s_waiting | (int)g_xbox_reset_pending;
+    wait_unlink(w);
+    waiting_add(-1);
 }
 
 static uint64_t sched_take(int barge)
@@ -578,7 +740,7 @@ static uint64_t sched_take(int barge)
     GuestSchedWaiter w;
     uint64_t now = xbox_HostNowNs(), joined = now;
     int lvl = sched_level(t_sched), bl = sched_best_level();
-    int warned = 0, held_said = 0;
+    int warned = 0, held_said = 0, woke = 0;
     unsigned long takes0 = s_sched_takes, blocking0 = s_sched_blocking;
 
     /* While the valve is open the free CPU is the starved waiter's: the
@@ -594,27 +756,32 @@ static uint64_t sched_take(int barge)
     w.t = t_sched;
     w.barge = barge;
     w.t0 = now;
-    w.next = NULL;
-    if (s_wait_tail)
-        s_wait_tail->next = &w;
-    else
-        s_wait_head = &w;
-    s_wait_tail = &w;
-    s_waiting++;
-    g_xbox_guest_cpu_waiters = (int)s_waiting | (int)g_xbox_reset_pending;
+    wait_link(&w);
+    waiting_add(1);
     if (!s_free && sched_wants_cpu(&w, now))
         preempt_set(1);
+    /* Back from its own short call and unable to take the CPU back (another
+     * thread lowered or suspended it meanwhile): the call is over, so the
+     * soft window that kept lower waiters out for it is too, and the best
+     * waiter runs now, as the console's dispatcher ran it. Left open, the
+     * free CPU waited for a waiter's poll past the window. */
+    if (s_free && s_soft_tid == (unsigned long)GetCurrentThreadId()) {
+        s_soft_tid = 0;
+        wake_next();
+    }
     while (!(s_free && sched_best() == &w
              && (s_valve == &w || sched_soft_ok(sched_level(t_sched), now)))) {
-        SleepConditionVariableCS(&s_cv, &s_lock, GUEST_CPU_POLL_MS);
+        if (woke)
+            wait_count(&s_vain, &s_vain_total);
+        woke = wait_sleep(&w);
         /* A reset: a queued thread leaves the list (the guest CPU is not
          * a FIFO here) and unwinds once out of the lock. */
         if (xbox_GuestUnwindArmed()) {
             sched_unlink(&w);
             if (s_valve == &w)
                 s_valve = NULL;
-            if (s_free && s_waiting)
-                WakeAllConditionVariable(&s_cv);
+            if (s_free)
+                wake_next();            /* the wake may have been this one's */
             return SCHED_UNWOUND;
         }
         now = xbox_HostNowNs();
@@ -669,8 +836,6 @@ static uint64_t sched_take(int barge)
             InterlockedIncrement(&s_valves);
             InterlockedIncrement(&s_valves_total);
             preempt_set(1);
-            if (s_waiting)
-                WakeAllConditionVariable(&s_cv);
             snprintf(t_note, sizeof t_note, "  [GUEST] valve: tid %lu (level %d)"
                      " has waited %.0f ms for the guest CPU and gets one turn; %s"
                      " tid %lu (level %d), last at %s. A higher thread spins on"
@@ -816,6 +981,21 @@ void xbox_GuestSchedTestWindows(uint64_t soft_ns, uint64_t valve_ns)
     s_valve_ns = valve_ns ? valve_ns : GUEST_SCHED_VALVE_NS;
 }
 
+void xbox_GuestCpuTestPoll(DWORD ms)
+{
+    s_poll_ms = ms ? ms : GUEST_CPU_POLL_MS;
+}
+
+void xbox_GuestCpuWakeStats(long *sent, long *vain, long *kept)
+{
+    if (sent)
+        *sent = (long)InterlockedCompareExchange(&s_wakes_total, 0, 0);
+    if (vain)
+        *vain = (long)InterlockedCompareExchange(&s_vain_total, 0, 0);
+    if (kept)
+        *kept = (long)InterlockedCompareExchange(&s_kicks_kept_total, 0, 0);
+}
+
 long xbox_GuestSchedValves(void)
 {
     return (long)InterlockedCompareExchange(&s_valves_total, 0, 0);
@@ -825,7 +1005,6 @@ static BOOL CALLBACK guest_cpu_init(PINIT_ONCE o, PVOID p, PVOID *c)
 {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&s_lock);
-    InitializeConditionVariable(&s_cv);
     return TRUE;
 }
 
@@ -978,15 +1157,27 @@ static void guest_cpu_acquire(int barge)
         }
     } else if (s_free && !s_granted && (barge || !s_waiting)) {
         s_free = 0;
+        /* The clock only when a wake left preempt requests to raise: this
+         * is the path every uncontended acquire takes. */
+        if (s_rewake)
+            wait_took(xbox_HostNowNs());
     } else {
+        GuestSchedWaiter w;
+        int woke = 0;
         my = s_next_ticket++;
-        s_waiting++;
-        g_xbox_guest_cpu_waiters = (int)s_waiting | (int)g_xbox_reset_pending;
+        waiting_add(1);
         t0 = xbox_HostNowNs();
+        w.ticket = my;
+        w.t = NULL;
+        w.barge = barge;
+        w.t0 = t0;
+        wait_link(&w);
         if (barge && !s_free)
             preempt_set(1);
         while (!(s_free && my == s_head)) {
-            SleepConditionVariableCS(&s_cv, &s_lock, GUEST_CPU_POLL_MS);
+            if (woke)
+                wait_count(&s_vain, &s_vain_total);
+            woke = wait_sleep(&w);
             /* Ask the holder to hand over at its next loop back edge
              * (RECOMP_BACK_EDGE) or kernel call: a woken thread at once,
              * a queued one past the quantum (the console's timer tick).
@@ -996,11 +1187,12 @@ static void guest_cpu_acquire(int barge)
                 && (barge || xbox_HostNowNs() - t0 >= s_quantum_ns))
                 preempt_set(1);
         }
+        wait_unlink(&w);
         s_free = 0;
         s_granted = 0;
         s_head++;
-        s_waiting--;
-        g_xbox_guest_cpu_waiters = (int)s_waiting | (int)g_xbox_reset_pending;
+        waiting_add(-1);
+        wait_took(xbox_HostNowNs());
     }
     InterlockedExchange(&s_owner_tid, (LONG)GetCurrentThreadId());
     LeaveCriticalSection(&s_lock);
@@ -1087,7 +1279,7 @@ static void guest_cpu_handoff(int kind, uint32_t where)
     InterlockedExchange(&s_owner_tid, 0);
     if (s_waiting) {
         s_granted = 1;
-        WakeAllConditionVariable(&s_cv);
+        wake_next();
     }
     LeaveCriticalSection(&s_lock);
 }
@@ -1124,8 +1316,8 @@ static void guest_cpu_soft_release(int kind, uint32_t where, int wake,
         s_sched_blocking += blocking != 0;
     }
     InterlockedExchange(&s_owner_tid, 0);
-    if (wake && s_waiting)
-        WakeAllConditionVariable(&s_cv);
+    if (wake)
+        wake_next();
     LeaveCriticalSection(&s_lock);
 }
 
@@ -1311,7 +1503,7 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
             int blocking = ordinal_may_block(where) && !ordinal_is_wait(where)
                            && where != 231 && where != 99;
             if ((where == 238
-                 || (s_waiting && !xbox_IrqlThisThreadBlocksDpcs()
+                 || (waiting_peek() && !xbox_IrqlThisThreadBlocksDpcs()
                      && (preempt_get()
                          || xbox_HostNowNs() - t_turn_ns >= s_quantum_ns)))
                 && sched_should_yield(kind, where))
@@ -1326,7 +1518,7 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
          * blocks on the gate. The call soft-releases and barges back, as
          * the back edge and the spin-wait pass refuse to hand over there. */
         else if (where == 238 /* NtYieldExecution */
-            || (s_waiting && !xbox_IrqlThisThreadBlocksDpcs()
+            || (waiting_peek() && !xbox_IrqlThisThreadBlocksDpcs()
                 && (preempt_get()
                     || xbox_HostNowNs() - t_turn_ns >= s_quantum_ns)))
             guest_cpu_handoff(kind, where);
@@ -1336,7 +1528,7 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
         /* About to block on the host for a while (a vblank, say) with no
          * kernel call to let go in: the thread is off the CPU as a waiting
          * thread is on the console, so the oldest waiter gets it now. */
-        if (s_waiting)
+        if (waiting_peek())
             guest_cpu_handoff(kind, where);
         else
             guest_cpu_soft_release(kind, where, 1, 1);
@@ -1365,7 +1557,7 @@ void xbox_GuestCpuBlocked(void)
     xbox_ResetProbeHit(XBOX_RESET_STOP_BLOCKED, 0);
     if (t_held || !t_guest || !xbox_GuestCpuOn() || xbox_GuestDetOn())
         return;
-    if (!s_sched && !s_waiting)
+    if (!s_sched && !waiting_peek())
         return;
     EnterCriticalSection(&s_lock);
     if (s_sched && s_soft_tid == (unsigned long)GetCurrentThreadId()
@@ -1373,8 +1565,8 @@ void xbox_GuestCpuBlocked(void)
         s_soft_blocking = 1;
         s_sched_blocking++;
     }
-    if (s_free && s_waiting)
-        WakeAllConditionVariable(&s_cv);
+    if (s_free)
+        wake_next();
     LeaveCriticalSection(&s_lock);
 }
 
@@ -1385,7 +1577,7 @@ int xbox_GuestCpuYield(uint32_t va)
 {
     GuestCpuThread *r;
 
-    if (!t_held || !s_waiting || xbox_GuestDetOn())
+    if (!t_held || !waiting_peek() || xbox_GuestDetOn())
         return 0;
     if (s_sched && !sched_should_yield(XBOX_GUEST_CPU_SPIN, va))
         return 0;
@@ -1418,7 +1610,7 @@ void xbox_GuestCpuPreempt(uint32_t va)
     if (!t_held)
         return;
     if (s_sched ? xbox_IrqlThisThreadBlocksDpcs()
-                : (!s_waiting || xbox_IrqlThisThreadBlocksDpcs())) {
+                : (!waiting_peek() || xbox_IrqlThisThreadBlocksDpcs())) {
         preempt_set(0);
         return;
     }
@@ -1515,6 +1707,13 @@ void xbox_GuestCpuReport(void)
             fprintf(stderr, "[PACING]     soft admissions past %.0f ms: %s at level %d x%ld\n",
                     s_soft_ns / 1e6, where_str(late[i].kind, late[i].where, w, sizeof w),
                     late[i].level, late[i].n);
+    }
+    {
+        LONG wakes = InterlockedExchange(&s_wakes, 0), vain = InterlockedExchange(&s_vain, 0);
+        LONG kept = InterlockedExchange(&s_kicks_kept, 0);
+        fprintf(stderr, "[PACING]   guest wakes: %ld sent, %ld found the CPU not"
+                " theirs, %ld priority changes or suspends changed no turn\n",
+                (long)wakes, (long)vain, (long)kept);
     }
     for (int i = 0; i < GUEST_CPU_THREADS; i++) {
         GuestCpuThread *r = &s_threads[i];

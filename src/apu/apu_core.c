@@ -1523,10 +1523,18 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
     g->full0 = d->pace_full_asks;
 }
 
+extern void xbox_log_thread_role(const char *role, uint32_t routine);
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     ApuFrameGap gap = { 0 };
+
+    /* Its own name and placement: on Linux a new thread inherits its
+     * creator's name, so a profile showed it as a second guest-main, and
+     * on a phone it wants a big core of its own (thread_place). On Windows
+     * it keeps mcpx.apu_thread (xbox_log_thread_role). */
+    xbox_log_thread_role("apu-frame", 0);
     apu_lockstat_lock(d, APU_LOCK_FRAME);
 
     while (!qatomic_read(&d->exiting)) {
