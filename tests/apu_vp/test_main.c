@@ -451,6 +451,23 @@ static void fe_methods_wait_while_trapped(void)
 
     mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 9, 4);
     CHECK(d.regs[NV_PAPU_FECV] == 9, "a method after the resume did not run at once");
+
+    /* The ISR's FECTL write stores "running" before mcpx_apu_fe_resumed
+     * takes the lock. A method from another thread in between must not run
+     * ahead of the ones still queued: it drains them first. */
+    d.regs[NV_PAPU_FEAV] = 0;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 11, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 12, 4);
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* resumed, not yet drained */
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 13, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 13 && d.regs[NV_PAPU_FEAV] == 12,
+          "a method between the resume and the drain ran ahead of the queue"
+          " (FECV %u, FEAV %u)", d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+    mcpx_apu_fe_resumed(&d);                              /* the late drain */
+    CHECK(d.regs[NV_PAPU_FECV] == 13,
+          "the late drain replayed methods already run (FECV %u)",
+          d.regs[NV_PAPU_FECV]);
 }
 
 /* 2D list 0x13 -> 0x17 -> 0x17 (the ISR linked 0x17 to itself to take it
