@@ -226,7 +226,9 @@ static void copy_assets(const char *internal)
     }
     SDL_free(have);
     copy = SDL_strdup(list);
-    for (line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    /* CR too: a list written with CRLF line ends (cmake on a Windows host
+     * before the fix) left a CR on every name, and every asset failed. */
+    for (line = strtok_r(copy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
         const char *name = launch_env_asset_name(line);
         char path[1200];
         size_t an = 0;

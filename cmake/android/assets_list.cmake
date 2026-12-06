@@ -10,6 +10,8 @@ foreach(f IN LISTS FILES)
     file(SHA256 "${DIR}/${f}" h)
     string(APPEND lines "${h} ${f}\n")
 endforeach()
-file(WRITE "${OUT}.tmp" "${lines}")
+# LF on every host: file(WRITE) on a Windows host wrote CRLF, and
+# android_host.c then looked for "launch.env.default\r" (no such asset).
+file(CONFIGURE OUTPUT "${OUT}.tmp" CONTENT "${lines}" @ONLY NEWLINE_STYLE UNIX)
 file(COPY_FILE "${OUT}.tmp" "${OUT}" ONLY_IF_DIFFERENT)
 file(REMOVE "${OUT}.tmp")
