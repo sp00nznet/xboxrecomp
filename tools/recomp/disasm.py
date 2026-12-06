@@ -89,6 +89,11 @@ class Operand:
     # Xbox -- it is how a title reaches the TIB -- but dropping the prefix put
     # fs:[0] at linear address 0, which is also where a null pointer lands.
     mem_seg: str = None
+    # For expr: a C expression already formatted at mem_size, and the source
+    # instruction it stands for (the comment the snapshot keeps). Only
+    # normalise_zero_test makes one: the AND of a `test`.
+    expr: Optional[str] = None
+    expr_src: Optional[str] = None
 
 
 @dataclass
@@ -107,6 +112,29 @@ class BasicBlock:
     @property
     def last_insn(self):
         return self.instructions[-1] if self.instructions else None
+
+
+def disasm_lazily(cs, code, address, batch=32):
+    """cs.disasm(code, address), decoded a batch at a time.
+
+    Capstone's disasm decodes the whole buffer, with detail, before it yields
+    the first instruction. The CFG walks stop at the first jmp or ret but are
+    handed every byte up to the next function start (a section's end at
+    worst), so each probe paid for the whole tail: Burnout 3's 16,842
+    boundary probes spent 370 s in capstone for 204,348 instructions kept.
+    Same instructions, same stop at an invalid one: a batch of `batch`
+    instructions always fits in batch * 15 bytes, so a short batch can only
+    mean an invalid instruction or the end of `code`.
+    """
+    offset = 0
+    while offset < len(code):
+        n = 0
+        for insn in cs.disasm(code[offset:offset + batch * 15], address + offset, batch):
+            n += 1
+            yield insn
+        if n < batch:
+            return
+        offset = insn.address + insn.size - address
 
 
 # Capstone register ID → name mapping (populated on init)
@@ -184,7 +212,8 @@ class Disassembler:
         """Instructions from `entry` up to the end of raw_bytes[:size], the way
         Capstone's disasm walks them: it stops at the first undecodable byte."""
         if self._cfg_cache is None:
-            for cs_insn in self._cs.disasm(raw_bytes[offset:size], entry):
+            # A batch at a time: the walk usually stops long before `size`.
+            for cs_insn in disasm_lazily(self._cs, raw_bytes[offset:size], entry):
                 yield self._decode_instruction(cs_insn)
             return
         address = entry

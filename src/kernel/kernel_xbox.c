@@ -10,6 +10,8 @@
  */
 
 #include "kernel.h"
+#include "kernel_language.h"
+#include "recomp_env.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -50,13 +52,8 @@ void xbox_kernel_set_version(USHORT major, USHORT minor, USHORT build, USHORT qf
     xbox_KrnlVersion.Qfe   = qfe;
 }
 
-/* Crypto keys - zeroed, not needed for PC operation.
- * These are unique per-console on real hardware. */
-UCHAR xbox_EEPROMKey[16]              = {0};
-UCHAR xbox_HDKey[16]                  = {0};
-UCHAR xbox_SignatureKey[16]           = {0};
-UCHAR xbox_LANKey[16]                 = {0};
-UCHAR xbox_AlternateSignatureKeys[16][16] = {{0}};
+/* The console keys and xbox_saves_keys_id live in kernel_keys.c, which
+ * links on its own for the keys ctest (tests/saves_keys). */
 
 /* Public key data for Xbox Live signature verification - not needed */
 UCHAR xbox_XePublicKeyData[284] = {0};
@@ -77,8 +74,8 @@ XBOX_LAUNCH_DATA_PAGE* xbox_LaunchDataPage = &g_launch_data_page;
 static ULONG video_flags(void)
 {
     ULONG flags = XC_VIDEO_FLAGS_60Hz;
-    const char *widescreen = getenv("RECOMP_VIDEO_WIDESCREEN");
-    const char *progressive = getenv("RECOMP_VIDEO_480P");
+    const char *widescreen = recomp_env(RENV_VIDEO_WIDESCREEN);
+    const char *progressive = recomp_env(RENV_VIDEO_480P);
 
     if (widescreen && strcmp(widescreen, "1") == 0)
         flags |= XC_VIDEO_FLAGS_WIDESCREEN;
@@ -93,7 +90,9 @@ static ULONG video_flags(void)
  * XeLoadSection/XeUnloadSection manage on-demand loading of XBE sections.
  * On Xbox, some sections are demand-paged from disc. In our recompilation,
  * the entire executable is loaded into memory, so these are reference-counting
- * no-ops.
+ * no-ops. Recompiled code never reaches them: ordinals 327/328 go through
+ * bridge_XeSection (kernel_bridge.c), which is where section paging
+ * (xbe_sections.c) lives -- change that path, not this one.
  * ============================================================================ */
 
 NTSTATUS __stdcall xbox_XeLoadSection(PXBE_SECTION_HEADER Section)
@@ -135,7 +134,7 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
  * SMBus. For recompilation, we return sensible defaults:
  *   - Region: North America
  *   - Video: NTSC, widescreen+HDTV enabled
- *   - Language: English
+ *   - Language: system.language, English by default (kernel_language.h)
  *   - Audio: Stereo, Dolby Digital
  *   - DVD Region: Region 1 (North America)
  *   - Time zone: the host's
@@ -225,9 +224,9 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
 
     switch (ValueIndex) {
     case XC_LANGUAGE:
-        /* English = 1 */
+        /* system.language; English (1) unless set (kernel_language.h). */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = 1;
+            *(PULONG)Value = xbox_Language();
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
@@ -326,7 +325,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         memcpy(blk + 0x1C, &s_tz.dlt_date, 4);
         memcpy(blk + 0x28, &s_tz.std_bias, 4);
         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
-        { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
+        { ULONG v = xbox_Language(); memcpy(blk + 0x30, &v, 4); }         /* XC_LANGUAGE */
         { ULONG v = video_flags(); memcpy(blk + 0x34, &v, 4); }
         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */

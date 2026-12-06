@@ -105,3 +105,33 @@ def test_stub_logs_once_only_when_asked(value, lines):
     if lines:
         assert logged[0] == ("[STUB] unresolved 0x00130000 reached, "
                              "return 0x00120005 esp 0x00000010")
+
+
+class _ResolvedTranslator(_FakeTranslator):
+    def __init__(self):
+        super().__init__()
+        self.lifter.referenced_calls = {}
+
+
+def test_no_unresolved_removes_a_stale_stub_file():
+    # A detector fix can resolve the last stubbed target; the previous run's
+    # stubs file must not survive to redefine that function at link time.
+    with tempfile.TemporaryDirectory() as out:
+        stale = os.path.join(out, "recomp_stubs_unresolved.c")
+        with open(stale, "w") as f:
+            f.write(f"void sub_{MISSING:08X}(void) {{}}\n")
+        batch = BatchTranslator.__new__(BatchTranslator)
+        batch.translator = _ResolvedTranslator()
+        batch.translate_batch_split(
+            [(CALLER, {"name": f"sub_{CALLER:08X}"})], out)
+        assert not os.path.exists(stale)
+
+
+def test_unresolved_rewrites_the_stub_file():
+    with tempfile.TemporaryDirectory() as out:
+        stale = os.path.join(out, "recomp_stubs_unresolved.c")
+        with open(stale, "w") as f:
+            f.write("/* old */\n")
+        stubs = _emit(out)
+    assert "/* old */" not in stubs
+    assert f"void sub_{MISSING:08X}(void)" in stubs

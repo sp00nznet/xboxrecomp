@@ -1,0 +1,5 @@
+The Khronos platform headers glad 2.0.8 bundles, unmodified (third_party/glad):
+  KHR/khrplatform.h  (Khronos MIT-style licence, in the file)
+  EGL/eglplatform.h  (Apache-2.0, in the file; Copyright 2007-2020 The Khronos Group Inc.)
+The GLES backend compiles with EGL_NO_PLATFORM_SPECIFIC_TYPES, so
+eglplatform.h pulls in no window-system header.

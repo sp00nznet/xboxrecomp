@@ -127,10 +127,14 @@ BOOL  DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc,
 /* fd-backed handle, used by the file-I/O HLE (kernel_file.c). Lets file
  * handles flow through the same CloseHandle path as every other object. */
 HANDLE      w32_open_handle(int fd, const char *host_path);
+/* -1 / NULL for anything but a live file handle: NULL, INVALID_HANDLE_VALUE,
+ * a closed or synthetic handle, or another kind of object. */
 int         w32_handle_fd(HANDLE h);
 const char *w32_handle_path(HANDLE h);
 /* After a rename: later path-based operations on h follow the file. */
 void        w32_handle_set_path(HANDLE h, const char *host_path);
+/* fd-backed handles open right now (each holds one host fd). */
+int         w32_open_file_handles(void);
 /* Raise the soft RLIMIT_NOFILE as far as the host allows; see the .c. */
 int         w32_raise_fd_limit(unsigned long long *before, unsigned long long *after);
 
@@ -140,6 +144,9 @@ HANDLE CreateEventW(LPSECURITY_ATTRIBUTES sa, BOOL manualReset, BOOL initialStat
 BOOL   SetEvent(HANDLE h);
 BOOL   ResetEvent(HANDLE h);
 BOOL   PulseEvent(HANDLE h);
+/* Manual-reset waits also end on a SetEvent made during the wait, even if
+ * the event was reset again before the waiter ran (NT semantics). */
+void   w32_event_release_on_set(HANDLE h);
 
 /* ---- Semaphores ------------------------------------------------------- */
 HANDLE CreateSemaphoreA(LPSECURITY_ATTRIBUTES sa, LONG initial, LONG maximum, LPCSTR name);
@@ -157,6 +164,11 @@ DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable);
 DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, BOOL waitAll, DWORD ms);
 DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                                DWORD ms, BOOL alertable);
+/* The wait above that also ends, returning WAIT_OBJECT_0 + count, once the
+ * event abort_ev is set: the guest unwind's wake (kernel_guest_unwind.c),
+ * for WaitAll too. Not Win32: there the event joins a WaitAny. */
+DWORD w32_wait_abortable(HANDLE abort_ev, DWORD count, const HANDLE *handles,
+                         BOOL waitAll, DWORD ms, BOOL alertable);
 
 /* ---- Threads ---------------------------------------------------------- */
 HANDLE CreateThread(LPSECURITY_ATTRIBUTES sa, SIZE_T stackSize,
@@ -166,6 +178,14 @@ VOID   ExitThread(DWORD exitCode);
 BOOL   GetExitCodeThread(HANDLE h, LPDWORD exitCode);
 DWORD  ResumeThread(HANDLE h);
 DWORD  SuspendThread(HANDLE h);
+/* A safe point for the shim's suspend: SuspendThread on another thread only
+ * counts (pthreads cannot stop a thread mid-run), so a thread that calls this
+ * while its count is above zero parks here, as SuspendThread on itself does,
+ * until ResumeThread brings the count to zero. Returns 1 when it parked. For
+ * a loop that knows it holds no lock at that point, such as a helper's idle
+ * spin the title suspends from another thread. Not Win32: there the suspend
+ * itself stops the thread. */
+int    w32_suspend_point(void);
 BOOL   TerminateThread(HANDLE h, DWORD exitCode);
 DWORD  GetCurrentThreadId(void);
 HANDLE GetCurrentThread(void);
@@ -184,6 +204,9 @@ int    GetThreadPriority(HANDLE h);
  * for an invalid mask. GetProcessAffinityMask is the mask the process
  * started with (macOS: every online core). */
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask);
+/* Linux and Android: the cores with the highest sysfs cpu_capacity (big
+ * nonzero) or the others; 0 where every core is alike, or elsewhere. */
+DWORD_PTR xbox_host_cpus_by_capacity(int big);
 BOOL   GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
                               DWORD_PTR *system_mask);
 VOID   SwitchToThread(void);
@@ -535,6 +558,31 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access,
                        DWORD offHigh, DWORD offLow, SIZE_T count, LPVOID baseAddr);
 BOOL   UnmapViewOfFile(LPCVOID baseAddr);
 #define CreateFileMapping CreateFileMappingA
+#if defined(__APPLE__)
+/* The iOS sandbox refuses shm_open (EPERM), so there a mapping falls back to a
+ * Mach named memory entry. Forcing that path on macOS lets it be tested on the
+ * Mac; it is off by default and never changes stock macOS behaviour. */
+void w32_filemap_force_mach(int on);
+int  w32_filemap_is_mach(HANDLE mapping);
+#endif
+#if defined(__ANDROID__)
+/* memfd_create may be refused by a vendor's policy, so there a mapping falls
+ * back to ASharedMemory. Forcing it lets the ctest cover that path on any
+ * Android device; off by default. */
+void w32_filemap_force_ashmem(int on);
+#endif
+/* What backs a file mapping, for the layout's log line: "shm_open" or
+ * "Mach memory entry" on Apple, "memfd" or "ASharedMemory" elsewhere;
+ * "none" for a handle that is no mapping. */
+const char *w32_filemap_backing(HANDLE mapping);
+#if !defined(__APPLE__)
+/* MapViewOfFileEx (offset 0, read-write) and VirtualAlloc (reserve and
+ * commit) at an address inside a reservation the caller holds, replacing it
+ * in one step (MAP_FIXED) instead of releasing it first, which another
+ * thread could race. Never on a range the caller does not own. */
+LPVOID w32_map_view_over(HANDLE mapping, SIZE_T count, LPVOID addr);
+LPVOID w32_alloc_over(LPVOID addr, SIZE_T size, DWORD protect);
+#endif
 
 /* ---- Aligned allocation ---------------------------------------------- */
 void *_aligned_malloc(SIZE_T size, SIZE_T alignment);
@@ -564,7 +612,7 @@ BOOL FileTimeToSystemTime(const FILETIME *ft, LPSYSTEMTIME st);
 
 /* ---- Multimedia (winmm) shim: waveOut stubs that always report failure.
  * The APU has a waveOut fallback path; on Linux it just stays inactive
- * and the (real) SDL2 audio path will replace it later. */
+ * and the (real) SDL audio path will replace it later. */
 typedef DWORD  MMRESULT;
 typedef void  *HWAVEOUT;
 #define MMSYSERR_NOERROR     0

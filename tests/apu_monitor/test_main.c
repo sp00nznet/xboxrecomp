@@ -9,7 +9,12 @@
 #include "apu_state.h"
 #include "apu.h"
 #include "apu_xaudio2.h"
+#include "apu_gain.h"
+#include "apu_wav.h"
 #include "apu_regs.h"
+#include "recomp_env.h"
+
+#include <math.h>
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -98,7 +103,7 @@ static int16_t want_r(int s) { return (int16_t)(right_of(s / SUB, s % SUB) * 327
 
 static int16_t clamp16(int v) { return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
 
-/* ---- the voice position trace ----
+/* ---- 2.6: the voice position trace ----
  * One looping 16-bit mono voice in fake guest RAM, run through the real VP
  * for 120 frames. stderr is captured to a file. With RECOMP_APU_TRACE on
  * (the apu_monitor ctest) two "[APU] voice 0 pos=" lines must appear, with
@@ -115,6 +120,73 @@ extern uint8_t *g_apu_ram_ptr;
  * in parallel. */
 static const char *g_mode = "unset";
 static int g_expect_on;
+
+/* ---- the master volume: once, on the whole mix, before dump and device ----
+ * A mixer voice plays over the DSP period, so a gain applied before the
+ * mixer (or to the DSP stage only) gives a different sum, and one applied
+ * twice gives (1/4)^2 instead of 1/4. The WAV tap must hold exactly what the
+ * device got. At 100 the period is bit-identical to the run with no gain. */
+static int16_t gain50(int v)
+{
+    /* 50%: (0.5)^2 = 8192 in Q15, rounded as apu_gain.c does. */
+    return (int16_t)(((int32_t)v * 8192 + 16384) >> 15);
+}
+
+static void volume_case(MCPXAPUState *d)
+{
+    static int16_t pcm[64][2];
+    static int16_t wav[PERIOD][2];
+    char path[64];
+    int slot = apu_mixer_alloc_voice();
+    APUMixerVoice *v = apu_mixer_get_voice(slot);
+    int ok, i;
+    FILE *f;
+    CHECK("volume: mixer voice allocated", slot >= 0 && v);
+    if (slot < 0 || !v)
+        return;
+    for (i = 0; i < 64; i++) { pcm[i][0] = 1000; pcm[i][1] = -2000; }
+    v->pcm_data = &pcm[0][0];
+    v->pcm_bytes = sizeof(pcm);
+    v->num_channels = 2;
+    v->sample_rate = 48000;
+    v->volume = 1.0f;
+    apu_mixer_play(slot, 1);
+
+    CHECK("volume: set 50", apu_master_volume_set(50) == 50);
+    snprintf(path, sizeof(path), "apu_monitor_volume_%s.wav", g_mode);
+    CHECK("volume: wav opens", apu_wav_open(path, 0));
+    got_calls = got_samples = 0;
+    run_period(d);
+    apu_wav_close();
+    CHECK("volume: one submit, 256 samples", got_calls == 1 && got_samples == PERIOD);
+    for (ok = 1, i = 0; i < PERIOD; i++)
+        if (got[i][0] != gain50(clamp16(want_l(i) + 1000))
+                || got[i][1] != gain50(clamp16(want_r(i) - 2000))) ok = 0;
+    CHECK("volume: 50 is a quarter of the mixed period, once", ok);
+    CHECK("volume: 50 is not unity",
+          got[PERIOD - 1][0] != clamp16(want_l(PERIOD - 1) + 1000));
+
+    f = fopen(path, "rb");
+    CHECK("volume: wav readable", f != NULL);
+    if (f) {
+        size_t n = 0;
+        if (fseek(f, 44, SEEK_SET) == 0)
+            n = fread(wav, sizeof(wav[0]), PERIOD, f);
+        fclose(f);
+        CHECK("volume: wav holds one period", n == PERIOD);
+        CHECK("volume: wav is what the device got", memcmp(wav, got, sizeof(wav)) == 0);
+    }
+    remove(path);
+
+    CHECK("volume: set 100", apu_master_volume_set(100) == 100);
+    got_calls = got_samples = 0;
+    run_period(d);
+    for (ok = 1, i = 0; i < PERIOD; i++)
+        if (got[i][0] != clamp16(want_l(i) + 1000)
+                || got[i][1] != clamp16(want_r(i) - 2000)) ok = 0;
+    CHECK("volume: 100 is bit-identical to stock", ok);
+    apu_mixer_free_voice(slot);
+}
 
 static void wr32(uint32_t addr, uint32_t v) { memcpy(g_apu_ram_ptr + addr, &v, 4); }
 
@@ -158,6 +230,9 @@ static void voice_trace_case(void)
         memset(mixbins, 0, sizeof(mixbins));
         mcpx_apu_vp_frame(d, mixbins);
     }
+    /* The VP buffers its trace lines; the frame thread prints them once it
+     * drops d->lock, and here nothing else does. */
+    mcpx_apu_vp_trace_flush();
     fflush(stderr);
 
     f = fopen(path, "r");
@@ -187,7 +262,7 @@ static void voice_trace_case(void)
  * refills the block two ahead of the cursor each time the cursor enters a
  * block: every block plays new data each lap, so nothing is stale. Then
  * the writer stops, and from the next lap each block replays its last lap.
- * With RECOMP_APU_RING set, phase one must log no stale block and phase two
+ * With apu_ring set (RECOMP_TRACE=apu_ring), phase one must log no stale block and phase two
  * at least a lap of them; unset or 0, no [APU-RING] line at all. */
 static unsigned count_lines(const char *path, const char *prefix)
 {
@@ -253,6 +328,7 @@ static void ring_case(void)
             memset(mixbins, 0, sizeof(mixbins));
             mcpx_apu_vp_frame(d, mixbins);
         }
+        mcpx_apu_vp_trace_flush();
         fflush(stderr);
     }
 
@@ -262,7 +338,7 @@ static void ring_case(void)
     printf("ring: %u fills, %u stale while written, %u after the writer stopped\n",
            fills, stale_a, stale_b);
     if (!ring) {
-        CHECK("no ring lines with RECOMP_APU_RING unset or 0", any == 0);
+        CHECK("no ring lines with apu_ring unset or 0", any == 0);
     } else {
         CHECK("writer kept up: no stale block", stale_a == 0);
         CHECK("writer stopped: a lap of stale blocks", stale_b >= NBLK);
@@ -378,14 +454,15 @@ static void starve_case(void)
     CHECK("an announced drain reports nothing", r_drain == 0);
 }
 
-/* ---- pacing by queue depth ----
+/* ---- 2.3: pacing by queue depth ----
  * The frame thread's decision (mcpx_apu_pace_step) against the fake queue,
  * on a simulated clock: the device consumes 48 samples per millisecond
  * except during a stall. Rendering takes no simulated time, which is the
  * worst case for running ahead. */
 static uint64_t sim_consumed_at(int64_t now_us, int64_t stall_from,
-                                int64_t stall_us)
+                                int64_t stall_us, uint64_t *played_us)
 {
+    (void)played_us;
     int64_t t = now_us;
     if (t > stall_from)
         t = (t < stall_from + stall_us) ? stall_from : t - stall_us;
@@ -408,7 +485,7 @@ static void pacing_case(void)
     dev_model = 1; dev_tail = dev_head = 0; dev_seq_errors = 0;
 
     while (periods < 1000) {
-        uint64_t c = sim_consumed_at(now, stall_from, stall_us);
+        uint64_t c = sim_consumed_at(now, stall_from, stall_us, NULL);
         int q;
         if (c > dev_tail) {                  /* ran dry: plays silence */
             underruns++;
@@ -479,7 +556,7 @@ struct loop_stats {
 static void consume(int64_t now, int64_t stall_from, int64_t stall_us,
                     struct loop_stats *st)
 {
-    uint64_t c = sim_consumed_at(now, stall_from, stall_us);
+    uint64_t c = sim_consumed_at(now, stall_from, stall_us, NULL);
     if (c > dev_tail) {                      /* ran dry: plays silence */
         st->underruns++;
         dev_head = dev_tail;
@@ -649,7 +726,7 @@ static void frame_pacing_run(int per_frame, int granule, struct frame_pacing *r)
     r->minq = 1 << 30;
     while (frames < 8 * 1000) {
         for (;;) {                           /* throttle */
-            uint64_t c = sim_consumed_at(now, 1LL << 60, 0) / granule * granule;
+            uint64_t c = sim_consumed_at(now, 1LL << 60, 0, NULL) / granule * granule;
             if (c > dev_tail) { r->underruns++; dev_head = dev_tail; }
             else if (c > dev_head) dev_head = c;
             if (d->ep_frame_div % 8 == 0 && now > 300000) {
@@ -735,7 +812,7 @@ static void frame_pacing_stall_case(void)
     d->pace_frames = 1;
     while (now < 5000000) {
         for (;;) {
-            uint64_t c = sim_consumed_at(now, stall_from, stall_us) / 512 * 512;
+            uint64_t c = sim_consumed_at(now, stall_from, stall_us, NULL) / 512 * 512;
             if (c > dev_tail) {
                 if (now >= stall_from + stall_us) after_underruns++;
                 dev_head = dev_tail;
@@ -849,15 +926,16 @@ static void frame_kind_case(void)
 }
 
 /* ---- the switches ----
- * The reader against what the ctest set: on with =1, off unset or =0. */
+ * The readers against what the ctest set: on with =1 (or the trace-list
+ * key), off unset or =0. */
 static void switch_case(void)
 {
     CHECK("RECOMP_APU_TRACE reads as the ctest set it",
-          apu_env_on("RECOMP_APU_TRACE") == g_expect_on);
-    CHECK("RECOMP_AUDIO_HOST reads as the ctest set it",
-          apu_env_on("RECOMP_AUDIO_HOST") == g_expect_on);
-    CHECK("RECOMP_APU_RING reads as the ctest set it",
-          apu_env_on("RECOMP_APU_RING") == g_expect_on);
+          recomp_env_on(RENV_APU_TRACE) == g_expect_on);
+    CHECK("audio_host reads as the ctest set it",
+          recomp_env_on(RENV_AUDIO_HOST) == g_expect_on);
+    CHECK("apu_ring reads as the ctest set it",
+          recomp_env_on(RENV_APU_RING) == g_expect_on);
 }
 
 int main(int argc, char **argv)
@@ -927,6 +1005,9 @@ int main(int argc, char **argv)
     for (i = 0; i < 10; i++) run_period(d);
     CHECK("ten periods, ten submits", got_calls == 10);
     CHECK("ten periods, 2560 samples", got_samples == 10 * PERIOD);
+
+    /* 5. The master volume. */
+    volume_case(d);
 
     free(d);
     pacing_case();
