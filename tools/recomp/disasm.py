@@ -165,6 +165,8 @@ class Disassembler:
         # Every decode: (address, its bytes) -> Instruction. Discovery decodes
         # each function about three times; the same key decodes the same way.
         self._decoded = {}
+        # disassemble_function: (start, its bytes, resync points) -> listing.
+        self._functions = {}
 
     def _cfg_decode_at(self, raw_bytes, offset, address):
         """One instruction at raw_bytes[offset], or None where Capstone
@@ -245,10 +247,14 @@ class Disassembler:
 
         return insn
 
-    def disassemble_function(self, raw_bytes, start_va, end_va, resync=None):
+    def disassemble_function(self, raw_bytes, start_va, end_va, resync=None,
+                             cache=False):
         """
         Disassemble bytes for a single function.
         Returns list of Instruction objects.
+
+        cache: keep the listing for the next identical call. For whole
+        functions, which several passes decode again; not for one-off probes.
 
         `resync` are addresses known to be instruction starts even if a linear
         decode disagrees -- switch-table targets, in practice. A jump table
@@ -268,7 +274,18 @@ class Disassembler:
         size = end_va - start_va
         if size <= 0 or size > len(raw_bytes):
             return []
+        if not cache:
+            return self._disassemble_function(raw_bytes, start_va, end_va,
+                                              size, resync)
+        # The same bytes, address and resync points decode the same way.
+        key = (start_va, bytes(raw_bytes[:size]), tuple(sorted(resync or ())))
+        listing = self._functions.get(key)
+        if listing is None:
+            listing = self._functions[key] = self._disassemble_function(
+                raw_bytes, start_va, end_va, size, resync)
+        return list(listing)
 
+    def _disassemble_function(self, raw_bytes, start_va, end_va, size, resync):
         decoded = {}
         for cs_insn in self._cs.disasm(raw_bytes[:size], start_va):
             decoded[cs_insn.address] = self._decode_instruction(cs_insn)
