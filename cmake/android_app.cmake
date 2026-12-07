@@ -47,10 +47,13 @@
 #   XBOXRECOMP_ANDROID_VERSION_CODE   versionCode (default 1; adb install -r
 #                                     takes an equal code)
 #   XBOXRECOMP_ANDROID_TARGET_SDK     targetSdkVersion (default 33)
-#   XBOXRECOMP_ANDROID_DEBUGGABLE     android:debuggable (default ON: run-as,
-#                                     ndk-stack and the xbr.env intent extra,
-#                                     which on such a build any app on the
-#                                     device can send; OFF ignores the extra)
+#   XBOXRECOMP_ANDROID_DEBUGGABLE     android:debuggable (default OFF, the
+#                                     players' build: SDL's Java side runs
+#                                     compiled and the xbr.env extra is
+#                                     ignored; ON for run-as, ndk-stack,
+#                                     simpleperf and the extra, which on
+#                                     such a build any app on the device
+#                                     can send)
 # minSdk is the toolchain's ANDROID_PLATFORM (30: memfd_create in bionic,
 # native ELF TLS).
 
@@ -64,7 +67,7 @@ set(XBOXRECOMP_ANDROID_KEYSTORE "" CACHE FILEPATH "the keystore the APK is signe
 set(XBOXRECOMP_ANDROID_JAVA_HOME "" CACHE PATH "the JDK for javac, d8 and apksigner")
 set(XBOXRECOMP_ANDROID_VERSION_CODE 1 CACHE STRING "the APK's versionCode")
 set(XBOXRECOMP_ANDROID_TARGET_SDK 33 CACHE STRING "the APK's targetSdkVersion")
-option(XBOXRECOMP_ANDROID_DEBUGGABLE "a debuggable APK (run-as, the xbr.env intent extra)" ON)
+option(XBOXRECOMP_ANDROID_DEBUGGABLE "a debuggable APK (run-as, the xbr.env intent extra)" OFF)
 
 function(xboxrecomp_android_app target)
     set(_dir ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/android)

@@ -470,6 +470,8 @@ struct nv2a_ovl_build *nv2a_overlay_build_begin(enum nv2a_overlay_layer l,
     y->build.out_w = out_w;
     y->build.out_h = out_h;
     y->build.cut = 0;
+    y->build.dirty_lo = 0;
+    y->build.dirty_hi = UINT32_MAX;
     return &y->build;
 }
 
@@ -494,6 +496,10 @@ void nv2a_overlay_build_publish(enum nv2a_overlay_layer l, uint32_t sum)
     s->list.gen = ++y->gen;
     s->list.atlas_gen = a ? a->gen : 0;
     s->list.sum = sum;
+    s->list.dirty_lo = y->build.dirty_lo < y->build.nvtx ? y->build.dirty_lo : y->build.nvtx;
+    s->list.dirty_hi = y->build.dirty_hi < y->build.nvtx ? y->build.dirty_hi : y->build.nvtx;
+    if (s->list.dirty_hi < s->list.dirty_lo)
+        s->list.dirty_hi = s->list.dirty_lo;
     __atomic_store_n(&s_published, 1, __ATOMIC_RELEASE);
     if (y->build.cut && !y->cut_logged) {
         y->cut_logged = 1;

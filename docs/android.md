@@ -21,13 +21,21 @@ page is the toolkit's side.
 
 ## The xbr.env extra and debuggable builds
 
-`XBOXRECOMP_ANDROID_DEBUGGABLE` (CMake, default ON) sets the manifest's
-`android:debuggable`, which run-as, ndk-stack and simpleperf need. On a
-debuggable build the `xbr.env` intent extra is honoured, and since the
-activity is exported (it is the launcher), any app on the device can start it
-with the extra and set any `RECOMP_*`, `XBOXRECOMP_*` or `SDL_*` key (and
-`LOG_KEEP`); other keys are dropped. Configure it OFF for a build that ignores
-the extra.
+`XBOXRECOMP_ANDROID_DEBUGGABLE` (CMake, default OFF; the CLI's `build
+android --debuggable` turns it ON) sets the manifest's `android:debuggable`,
+which run-as, ndk-stack and simpleperf need. The default is the players'
+build: on a debuggable APK the runtime runs SDL's Java side (the touch and
+gesture detectors on every touch event) in the interpreter, with CheckJNI,
+which cost the Moto Edge 20 Lite a share of a core while steering with the
+touch stick. On a debuggable build the `xbr.env` intent extra is
+honoured, and since the activity is exported (it is the launcher), any app on
+the device can start it with the extra and set any `RECOMP_*`,
+`XBOXRECOMP_*` or `SDL_*` key (and `LOG_KEEP`); other keys are dropped. A
+release build ignores the extra. Both are signed with the same debug
+keystore, so `adb install -r` swaps one for the other and keeps the app's
+data; run-as stops working while the release one is installed, but the
+external files dir (`files/`: `hdd/`, `config/`, `logs/`) stays readable
+over adb.
 
 ## The GLES seam
 

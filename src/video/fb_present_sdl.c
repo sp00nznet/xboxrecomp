@@ -838,6 +838,7 @@ static struct ovl_conv {
     SDL_Vertex *v;
     uint32_t cap;
     uint64_t gen;
+    uint32_t n;                 /* vertices of list gen */
     SDL_FRect place;
 } s_ovl_conv[NV2A_OVL_COUNT];
 
@@ -899,7 +900,7 @@ static void ovl_draw(SDL_Renderer *ren, const SDL_FRect *place)
         float sx = l->out_w ? place->w / (float)l->out_w : 1.0f;
         float sy = l->out_h ? place->h / (float)l->out_h : 1.0f;
         struct ovl_conv *cv = &s_ovl_conv[l->layer < NV2A_OVL_COUNT ? l->layer : 0];
-        uint32_t v, c;
+        uint32_t v, end, c;
         if (l->nvtx > cv->cap) {
             SDL_Vertex *nv = (SDL_Vertex *)realloc(cv->v, l->nvtx * sizeof *nv);
             if (!nv)
@@ -907,12 +908,25 @@ static void ovl_draw(SDL_Renderer *ren, const SDL_FRect *place)
             cv->v = nv;
             cv->cap = l->nvtx;
             cv->gen = 0;
+            cv->n = 0;
         }
-        /* Converted already unless the list or the placement moved. */
-        v = cv->gen == l->gen && !memcmp(&cv->place, place, sizeof *place) ? l->nvtx : 0;
+        /* Converted already unless the list or the placement moved; the
+         * list after the one converted, only its vertices that moved (the
+         * touch layer's knob). */
+        v = 0;
+        end = l->nvtx;
+        if (!memcmp(&cv->place, place, sizeof *place) && cv->n == l->nvtx) {
+            if (cv->gen == l->gen) {
+                v = l->nvtx;
+            } else if (cv->gen + 1 == l->gen) {
+                v = l->dirty_lo;
+                end = l->dirty_hi;
+            }
+        }
         cv->gen = l->gen;
+        cv->n = l->nvtx;
         cv->place = *place;
-        for (; v < l->nvtx; v++) {
+        for (; v < end; v++) {
             const struct nv2a_ovl_vtx *p = &l->vtx[v];
             SDL_Vertex *q = &cv->v[v];
             q->position.x = place->x + p->x * sx;

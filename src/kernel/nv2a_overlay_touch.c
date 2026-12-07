@@ -11,11 +11,21 @@
  * premultiplied white texels from the atlas, and the glyphs come from the
  * atlas's input and icon faces, so the presenters draw the list as they
  * draw every other layer: one command, texture 0, no new backend code.
+ *
+ * The layer is composed from pieces: each control, and a
+ * stick's base and knob apart, is built once into its own vertex run and
+ * copied into the list while its inputs stay the same. A finger on a
+ * stick moves the knob on every frame, and rebuilding the whole pad for
+ * it (trigonometry, a full-list checksum) cost the window's thread a
+ * share of a phone core. The list is byte for byte what the direct build
+ * gives (the overlay ctest pins it), and the corner tables replace the
+ * per-point sinf/cosf with the same values.
  */
 #include "nv2a_overlay_glyph.h"
 #include "nv2a_overlay_int.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* The Duke's D-pad bits (input/xinput_xbox.h; the kernel does not
@@ -112,10 +122,28 @@ static struct shape rrect(float x0, float y0, float x1, float y1, float r)
 }
 
 /* Points per corner: smooth at a thumb's size, few on a small one. */
+#define SEGS_MAX 16
 static int corner_segs(float r)
 {
     int n = (int)(r / 4.0f);
-    return n < 3 ? 3 : n > 16 ? 16 : n;
+    return n < 3 ? 3 : n > SEGS_MAX ? SEGS_MAX : n;
+}
+
+/* A quarter turn's cos and sin at each of a corner's n + 1 points, for
+ * every n corner_segs gives: the values outline() computed per point, so
+ * the list does not change. Off (the ctest's direct build): per point. */
+static float s_cs[SEGS_MAX + 1][SEGS_MAX + 1][2];
+static int s_cs_ready, s_cs_on;
+
+static void corner_tables(void)
+{
+    for (int n = 3; n <= SEGS_MAX; n++)
+        for (int i = 0; i <= n; i++) {
+            float a = (float)i / (float)n * 1.57079633f;
+            s_cs[n][i][0] = cosf(a);
+            s_cs[n][i][1] = sinf(a);
+        }
+    s_cs_ready = 1;
 }
 
 /* The outline of s moved out by off (in by a negative one), as p points
@@ -125,14 +153,24 @@ static int outline(const struct shape *s, float off, float *out)
     static const float qx[4] = { 1, -1, -1, 1 }, qy[4] = { 1, 1, -1, -1 };
     int n = corner_segs(s->r), p = 0;
     float r = s->r + off;
+    const float (*cs)[2] = s_cs_on ? s_cs[n] : NULL;
     if (r < 0)
         r = 0;
     for (int k = 0; k < 4; k++)
         for (int i = 0; i <= n; i++) {
-            float a = (float)i / (float)n * 1.57079633f;
+            float c, sn, dx, dy;
+            if (cs) {
+                c = cs[i][0];
+                sn = cs[i][1];
+            } else {
+                float a = (float)i / (float)n * 1.57079633f;
+                c = cosf(a);
+                sn = sinf(a);
+            }
             /* Corner k sweeps a quarter turn from its first axis,
              * counter-clockwise in screen space (y down). */
-            float dx = (k & 1) ? sinf(a) : cosf(a), dy = (k & 1) ? cosf(a) : sinf(a);
+            dx = (k & 1) ? sn : c;
+            dy = (k & 1) ? c : sn;
             out[2 * p] = s->cx[k] + dx * qx[k] * r;
             out[2 * p + 1] = s->cy[k] + dy * qy[k] * r;
             p++;
@@ -140,7 +178,7 @@ static int outline(const struct shape *s, float off, float *out)
     return p;
 }
 
-#define MAX_PTS (4 * 17)
+#define MAX_PTS (4 * (SEGS_MAX + 1))
 
 /* The shape filled, its edge a one-pixel ramp. */
 static void fill(struct em *e, const struct shape *s, uint32_t col)
@@ -243,7 +281,9 @@ static float clampf(float v, float lo, float hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float op)
+/* Part 0 of an item, or a stick's knob (part 1; its part 0 is the
+ * base). */
+static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float op, int part)
 {
     const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     static const mu_Color white = { 255, 255, 255, 255 }, black = { 12, 12, 12, 255 };
@@ -291,8 +331,11 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
         float kr = it->r * 0.45f, travel = it->r - kr;
         struct shape knob = circle(it->x + clampf(it->kx, -1, 1) * travel,
                                    it->y + clampf(it->ky, -1, 1) * travel, kr);
-        fill(e, &base, tint(t->surface, op * 0.35f));
-        ring(e, &base, lw, tint(white, op));
+        if (part == 0) {
+            fill(e, &base, tint(t->surface, op * 0.35f));
+            ring(e, &base, lw, tint(white, op));
+            break;
+        }
         fill(e, &knob, body);
         ring(e, &knob, lw, edge);
         {
@@ -327,19 +370,228 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
     }
 }
 
+/* ── The pieces ──
+ *
+ * One window thread writes the layer, so the cache needs no lock. */
+
+/* What a piece's vertices depend on besides its item: a change rebuilds
+ * them all. */
+struct touch_env {
+    float op, wu, wv;
+    uint64_t atlas;
+    mu_Color surface, accent;
+};
+
+/* The longest word a cached piece keeps (Black, White, CENTRE); a longer
+ * one is drawn directly every time. */
+#define PIECE_LABEL 16
+
+struct piece {
+    int valid;
+    struct nv2a_ovl_touch_item it;  /* kx, ky 0 unless it is a knob */
+    /* it.label points here: the caller's word may not outlive the draw,
+     * so the key keeps its own copy. */
+    char label[PIECE_LABEL];
+    struct nv2a_ovl_vtx *vtx;
+    uint16_t *idx;                  /* from the piece's first vertex */
+    uint32_t nvtx, nidx, cap_vtx, cap_idx;
+    uint32_t sum;
+};
+
+/* Room to build one piece: a D-pad of a 4K screen is about 1300
+ * vertices. A piece that does not fit is drawn into the list directly. */
+#define PIECE_VTX 4096
+#define PIECE_IDX 16384
+
+static struct {
+    int direct;                     /* ctest: the direct build, no cache */
+    uint32_t room_vtx;              /* ctest: a smaller build room; 0 PIECE_VTX */
+    struct touch_env env;
+    struct piece p[NV2A_OVL_TOUCH_MAX][2];
+    struct nv2a_ovl_vtx *svtx;      /* the build room */
+    uint16_t *sidx;
+    /* The last published list, to skip one that would not change. */
+    int last_ok, last_n;
+    uint32_t last_w, last_h, last_sum;
+    struct nv2a_ovl_touch_stats st;
+} s_tc;
+
+static uint32_t fnv_u32(uint32_t h, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) {
+        h ^= (v >> (8 * i)) & 0xffu;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* A piece's checksum: its vertices as nv2a_overlay_list_sum sums them,
+ * then its indices from its first vertex, so the same piece sums the same
+ * wherever it lands in the list. */
+static uint32_t piece_sum(const struct nv2a_ovl_vtx *v, uint32_t nv, const uint16_t *idx,
+                          uint32_t ni, uint32_t base)
+{
+    uint32_t h = nv2a_overlay_list_sum(v, nv, NULL, 0, NULL, 0);
+    h = fnv_u32(h, nv);
+    for (uint32_t i = 0; i < ni; i++)
+        h = fnv_u32(h, (uint32_t)(uint16_t)(idx[i] - base));
+    return h;
+}
+
+/* The fields a part draws from: a knob's position is the stick's knob
+ * only; a base and every other control leave it out. */
+static void piece_key(const struct nv2a_ovl_touch_item *it, int part,
+                      struct nv2a_ovl_touch_item *k)
+{
+    memset(k, 0, sizeof *k);
+    k->kind = it->kind;
+    k->style = it->style;
+    k->src = it->src;
+    k->icon = it->icon;
+    k->label = it->label;
+    k->x = it->x;
+    k->y = it->y;
+    k->r = it->r;
+    if (it->kind == NV2A_OVL_TOUCH_STICK && part == 0)
+        return;                     /* the base: neither pressed nor knob */
+    k->pressed = it->pressed;
+    if (part == 1) {
+        k->kx = it->kx;
+        k->ky = it->ky;
+    }
+}
+
+static int key_eq(const struct nv2a_ovl_touch_item *a, const struct nv2a_ovl_touch_item *b)
+{
+    if (a->kind != b->kind || a->style != b->style || a->pressed != b->pressed
+        || a->src != b->src || a->icon != b->icon || a->x != b->x || a->y != b->y
+        || a->r != b->r || a->kx != b->kx || a->ky != b->ky)
+        return 0;
+    if (!a->label || !b->label)
+        return a->label == b->label;
+    return !strcmp(a->label, b->label);
+}
+
+/* Builds the part into the room and keeps it. 0: it did not fit (drawn
+ * directly). */
+static int piece_build(struct piece *pc, const struct nv2a_ovl_touch_item *it, int part,
+                       const struct nv2a_ovl_touch_item *key, float op)
+{
+    struct nv2a_ovl_build sb;
+    struct nv2a_ovl_cmd c;
+    struct em e;
+
+    pc->valid = 0;
+    if (key->label && strlen(key->label) >= PIECE_LABEL)
+        return 0;
+    if (!s_tc.svtx) {
+        s_tc.svtx = (struct nv2a_ovl_vtx *)malloc(PIECE_VTX * sizeof *s_tc.svtx);
+        s_tc.sidx = (uint16_t *)malloc(PIECE_IDX * sizeof *s_tc.sidx);
+        if (!s_tc.svtx || !s_tc.sidx) {
+            free(s_tc.svtx);
+            free(s_tc.sidx);
+            s_tc.svtx = NULL;
+            s_tc.sidx = NULL;
+            return 0;
+        }
+    }
+    memset(&sb, 0, sizeof sb);
+    memset(&c, 0, sizeof c);
+    sb.vtx = s_tc.svtx;
+    sb.idx = s_tc.sidx;
+    sb.cmd = &c;
+    sb.cap_vtx = s_tc.room_vtx && s_tc.room_vtx < PIECE_VTX ? s_tc.room_vtx : PIECE_VTX;
+    sb.cap_idx = PIECE_IDX;
+    sb.cap_cmd = 1;
+    sb.ncmd = 1;
+    e.b = &sb;
+    e.wu = s_tc.env.wu;
+    e.wv = s_tc.env.wv;
+    draw_item(&e, it, op, part);
+    if (sb.cut)
+        return 0;
+    if (sb.nvtx > pc->cap_vtx || sb.nidx > pc->cap_idx) {
+        struct nv2a_ovl_vtx *v = (struct nv2a_ovl_vtx *)realloc(pc->vtx, sb.nvtx * sizeof *v);
+        uint16_t *ix;
+        if (!v)
+            return 0;
+        pc->vtx = v;
+        pc->cap_vtx = sb.nvtx;
+        ix = (uint16_t *)realloc(pc->idx, (sb.nidx ? sb.nidx : 1) * sizeof *ix);
+        if (!ix)
+            return 0;
+        pc->idx = ix;
+        pc->cap_idx = sb.nidx;
+    }
+    memcpy(pc->vtx, sb.vtx, sb.nvtx * sizeof *pc->vtx);
+    memcpy(pc->idx, sb.idx, sb.nidx * sizeof *pc->idx);
+    pc->nvtx = sb.nvtx;
+    pc->nidx = sb.nidx;
+    pc->it = *key;
+    if (key->label) {
+        strcpy(pc->label, key->label);
+        pc->it.label = pc->label;
+    }
+    pc->sum = piece_sum(pc->vtx, pc->nvtx, pc->idx, pc->nidx, 0);
+    pc->valid = 1;
+    s_tc.st.builds++;
+    return 1;
+}
+
+/* The piece into the list at its end, its indices moved to its first
+ * vertex there. 0: no room (the caller draws it directly, as the direct
+ * build would cut it). */
+static int piece_emit(struct em *e, const struct piece *pc)
+{
+    struct nv2a_ovl_build *b = e->b;
+    uint32_t base = b->nvtx;
+    if (b->nvtx + pc->nvtx > b->cap_vtx || b->nidx + pc->nidx > b->cap_idx)
+        return 0;
+    memcpy(b->vtx + b->nvtx, pc->vtx, pc->nvtx * sizeof *pc->vtx);
+    for (uint32_t i = 0; i < pc->nidx; i++)
+        b->idx[b->nidx + i] = (uint16_t)(pc->idx[i] + base);
+    b->nvtx += pc->nvtx;
+    b->nidx += pc->nidx;
+    b->cmd[0].count += pc->nidx;
+    return 1;
+}
+
+static int parts(const struct nv2a_ovl_touch_item *it)
+{
+    return it->kind == NV2A_OVL_TOUCH_STICK ? 2 : 1;
+}
+
+static void cache_drop(void)
+{
+    for (int i = 0; i < NV2A_OVL_TOUCH_MAX; i++)
+        for (int k = 0; k < 2; k++)
+            s_tc.p[i][k].valid = 0;
+    s_tc.last_ok = 0;
+}
+
 uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t)
 {
     struct nv2a_ovl_build *b;
     struct em e;
-    int px, py, w, h;
-    uint32_t sum;
+    struct touch_env env;
+    const struct nv2a_ovl_atlas *at;
+    const struct nv2a_ovl_theme *th;
+    int px, py, w, h, n, all_hit = 1, direct, same, shifted = 0;
+    unsigned char hit[NV2A_OVL_TOUCH_MAX][2];
+    uint32_t sum = 2166136261u, dirty_lo = UINT32_MAX, dirty_hi = 0;
+    float op;
 
     if (!nv2a_overlay_layer_armed(NV2A_OVL_TOUCH))
         return 0;
     if (!t) {
         nv2a_overlay_hide(NV2A_OVL_TOUCH);
+        s_tc.last_ok = 0;
         return 0;
     }
+    s_tc.st.draws++;
+    if (!s_cs_ready && !s_tc.direct)
+        corner_tables();
+    s_cs_on = !s_tc.direct;
     nv2a_overlay_placement(&px, &py, &w, &h);
     if (t->out_w && t->out_h) {
         w = (int)t->out_w;
@@ -347,12 +599,75 @@ uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t)
     } else if (w <= 0 || h <= 0) {
         w = 1920, h = 1080;   /* before the first present: the bake's size */
     }
+    op = clampf(t->opacity, 0.0f, 1.0f);
+    n = t->n < NV2A_OVL_TOUCH_MAX ? t->n : NV2A_OVL_TOUCH_MAX;
+    if (n < 0)
+        n = 0;
+
+    /* What every piece depends on: a change (a rebake, a theme, the
+     * opacity) rebuilds them all. */
+    memset(&env, 0, sizeof env);
+    env.op = op;
+    nv2a_ovl_font_white_uv(&env.wu, &env.wv);
+    at = nv2a_ovl_font_atlas();
+    env.atlas = at ? at->gen : 0;
+    th = nv2a_ovl_theme();
+    env.surface = th->surface;
+    env.accent = th->accent;
+    if (memcmp(&env, &s_tc.env, sizeof env)) {
+        cache_drop();
+        s_tc.env = env;
+    }
+    direct = s_tc.direct;
+
+    /* Each piece current, or built again. A rebuilt piece of another
+     * size moves every vertex after it. */
+    memset(hit, 0, sizeof hit);
+    if (!direct)
+        for (int i = 0; i < n; i++)
+            for (int part = 0; part < parts(&t->it[i]); part++) {
+                struct nv2a_ovl_touch_item k;
+                struct piece *pc = &s_tc.p[i][part];
+                uint32_t was = pc->valid ? pc->nvtx : UINT32_MAX;
+                piece_key(&t->it[i], part, &k);
+                if (pc->valid && key_eq(&pc->it, &k)) {
+                    s_tc.st.hits++;
+                    hit[i][part] = 1;
+                    continue;
+                }
+                all_hit = 0;
+                if (pc->valid && pc->it.kind != k.kind)
+                    shifted = 1;
+                if (!piece_build(pc, &t->it[i], part, &k, op) || pc->nvtx != was)
+                    shifted = 1;
+            }
+    for (int i = n; i < NV2A_OVL_TOUCH_MAX && !direct; i++)
+        s_tc.p[i][0].valid = s_tc.p[i][1].valid = 0;
+    for (int i = 0; i < n && !direct; i++)
+        if (parts(&t->it[i]) < 2 && s_tc.p[i][1].valid) {
+            s_tc.p[i][1].valid = 0;
+            shifted = 1;
+        }
+
+    /* The same list as the last one, still up: nothing to publish. */
+    same = !direct && s_tc.last_ok && n == s_tc.last_n && (uint32_t)w == s_tc.last_w
+           && (uint32_t)h == s_tc.last_h;
+    if (same && all_hit && (nv2a_overlay_visible() & (1u << NV2A_OVL_TOUCH))) {
+        s_tc.st.skips++;
+        return s_tc.last_sum;
+    }
+
     b = nv2a_overlay_build_begin(NV2A_OVL_TOUCH, (uint32_t)w, (uint32_t)h);
-    if (!b)
+    if (!b) {
+        /* Pieces may have been rebuilt for a list that never went up: the
+         * next list cannot be judged against the last one. */
+        s_tc.last_ok = 0;
         return 0;
+    }
     memset(&e, 0, sizeof e);
     e.b = b;
-    nv2a_ovl_font_white_uv(&e.wu, &e.wv);
+    e.wu = env.wu;
+    e.wv = env.wv;
     b->cmd[0].first = 0;
     b->cmd[0].count = 0;
     b->cmd[0].clip[0] = 0;
@@ -361,9 +676,67 @@ uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t)
     b->cmd[0].clip[3] = (int16_t)h;
     b->cmd[0].tex = 0;
     b->ncmd = 1;
-    for (int i = 0; i < t->n && i < NV2A_OVL_TOUCH_MAX; i++)
-        draw_item(&e, &t->it[i], clampf(t->opacity, 0.0f, 1.0f));
-    sum = nv2a_overlay_list_sum(b->vtx, b->nvtx, b->idx, b->nidx, b->cmd, b->ncmd);
+    for (int i = 0; i < n; i++)
+        for (int part = 0; part < parts(&t->it[i]); part++) {
+            struct piece *pc = &s_tc.p[i][part];
+            uint32_t v0 = b->nvtx, i0 = b->nidx, ps;
+            /* A built piece goes in whole, or it is drawn as the direct
+             * build draws it, cut shape by shape. */
+            if (direct || !pc->valid || !piece_emit(&e, pc)) {
+                draw_item(&e, &t->it[i], op, part);
+                ps = piece_sum(b->vtx + v0, b->nvtx - v0, b->idx + i0, b->nidx - i0, v0);
+                hit[i][part] = 0;
+                shifted |= direct || !pc->valid || b->nvtx - v0 != pc->nvtx;
+            } else {
+                ps = pc->sum;
+            }
+            sum = fnv_u32(sum, ps);
+            if (!hit[i][part]) {
+                if (v0 < dirty_lo)
+                    dirty_lo = v0;
+                if (b->nvtx > dirty_hi)
+                    dirty_hi = b->nvtx;
+            }
+        }
+    sum = fnv_u32(sum, b->nvtx);
+    sum = fnv_u32(sum, b->nidx);
+    /* The presenters convert only the vertices that moved since the last
+     * list (nv2a_ovl_list.dirty_lo). */
+    if (same && !shifted && !b->cut) {
+        b->dirty_lo = dirty_lo <= dirty_hi ? dirty_lo : 0;
+        b->dirty_hi = dirty_lo <= dirty_hi ? dirty_hi : 0;
+    }
+    s_tc.st.publishes++;
     nv2a_overlay_build_publish(NV2A_OVL_TOUCH, sum);
+    s_tc.last_ok = !b->cut && !direct;
+    s_tc.last_n = n;
+    s_tc.last_w = (uint32_t)w;
+    s_tc.last_h = (uint32_t)h;
+    s_tc.last_sum = sum;
     return sum;
+}
+
+void nv2a_ovl_touch_direct_for_test(int on)
+{
+    s_tc.direct = on != 0;
+}
+
+void nv2a_ovl_touch_room_for_test(uint32_t vtx)
+{
+    s_tc.room_vtx = vtx;
+}
+
+void nv2a_ovl_touch_stats(struct nv2a_ovl_touch_stats *st)
+{
+    *st = s_tc.st;
+}
+
+void nv2a_ovl_touch_reset_for_test(void)
+{
+    for (int i = 0; i < NV2A_OVL_TOUCH_MAX; i++)
+        for (int k = 0; k < 2; k++)
+            free(s_tc.p[i][k].vtx), free(s_tc.p[i][k].idx);
+    free(s_tc.svtx);
+    free(s_tc.sidx);
+    memset(&s_tc, 0, sizeof s_tc);
 }

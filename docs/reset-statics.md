@@ -1194,6 +1194,15 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_overlay_theme.c | - | nv2a_ovl_theme_veto | global | constant | - | a test hook, zero in a game; never written outside tests/overlay_theme |
 
+### src/kernel/nv2a_overlay_touch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_overlay_touch.c | - | s_cs | file_static | constant | - | corner cos/sin lookup table from fixed angles |
+| src/kernel/nv2a_overlay_touch.c | - | s_cs_ready | once | keep | - | no rerun: the corner table stays valid |
+| src/kernel/nv2a_overlay_touch.c | - | s_cs_on | file_static | keep | - | whether outline() reads the corner table, host UI |
+| src/kernel/nv2a_overlay_touch.c | - | s_tc | file_static | keep | - | touch layer's cached pieces and counters, host overlay cache |
+
 ### src/kernel/nv2a_overlay_ui.c
 
 | file | scope | name | kind | class | hook | why |

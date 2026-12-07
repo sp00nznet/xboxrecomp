@@ -73,6 +73,14 @@ struct nv2a_ovl_list {
     uint32_t layer;             /* enum nv2a_overlay_layer: a renderer's cache key */
     uint64_t gen, atlas_gen;    /* gen moves at every publish of the layer */
     uint32_t sum;               /* the writer's checksum; 0 when not set */
+    /* Only the vertices in [dirty_lo, dirty_hi) differ from the list
+     * published before this one (gen - 1), which had as many: a
+     * presenter that converted that one may convert only these. 0, nvtx
+     * when the writer does not say (every layer but the touch one). An
+     * empty range (0, 0 included) means nothing moved, so a list built by
+     * hand rather than through nv2a_overlay_build_publish must set the
+     * range, or a presenter keeps the previous list's vertices. */
+    uint32_t dirty_lo, dirty_hi;
 };
 
 /* The font atlas: premultiplied white (each texel's coverage in all four
@@ -332,8 +340,11 @@ struct nv2a_ovl_touch {
     struct nv2a_ovl_touch_item it[NV2A_OVL_TOUCH_MAX];
 };
 /* Compose t into the TOUCH layer and show it; NULL hides the layer. A
- * no-op while the layer is not armed. Returns the list's checksum (0 when
- * nothing was published). */
+ * no-op while the layer is not armed. Returns the list's checksum, which
+ * is also its list.sum: FNV over the sums of the pieces it was copied from
+ * (nv2a_overlay_touch.c), not nv2a_overlay_list_sum. A snapshot that
+ * would change nothing publishes no list and returns the last list's sum.
+ * 0 when nothing was published (NULL, disarmed). */
 uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t);
 
 /* ── Low level: the back slot itself (the converter and the ctest) ── */
@@ -346,6 +357,7 @@ struct nv2a_ovl_build {
     uint32_t cap_vtx, cap_idx, cap_cmd;
     uint32_t out_w, out_h;
     int cut;                    /* set when a command did not fit */
+    uint32_t dirty_lo, dirty_hi;    /* nv2a_ovl_list's; build_begin: all */
 };
 struct nv2a_ovl_build *nv2a_overlay_build_begin(enum nv2a_overlay_layer l,
                                                 uint32_t out_w, uint32_t out_h);

@@ -310,4 +310,25 @@ uint64_t nv2a_ovl_now_ns(void);             /* monotonic */
 void nv2a_ovl_ref_draw(uint32_t *dst, int w, int h, const struct nv2a_ovl_list *l,
                        const struct nv2a_ovl_atlas *a);
 
+/* ── The touch layer's pieces (nv2a_overlay_touch.c) ── */
+
+struct nv2a_ovl_touch_stats {
+    uint64_t draws;             /* nv2a_overlay_touch_draw calls with a snapshot */
+    uint64_t builds;            /* pieces built (a control, a stick's base or knob) */
+    uint64_t hits;              /* pieces reused as they were */
+    uint64_t publishes;         /* lists published */
+    uint64_t skips;             /* draws that changed nothing: no list */
+};
+void nv2a_ovl_touch_stats(struct nv2a_ovl_touch_stats *st);
+/* ctest only: on, every draw builds the list directly, shape by shape,
+ * with sinf/cosf per point (the build before the cache), and leaves the
+ * pieces as they were, so a test can check each cached list against
+ * it. */
+void nv2a_ovl_touch_direct_for_test(int on);
+/* ctest only: a piece build room of vtx vertices (0: the stock 4096), so
+ * a piece that does not fit takes the direct path. */
+void nv2a_ovl_touch_room_for_test(uint32_t vtx);
+/* ctest only: the pieces and the counters freed and zeroed. */
+void nv2a_ovl_touch_reset_for_test(void);
+
 #endif /* NV2A_OVERLAY_INT_H */

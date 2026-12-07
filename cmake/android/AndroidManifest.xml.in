@@ -25,10 +25,12 @@
          allowNativeHeapPointerTagging false: Android tags malloc pointers'
          top byte for targetSdk 30+, and host pointers turned into guest
          offsets by subtraction must not carry a tag (until audited).
-         debuggable (XBOXRECOMP_ANDROID_DEBUGGABLE, on by default): run-as,
-         ndk-stack, simpleperf and the xbr.env intent extra on a self-build;
-         native code runs at the same speed. On a debuggable build any app on
-         the device can start the exported activity with xbr.env. -->
+         debuggable (XBOXRECOMP_ANDROID_DEBUGGABLE, off by default): run-as,
+         ndk-stack, simpleperf and the xbr.env intent extra, for our runs.
+         Native code runs at the same speed, but the Java side (SDL's touch
+         and gesture handling) runs in the interpreter, so players get the
+         release build. On a debuggable build any app on the device can
+         start the exported activity with xbr.env. -->
     <application android:label="@string/app_name"
         @XBR_ICON_ATTR@
         android:allowBackup="false"

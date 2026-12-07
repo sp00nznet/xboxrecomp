@@ -19,9 +19,10 @@
  * any app on the device, not only adb, can start it with this extra and set
  * any RECOMP_*, XBOXRECOMP_* or SDL_* key (and LOG_KEEP): paths, traces,
  * input scripts, the renderer. Keys outside those prefixes (LD_* and the
- * like) are dropped. Self-builds are debuggable by default
- * (XBOXRECOMP_ANDROID_DEBUGGABLE in cmake/android_app.cmake); configured
- * OFF, the manifest says so and the extra is ignored.
+ * like) are dropped. Builds are release ones by default
+ * (XBOXRECOMP_ANDROID_DEBUGGABLE OFF in cmake/android_app.cmake): the
+ * manifest says so and the extra is ignored. Configured ON (the CLI's
+ * build android --debuggable), the extra is honoured.
  */
 package org.xboxrecomp.host;
 

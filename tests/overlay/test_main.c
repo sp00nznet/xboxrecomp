@@ -25,6 +25,11 @@
  *   touch     the touch controls' layer (touch-controls D8): a full pad at
  *             720 and 2160 lines, list and raster checksums, inside the
  *             output and its room; disarmed draws and allocates nothing
+ *   touch_cache  the layer's pieces: each list the same bytes
+ *             as the direct build through a stick sweep, presses, moves,
+ *             opacity, a kind change and a resize; a knob move builds one
+ *             piece and marks only its vertices; an unchanged snapshot
+ *             publishes nothing
  *
  * A checksum of 0 below means "not pinned yet": the run prints the value.
  * A change to the converter, the font or the theme moves them: look at the
@@ -1761,6 +1766,7 @@ static void test_touch(void)
 
     /* Disarmed: nothing drawn, nothing allocated, no list. */
     nv2a_overlay_reset_for_test();
+    nv2a_ovl_touch_reset_for_test();
     touch_frame(&t, 1.0f);
     CHECK(nv2a_overlay_touch_draw(&t) == 0, "drew disarmed");
     CHECK(!nv2a_overlay_armed() && nv2a_overlay_atlas() == NULL, "the draw armed the overlay");
@@ -1781,6 +1787,8 @@ static void test_touch(void)
         sum = nv2a_overlay_touch_draw(&t);
         l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
         CHECK(l && l->sum == sum && sum != 0, "touch list at %.0fx", k_sum[i].k);
+        if (l)
+            sum = sum_of(l);    /* the whole list's bytes, pinned before the pieces */
         if (!l)
             continue;
         CHECK(well_formed(l), "touch list malformed");
@@ -1821,6 +1829,268 @@ static void test_touch(void)
     l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
     CHECK(l && l->nidx == 0, "an empty set drew");
     nv2a_overlay_reset_for_test();
+    nv2a_ovl_touch_reset_for_test();
+}
+
+/* ── The touch layer's pieces ── */
+
+struct list_copy {
+    struct nv2a_ovl_vtx *vtx;
+    uint16_t *idx;
+    struct nv2a_ovl_cmd cmd[4];
+    uint32_t nvtx, nidx, ncmd, sum;
+};
+
+static void list_take(struct list_copy *c, const struct nv2a_ovl_list *l)
+{
+    free(c->vtx);
+    free(c->idx);
+    memset(c, 0, sizeof *c);
+    if (!l)
+        return;
+    c->vtx = malloc((l->nvtx + 1) * sizeof *c->vtx);
+    c->idx = malloc((l->nidx + 1) * sizeof *c->idx);
+    memcpy(c->vtx, l->vtx, l->nvtx * sizeof *c->vtx);
+    memcpy(c->idx, l->idx, l->nidx * sizeof *c->idx);
+    c->ncmd = l->ncmd < 4 ? l->ncmd : 4;
+    memcpy(c->cmd, l->cmd, c->ncmd * sizeof *c->cmd);
+    c->nvtx = l->nvtx;
+    c->nidx = l->nidx;
+    c->sum = l->sum;
+}
+
+static int list_same(const struct list_copy *c, const struct nv2a_ovl_list *l)
+{
+    return l && c->nvtx == l->nvtx && c->nidx == l->nidx && c->ncmd == l->ncmd
+           && !memcmp(c->vtx, l->vtx, l->nvtx * sizeof *c->vtx)
+           && !memcmp(c->idx, l->idx, l->nidx * sizeof *c->idx)
+           && !memcmp(c->cmd, l->cmd, l->ncmd * sizeof *c->cmd);
+}
+
+/* Draws t the direct way (the build before the pieces) and then the
+ * cached way, and checks that both lists are the same bytes with the
+ * same checksum. Leaves the cached list up. */
+static void touch_both(const struct nv2a_ovl_touch *t, struct list_copy *ref, const char *what)
+{
+    const struct nv2a_ovl_list *l;
+    uint32_t sd, sc;
+    nv2a_ovl_touch_direct_for_test(1);
+    sd = nv2a_overlay_touch_draw(t);
+    list_take(ref, nv2a_overlay_acquire(NV2A_OVL_TOUCH));
+    nv2a_ovl_touch_direct_for_test(0);
+    sc = nv2a_overlay_touch_draw(t);
+    l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+    CHECK(ref->nvtx > 0 && list_same(ref, l), "%s: the cached list is not the direct one", what);
+    CHECK(sd == sc && l && l->sum == sc, "%s: checksum %08X direct, %08X cached", what, sd, sc);
+}
+
+static void test_touch_cache(void)
+{
+    struct nv2a_ovl_touch t;
+    struct nv2a_ovl_touch_stats a, z;
+    struct list_copy ref = { 0 }, prev = { 0 };
+    const struct nv2a_ovl_list *l;
+    int stick = 2, items;
+    uint64_t gen;
+    char what[64];
+
+    nv2a_overlay_reset_for_test();
+    nv2a_ovl_touch_reset_for_test();
+    CHECK(nv2a_overlay_arm(1u << NV2A_OVL_TOUCH, 1080) == 0, "arm touch");
+    touch_frame(&t, 1.0f);
+    nv2a_overlay_set_placement(0, 0, (int)t.out_w, (int)t.out_h);
+    items = t.n;
+    CHECK(t.it[stick].kind == NV2A_OVL_TOUCH_STICK, "item %d is not the stick", stick);
+
+    /* The first draw builds every piece: one per control, two per stick
+     * (the direct list and the cached one: two publishes). */
+    touch_both(&t, &ref, "first");
+    nv2a_ovl_touch_stats(&a);
+    CHECK(a.builds == (uint64_t)items + 2 && a.hits == 0 && a.publishes == 2,
+          "first draw: %llu builds, %llu hits", (unsigned long long)a.builds,
+          (unsigned long long)a.hits);
+
+    /* The same snapshot again: no piece built, no list published. */
+    l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+    gen = l ? l->gen : 0;
+    nv2a_overlay_touch_draw(&t);
+    nv2a_ovl_touch_stats(&z);
+    l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+    CHECK(z.builds == a.builds && z.skips == a.skips + 1 && z.publishes == a.publishes,
+          "unchanged: %llu builds, %llu skips", (unsigned long long)(z.builds - a.builds),
+          (unsigned long long)(z.skips - a.skips));
+    CHECK(l && l->gen == gen, "unchanged: a list published");
+
+    /* A sweep of the left stick as a thumb makes it: only its knob is
+     * built, the list is the direct one, and only the knob's vertices
+     * are marked as moved. */
+    list_take(&prev, l);
+    for (int f = 1; f <= 40; f++) {
+        uint32_t lo, hi;
+        t.it[stick].kx = (float)((f * 7) % 129 - 64) / 64.0f;
+        t.it[stick].ky = (float)((f * 3) % 65 - 32) / 64.0f;
+        nv2a_ovl_touch_stats(&a);
+        snprintf(what, sizeof what, "sweep %d", f);
+        nv2a_overlay_touch_draw(&t);
+        nv2a_ovl_touch_stats(&z);
+        CHECK(z.builds == a.builds + 1 && z.hits == a.hits + (uint64_t)items + 1,
+              "%s: %llu builds, %llu hits", what, (unsigned long long)(z.builds - a.builds),
+              (unsigned long long)(z.hits - a.hits));
+        l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+        if (!l)
+            break;
+        lo = l->dirty_lo;
+        hi = l->dirty_hi;
+        CHECK(lo < hi && hi - lo < l->nvtx / 4 && l->nvtx == prev.nvtx, "%s: dirty %u..%u of %u",
+              what, lo, hi, l->nvtx);
+        CHECK(!memcmp(l->vtx, prev.vtx, lo * sizeof *l->vtx)
+                  && !memcmp(l->vtx + hi, prev.vtx + hi, (l->nvtx - hi) * sizeof *l->vtx),
+              "%s: a vertex outside the dirty range moved", what);
+        list_take(&prev, l);
+        /* Against the direct build (which leaves the pieces alone). */
+        if (f % 5 == 0) {
+            touch_both(&t, &ref, what);
+            l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+            CHECK(l && l->dirty_lo == 0 && l->dirty_hi == l->nvtx,
+                  "%s: after the direct list, not all dirty", what);
+            list_take(&prev, l);
+        }
+    }
+
+    /* Everything else that moves a piece: one knob axis, a press, a
+     * control moved, the opacity, a control gone, a stick that becomes a
+     * button, the output size, the stick at rest again. */
+    t.it[stick].kx = 0.125f;
+    touch_both(&t, &ref, "knob x only");
+    t.it[stick].ky = 0.25f;
+    touch_both(&t, &ref, "knob y only");
+    t.it[10].pressed = 0;
+    touch_both(&t, &ref, "release A");
+    t.it[2].pressed = 0;
+    touch_both(&t, &ref, "stick released");
+    t.it[5].x += 3.0f;
+    touch_both(&t, &ref, "Back moved");
+    t.opacity = 0.8f;
+    touch_both(&t, &ref, "opacity");
+    t.n--;
+    touch_both(&t, &ref, "one fewer");
+    t.it[2].kind = NV2A_OVL_TOUCH_BUTTON;
+    touch_both(&t, &ref, "stick to button");
+    t.it[2].kind = NV2A_OVL_TOUCH_STICK;
+    touch_both(&t, &ref, "button to stick");
+    touch_frame(&t, 3.0f);
+    nv2a_overlay_set_placement(0, 0, (int)t.out_w, (int)t.out_h);
+    touch_both(&t, &ref, "3x");
+    t.it[2].kx = t.it[2].ky = 0;
+    touch_both(&t, &ref, "3x at rest");
+
+    /* What every piece shares: the theme's colours and the atlas. Each
+     * rebuilds every piece, and the lists stay the direct ones. */
+    {
+        struct nv2a_ovl_theme th = *nv2a_ovl_theme();
+        int pieces = 0;
+        for (int i = 0; i < t.n; i++)
+            pieces += t.it[i].kind == NV2A_OVL_TOUCH_STICK ? 2 : 1;
+        th.accent.r = (unsigned char)(th.accent.r ^ 0x40);
+        nv2a_overlay_set_theme(&th);
+        nv2a_ovl_touch_stats(&a);
+        touch_both(&t, &ref, "accent");
+        nv2a_ovl_touch_stats(&z);
+        CHECK(z.builds - a.builds == (uint64_t)pieces, "accent: %llu of %d pieces built",
+              (unsigned long long)(z.builds - a.builds), pieces);
+        th.surface.g = (unsigned char)(th.surface.g ^ 0x20);
+        nv2a_overlay_set_theme(&th);
+        touch_both(&t, &ref, "surface");
+        nv2a_overlay_set_theme(NULL);
+        touch_both(&t, &ref, "stock theme");
+
+        gen = nv2a_overlay_atlas_gen();
+        nv2a_overlay_set_ui_scale(1.5f);
+        nv2a_overlay_rebake();
+        nv2a_overlay_poll(1);
+        CHECK(nv2a_overlay_atlas_gen() != gen, "no rebake");
+        nv2a_ovl_touch_stats(&a);
+        touch_both(&t, &ref, "rebaked atlas");
+        nv2a_ovl_touch_stats(&z);
+        CHECK(z.builds - a.builds == (uint64_t)pieces, "rebake: %llu of %d pieces built",
+              (unsigned long long)(z.builds - a.builds), pieces);
+        nv2a_overlay_set_ui_scale(1.0f);
+    }
+
+    /* A word too long for a piece's own copy is drawn directly, every
+     * draw, and the list is still the direct one. */
+    {
+        static const char longword[] = "A WORD LONGER THAN SIXTEEN";
+        char shortword[8];
+        strcpy(shortword, "WHITE");
+        t.it[1].label = longword;
+        touch_both(&t, &ref, "long label");
+        touch_both(&t, &ref, "long label again");
+        /* A piece keeps its own copy of the word: the caller's buffer
+         * changing in place still rebuilds it. */
+        t.it[1].label = shortword;
+        touch_both(&t, &ref, "label buffer");
+        strcpy(shortword, "BLACK");
+        touch_both(&t, &ref, "label buffer rewritten");
+        t.it[1].label = "WHITE";
+    }
+
+    /* A piece too big for the build room takes the direct path; so does
+     * one that no longer fits the list (piece_emit), which the direct
+     * build then cuts shape by shape. */
+    nv2a_ovl_touch_room_for_test(64);
+    t.it[2].kx = -0.5f;
+    touch_both(&t, &ref, "small room");
+    t.it[2].kx = 0.5f;
+    touch_both(&t, &ref, "small room, knob moved");
+    nv2a_ovl_touch_room_for_test(0);
+    touch_both(&t, &ref, "room back");
+    {
+        struct nv2a_ovl_touch full = t;
+        full.n = NV2A_OVL_TOUCH_MAX;
+        for (int i = 0; i < full.n; i++) {
+            full.it[i] = t.it[2];   /* a stick: two full circles, about 820 vertices */
+            full.it[i].x = 200.0f + (float)(i % 5) * 400.0f;
+            full.it[i].y = 300.0f + (float)(i / 5) * 400.0f;
+            full.it[i].r = 190.0f;
+        }
+        touch_both(&full, &ref, "full list");
+        l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+        /* 20 sticks need about 16,400 vertices and 74,000 indices: the
+         * index room (3 a vertex) binds first and the list is cut. */
+        CHECK(l && l->nidx > 3 * 16384 - 2000 && l->nidx <= 3 * 16384,
+              "full list: %u indices, not cut", l ? l->nidx : 0);
+        full.it[0].kx = -0.25f;
+        touch_both(&full, &ref, "full list, a knob moved");
+        touch_both(&t, &ref, "back from the full list");
+    }
+
+    /* Hidden through the layer's visible bit, not a NULL snapshot: the
+     * same snapshot publishes and shows again. */
+    nv2a_overlay_touch_draw(&t);
+    nv2a_overlay_hide(NV2A_OVL_TOUCH);
+    CHECK(!(nv2a_overlay_visible() & 1u << NV2A_OVL_TOUCH), "visible after hide");
+    nv2a_ovl_touch_stats(&a);
+    nv2a_overlay_touch_draw(&t);
+    nv2a_ovl_touch_stats(&z);
+    CHECK(z.publishes == a.publishes + 1 && z.skips == a.skips,
+          "hidden: %llu publishes, %llu skips", (unsigned long long)(z.publishes - a.publishes),
+          (unsigned long long)(z.skips - a.skips));
+    CHECK(nv2a_overlay_visible() & 1u << NV2A_OVL_TOUCH, "not visible after the hidden draw");
+
+    /* Hidden and shown again: the same snapshot publishes. */
+    nv2a_overlay_touch_draw(NULL);
+    nv2a_ovl_touch_stats(&a);
+    nv2a_overlay_touch_draw(&t);
+    nv2a_ovl_touch_stats(&z);
+    CHECK(z.publishes == a.publishes + 1 && z.builds == a.builds, "shown again: %llu publishes",
+          (unsigned long long)(z.publishes - a.publishes));
+    CHECK(nv2a_overlay_visible() & 1u << NV2A_OVL_TOUCH, "not visible after showing again");
+
+    list_take(&ref, NULL);
+    list_take(&prev, NULL);
+    nv2a_overlay_reset_for_test();
+    nv2a_ovl_touch_reset_for_test();
 }
 
 int main(void)
@@ -1849,6 +2119,7 @@ int main(void)
     test_hold_output();
     test_rebake();
     test_touch();
+    test_touch_cache();
     nv2a_overlay_reset_for_test();
     if (fails) {
         printf("overlay: %d failure(s)\n", fails);
