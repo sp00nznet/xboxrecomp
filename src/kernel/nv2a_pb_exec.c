@@ -4091,6 +4091,14 @@ void nv2a_pb_exec_walk_begin(void)
     s_walk_vbl = xbox_VblankCount();
 }
 
+/* Flips the title has made: its own frame count, which a pad movie
+ * (usb_gamepad.c) is keyed by. Read without a lock from another thread; a
+ * stale read is a frame late, which the movie tolerates anyway. */
+uint32_t nv2a_pb_exec_flip_count(void)
+{
+    return *(volatile uint32_t *)&s_gpu.flips;
+}
+
 /* RECOMP_FLIP_PACING: unset or 0 off (flips complete at once and frame
  * counters are bumped on every flip, as before), edge (D3D's rule: a late
  * frame waits for the next vblank), anything else on. Opt-in: it holds the

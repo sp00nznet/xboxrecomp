@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(pad_movie_test C)
+# The pad movie format, player and recorder (src/usb/pad_movie.c): plain C
+# with no runtime, driven here with made-up frame numbers.
+set(CMAKE_C_STANDARD 11)
+add_executable(pad_movie_test test_main.c ../../src/usb/pad_movie.c)
+target_include_directories(pad_movie_test PRIVATE ../../src/usb)
+if(MSVC)
+    target_compile_options(pad_movie_test PRIVATE /W4)
+    target_compile_definitions(pad_movie_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(pad_movie_test PRIVATE -Wall -Wextra)
+endif()
+enable_testing()
+add_test(NAME pad_movie_test COMMAND pad_movie_test)
