@@ -29,6 +29,73 @@
 #include <unistd.h>   /* _exit */
 #endif
 
+/* Completion notifications are host state, independent of guest memory.
+ * A short timed recheck also covers software methods which write the guest
+ * semaphore directly. Lock ordering must release the guest turn
+ * before taking this lock and restore it only after dropping the lock. */
+static INIT_ONCE progress_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION progress_lock;
+static CONDITION_VARIABLE progress_changed;
+static volatile LONG progress_epoch;
+static volatile LONG progress_active;
+
+static BOOL CALLBACK progress_initialize(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+    (void)once; (void)param; (void)context;
+    InitializeCriticalSection(&progress_lock);
+    InitializeConditionVariable(&progress_changed);
+    return TRUE;
+}
+
+uint32_t xbox_Nv2aProgressEpoch(void)
+{
+    /* Activate before the caller checks guest memory. Earlier completions
+     * are visible to that predicate and need no remembered notification. */
+    InterlockedExchange(&progress_active, 1);
+    return (uint32_t)InterlockedCompareExchange(&progress_epoch, 0, 0);
+}
+
+void xbox_Nv2aProgressNotify(void)
+{
+    if (!InterlockedCompareExchange(&progress_active, 0, 0)) return;
+    InitOnceExecuteOnce(&progress_once, progress_initialize, NULL, NULL);
+    EnterCriticalSection(&progress_lock);
+    InterlockedIncrement(&progress_epoch);
+    WakeAllConditionVariable(&progress_changed);
+    LeaveCriticalSection(&progress_lock);
+}
+
+#ifdef NV2A_PROGRESS_FIXTURE
+static volatile LONG parked_waiters;
+
+LONG xbox_Nv2aProgressParkedForTest(void)
+{
+    return InterlockedCompareExchange(&parked_waiters, 0, 0);
+}
+#endif
+
+int xbox_Nv2aProgressWait(uint32_t observed, unsigned milliseconds)
+{
+    int changed;
+    int held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 0);
+    if (held) xbox_GuestCpuBlocked();
+    InitOnceExecuteOnce(&progress_once, progress_initialize, NULL, NULL);
+    EnterCriticalSection(&progress_lock);
+    if ((uint32_t)InterlockedCompareExchange(&progress_epoch, 0, 0) == observed) {
+#ifdef NV2A_PROGRESS_FIXTURE
+        InterlockedIncrement(&parked_waiters);
+#endif
+        SleepConditionVariableCS(&progress_changed, &progress_lock, milliseconds);
+#ifdef NV2A_PROGRESS_FIXTURE
+        InterlockedDecrement(&parked_waiters);
+#endif
+    }
+    changed = (uint32_t)InterlockedCompareExchange(&progress_epoch, 0, 0) != observed;
+    LeaveCriticalSection(&progress_lock);
+    if (held) xbox_GuestCpuAcquire();
+    return changed;
+}
+
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
 #define XBE_MAGIC_OFFSET        0x0000
 #define XBE_BASE_ADDR_OFFSET    0x0104
@@ -1317,8 +1384,10 @@ static void fence_mirrors_tick(void)
             uint32_t put =
                 *(volatile uint32_t *)((uintptr_t)(dev + g_fence_mirrors[i].put_off)
                                        + g_memory_offset);
-            if (*fence != put)
+            if (*fence != put) {
                 *fence = put;
+                xbox_Nv2aProgressNotify();
+            }
         }
     }
 }
