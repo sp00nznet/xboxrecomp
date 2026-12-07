@@ -37,6 +37,7 @@
 #include "xbox_memory_layout.h"
 #include "keyboard.h"           /* xbox_FramebufferKeyDown: a host key binding */
 #include "mouse.h"              /* xbox_InputMouseHeld: a mouse button binding */
+#include "tilt.h"               /* api->tilt_recentre, tilt_gate */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -2443,6 +2444,8 @@ static int mod_init(int describe)
     s_api.draw3d_end = api_draw3d_end;
     s_api.host_image = api_host_image;
     s_api.file_read = api_file_read;
+    s_api.tilt_recentre = xbox_TiltRecentre;
+    s_api.tilt_gate = xbox_TiltGate;
     hud_layer_set_mem(&s_api.mem);
     s_menu_on = enhance_cfg_bool("menu.enabled", 0);
 

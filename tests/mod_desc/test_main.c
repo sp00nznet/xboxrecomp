@@ -91,6 +91,8 @@ void enhance_menu_start(void) {}
 /* The touch controls (enhance_touch.c) are not under test here. */
 void enhance_touch_start(void);
 void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* Two toolkit items a link setting can name (enhance_menu.c is not linked
@@ -1267,7 +1269,7 @@ static void test_dump(void)
     xbox_mod_init_describe();
     CHECK(xbox_mod_describe_write("empty.json") == 0);
     got = read_all("empty.json");
-    CHECK(got && !strcmp(got, "{\"schema\": 1, \"api\": 14, \"mods\": [], \"shaders\": "
+    CHECK(got && !strcmp(got, "{\"schema\": 1, \"api\": 15, \"mods\": [], \"shaders\": "
                              "{\"active\": \"none\", \"presets\": [], \"active_profile\": "
                              "\"none\", \"profiles\": []}}\n"));
     free(got);

@@ -94,6 +94,8 @@ void enhance_menu_start(void) {}
 /* The touch controls (enhance_touch.c) are not under test here. */
 void enhance_touch_start(void);
 void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */

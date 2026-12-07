@@ -5,6 +5,7 @@
  * design, D3 to D7, D11), not read back from touch.c's tables.
  */
 #include "touch.h"
+#include "tilt.h"
 #include "pad_map.h"
 #include "pointer.h"
 #include "input_backend.h"
@@ -33,11 +34,14 @@ static const struct { const char *name; float w, h; } k_areas[] = {
     { "16:9 window", 1280, 720 },
 };
 
+/* Tilt steering on too, so every control is drawn (tilt_centre shows only
+ * then; test_tilt_centre checks it off). */
 static void on_config(struct xbox_touch_config *c)
 {
     xbox_TouchConfigDefaults(c);
     c->mode = XBOX_TOUCH_MODE_ON;
     c->enabled = 1;
+    c->tilt = 1;
 }
 
 /* ── 1. layout ───────────────────────────────────────────────────────── */
@@ -646,6 +650,135 @@ static void test_core(void)
     xbox_InputSetBackend(NULL);
 }
 
+/* ── tilt_centre (openspec tilt-steering D9) ─────────────────────── */
+
+static int s_tilt_calls;
+static void tilt_fn(void) { s_tilt_calls++; }
+
+static void test_tilt_centre(void)
+{
+    struct xbox_touch_config c;
+    struct xbox_touch_layout l;
+    struct xbox_touch_snapshot snap;
+    const struct xbox_touch_item *tc;
+    XBOX_GAMEPAD g;
+
+    /* Off with tilt off, the touch default. */
+    xbox_TouchConfigDefaults(&c);
+    CHECK(!c.tilt, "tilt off by default");
+    c.enabled = 1;
+    xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
+    CHECK(!l.t[XBOX_TOUCH_TILT_CENTRE].shown, "tilt_centre drawn with tilt off");
+    CHECK(xbox_TouchHit(&l, l.t[XBOX_TOUCH_TILT_CENTRE].x, l.t[XBOX_TOUCH_TILT_CENTRE].y)
+              != XBOX_TOUCH_TILT_CENTRE, "tilt_centre hit with tilt off");
+    c.tilt = 1;
+    c.hidden = 1u << XBOX_TOUCH_TILT_CENTRE;
+    xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
+    CHECK(!l.t[XBOX_TOUCH_TILT_CENTRE].shown, "hide works on tilt_centre");
+    CHECK(xbox_TouchTargetFromName("tilt_centre") == XBOX_TOUCH_TILT_CENTRE, "its name");
+
+    /* On: drawn, and its lift over it re-centres. */
+    shown();
+    xbox_TouchSnapshot(&snap);
+    CHECK(snap.n == XBOX_TOUCH_TARGETS - 1, "tilt on: %d drawn", snap.n);
+    tc = item(XBOX_TOUCH_TILT_CENTRE);
+    CHECK(tc->shown && tc->kind == XBOX_TOUCH_KIND_PILL, "tilt_centre shown");
+    s_tilt_calls = 0;
+    xbox_TouchFingerDown(1, tc->x, tc->y);
+    CHECK(s_tilt_calls == 0, "re-centred on the press");
+    xbox_TouchGamepad(&g);
+    CHECK(!g.wButtons && !g.sThumbLX && !g.bAnalogButtons[0], "it presses nothing");
+    xbox_TouchFingerUp(1, tc->x, tc->y);
+    CHECK(s_tilt_calls == 0, "no function set: nothing");
+    xbox_TouchSetTiltFn(tilt_fn);
+    xbox_TouchFingerDown(2, tc->x, tc->y);
+    xbox_TouchFingerUp(2, tc->x + 3, tc->y);
+    CHECK(s_tilt_calls == 1, "the lift re-centres: %d", s_tilt_calls);
+    xbox_TouchFingerDown(3, tc->x, tc->y);
+    xbox_TouchFingerMove(3, 375, 300);
+    xbox_TouchFingerUp(3, 375, 300);
+    CHECK(s_tilt_calls == 1, "a lift away does not");
+    xbox_TouchReset();
+
+    /* Its hit zone is clear of its neighbours' at the reference area, at
+     * scale 1 and 1.25, in the default layout and in AM's (White moved to
+     * [0.18, 0.12, 60]), so a press near one never lands on the other. */
+    for (int am = 0; am < 2; am++)
+        for (int k = 0; k < 2; k++) {
+            static const int k_near[] = { XBOX_TOUCH_WHITE, XBOX_TOUCH_BACK, XBOX_TOUCH_MENU,
+                                          XBOX_TOUCH_LEFT_TRIGGER, XBOX_TOUCH_START };
+            const double white[3] = { 0.18, 0.12, 60 };
+            char err[64];
+            xbox_TouchConfigDefaults(&c);
+            c.enabled = 1;
+            c.tilt = 1;
+            c.scale = k ? 1.25f : 1.0f;
+            if (am)
+                xbox_TouchParsePlace(&c, "white", white, 3, err, sizeof err);
+            xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
+            tc = &l.t[XBOX_TOUCH_TILT_CENTRE];
+            for (unsigned i = 0; i < sizeof k_near / sizeof k_near[0]; i++) {
+                const struct xbox_touch_item *o = &l.t[k_near[i]];
+                float d = hypotf(o->x - tc->x, o->y - tc->y);
+                CHECK(d > 1.25f * (o->r + tc->r), "%s layout, scale %g: tilt_centre's zone meets"
+                      " %s's (%g apart)", am ? "AM's" : "the default", (double)c.scale,
+                      xbox_TouchTargetName(k_near[i]), (double)d);
+            }
+        }
+}
+
+/* The source the core hands tilt steering: a finger on a stick is a bit
+ * of its own, even at the stick's centre, so tilt yields to it. */
+static unsigned s_tilt_src = 99;
+static DWORD tilt_hook(DWORD port, XBOX_GAMEPAD *g, unsigned src, uint64_t now_ms)
+{
+    (void)port;
+    (void)g;
+    (void)now_ms;
+    s_tilt_src = src;
+    return 0;
+}
+
+static void test_tilt_source(void)
+{
+    XBOX_INPUT_STATE st;
+    const struct xbox_touch_item *ls, *rs;
+
+    f_plugged = 0;
+    xbox_InputSetBackend(&k_fake);
+    xbox_InputInit();
+    shown();
+    xbox_InputSetTiltFilter(tilt_hook);
+    ls = item(XBOX_TOUCH_LEFT_STICK);
+    rs = item(XBOX_TOUCH_RIGHT_STICK);
+    CHECK(xbox_InputGetState(0, &st) == ERROR_SUCCESS && s_tilt_src == XBOX_TOUCH_SRC_LIVE,
+          "no finger: %u", s_tilt_src);
+    xbox_TouchFingerDown(1, ls->x, ls->y);
+    xbox_InputGetState(0, &st);
+    CHECK(s_tilt_src == (XBOX_TOUCH_SRC_LIVE | XBOX_TOUCH_SRC_LEFT) && st.Gamepad.sThumbLX == 0,
+          "a finger at the left stick's centre: %u", s_tilt_src);
+    xbox_TouchFingerDown(2, rs->x, rs->y);
+    xbox_InputGetState(0, &st);
+    CHECK(s_tilt_src == (XBOX_TOUCH_SRC_LIVE | XBOX_TOUCH_SRC_LEFT | XBOX_TOUCH_SRC_RIGHT),
+          "both sticks: %u", s_tilt_src);
+    xbox_TouchFingerUp(1, ls->x, ls->y);
+    xbox_InputGetState(0, &st);
+    CHECK(s_tilt_src == (XBOX_TOUCH_SRC_LIVE | XBOX_TOUCH_SRC_RIGHT), "left lifted: %u",
+          s_tilt_src);
+    xbox_TouchFingerUp(2, rs->x, rs->y);
+    xbox_InputGetState(0, &st);
+    CHECK(s_tilt_src == XBOX_TOUCH_SRC_LIVE, "both lifted: %u", s_tilt_src);
+    /* A real pad: the source says so (0). */
+    f_plugged = 1;
+    xbox_InputTouchChanged();
+    xbox_InputGetState(0, &st);
+    CHECK(s_tilt_src == 0, "a real pad: %u", s_tilt_src);
+    f_plugged = 0;
+    xbox_InputSetTiltFilter(NULL);
+    xbox_TouchReset();
+    xbox_InputSetBackend(NULL);
+}
+
 /* ── 6. the menu by touch (D7) ───────────────────────────────────────── */
 
 static void test_menu(void)
@@ -916,6 +1049,8 @@ int main(void)
     test_machine();
     test_core();
     test_menu();
+    test_tilt_centre();
+    test_tilt_source();
     test_hidden();
     test_wide_window();
     test_hint();

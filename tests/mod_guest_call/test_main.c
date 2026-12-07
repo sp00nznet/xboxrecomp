@@ -89,6 +89,8 @@ void enhance_menu_start(void) {}
 /* The touch controls (enhance_touch.c) are not under test here. */
 void enhance_touch_start(void);
 void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
@@ -440,7 +442,7 @@ int main(void)
     capture_begin();
     xbox_enhance_init(".", NULL);
     out = capture_end();
-    CHECK(s_api && s_api->version == 14u && XBOX_MOD_API_VERSION == 14u);
+    CHECK(s_api && s_api->version == 15u && XBOX_MOD_API_VERSION == 15u);
     HAS(out, "[MOD] 2 running: caller other");
 
     /* 1. From a frame callback: registers back, arguments, frame, eax. */

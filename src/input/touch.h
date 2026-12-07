@@ -45,6 +45,7 @@ enum xbox_touch_control {
     XBOX_TOUCH_BLACK, XBOX_TOUCH_WHITE, XBOX_TOUCH_LEFT_TRIGGER, XBOX_TOUCH_RIGHT_TRIGGER,
     XBOX_TOUCH_BACK, XBOX_TOUCH_START, XBOX_TOUCH_LEFT_THUMB, XBOX_TOUCH_RIGHT_THUMB,
     XBOX_TOUCH_MENU,
+    XBOX_TOUCH_TILT_CENTRE,     /* re-centres tilt steering; shown only while it is on */
     XBOX_TOUCH_COUNT
 };
 /* The face buttons inside FACE: hit targets of their own, after the
@@ -62,6 +63,7 @@ struct xbox_touch_config {
     float opacity;              /* 0.1 .. 1.0, idle controls */
     float scale;                /* 0.5 .. 2.0, every size */
     uint32_t hidden;            /* 1 << target (a control, or A, B, X, Y) */
+    int tilt;                   /* tilt steering is on: tilt_centre is drawn */
     struct {
         float x, y;             /* the centre, 0..1 of the safe area */
         float size;             /* points; 0: the default's */
@@ -175,6 +177,9 @@ void xbox_TouchReleaseAll(void);
 /* The menu button, called on its finger's lift over it: the enhance layer
  * installs enhance_actions_request_menu (D7). NULL: nothing. */
 void xbox_TouchSetMenuFn(void (*fn)(void));
+/* The tilt_centre button, called on its finger's lift over it: the
+ * enhance layer installs xbox_TiltRecentre. NULL: nothing. */
+void xbox_TouchSetTiltFn(void (*fn)(void));
 /* What the menu button does, from another source (Android's Back button):
  * calls the function above. 0 when none is set (no enhancements layer). */
 int xbox_TouchMenuRequest(void);
@@ -271,7 +276,13 @@ uint64_t xbox_TouchSnapshot(struct xbox_touch_snapshot *s);
 void xbox_TouchReset(void);
 
 /* input_core.c's side: the touch pad source it consults for slot 0 and
- * the hook that forgets slot 0's probe time (implemented there). */
+ * the hook that forgets slot 0's probe time (implemented there). The
+ * source returns 0 while the controls are off, else XBOX_TOUCH_SRC_LIVE
+ * with a bit for each stick a finger holds (tilt steering yields to a
+ * finger on its stick even at the stick's centre). */
+#define XBOX_TOUCH_SRC_LIVE  1
+#define XBOX_TOUCH_SRC_LEFT  2
+#define XBOX_TOUCH_SRC_RIGHT 4
 typedef int (*xbox_input_touch_fn)(DWORD slot, InputRaw *raw, DWORD *packet);
 void xbox_InputSetTouchSource(xbox_input_touch_fn fn);
 void xbox_InputTouchChanged(void);

@@ -30,7 +30,7 @@
 
 static const char *const k_names[XBOX_TOUCH_TARGETS] = {
     "left_stick", "right_stick", "dpad", "face", "black", "white", "left_trigger",
-    "right_trigger", "back", "start", "left_thumb", "right_thumb", "menu",
+    "right_trigger", "back", "start", "left_thumb", "right_thumb", "menu", "tilt_centre",
     "a", "b", "x", "y",
 };
 
@@ -48,6 +48,9 @@ static const struct { float x, y, size; int kind; } k_default[XBOX_TOUCH_COUNT] 
     [XBOX_TOUCH_LEFT_THUMB]    = { 0.05f, 0.90f, 48, XBOX_TOUCH_KIND_BUTTON },
     [XBOX_TOUCH_BACK]          = { 0.42f, 0.08f, 48, XBOX_TOUCH_KIND_BUTTON },
     [XBOX_TOUCH_MENU]          = { 0.50f, 0.08f, 44, XBOX_TOUCH_KIND_BUTTON },
+    /* Only while tilt steering is on (openspec tilt-steering D9):
+     * between White and Back, clear of both at the reference areas. */
+    [XBOX_TOUCH_TILT_CENTRE]   = { 0.30f, 0.08f, 56, XBOX_TOUCH_KIND_PILL },
     [XBOX_TOUCH_START]         = { 0.58f, 0.08f, 48, XBOX_TOUCH_KIND_BUTTON },
     [XBOX_TOUCH_RIGHT_TRIGGER] = { 0.94f, 0.12f, 70, XBOX_TOUCH_KIND_PILL },
     [XBOX_TOUCH_BLACK]         = { 0.82f, 0.12f, 56, XBOX_TOUCH_KIND_PILL },
@@ -247,6 +250,8 @@ void xbox_TouchLayoutResolve(const struct xbox_touch_config *c, float sx, float 
         it->r = r;
         it->kind = k_default[t].kind;
         it->shown = !(hidden & (1u << t));
+        if (t == XBOX_TOUCH_TILT_CENTRE && !(c && c->tilt))
+            it->shown = 0;
     }
     /* The face buttons: Y at the top, B right, X left, A at the bottom. */
     {
@@ -369,7 +374,9 @@ static float s_area[4], s_density = 1.0f;
 static int s_lay_ok;
 static struct xbox_touch_machine s_m;
 static void (*s_menu_fn)(void);
+static void (*s_tilt_fn)(void);
 static int s_live;                                /* atomic */
+static int s_sticks;                              /* atomic: XBOX_TOUCH_SRC_LEFT/RIGHT held */
 static int s_menu_ptr;      /* the menu is open: fingers are its pointer (D7) */
 static struct xbox_touch_inputs s_in;             /* the last step's inputs */
 static uint64_t s_in_ms;                          /* and its clock */
@@ -413,7 +420,7 @@ static int touch_src(DWORD slot, InputRaw *raw, DWORD *packet)
             *packet = s_packet;
         spin_unlock(&s_lock);
     }
-    return 1;
+    return XBOX_TOUCH_SRC_LIVE | __atomic_load_n(&s_sticks, __ATOMIC_ACQUIRE);
 }
 
 int xbox_TouchLive(DWORD slot)
@@ -451,6 +458,11 @@ const struct xbox_touch_config *xbox_TouchConfig(void)
 void xbox_TouchSetMenuFn(void (*fn)(void))
 {
     __atomic_store_n(&s_menu_fn, fn, __ATOMIC_RELEASE);
+}
+
+void xbox_TouchSetTiltFn(void (*fn)(void))
+{
+    __atomic_store_n(&s_tilt_fn, fn, __ATOMIC_RELEASE);
 }
 
 int xbox_TouchMenuRequest(void)
@@ -532,7 +544,7 @@ void xbox_TouchGamepad(XBOX_GAMEPAD *g)
         case XBOX_TOUCH_START: g->wButtons |= XBOX_GAMEPAD_START; break;
         case XBOX_TOUCH_LEFT_THUMB: g->wButtons |= XBOX_GAMEPAD_LEFT_THUMB; break;
         case XBOX_TOUCH_RIGHT_THUMB: g->wButtons |= XBOX_GAMEPAD_RIGHT_THUMB; break;
-        default: break;   /* the menu button: its own callback */
+        default: break;   /* the menu and tilt_centre buttons: their callbacks */
         }
     }
 }
@@ -543,6 +555,15 @@ static void publish(void)
 {
     XBOX_GAMEPAD g;
     InputRaw raw;
+    int sticks = 0;
+    for (int i = 0; i < XBOX_TOUCH_FINGERS; i++) {
+        const struct finger *f = &s_f[i];
+        if (f->used && !f->pointer && f->target == XBOX_TOUCH_LEFT_STICK)
+            sticks |= XBOX_TOUCH_SRC_LEFT;
+        else if (f->used && !f->pointer && f->target == XBOX_TOUCH_RIGHT_STICK)
+            sticks |= XBOX_TOUCH_SRC_RIGHT;
+    }
+    __atomic_store_n(&s_sticks, sticks, __ATOMIC_RELEASE);
     xbox_TouchGamepad(&g);
     xbox_PadRawFromGamepad(&g, 0, &raw);
     if (!memcmp(&raw, &s_raw, sizeof raw))
@@ -698,6 +719,11 @@ void xbox_TouchFingerUp(uint64_t id, float x, float y)
         menu = __atomic_load_n(&s_menu_fn, __ATOMIC_ACQUIRE);
         if (menu && in_zone(&s_lay.t[XBOX_TOUCH_MENU], x, y, &s))
             menu();
+    } else if (f->target == XBOX_TOUCH_TILT_CENTRE) {
+        float s;
+        void (*tilt)(void) = __atomic_load_n(&s_tilt_fn, __ATOMIC_ACQUIRE);
+        if (tilt && in_zone(&s_lay.t[XBOX_TOUCH_TILT_CENTRE], x, y, &s))
+            tilt();
     }
     f->used = 0;
     publish();
@@ -956,8 +982,10 @@ void xbox_TouchReset(void)
     s_lay_ok = 0;
     s_lay_cfg = NULL;
     __atomic_store_n(&s_live, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_sticks, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s_cfg, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s_menu_fn, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_tilt_fn, NULL, __ATOMIC_RELEASE);
     xbox_InputSetTouchSource(NULL);
     spin_lock(&s_lock);
     memset(&s_raw, 0, sizeof s_raw);

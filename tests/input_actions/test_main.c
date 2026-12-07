@@ -121,6 +121,8 @@ void enhance_menu_start(void) {}
 /* The touch controls (enhance_touch.c) are not under test here. */
 void enhance_touch_start(void);
 void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
@@ -1246,7 +1248,7 @@ static void test_mod_api(void)
     const char *out;
     int id;
 
-    CHECK(XBOX_MOD_API_VERSION == 14u);
+    CHECK(XBOX_MOD_API_VERSION == 15u);
     out = start_with("[camera]\nfree = true\n", &k_fake, mods);
     CHECK(strstr(out, "[ENHANCE] actions hook=on (camera.free)\n") != NULL);
     CHECK(s_cam_armed == 1);

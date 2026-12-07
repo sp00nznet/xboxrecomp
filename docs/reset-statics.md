@@ -3106,6 +3106,7 @@ change.
 | src/input/input_core.c | - | g_glyphs | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_raw | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_touch | file_static | keep | - | host touch controls source; the screen stays |
+| src/input/input_core.c | - | g_tilt | file_static | keep | - | host tilt steering filter; the sensors stay |
 | src/input/input_core.c | - | g_raw_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_cfg | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | xbox_InputInit | atexit_done | local_static | keep | - | host pad backend; pads stay connected |
@@ -3256,6 +3257,51 @@ change.
 |---|---|---|---|---|---|---|
 | src/input/text_input_sdl.c | - | s_applied | file_static | keep | - | host text input state |
 
+### src/input/tilt.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/tilt.c | - | s_cfg | file_static | keep | - | tilt.* config, host side |
+| src/input/tilt.c | - | s_recentre | file_static | keep | - | host re-centre request |
+| src/input/tilt.c | - | s_gyro_seen | file_static | keep | - | host sensor: a gyroscope sample came |
+| src/input/tilt.c | - | s_sensors | file_static | keep | - | host sensors listed |
+| src/input/tilt.c | - | s_gate | file_static | keep | - | host game's tilt gate (mod API); the game sets it each frame |
+| src/input/tilt.c | - | s_flat | file_static | keep | - | host near-flat band state |
+| src/input/tilt.c | - | s_flat_s | file_static | keep | - | host time near flat |
+| src/input/tilt.c | - | s_old_held | file_static | keep | - | host old pose held, waiting for a turn |
+| src/input/tilt.c | - | s_g | file_static | keep | - | host gravity estimate from the phone sensors |
+| src/input/tilt.c | - | s_have_g | file_static | keep | - | host gravity estimate valid |
+| src/input/tilt.c | - | s_t_acc | file_static | keep | - | host accelerometer sample time |
+| src/input/tilt.c | - | s_t_gyro | file_static | keep | - | host gyroscope sample time |
+| src/input/tilt.c | - | s_centre | file_static | keep | - | host tilt centre; the player holds the phone across a reset |
+| src/input/tilt.c | - | s_offset | file_static | keep | - | host grip offset |
+| src/input/tilt.c | - | s_have_centre | file_static | keep | - | host tilt centre taken |
+| src/input/tilt.c | - | s_requadrant | file_static | keep | - | host orientation change pending |
+| src/input/tilt.c | - | s_settled | file_static | keep | - | host orientation settle count |
+| src/input/tilt.c | - | s_steer | file_static | keep | - | host published steer angle |
+| src/input/tilt.c | - | s_steer_ok | file_static | keep | - | host published steer valid |
+| src/input/tilt.c | - | s_pub_lock | file_static | keep | - | host lock for the published steer |
+| src/input/tilt.c | - | s_arb | file_static | keep | - | host last-input-wins owner between tilt and the pad |
+| src/input/tilt.c | - | s_last_out | file_static | keep | - | host last axis value for the packet count |
+| src/input/tilt.c | - | s_changes | file_static | keep | - | host tilt change count added to the packet |
+| src/input/tilt.c | - | s_arb_reset | file_static | keep | - | host owner reset request |
+| src/input/tilt.c | - | s_arb_lock | file_static | keep | - | host lock for the arbiter |
+
+### src/input/tilt_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/tilt_sdl.c | - | s_checked | file_static | keep | - | host sensors asked |
+| src/input/tilt_sdl.c | - | s_accel_id | file_static | keep | - | host accelerometer id |
+| src/input/tilt_sdl.c | - | s_gyro_id | file_static | keep | - | host gyroscope id |
+| src/input/tilt_sdl.c | - | s_accel | file_static | keep | - | host open accelerometer |
+| src/input/tilt_sdl.c | - | s_gyro | file_static | keep | - | host open gyroscope |
+| src/input/tilt_sdl.c | - | s_last_ns | file_static | keep | - | host last sample time |
+| src/input/tilt_sdl.c | - | s_stale | file_static | keep | - | host feed stale flag |
+| src/input/tilt_sdl.c | - | s_trace_ns | file_static | keep | - | host trace clock |
+| src/input/tilt_sdl.c | - | s_away | file_static | keep | - | host app in the background |
+| src/input/tilt_sdl.c | - | s_sens_lock | file_static | keep | - | host sensor open/close lock |
+
 ### src/input/touch.c
 
 | file | scope | name | kind | class | hook | why |
@@ -3269,6 +3315,8 @@ change.
 | src/input/touch.c | - | s_lay_ok | file_static | keep | - | touch layout valid flag |
 | src/input/touch.c | - | s_m | file_static | keep | - | touch show/hide state: host pads and keys |
 | src/input/touch.c | - | s_menu_fn | file_static | keep | - | host menu-button callback |
+| src/input/touch.c | - | s_tilt_fn | file_static | keep | - | host tilt_centre button callback |
+| src/input/touch.c | - | s_sticks | file_static | keep | - | host sticks a finger holds, for tilt steering |
 | src/input/touch.c | - | s_live | file_static | keep | - | touch pad shown as slot 0; follows the host, not the guest |
 | src/input/touch.c | - | s_menu_ptr | file_static | keep | - | host fingers drive the menu pointer while the menu is open |
 | src/input/touch.c | - | s_in | file_static | keep | - | last host inputs of the touch show/hide machine |
@@ -4149,6 +4197,13 @@ change.
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_prelaunch.c | - | s_wanted | file_static | keep | - | prelaunch.show decided at start |
 | src/enhance/enhance_prelaunch.c | - | s_lang | file_static | keep | - | system.language as the start read it |
+
+### src/enhance/enhance_tilt.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_tilt.c | - | s_cfg | file_static | keep | - | tilt.* config from the files and the menu |
+| src/enhance/enhance_tilt.c | - | s_have | file_static | keep | - | tilt config built |
 
 ### src/enhance/enhance_touch.c
 

@@ -219,6 +219,12 @@ the stock settings, `present.pacing = "spin"` included.
 | `prelaunch.seen` | bool | the launch page's first-launch marker: the page writes `true` once the player has been through it (Start game, or a Save while it shows), so a later page opens with its switch as saved. No menu row | `false` | none |
 | `touch.hide` | array of strings | controls left out: the control names of [Touch controls](#touch-controls), or `a`, `b`, `x`, `y` alone; `menu` is refused (the touch player's only way into the menu) | `[]` | none |
 | `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)) | the default layout | none |
+| `tilt.axis` | string | the game's opt-in to tilt steering ([Tilt steering](#tilt-steering)): the stick axis tilt drives, `"left_x"`, `"left_y"`, `"right_x"` or `"right_y"`; `"none"` offers nothing. Set in the game's `config.default.toml` | `"none"` | `RECOMP_TILT_AXIS` |
+| `tilt.enabled` | bool | steering by tilting the phone or tablet; only on Android and iOS, for a game that set `tilt.axis`, with an accelerometer. Menu: Controls ("Tilt steering") | `false` | `RECOMP_TILT` |
+| `tilt.range` | number | degrees of tilt for full lock, `10` to `90` (held to the range, with a line). Menu: Controls ("Full lock at") | `30` | `RECOMP_TILT_RANGE` |
+| `tilt.dead_zone` | number | degrees around the centre that steer nothing, `0` to `10` and 5 under `tilt.range`. Menu: Controls | `2` | `RECOMP_TILT_DEAD_ZONE` |
+| `tilt.smoothing` | number | `0` (quickest, shakiest) to `1` (smoothest, slowest). Menu: Controls | `0.5` | `RECOMP_TILT_SMOOTHING` |
+| `tilt.invert` | bool | tilt steers the other way. Menu: Controls ("Invert tilt") | `false` | `RECOMP_TILT_INVERT` |
 | `storage.ram_cache` | bool | the title's cache partition (`Z:`, `Partition3`-`5`) lives in memory: capped at the stock 750 MB (a full one answers `STATUS_DISK_FULL`, as FATX does), seeded read-only from `<hdd>/Cache` at the first file call, never written back. For a title that rewrites its cache all the time (BLiNX 1: about 7 GB an hour); the console clears these partitions anyway. On by default for every title; `false` puts the files in `<hdd>/Cache` as stock. Read before the guest starts | `true` | `RECOMP_STORAGE_RAM_CACHE` |
 | `system.language` | string | the dashboard language the title is told (`XC_LANGUAGE`, EEPROM index 7, and `+0x30` of the `XC_MAX_OS` block): `en`, `ja`, `de`, `fr`, `es`, `it`, `ko`, `zh` (traditional Chinese) or `pt` (1 to 9), lower case only. A game that names its languages (game.toml `[system] languages`, built in as `XBOXRECOMP_LANGUAGES`) gets a Language item on the menu's Game page with those only, and any other code is logged and gives English. Read before the guest starts; titles read it once at boot, so a change applies at the next start (kernel_language.h) | `"en"` | `RECOMP_SYSTEM_LANGUAGE` |
 | `mods.<name>` | bool | a mod ([Mods](#mods)) runs; `false` leaves its init out at start. The menu's Mods page writes it. For a third-party package (mod API 14) `true` is needed to start it at all, and also turns its enable setting on when no row sets it ([Origins](mods.md#origins-v14)) | `true`; `false` for a third-party package | none |
@@ -2094,8 +2100,9 @@ banner works as before. The overlay draws them (the TOUCH layer,
 
 **The controls.** `left_stick`, `right_stick`, `dpad`, `face` (A, B, X and
 Y in a diamond), `black`, `white`, `left_trigger`, `right_trigger`,
-`back`, `start`, `left_thumb` (L3), `right_thumb` (R3) and `menu` (opens
-the in-game menu). Many fingers at once; each finger keeps the control it
+`back`, `start`, `left_thumb` (L3), `right_thumb` (R3), `menu` (opens
+the in-game menu) and `tilt_centre` (re-centres [tilt
+steering](#tilt-steering); drawn only while tilt is on). Many fingers at once; each finger keeps the control it
 went down on, a stick follows it past its ring, and a finger on a face
 button, Black or White slides to the next one it crosses.
 
@@ -2143,6 +2150,7 @@ stays inside. The defaults (landscape):
 | `left_thumb` | 0.05 | 0.90 | 48 |
 | `back` | 0.42 | 0.08 | 48 |
 | `menu` | 0.50 | 0.08 | 44 |
+| `tilt_centre` | 0.30 | 0.08 | 56 (only while [tilt steering](#tilt-steering) is on) |
 | `start` | 0.58 | 0.08 | 48 |
 | `right_trigger` | 0.94 | 0.12 | 70 |
 | `black` | 0.82 | 0.12 | 56 |
@@ -2191,6 +2199,61 @@ Tests: `tests/input_touch` (the layout at four safe areas, overrides and
 refusals, hit tests, the stick and D-pad, the show/hide rules, slot 0
 through the input core, the menu by touch), `tests/overlay` (the layer),
 `tests/enhance_menu` (the keys and the Controls rows).
+
+### Tilt steering
+
+On a phone or a tablet, a game can offer steering by tilt: the phone held
+in landscape like a wheel, clockwise steers right (`src/input/tilt.c`,
+`tilt_sdl.c`). It is opt-in twice over. The game names the stick axis tilt
+drives in its `config.default.toml`, and only then is anything offered; the
+player turns it on (`tilt.enabled`, off by default) in the menu's Controls
+page, "Tilt steering". Desktops never start the sensors and never offer it.
+
+```toml
+[tilt]
+axis = "left_x"              # the game's opt-in: none | left_x | left_y | right_x | right_y
+enabled = false              # the player's switch
+range = 30                   # degrees of tilt for full lock, 10 .. 90
+dead_zone = 2                # degrees that steer nothing, 0 .. 10
+smoothing = 0.5              # 0 quickest .. 1 smoothest
+invert = false
+```
+
+- **What it reads.** The accelerometer, with the gyroscope when the phone
+  has one (a phone without one steers with more lag). The angle is the
+  phone's rotation about its screen's normal, so holding it tilted back
+  toward the face, or turning round in a chair, does not steer. Lying
+  near flat, it steers nothing.
+- **The centre.** The way the phone is held, exactly, when tilt turns
+  on, when the app comes back from the background, and at each
+  re-centre: the menu's Re-centre row, the touch controls' `tilt_centre`
+  button (a CENTRE pill shown only while tilt is on; `touch.hide` and
+  `touch.layout.tilt_centre` work on it) or a game's mod at a moment it
+  knows, such as a race's countdown (`api->tilt_recentre`, mod API v15).
+  Either landscape works: turning the phone round to the other one moves
+  the centre with it once it is held there half a second. Portrait is
+  never taken as a new centre.
+- **Near flat.** Lying near flat (gravity's part in the screen's plane
+  under 0.3 of it) it steers nothing, after a tenth of a second; it steers
+  again past 0.4.
+- **A controller wins.** With a real pad connected (a phone in a
+  clip-on controller too), the pad has the axis and tilt steers nothing.
+- **Against the touch stick, last input wins.** A finger on the touch
+  stick of that axis, or that stick past a fifth of its travel, takes
+  over at once; tilt takes back once the stick has been let go for
+  0.2 s and the phone turns more than the dead zone (at least 2 degrees)
+  from where it was when the stick last moved. Tilt drives port 1 only
+  while a pad or the touch controls connect it, and never the menu. A
+  game may also shut it while the player is not driving
+  (`api->tilt_gate`).
+- **The sensors** close while the app is in the background and while
+  tilt is off. An accelerometer that will not open keeps the group on the
+  Controls page, where the Sensors row says so.
+- **The log.** Nothing on a desktop. `[TILT] sensors: ...` once (a game
+  with `tilt.axis`, on a phone), `[TILT] on: ...` and `[TILT] off: ...` as tilt turns on and off,
+  `[TILT] centre ...` at each re-centre. `RECOMP_TRACE=tilt` adds who has
+  the axis and the steer once a second; `RECOMP_DEBUG=tilt_nogyro` leaves
+  the gyroscope closed.
 
 ### Naming rule
 
@@ -2377,7 +2440,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 14, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 15, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2415,6 +2478,15 @@ The title's glue calls two entries:
 
 v14 adds no member: the title's side gains `xbox_mod_register_origins`, which marks
 third-party packages ([Origins](mods.md#origins-v14)).
+
+v15 adds `tilt_recentre()`: tilt steering takes the way the phone is held
+at its next sensor sample as straight ahead ([Tilt steering](#tilt-steering)),
+for a moment only the game knows, a race starting. Any thread; nothing
+while tilt is off. It also adds `tilt_gate(open)`: shut (0), tilt does not
+steer and the pad or the touch stick passes as it is, for a game whose
+menus read the stick tilt drives (AM reads the left stick as a d-pad
+there); open (1) is the start. Any thread, the last call wins. Check
+`api->size` before calling either.
 
 `struct xbox_mod` gained two fields in v4, after `desc`:
 

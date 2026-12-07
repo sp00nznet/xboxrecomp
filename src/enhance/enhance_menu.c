@@ -59,6 +59,8 @@
 #include "nv2a_overlay.h"
 #include "nv2a_overlay_glyph.h"
 #include "enhance_touch.h"
+#include "enhance_tilt.h"
+#include "tilt.h"
 #include "nv2a_overlay_int.h"
 #include "nv2a_present_chain.h"
 #include "nv2a_scene_ao.h"
@@ -538,6 +540,18 @@ static const char *get_touch(const struct enhance_item *it, char *b, size_t n)
     return enhance_touch_get(it->key, b, n);
 }
 
+/* Tilt steering (enhance_tilt.h): live, the config published again at
+ * once; the Re-centre row is an action. */
+static void set_tilt(const struct enhance_item *it, const char *v)
+{
+    enhance_tilt_set(it->key, v);
+}
+
+static const char *get_tilt(const struct enhance_item *it, char *b, size_t n)
+{
+    return enhance_tilt_get(it->key, b, n);
+}
+
 /* The padrec.* keys (pad-recording-ui R8), as enhance_padrec.c reads them. */
 static const char *const k_padrec_start[] = { "menu_close", "now", NULL };
 static const char *const k_padrec_clock[] = { "auto", "poll", "flip", NULL };
@@ -681,6 +695,25 @@ static const struct enhance_item k_items[] = {
     { ITEM("touch.scale", "Touch size", "Controls", ENHANCE_ITEM_RANGE), .lo = 0.5, .hi = 2.0,
       .step = 0.25, .set = set_touch, .get = get_touch, .def = "1",
       .help = "The touch controls' size: larger for big thumbs, smaller to see more" },
+    { ITEM("tilt.enabled", "Tilt steering", "Controls", ENHANCE_ITEM_TOGGLE),
+      .set = set_tilt, .get = get_tilt, .def = "false",
+      .help = "Steer by turning the phone like a wheel. A pad's stick or the touch stick "
+              "takes over while it moves" },
+    { ITEM("tilt.range", "Full lock at", "Controls", ENHANCE_ITEM_RANGE), .lo = 10, .hi = 90,
+      .step = 5, .set = set_tilt, .get = get_tilt, .def = "30",
+      .help = "Degrees of turn for full steering: lower is quicker, higher is finer" },
+    { ITEM("tilt.dead_zone", "Dead zone", "Controls", ENHANCE_ITEM_RANGE), .lo = 0, .hi = 10,
+      .step = 1, .set = set_tilt, .get = get_tilt, .def = "2",
+      .help = "Degrees around the centre that steer nothing, so a steady hand drives "
+              "straight" },
+    { ITEM("tilt.smoothing", "Smoothing", "Controls", ENHANCE_ITEM_RANGE), .lo = 0, .hi = 1,
+      .step = 0.1, .set = set_tilt, .get = get_tilt, .def = "0.5",
+      .help = "Higher hides the hand's shake but answers later" },
+    { ITEM("tilt.invert", "Invert tilt", "Controls", ENHANCE_ITEM_TOGGLE), .set = set_tilt,
+      .get = get_tilt, .def = "false", .help = "Tilt steers the other way" },
+    { ITEM("tilt.recentre", "Re-centre", "Controls", ENHANCE_ITEM_ACTION), .set = set_tilt,
+      .help = "Takes the way you hold the phone now as straight ahead (also on the touch "
+              "controls' CENTRE button)" },
     { ITEM("padrec.start", "Start", "Recordings", ENHANCE_ITEM_CHOICE),
       .choices = k_padrec_start, .set = set_padrec, .def = "menu_close",
       .help = "When a record or playback started here begins: as the menu closes, or now" },
@@ -3436,6 +3469,22 @@ static void build_rows(void)
             slot_row("touch.controls");
             slot_row("touch.opacity");
             slot_row("touch.scale");
+        }
+        /* Only where it can steer: a game that set tilt.axis, on a phone
+         * or a tablet whose accelerometer answered (tilt-steering D7). */
+        if (xbox_TiltOffered()) {
+            header("Tilt steering");
+            slot_row("tilt.enabled");
+            slot_row("tilt.range");
+            slot_row("tilt.dead_zone");
+            slot_row("tilt.smoothing");
+            slot_row("tilt.invert");
+            slot_row("tilt.recentre");
+            /* An accelerometer listed that would not open keeps the group,
+             * so the switch the player turned on stays in sight. */
+            info("Sensors", "%s", xbox_TiltSensorsFailed() ? "the accelerometer did not open"
+                                  : xbox_TiltHasGyro()     ? "accelerometer + gyroscope"
+                                                           : "accelerometer");
         }
         header("Mouse");
         slot_row("input.mouse_capture");

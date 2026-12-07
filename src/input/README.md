@@ -23,6 +23,8 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | `text_input_sdl.c` | `SDL_EVENT_TEXT_INPUT` into the ring, and the request as SDL's text input and its area (POSIX) |
 | `touch.h`, `touch.c` | The on-screen touch controls' model: layout, fingers, the Duke state, the show/hide machine and the pad published as slot 0, every host |
 | `touch_sdl.h`, `touch_sdl.c` | SDL3 finger, safe-area and focus events into that model, and the `touch_test` mouse finger (POSIX) |
+| `tilt.h`, `tilt.c` | Tilt steering's model: the gravity filter, the steering angle, the centre, the axis maths and the arbiter against the pad, every host |
+| `tilt_sdl.h`, `tilt_sdl.c` | SDL3's device accelerometer and gyroscope into that model (Android and iOS; a stub elsewhere) |
 
 ## Quick Start
 
@@ -402,6 +404,53 @@ show/hide machine each pass; the overlay draws it (the TOUCH layer).
   lift, a vertical drag gives wheel steps.
 
 Tests: `tests/input_touch`.
+
+## Tilt steering
+
+On a phone or a tablet, a game that sets `tilt.axis` in its
+`config.default.toml` offers steering by tilt (`tilt.enabled`, off by
+default; the keys are in `docs/runtime/config.md`, "Tilt steering"). The
+phone is held in landscape like a wheel; turning it clockwise steers right.
+
+- **The angle.** `tilt.c` keeps the gravity vector in device axes with a
+  complementary filter: each gyroscope sample turns it (`g += dt (g x w)`),
+  each accelerometer sample pulls it toward the reading with a time
+  constant set by `tilt.smoothing`. The steering angle is the in-plane
+  angle `atan2(g.x, g.y)` from the centre: a rotation about the screen
+  normal, so the grip's pitch and a yaw about the vertical do not steer.
+  Near flat (the in-plane part under 0.30 g, back past 0.40, after 0.1 s)
+  there is no angle; NaN or infinite samples are dropped.
+- **The centre.** Taken at the next sample when tilt turns on, when the
+  app comes back from the background, from the menu's Re-centre, the touch
+  controls' `tilt_centre` button or a mod's `api->tilt_recentre()` (mod
+  API v15). It is the pose held, exactly, and follows the phone to the
+  opposite landscape once held there 0.5 s of the accelerometer's time
+  (never to portrait).
+- **The axis.** `tilt.dead_zone` degrees read 0, the rest scales to full
+  at `tilt.range` degrees; `tilt.invert` flips it.
+- **Into the pad.** `input_core.c` passes port 0's mapped state through
+  the hook (`xbox_InputSetTiltFilter`) after every successful probe, a
+  real pad or the touch controls alike, so every reader of port 0 sees
+  it; the raw pad the menu and the host actions read stays the pad's. The
+  hook's change count is added to the packet. With tilt off the hook is
+  NULL.
+- **Last input wins.** A real pad always has the axis: the core passes
+  the source (`XBOX_TILT_SRC_*`), and tilt weighs only against the touch
+  controls. There a finger on the axis's stick, or its value past 0.2 of
+  full, takes the axis at once; tilt takes it back only once the stick
+  has rested 200 ms and the phone has turned more than the dead zone (at
+  least 2 degrees) from the steer at the stick's last active probe. A
+  mod's `tilt_gate(0)` keeps tilt out (a game whose menus read the
+  stick).
+- **The sensors.** `tilt_sdl.c` starts SDL's sensor subsystem only on
+  Android and iOS for a game that set `tilt.axis`, opens the sensors only
+  while tilt is on, and holds tilt off after 250 ms without a sample.
+  `RECOMP_TRACE=tilt` logs the sensors, the owner's changes and the steer
+  once a second; `RECOMP_DEBUG=tilt_nogyro` leaves the gyroscope closed.
+
+Tests: `tests/input_tilt` (synthetic samples through the angle, the
+filter, the centre and both landscapes, the axis maths, the arbiter, and
+port 0 through the input core), `tests/input_touch` (`tilt_centre`).
 
 ## Connection state and rumble
 

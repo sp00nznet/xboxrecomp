@@ -21,6 +21,7 @@
 #include "host_pad.h"
 #include "keyboard.h"
 #include "pad_map.h"
+#include "tilt.h"
 #include "touch.h"
 
 #include <stdlib.h>
@@ -58,6 +59,15 @@ static int g_glyphs = XBOX_PAD_FAMILY_AUTO;
  * (every host but iOS and Android by default), which is all a stock probe
  * pays for them. */
 static xbox_input_touch_fn g_touch;
+/* Tilt steering (tilt.h), applied to port 0's mapped pad; atomic, NULL
+ * while tilt is off (everywhere but a phone or a tablet where the player
+ * turned it on). */
+static xbox_input_tilt_fn g_tilt;
+/* probe hands the touch source's answer to tilt as its source. */
+_Static_assert(XBOX_TOUCH_SRC_LIVE == XBOX_TILT_SRC_TOUCH
+                   && XBOX_TOUCH_SRC_LEFT == XBOX_TILT_SRC_TOUCH_LEFT
+                   && XBOX_TOUCH_SRC_RIGHT == XBOX_TILT_SRC_TOUCH_RIGHT,
+               "touch and tilt source bits");
 
 /* Spin locks held for a struct copy. The holder may be preempted, and on a
  * busy host (Proton's threads plus the guest's) a waiter that never yields
@@ -142,17 +152,23 @@ static void map_raw(const struct pad_cfg *c, InputRaw *raw, XBOX_GAMEPAD *out)
 
 static void shutdown_atexit(void) { xbox_InputShutdown(); }
 
-/* The touch pad as slot's raw read (touch.h): 1 with *raw and *packet
- * filled while the controls are shown and slot is 0. */
+/* The touch pad as slot's raw read (touch.h): nonzero (XBOX_TOUCH_SRC_*)
+ * with *raw and *packet filled while the controls are shown and slot is
+ * 0. */
 static int touch_read(DWORD slot, InputRaw *raw, DWORD *packet)
 {
     xbox_input_touch_fn fn = __atomic_load_n(&g_touch, __ATOMIC_RELAXED);
-    return fn && fn(slot, raw, packet);
+    return fn ? fn(slot, raw, packet) : 0;
 }
 
 void xbox_InputSetTouchSource(xbox_input_touch_fn fn)
 {
     __atomic_store_n(&g_touch, fn, __ATOMIC_RELEASE);
+}
+
+void xbox_InputSetTiltFilter(xbox_input_tilt_fn fn)
+{
+    __atomic_store_n(&g_tilt, fn, __ATOMIC_RELEASE);
 }
 
 /* The controls came or went: slot 0's cached connection is asked again at
@@ -173,14 +189,18 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
     int extras = xbox_InputPadFilterSet() || (c && c->extras);
     DWORD packet = 0;
     DWORD rc;
-    int live = touch_read(port, NULL, NULL);
+    int live = touch_read(port, NULL, NULL) != 0;
+    unsigned src = XBOX_TILT_SRC_PAD;
+    int t;
 
     memset(raw, 0, sizeof *raw);
     rc = g_be->get_raw(port, raw, &packet, extras);
     /* A real pad on the slot always wins; the touch controls hide while
      * one is open anyway. */
-    if (rc == ERROR_DEVICE_NOT_CONNECTED && touch_read(port, raw, &packet))
+    if (rc == ERROR_DEVICE_NOT_CONNECTED && (t = touch_read(port, raw, &packet)) != 0) {
         rc = ERROR_SUCCESS;
+        src = (unsigned)t;   /* XBOX_TOUCH_SRC_* is XBOX_TILT_SRC_TOUCH* */
+    }
     /* Atomic: xbox_InputTouchChanged resets it from the window thread. */
     __atomic_store_n(&g_last_probe[port], g_be->now_ms(), __ATOMIC_RELAXED);
     g_probed[port] = 1;
@@ -188,11 +208,18 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
     /* The controls came or went during this probe: xbox_InputTouchChanged's
      * reset may sit under the store above, so the next read asks again
      * instead of holding the old answer for the backoff. */
-    if (touch_read(port, NULL, NULL) != live)
+    if ((touch_read(port, NULL, NULL) != 0) != live)
         __atomic_store_n(&g_last_probe[port], 0, __ATOMIC_RELAXED);
     if (rc == ERROR_SUCCESS) {
+        xbox_input_tilt_fn tilt = __atomic_load_n(&g_tilt, __ATOMIC_ACQUIRE);
         map_raw(c, raw, &st->Gamepad);
         st->dwPacketNumber = packet;
+        /* Tilt steers the title only: the raw pad published below, which
+         * the menu and the host actions read, stays the pad's. Its change
+         * count moves the packet, as the touch pad's does. A real pad
+         * always wins over it; it weighs only against the touch stick. */
+        if (tilt && port == 0)
+            st->dwPacketNumber += tilt(port, &st->Gamepad, src, g_be->now_ms());
     } else {
         memset(raw, 0, sizeof *raw);
     }

@@ -189,6 +189,15 @@ void enhance_touch_set(const char *key, const char *value)
     xbox_TouchSetConfig(&s_cfg);
 }
 
+void enhance_touch_set_tilt(int on)
+{
+    have();
+    if (s_cfg.tilt == !!on)
+        return;
+    s_cfg.tilt = !!on;
+    xbox_TouchSetConfig(&s_cfg);
+}
+
 const char *enhance_touch_get(const char *key, char *buf, size_t n)
 {
     if (!key)

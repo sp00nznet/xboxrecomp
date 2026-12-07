@@ -28,6 +28,9 @@ void enhance_touch_start(void);
  * the value applied live, the config published again (the controls show
  * with it when the menu closes), and the value in force as text. */
 void enhance_touch_set(const char *key, const char *value);
+/* Tilt steering went on or off (enhance_tilt.c): the tilt_centre button
+ * is drawn only while it is on. */
+void enhance_touch_set_tilt(int on);
 const char *enhance_touch_get(const char *key, char *buf, size_t n);
 
 #ifdef __cplusplus

@@ -276,7 +276,11 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
         } else {
             fill(e, &s, body);
             ring(e, &s, lw, edge);
-            glyph(e, it, h * 1.7f, tint(white, pressed ? hot : op));
+            /* A pill with a word and no glyph (tilt_centre's CENTRE). */
+            if (it->label && !it->src && !it->icon)
+                label(e, it->label, it->x, it->y, (int)(h * 0.8f), tint(white, pressed ? hot : op));
+            else
+                glyph(e, it, h * 1.7f, tint(white, pressed ? hot : op));
         }
         break;
     }

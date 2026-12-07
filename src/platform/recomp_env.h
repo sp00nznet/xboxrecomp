@@ -161,6 +161,12 @@ extern "C" {
     X(TOUCH_CONTROLS,    CONFIG, "RECOMP_TOUCH_CONTROLS",    NULL, "enhancements: touch.controls, the on-screen touch controls shown while no pad is connected: auto (default: on for iOS and Android, off elsewhere), on, off (iOS: the Connect a game controller banner instead)") \
     X(TOUCH_OPACITY,     CONFIG, "RECOMP_TOUCH_OPACITY",     NULL, "enhancements: touch.opacity, the idle touch controls' alpha, 0.1 to 1.0 (default 0.5)") \
     X(TOUCH_SCALE,       CONFIG, "RECOMP_TOUCH_SCALE",       NULL, "enhancements: touch.scale, the touch controls' size over their layout, 0.5 to 2.0 (default 1.0)") \
+    X(TILT_AXIS,         CONFIG, "RECOMP_TILT_AXIS",         NULL, "enhancements: tilt.axis, the stick axis tilt steering drives, the game's opt-in: none (default: tilt not offered), left_x, left_y, right_x, right_y; set in the game's config.default.toml") \
+    X(TILT,              CONFIG, "RECOMP_TILT",              NULL, "enhancements: tilt.enabled, steering by tilting the phone or tablet (Android and iOS, a game with tilt.axis set, an accelerometer) (1/0, default 0)") \
+    X(TILT_RANGE,        CONFIG, "RECOMP_TILT_RANGE",        NULL, "enhancements: tilt.range, degrees of tilt for full lock, 10 to 90 (default 30)") \
+    X(TILT_DEAD_ZONE,    CONFIG, "RECOMP_TILT_DEAD_ZONE",    NULL, "enhancements: tilt.dead_zone, degrees around the centre that steer nothing, 0 to 10 and 5 under tilt.range (default 2)") \
+    X(TILT_SMOOTHING,    CONFIG, "RECOMP_TILT_SMOOTHING",    NULL, "enhancements: tilt.smoothing, 0 (quickest, shakiest) to 1 (smoothest, slowest) (default 0.5)") \
+    X(TILT_INVERT,       CONFIG, "RECOMP_TILT_INVERT",       NULL, "enhancements: tilt.invert, tilt steers the other way (1/0, default 0)") \
     X(PRELAUNCH,         CONFIG, "RECOMP_PRELAUNCH",         NULL, "enhancements: prelaunch.show, the launch page: the menu on its Start section before the game starts, Start game saves and boots (1/0; default 1 on Android, 0 elsewhere; needs menu.enabled)") \
     X(MODS_DESCRIBE,     CONFIG, "RECOMP_MODS_DESCRIBE",     NULL, "mods: json writes every mod's descriptor and resolved settings and bindings as JSON (schema 1) before the game starts, then exits; no mod init runs. Any other value is logged and ignored") \
     X(MODS_DESCRIBE_OUT, CONFIG, "RECOMP_MODS_DESCRIBE_OUT", NULL, "mods: the file RECOMP_MODS_DESCRIBE=json writes (replaced); unset = stdout. A Windows or Proton launcher needs it: the game has no stdout there")
@@ -294,6 +300,7 @@ extern "C" {
     X(KEY_TRACE,         TRACE, "key",             "RECOMP_KEY_TRACE",         "every key and mouse edge by binding name (first 200, then 1 in 50)") \
     X(MOUSE_TRACE,       TRACE, "mouse",           NULL,                       "mouse model per poll: counts in, stick out (first 200)") \
     X(TOUCH_TRACE,       TRACE, "touch",           NULL,                       "touch controls: every finger capture and lift, each change of the published pad and of the show/hide state") \
+    X(TILT_TRACE,        TRACE, "tilt",            NULL,                       "tilt steering: the sensors opened and closed, each change of who has the axis (tilt or the pad), and the steer once a second") \
     X(TITLE_STATS,       TRACE, "title",           NULL,                       "window title also shows FPS and draws, once a second") \
     X(CS_TRACE_CRT,      TRACE, "cs_crt",          "RECOMP_CS_TRACE_CRT",      "CRT critical sections; =all every one") \
     X(CS_WATCH,          TRACE, "cs_watch",        "RECOMP_CS_WATCH",          "=va: critical section at that address") \
@@ -442,6 +449,7 @@ extern "C" {
     X(PAD_QUIT,          DEBUG, "pad_quit",        NULL,                       "once the pad script's last step (its @end, if it has one) has ended, close the window as its close button does (no window: exit hooks, then ExitProcess(0), on a thread of its own)") \
     X(KBM_SCRIPT,        DEBUG, "kbm_script",      NULL,                       "=file: inject key and mouse events on the pad poll (src/input/kbm_script.c); refused with RECOMP_INPUT_SCRIPT") \
     X(TOUCH_TEST,        DEBUG, "touch_test",      NULL,                       "touch controls (touch.controls on): shown with a pad or keyboard present, and the left mouse button acts as a finger (layout and drawing on a Mac or the Deck)") \
+    X(TILT_NOGYRO,       DEBUG, "tilt_nogyro",     NULL,                       "tilt steering: the gyroscope is not opened, the accelerometer alone steers (a feel comparison, or a platform whose gyroscope axes disagree)") \
     X(PB_REPORT_MS,      TRACE, "pb_report_ms",    "RECOMP_PB_REPORT_MS",      "=ms: [PB] report / fb_dump interval (10000, min 100)") \
     X(DPC_PROF,          TRACE, "dpc",             NULL,                       "[DPCPROF] time per host-run DPC/ISR routine and its waits, under the 600-vblank line") \
     X(PACING_TRACE,      TRACE, "pacing",          NULL,                       "[PACING] flip intervals, vblank gaps, the flip hold (holds, held ms, timeouts, intervals), CPU and spin-wait sites every 600 flips; =all also every flip") \

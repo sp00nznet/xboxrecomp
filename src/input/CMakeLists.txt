@@ -21,6 +21,10 @@
 #   touch.c         the on-screen touch controls: layout, fingers, the
 #                   show/hide machine and the pad they publish (every host)
 #   touch_sdl.c     SDL's finger events and the safe area into it (POSIX)
+#   tilt.c          tilt steering: the sensor filter, the centre, the axis
+#                   maths and the arbiter against the pad (every host)
+#   tilt_sdl.c      SDL's device sensors into it (POSIX; Android and iOS
+#                   only, a stub elsewhere)
 
 add_library(xbox_input STATIC
     pad_map.c
@@ -34,6 +38,7 @@ add_library(xbox_input STATIC
     pointer.c
     host_open.c
     touch.c
+    tilt.c
 )
 
 target_include_directories(xbox_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -57,7 +62,7 @@ if(WIN32)
 else()
     find_package(SDL3 3.2 CONFIG REQUIRED)
     target_sources(xbox_input PRIVATE keyboard_sdl.c mouse_sdl.c text_input_sdl.c
-        host_open_sdl.c touch_sdl.c)
+        host_open_sdl.c touch_sdl.c tilt_sdl.c)
     target_link_libraries(xbox_input PUBLIC platform SDL3::SDL3 m)
 endif()
 
@@ -104,6 +109,15 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_pointer
 # core against a fake backend, and the menu by touch (every host, no SDL).
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_touch
                  ${CMAKE_CURRENT_BINARY_DIR}/input_touch)
+# Tilt steering: the angle, the filter, the centre, the axis maths and the
+# arbiter, then port 0 through the input core against a fake backend, from
+# synthetic sensor samples (every host, no SDL).
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_tilt
+                 ${CMAKE_CURRENT_BINARY_DIR}/input_tilt)
+# Its [tilt] keys (src/enhance/enhance_tilt.c) over a faked config store,
+# built as a desktop and as a phone.
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/enhance_tilt
+                 ${CMAKE_CURRENT_BINARY_DIR}/enhance_tilt)
 # The XInput DLL a game's exe imports must ship with Windows (Windows builds
 # with an objdump to read the import table).
 if(WIN32 AND CMAKE_OBJDUMP)

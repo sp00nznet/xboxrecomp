@@ -31,6 +31,8 @@ function(mods_fixture_runtime lib)
         ${XR_SRC}/enhance/enhance_input.c
         ${XR_SRC}/enhance/enhance_actions.c
         ${XR_SRC}/enhance/mod.c
+        # mod.c gives mods tilt steering's re-centre and gate (API v15).
+        ${XR_SRC}/input/tilt.c
         ${XR_ROOT}/tests/pad_session/padrec_stub.c
         ${XR_SRC}/enhance/hud_anchor.c
         ${XR_SRC}/enhance/hud_capture.c

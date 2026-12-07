@@ -112,6 +112,7 @@
 #include "text_input_sdl.h"   /* src/input: typed text for the menu */
 #include "host_open_sdl.h"    /* src/input: the menu's Open exports folder */
 #include "touch_sdl.h"        /* src/input: the on-screen touch controls */
+#include "tilt_sdl.h"         /* src/input: tilt steering's sensors */
 #include "present_sdl_quit.h"
 #include "present_sdl_output.h"
 #include "fb_present_swap.h"
@@ -984,6 +985,7 @@ static void touch_face(int target, struct nv2a_ovl_touch_item *o)
         [XBOX_TOUCH_RIGHT_STICK] = { NV2A_OVL_SRC_RSTICK, 0, NULL },
         [XBOX_TOUCH_BLACK] = { 0, NV2A_OVL_TOUCH_BLACK, "BLACK" },
         [XBOX_TOUCH_WHITE] = { 0, NV2A_OVL_TOUCH_WHITE, "WHITE" },
+        [XBOX_TOUCH_TILT_CENTRE] = { 0, NV2A_OVL_TOUCH_THEME, "CENTRE" },
         [XBOX_TOUCH_LEFT_TRIGGER] = { INPUT_SRC_LEFT_TRIGGER, 0, NULL },
         [XBOX_TOUCH_RIGHT_TRIGGER] = { INPUT_SRC_RIGHT_TRIGGER, 0, NULL },
         [XBOX_TOUCH_BACK] = { INPUT_SRC_BACK, 0, NULL },
@@ -1605,6 +1607,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 /* Fingers into the touch controls; under touch_test the
                  * left mouse button is one, and the mouse does not see it. */
                 touch_took = xbox_TouchSdlEvent(&ev);
+                /* Sensor samples for tilt steering (Android and iOS, and
+                 * only while it is on). */
+                xbox_TiltSdlEvent(&ev);
 #endif
                 /* Keys and the mouse for port 0, and the window events
                  * that release them; both only read the event. */
@@ -1694,6 +1699,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         xbox_InputSdlPadSync();
 #ifdef XBOXRECOMP_ENHANCE
         touch_state = touch_sync(win, key_down);
+        /* The sensors open and close with tilt.enabled, here, on the
+         * thread that pumps their events. */
+        xbox_TiltSdlSync();
 #else
         (void)key_down;
 #endif

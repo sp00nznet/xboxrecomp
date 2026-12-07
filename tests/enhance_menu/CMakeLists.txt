@@ -74,9 +74,12 @@ add_executable(enhance_menu_test
     ${XR_SRC}/enhance/enhance_text.c
     ${XR_SRC}/enhance/enhance_mod_status.c
     ${XR_SRC}/enhance/mod.c
+    # mod.c gives mods tilt steering's re-centre (api->tilt_recentre).
+    ${XR_SRC}/input/tilt.c
     ${XR_SRC}/enhance/enhance_padrec.c
     # The touch controls' keys, model and layer (the Controls page rows).
     ${XR_SRC}/enhance/enhance_touch.c
+    ${XR_SRC}/enhance/enhance_tilt.c
     # The launch page (enhance_prelaunch.h): xbox_enhance_init reads its key.
     ${XR_SRC}/enhance/enhance_prelaunch.c
     ${XR_SRC}/enhance/enhance_prelaunch_rows.c

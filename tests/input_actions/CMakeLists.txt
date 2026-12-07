@@ -42,6 +42,8 @@ add_executable(input_actions_test
     ${XR_SRC}/enhance/enhance_input.c
     ${XR_SRC}/enhance/enhance_actions.c
     ${XR_SRC}/enhance/mod.c
+    # mod.c gives mods tilt steering's re-centre (api->tilt_recentre).
+    ${XR_SRC}/input/tilt.c
     # The pad session's menu side, without a pad (mod.c asks padrec_playing).
     ${XR_SRC}/../tests/pad_session/padrec_stub.c
     ${XR_SRC}/enhance/hud_anchor.c

@@ -124,6 +124,7 @@ thread.
 | `in_eax`, `in_ebx`, `in_esi`, `in_edi`, `in_ebp` in a hook's call | 12 | Hook | The guest registers at entry, read-only, for custom conventions. |
 | [`host_image`, `file_read`](config.md#host-images-and-file-reads-v13) | 13 | Init | The mod's own image for a texture; the bytes of a guest file as it is read. Both follow the mod's state. |
 | (no member) | 14 | | The title's side gains `xbox_mod_register_origins`: [origins](#origins-v14). Nothing changes for a mod. |
+| [`tilt_recentre`, `tilt_gate`](config.md#tilt-steering) | 15 | Any | Tilt steering: take the phone's pose as straight ahead now (a race starting); shut tilt while the player is not driving (a game whose menus read that stick). Both do nothing while tilt is off. |
 
 `mod.h` heads each version's members "check size before using these", and
 `config.md` asks it of `glyph_name` and `status`. At or below a mod's guard

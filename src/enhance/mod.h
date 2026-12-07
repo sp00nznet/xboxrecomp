@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 14u
+#define XBOX_MOD_API_VERSION 15u
 
 struct xbox_mod_api;
 
@@ -617,6 +617,20 @@ struct xbox_mod_api {
      * mod is not inited unless mods.<id> = true, and that key also turns
      * its enable setting on when the config does not set it (drop-in mods
      * D11). Nothing changes for a mod's own code. */
+
+    /* ---- version 15 (check size before using this) -------------------- */
+
+    /* Tilt steering (openspec change tilt-steering D10): take the way
+     * the player holds the phone at the next sensor sample as straight
+     * ahead, as the menu's Re-centre does. For a moment only the game
+     * knows, a race starting. Any thread; nothing while tilt is off (on
+     * every desktop, and until the player turns it on). */
+    void (*tilt_recentre)(void);
+    /* Whether tilt may steer now (1, the start) or not (0): for a game
+     * whose menus read the stick tilt drives as a d-pad, so tilt steers
+     * the race only. While shut the pad or the touch stick passes as it
+     * is. Any thread; the last call wins. */
+    void (*tilt_gate)(int open);
 };
 
 /* glyph_name's flags: one of the two. */

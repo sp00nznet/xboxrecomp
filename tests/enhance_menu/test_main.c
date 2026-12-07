@@ -3358,10 +3358,11 @@ static void test_pages(void)
      * row lengthens Render: its scrollbar's thumb is shorter. Files gains the
      * launch page's switch (prelaunch-screen). The Start section shows only
      * while the launch page runs: not drawn here. Pack's Hits row names the
-     * level-0 hits too. */
+     * level-0 hits too. Debug gains tilt-steering's `tilt`
+     * channel. */
     static const uint32_t k_sum[12] = {
         0xACCF3EE9u, 0x06666EC1u, 0xA370B5ABu, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x1C0AFDF0u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
+        0xA245D296u, 0x6C8FE4B8u, 0x8DCC55E0u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
