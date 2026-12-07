@@ -783,7 +783,8 @@ static void pad_movie_apply(int pad, uint8_t *out)
             else
                 snprintf(name, sizeof name, "cp%d", n_cp);
             pad_movie_rec_directive(&s_rec, frame, PAD_MOVIE_WAIT, name);
-            movie_event(PAD_MOVIE_MARK, name, frame, 0, NULL);
+            movie_event(PAD_MOVIE_WAIT, name, frame, 0, NULL);
+            movie_touch(getenv("RECOMP_GPU_SHOT"));
         }
         if ((k7 && !f7) || mname[0]) {
             char name[PAD_MOVIE_NAME];
