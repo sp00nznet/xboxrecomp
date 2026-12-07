@@ -25,11 +25,25 @@
  * thread and read only by the game's poll, one byte at a time, and a press
  * seen a poll late is indistinguishable from one made a poll later. */
 static volatile unsigned char s_key_down[256];
+static volatile long s_key_presses[256];       /* xbox_FramebufferKeyPresses */
 
 void xbox_InputKeySet(int vk, int down)
 {
-    if ((unsigned)vk < 256)
+    if ((unsigned)vk < 256) {
+        if (down && !s_key_down[vk])
+            s_key_presses[vk]++;
         s_key_down[vk] = down ? 1 : 0;
+    }
+}
+
+int xbox_FramebufferKeyPresses(int vk)
+{
+    long n;
+    if ((unsigned)vk > 255)
+        return 0;
+    n = s_key_presses[vk];
+    s_key_presses[vk] -= n;
+    return (int)n;
 }
 
 void xbox_InputKeysClear(void)

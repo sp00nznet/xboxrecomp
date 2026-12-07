@@ -168,6 +168,9 @@ v0.14.0's resolver.
   ...), which, as before, goes up when either side does. None of these
   extra keys is in the map, so the pad does not change.
 - `RECOMP_KEY_TRACE=1` logs the first 40 key-downs as `[KEY] down vk=0x..`.
+- `xbox_FramebufferKeyPresses(vk)` counts a key's presses since the last
+  call (auto-repeat not included) and resets the count: a port's hotkeys,
+  polled once a frame, still see a tap shorter than a frame.
 
 | Key | Guest control |
 |---|---|

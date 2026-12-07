@@ -107,6 +107,12 @@ int  xbox_InputWin32MouseVk(unsigned msg, uint32_t wparam, int *down);
  * there is nothing to type into. Kept under its old name for usb_gamepad.c's
  * diagnostic. */
 int  xbox_FramebufferKeyDown(int vk);
+/* How many times the key went down since the last call, which resets it.
+ * Auto-repeat does not count (a down while held is no new press). For a
+ * port's hotkeys polled once a frame: a tap shorter than a frame, or one
+ * followed at once by a focus change (which clears the held state), is
+ * still seen. One reader per key. */
+int  xbox_FramebufferKeyPresses(int vk);
 
 /* The pad the held keys make, through the one map, resolved by the mapping
  * rules (input_map.h). Moves the packet number on every call, as the title
