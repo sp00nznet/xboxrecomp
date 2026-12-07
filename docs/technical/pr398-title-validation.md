@@ -1,5 +1,8 @@
 # PR #398: Burnout Revenge run on upstream main
 
+**Smoke test only. This does not satisfy the functional title-regression
+requirement. PR #398 remains in draft; see [the subsequent investigation](pr398-title-investigation.md).**
+
 Tested on 7 December 2026 (Australia/Brisbane). This is a real title boot,
 not the synthetic XBE regression. It demonstrates live IF/mask changes and
 continued title execution; it does not establish a gameplay improvement.
