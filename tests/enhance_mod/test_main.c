@@ -78,6 +78,9 @@ void enhance_touch_start(void);
 void enhance_touch_start(void) {}
 void enhance_tilt_start(void);
 void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
@@ -146,9 +149,11 @@ static DWORD f_get_raw(DWORD p, InputRaw *raw, DWORD *packet, int extras)
     }
     return rc;
 }
-static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL };
+static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
 /* input_core.c's default; never called here. */
-const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
 
 static void write_file(const char *path, const char *text)
 {

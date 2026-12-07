@@ -57,6 +57,9 @@ void enhance_touch_start(void) {}
 /* Nor is tilt steering's start (enhance_tilt.c). */
 void enhance_tilt_start(void);
 void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */

@@ -1149,6 +1149,9 @@ void enhance_touch_start(void);
 void enhance_touch_start(void) {}
 void enhance_tilt_start(void);
 void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
 /* mod.c's api->tilt_recentre and tilt_gate; tilt.c needs the input core,
  * not linked here. */
 void xbox_TiltRecentre(void);

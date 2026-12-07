@@ -167,6 +167,7 @@ extern "C" {
     X(TILT_DEAD_ZONE,    CONFIG, "RECOMP_TILT_DEAD_ZONE",    NULL, "enhancements: tilt.dead_zone, degrees around the centre that steer nothing, 0 to 10 and 5 under tilt.range (default 2)") \
     X(TILT_SMOOTHING,    CONFIG, "RECOMP_TILT_SMOOTHING",    NULL, "enhancements: tilt.smoothing, 0 (quickest, shakiest) to 1 (smoothest, slowest) (default 0.5)") \
     X(TILT_INVERT,       CONFIG, "RECOMP_TILT_INVERT",       NULL, "enhancements: tilt.invert, tilt steers the other way (1/0, default 0)") \
+    X(INPUT_JOYSTICKS,   CONFIG, "RECOMP_INPUT_JOYSTICKS",   NULL, "enhancements: input.joysticks, wheels, pedals and other joysticks that are not gamepads, bound in [input.joy.<device>] or the menu, drive a Duke pad (1/0, default 1: the kill switch; a device with no binding does nothing)") \
     X(PRELAUNCH,         CONFIG, "RECOMP_PRELAUNCH",         NULL, "enhancements: prelaunch.show, the launch page: the menu on its Start section before the game starts, Start game saves and boots (1/0; default 1 on Android, 0 elsewhere; needs menu.enabled)") \
     X(MODS_DESCRIBE,     CONFIG, "RECOMP_MODS_DESCRIBE",     NULL, "mods: json writes every mod's descriptor and resolved settings and bindings as JSON (schema 1) before the game starts, then exits; no mod init runs. Any other value is logged and ignored") \
     X(MODS_DESCRIBE_OUT, CONFIG, "RECOMP_MODS_DESCRIBE_OUT", NULL, "mods: the file RECOMP_MODS_DESCRIBE=json writes (replaced); unset = stdout. A Windows or Proton launcher needs it: the game has no stdout there")
@@ -300,6 +301,7 @@ extern "C" {
     X(KEY_TRACE,         TRACE, "key",             "RECOMP_KEY_TRACE",         "every key and mouse edge by binding name (first 200, then 1 in 50)") \
     X(MOUSE_TRACE,       TRACE, "mouse",           NULL,                       "mouse model per poll: counts in, stick out (first 200)") \
     X(TOUCH_TRACE,       TRACE, "touch",           NULL,                       "touch controls: every finger capture and lift, each change of the published pad and of the show/hide state") \
+    X(JOY_TRACE,         TRACE, "joy",             NULL,                       "wheels and joysticks: devices listed, opened and closed (key, name, type, counts), each binding at config time, the as = joystick skips, and the capture's candidate axes") \
     X(TILT_TRACE,        TRACE, "tilt",            NULL,                       "tilt steering: the sensors opened and closed, each change of who has the axis (tilt or the pad), and the steer once a second") \
     X(TITLE_STATS,       TRACE, "title",           NULL,                       "window title also shows FPS and draws, once a second") \
     X(CS_TRACE_CRT,      TRACE, "cs_crt",          "RECOMP_CS_TRACE_CRT",      "CRT critical sections; =all every one") \

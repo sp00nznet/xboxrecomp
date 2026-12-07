@@ -25,6 +25,10 @@
 #                   maths and the arbiter against the pad (every host)
 #   tilt_sdl.c      SDL's device sensors into it (POSIX; Android and iOS
 #                   only, a stub elsewhere)
+#   joy.c           wheels and joysticks: the binding model, the axis
+#                   maths, the merge onto a slot's pad and the menu's
+#                   capture (every host; xinput_device.c lists and reads
+#                   the devices)
 
 add_library(xbox_input STATIC
     pad_map.c
@@ -39,6 +43,7 @@ add_library(xbox_input STATIC
     host_open.c
     touch.c
     tilt.c
+    joy.c
 )
 
 target_include_directories(xbox_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -118,6 +123,20 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_tilt
 # built as a desktop and as a phone.
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/enhance_tilt
                  ${CMAKE_CURRENT_BINARY_DIR}/enhance_tilt)
+# Wheels and joysticks: the axis maths, the targets, the merge, the
+# capture detector, DirectInput's pure helpers and the slots through the
+# input core against a fake backend (every host, no SDL).
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_joy
+                 ${CMAKE_CURRENT_BINARY_DIR}/input_joy)
+# Their [input.joy.*] tables (src/enhance/enhance_joy.c) over real config
+# texts: the layering per source, the errors and the menu's Save.
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/enhance_joy
+                 ${CMAKE_CURRENT_BINARY_DIR}/enhance_joy)
+# The SDL side with a virtual wheel (POSIX).
+if(NOT WIN32)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_joy_sdl
+                     ${CMAKE_CURRENT_BINARY_DIR}/input_joy_sdl)
+endif()
 # The XInput DLL a game's exe imports must ship with Windows (Windows builds
 # with an objdump to read the import table).
 if(WIN32 AND CMAKE_OBJDUMP)

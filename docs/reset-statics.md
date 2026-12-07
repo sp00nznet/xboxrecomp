@@ -3116,6 +3116,7 @@ change.
 | src/input/input_core.c | - | g_raw | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_touch | file_static | keep | - | host touch controls source; the screen stays |
 | src/input/input_core.c | - | g_tilt | file_static | keep | - | host tilt steering filter; the sensors stay |
+| src/input/input_core.c | - | g_joy | file_static | keep | - | host wheels and joysticks hook; the devices stay |
 | src/input/input_core.c | - | g_raw_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_cfg | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | xbox_InputInit | atexit_done | local_static | keep | - | host pad backend; pads stay connected |
@@ -3124,6 +3125,16 @@ change.
 | src/input/input_core.c | - | g_last_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_neutral | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_neutral_bump | file_static | keep | - | monotonic packet number bump |
+
+### src/input/joy.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/joy.c | - | g_cfg | file_static | keep | - | input.joy config, host side |
+| src/input/joy.c | - | g_listen | file_static | keep | - | host menu device page shown |
+| src/input/joy.c | - | g_gen | file_static | keep | - | host joystick config generation |
+| src/input/joy.c | - | g_last | file_static | keep | - | host joysticks' last part of each port, for the packet count |
+| src/input/joy.c | - | g_changes | file_static | keep | - | host joysticks' change count added to the packet |
 
 ### src/input/kbm_script.c
 
@@ -3370,6 +3381,11 @@ change.
 | src/input/xinput_device.c | - | g_main_pump | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_packet | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_xi_seen | file_static | keep | - | host pad log state; slots stay connected |
+| src/input/xinput_device.c | - | g_joy | file_static | keep | - | host joysticks listed and open; devices stay connected |
+| src/input/xinput_device.c | - | g_joy_gen | file_static | keep | - | host joystick config generation the last scan saw |
+| src/input/xinput_device.c | - | g_joy_pub | file_static | keep | - | host joystick list for the menu |
+| src/input/xinput_device.c | - | g_joy_npub | file_static | keep | - | host joystick list for the menu |
+| src/input/xinput_device.c | - | g_joy_pub_lock | file_static | keep | - | host joystick list lock |
 
 ### src/platform/android_host.c
 
@@ -3954,6 +3970,17 @@ change.
 | src/enhance/enhance_input.c | - | s_menu_hold | file_static | keep | - | menu holds the mouse; UI state |
 | src/enhance/enhance_input.c | - | s_div_lock | file_static | keep | - | host spin lock over capture and divert |
 
+### src/enhance/enhance_joy.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_joy.c | - | s_file | file_static | keep | - | input.joy tables per config file |
+| src/enhance/enhance_joy.c | - | s_nfile | file_static | keep | - | input.joy tables per config file |
+| src/enhance/enhance_joy.c | - | s_cur | file_static | keep | - | input.joy config from the files and the menu |
+| src/enhance/enhance_joy.c | - | s_base | file_static | keep | - | input.joy config as last loaded or saved |
+| src/enhance/enhance_joy.c | - | s_def | file_static | keep | - | input.joy config from the defaults file |
+| src/enhance/enhance_joy.c | - | s_name | file_static | keep | - | joystick names the menu saw, for Save |
+
 ### src/enhance/enhance_menu.c
 
 | file | scope | name | kind | class | hook | why |
@@ -3985,6 +4012,15 @@ change.
 | src/enhance/enhance_menu.c | - | s_shaders_said | file_static | keep | - | shaders-off said once |
 | src/enhance/enhance_menu.c | - | s_scroll | file_static | keep | - | per-page scroll |
 | src/enhance/enhance_menu.c | - | s_mod_sub | file_static | keep | - | mod listed on Mods page |
+| src/enhance/enhance_menu.c | - | s_joy_key | file_static | keep | - | wheel or joystick whose page Controls shows; UI state |
+| src/enhance/enhance_menu.c | - | s_joy_list_sel | file_static | keep | - | Controls selection to give back from a device page |
+| src/enhance/enhance_menu.c | - | s_joy_list_scroll | file_static | keep | - | Controls scroll to give back from a device page |
+| src/enhance/enhance_menu.c | - | s_jl | file_static | keep | - | host joysticks listed, refreshed at each build |
+| src/enhance/enhance_menu.c | - | s_njl | file_static | keep | - | host joysticks listed, refreshed at each build |
+| src/enhance/enhance_menu.c | - | s_jrow | file_static | keep | - | device keys the wheels group lists |
+| src/enhance/enhance_menu.c | - | s_njrow | file_static | keep | - | device keys the wheels group lists |
+| src/enhance/enhance_menu.c | - | s_jraw | file_static | keep | - | host joysticks last good menu read |
+| src/enhance/enhance_menu.c | - | s_jcap | file_static | keep | - | menu joystick capture detector state |
 | src/enhance/enhance_menu.c | - | s_mods_list_sel | file_static | keep | - | Mods list selection a mod's page returns to |
 | src/enhance/enhance_menu.c | - | s_mods_list_scroll | file_static | keep | - | Mods list scroll a mod's page returns to |
 | src/enhance/enhance_menu.c | - | s_dlg_hint | file_static | keep | - | dialog glyph hint line |
@@ -4065,6 +4101,7 @@ change.
 | src/enhance/enhance_menu.c | - | s_rate_c0 | file_static | keep | - | nv2a stat totals at window start |
 | src/enhance/enhance_menu.c | - | s_rate | file_static | keep | - | stats per-second rates |
 | src/enhance/enhance_menu.c | base_layout | l | local_static | keep | - | scratch layout off the stack |
+| src/enhance/enhance_menu.c | joy_dev | empty | local_static | keep | - | scratch empty device table |
 | src/enhance/enhance_menu.c | - | s_ptab | file_static | keep | - | present shader params |
 | src/enhance/enhance_menu.c | - | s_pitem | file_static | keep | - | present param menu items |
 | src/enhance/enhance_menu.c | - | s_nptab | file_static | keep | - | present param count |
@@ -4092,6 +4129,7 @@ change.
 | src/enhance/enhance_menu.c | - | s_osk_lay_ok | file_static | keep | - | OSK layout valid |
 | src/enhance/enhance_menu.c | - | s_fb_page | file_static | keep | - | page the file browser serves |
 | src/enhance/enhance_menu.c | - | s_built_page | file_static | keep | - | page the rows were last built for |
+| src/enhance/enhance_menu.c | - | s_built_joy | file_static | keep | - | device page the rows were last built for |
 | src/enhance/enhance_menu.c | - | s_built_mod | file_static | keep | - | mod sub-page the rows were last built for |
 | src/enhance/enhance_menu.c | - | s_built_sh | file_static | keep | - | shader sub-list the rows were last built for |
 | src/enhance/enhance_menu.c | - | s_built_fb | file_static | keep | - | browser page the rows were last built for |

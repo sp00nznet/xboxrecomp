@@ -18,6 +18,7 @@
  */
 #include "host_pad.h"
 #include "input_backend.h"
+#include "joy.h"
 #include "pad_map.h"
 
 #include <SDL3/SDL.h>
@@ -588,10 +589,47 @@ static void test_rumble(void)
     step(&ins, &rem);
 }
 
+/* An unbound wheel (input-wheel D2): attached through every case below,
+ * listed by the backend and never opened, so every mask those cases check
+ * is the one they check without it. */
+static SDL_JoystickID attach_wheel(void)
+{
+    SDL_VirtualJoystickDesc d;
+    SDL_JoystickID id;
+
+    SDL_INIT_INTERFACE(&d);
+    d.type = SDL_JOYSTICK_TYPE_WHEEL;
+    d.naxes = 6;
+    d.nbuttons = 16;
+    d.nhats = 1;
+    d.vendor_id = 0x046d;
+    d.product_id = 0xc24f;
+    d.name = "hotplug test wheel";
+    if (!(id = SDL_AttachVirtualJoystick(&d))) {
+        printf("SKIP attach: %s\n", SDL_GetError());
+        exit(77);
+    }
+    return id;
+}
+
+static void check_wheel_closed(void)
+{
+    struct xbox_joy_info info[XBOX_JOY_MAX];
+    int n = xbox_InputJoyList(info, XBOX_JOY_MAX), found = 0;
+
+    for (int i = 0; i < n; i++)
+        if (!strcmp(info[i].key, "046d_c24f")) {
+            found = 1;
+            CHECK(!info[i].open, "%s: the unbound wheel was opened",
+                  g_window ? "window" : "headless");
+        }
+    CHECK(found, "%s: the unbound wheel is not listed", g_window ? "window" : "headless");
+}
+
 int main(void)
 {
     int v = SDL_GetVersion(), n = 0;
-    SDL_JoystickID *host;
+    SDL_JoystickID *host, wheel;
 
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         printf("FAIL SDL_Init: %s\n", SDL_GetError());
@@ -605,6 +643,7 @@ int main(void)
         return 77;
     }
     SDL_free(host);
+    wheel = attach_wheel();
     g_be = xbox_input_host_backend;
     g_be.now_ms = f_clock;
     xbox_InputSetBackend(&g_be);
@@ -618,6 +657,7 @@ int main(void)
     test_basic();
     test_memory();
     test_rumble();
+    check_wheel_closed();
     /* Under a window again, this thread standing in for its loop. */
     g_window = 1;
     xbox_InputSetMainPump(1);
@@ -626,6 +666,8 @@ int main(void)
     test_families();
     test_threads();
     test_rumble();
+    check_wheel_closed();
+    SDL_DetachVirtualJoystick(wheel);
     printf("input_hotplug_sdl (SDL %d.%d.%d): %d checks, %d failed\n",
            SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v),
            g_checks, g_fail);

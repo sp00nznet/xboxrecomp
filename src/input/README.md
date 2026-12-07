@@ -25,6 +25,7 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | `touch_sdl.h`, `touch_sdl.c` | SDL3 finger, safe-area and focus events into that model, and the `touch_test` mouse finger (POSIX) |
 | `tilt.h`, `tilt.c` | Tilt steering's model: the gravity filter, the steering angle, the centre, the axis maths and the arbiter against the pad, every host |
 | `tilt_sdl.h`, `tilt_sdl.c` | SDL3's device accelerometer and gyroscope into that model (Android and iOS; a stub elsewhere) |
+| `joy.h`, `joy.c` | Wheels and joysticks: the binding model, the axis maths, the per-axis merge onto a slot's pad, the config in force and the menu's capture detector, every host (the devices are listed and read in `xinput_device.c`) |
 
 ## Quick Start
 
@@ -451,6 +452,52 @@ phone is held in landscape like a wheel; turning it clockwise steers right.
 Tests: `tests/input_tilt` (synthetic samples through the angle, the
 filter, the centre and both landscapes, the axis maths, the arbiter, and
 port 0 through the input core), `tests/input_touch` (`tilt_centre`).
+
+## Wheels and joysticks
+
+Wheels, pedals, shifters and flight sticks that are not gamepads drive a
+port's Duke pad once a binding names them (openspec change
+input-wheel; the keys are in `docs/runtime/config.md`, "Input: wheels and
+joysticks"). A gamepad's path does not change.
+
+- **Which devices.** On SDL hosts, every joystick SDL lists for which
+  `SDL_IsGamepad` is false, plus a gamepad the config moves across with
+  `as = "joystick"` (the pad path then skips it). `xinput_device.c` lists
+  them in `rescan`, on the thread and under the lock the pads use, keyed
+  `<vendor>_<product>` in hex (`046d_c24f`), or `guid_` and the SDL GUID
+  when both are 0. A listed device is opened only while `joy.c` wants it:
+  a binding for its key, or the menu's device page shown
+  (`xbox_JoyListen`). So an unbound wheel costs a list entry and nothing
+  else. Windows has no joystick side yet: its builds link no SDL, and the
+  DirectInput backend is phase 2 of the change (`joy.c` already holds its
+  pure helpers: POV to hat, the `IG_` filter, VID and PID from a name).
+- **The binding.** A source (`axisN`, `buttonN`, `hatN_up` ...) has one
+  target: a Duke control, a stick axis or a stick half (`left_y+`). An
+  axis has a mode (`full`, `pedal`, `upper`, `lower`), invert, a dead
+  zone `d`, a range `r` and a minimum output `m`; past `d` the output is
+  `m + (1 - m) * min(1, (t - d) / (r - d))`. A stick target gets
+  `round(out * 32767)`, an analog control `round(|out| * 255)`, a digital
+  one a press at `input.pad_threshold`.
+- **Into the pad.** `input_core.c`'s probe calls the hook
+  (`xbox_InputSetJoyHook`, set by `xbox_JoySetConfig` while any device
+  has a binding, NULL otherwise) after the pad's map and before tilt. Each
+  open, bound device whose `player` is the slot is read through the
+  backend's `joy_read` and merged: buttons ORed, analog values the larger,
+  each stick axis on its own the larger magnitude, so a wheel's X beats a
+  pad stick resting at (0, 1200) without touching its Y. A bound device
+  alone makes its slot connected; its change count moves the packet. The
+  raw pad the menu and the host actions read stays the pad's.
+- **Capture.** `xbox_JoyCaptureStep` takes one read of every device a
+  frame: a button or hat direction pressed binds at once (one held at the
+  start waits for its release); an axis 1/4 of its travel from its rest
+  binds once held 400 ms or let back under half that, the largest move
+  winning. The rest and the direction give the mode and invert.
+
+Tests: `tests/input_joy` (the maths, the targets, the merge, capture on
+scripted frames, the DirectInput helpers and the slots through the input
+core against a fake backend), `tests/enhance_joy` (the config tables),
+`tests/input_joy_sdl` (an SDL virtual wheel through the real backend),
+and `tests/input_hotplug_sdl` (an unbound wheel changes no mask).
 
 ## Connection state and rumble
 

@@ -3,10 +3,11 @@
 # SDL's virtual joysticks: attach, detach and reattach; the port each pad
 # gets, the connected mask with its insert/remove masks,
 # ERROR_DEVICE_NOT_CONNECTED after a removal, and polls racing hot-plug on
-# another thread. POSIX only; no window, no sound, no real pad (the host
-# joystick drivers SDL has hints for are turned off; Linux evdev has none, so
-# the test skips if a host joystick still shows, or when SDL has no virtual
-# joystick driver):
+# another thread, all with an unbound virtual wheel attached that the
+# backend lists and never opens (input-wheel). POSIX only; no window, no
+# sound, no real pad (the host joystick drivers SDL has hints for are
+# turned off; Linux evdev has none, so the test skips if a host joystick
+# still shows, or when SDL has no virtual joystick driver):
 #   cmake --build <build> --target input_hotplug_sdl_test && ctest -R input_hotplug_sdl
 
 set(INPUT_SRC ${CMAKE_CURRENT_LIST_DIR}/../../src/input)
@@ -14,6 +15,7 @@ find_package(SDL3 3.2 CONFIG REQUIRED)
 add_executable(input_hotplug_sdl_test
     test_main.c
     ${INPUT_SRC}/xinput_device.c
+    ${INPUT_SRC}/joy.c
     ${INPUT_SRC}/input_core.c
     ${INPUT_SRC}/pad_map.c
     ${INPUT_SRC}/keyboard.c

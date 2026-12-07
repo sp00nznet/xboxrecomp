@@ -60,6 +60,7 @@
 #include "host_open.h"
 #include "host_pad.h"
 #include "input_backend.h"
+#include "joy.h"
 #include "input_names.h"
 #include "keyboard.h"
 #include "mod.h"
@@ -266,10 +267,37 @@ static DWORD f_read_raw(DWORD p, InputRaw *raw)
     return ERROR_SUCCESS;
 }
 
+/* One fake wheel (input-wheel D7), listed only while f_njoy is set, so
+ * every other case's Controls page has no wheels group. */
+static int f_njoy;
+static struct xbox_joy_raw f_jraw;
+static int f_joy_list(struct xbox_joy_info *out, int max)
+{
+    if (!f_njoy || max < 1)
+        return 0;
+    memset(out, 0, sizeof *out);
+    snprintf(out->key, sizeof out->key, "046d_c24f");
+    snprintf(out->name, sizeof out->name, "Test wheel");
+    out->type = XBOX_JOY_TYPE_WHEEL;
+    out->naxes = 6;
+    out->nbuttons = 16;
+    out->nhats = 1;
+    out->open = 1;
+    return 1;
+}
+static DWORD f_joy_read(int dev, struct xbox_joy_raw *raw)
+{
+    if (!f_njoy || dev != 0)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    *raw = f_jraw;
+    return ERROR_SUCCESS;
+}
+
 static const xbox_input_backend k_fake = {
-    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL };
+    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL,
+    f_joy_list, f_joy_read, f_joy_read };
 const xbox_input_backend xbox_input_host_backend = {
-    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 
 static void pad_clear(void)
 {
@@ -3359,10 +3387,11 @@ static void test_pages(void)
      * launch page's switch (prelaunch-screen). The Start section shows only
      * while the launch page runs: not drawn here. Pack's Hits row names the
      * level-0 hits too. Debug gains tilt-steering's `tilt`
-     * channel. */
+     * channel, then input-wheel's `joy`. Controls is unchanged: with no
+     * joystick listed and none bound, its wheels group is not shown. */
     static const uint32_t k_sum[12] = {
         0xACCF3EE9u, 0x06666EC1u, 0xA370B5ABu, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x8DCC55E0u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
+        0xA245D296u, 0x6C8FE4B8u, 0x0C2EEDB8u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -10100,6 +10129,119 @@ static void test_prelaunch(void)
     start_with(ARMED, NULL);
 }
 
+/* input-wheel D7: the wheels group, a device's page, capture by turning
+ * and pressing, the live apply, X, B and Save. */
+static void joy_frames(int16_t ax0, int16_t ax2, uint64_t ms)
+{
+    f_jraw.axis[0] = ax0;
+    f_jraw.axis[2] = ax2;
+    for (uint64_t t = 0; t < ms; t += 16) {
+        advance(16);
+        poll0();
+    }
+}
+
+static int joy_pending_has(const char *key, const char *val)
+{
+    const char *keys[64], *vals[64];
+    int n = enhance_menu_pending(keys, vals, 64);
+    for (int i = 0; i < n; i++)
+        if (!strcmp(keys[i], key))
+            return val ? vals[i] && !strcmp(vals[i], val) : !vals[i];
+    return 0;
+}
+
+static void test_joy_page(void)
+{
+    const char *f;
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_value("Test wheel") == NULL);     /* none listed: no group */
+
+    memset(&f_jraw, 0, sizeof f_jraw);
+    f_jraw.naxes = 6;
+    f_jraw.nbuttons = 16;
+    f_jraw.nhats = 1;
+    f_jraw.axis[2] = 32767;                     /* a pedal resting at + */
+    snprintf(f_jraw.key, sizeof f_jraw.key, "046d_c24f");
+    f_njoy = 1;
+    CHECK(row_value("Test wheel") && !strcmp(row_value("Test wheel"), "not bound"));
+    CHECK(enhance_menu_select_row("Test wheel"));
+    tap(0x0D);
+    CHECK(row_value("Player") && !strcmp(row_value("Player"), "1"));
+    CHECK(row_value("Left stick X") && !strcmp(row_value("Left stick X"), "-"));
+    CHECK(xbox_JoyListening());
+    CHECK(row_value("Id") && !strcmp(row_value("Id"), "046d_c24f"));
+
+    /* Turned right and held: axis 0, full. */
+    CHECK(enhance_menu_select_row("Left stick X"));
+    tap(0x0D);
+    CHECK(enhance_menu_capturing());
+    joy_frames(0, 32767, 352);                  /* the detector's settle */
+    joy_frames(30000, 32767, 480);
+    CHECK(!enhance_menu_capturing());
+    CHECK(row_value("Left stick X") && !strcmp(row_value("Left stick X"), "Axis 0"));
+    CHECK(row_value("Mode") && !strcmp(row_value("Mode"), "Full"));
+    CHECK(row_value("Now") && !strcmp(row_value("Now"), "in 92% -> out 92%"));
+    joy_frames(0, 32767, 32);
+
+    /* The pedal pressed: axis 2, pedal, invert (its rest is the + end). */
+    CHECK(enhance_menu_select_row("Right trigger"));
+    tap(0x0D);
+    joy_frames(0, 32767, 352);
+    joy_frames(0, -32768, 480);
+    CHECK(!enhance_menu_capturing());
+    CHECK(row_value("Right trigger") && !strcmp(row_value("Right trigger"), "Axis 2"));
+    joy_frames(0, 32767, 32);
+
+    /* Esc cancels a capture and binds nothing. */
+    CHECK(enhance_menu_select_row("A"));
+    tap(0x0D);
+    CHECK(enhance_menu_capturing());
+    tap(0x1B);
+    CHECK(!enhance_menu_capturing());
+    CHECK(strstr(enhance_menu_status(), "cancelled") != NULL);
+    CHECK(!strcmp(row_value("A"), "-"));
+
+    /* Unsaved, and the keys Save writes. */
+    CHECK(enhance_menu_unsaved() >= 1);
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis0", "\"left_x\""));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis2", "\"right_trigger\""));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis2_mode", "\"pedal\""));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis2_invert", "true"));
+    CHECK(joy_pending_has("input.joy.046d_c24f.name", "\"Test wheel\""));
+
+    /* X (Delete) clears a target row. */
+    CHECK(enhance_menu_select_row("Right trigger"));
+    tap(0x2E);
+    CHECK(!strcmp(row_value("Right trigger"), "-"));
+    CHECK(!joy_pending_has("input.joy.046d_c24f.axis2", "\"right_trigger\""));
+
+    tap(VK_F5);
+    CHECK(enhance_menu_unsaved() == 0);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "axis0 = \"left_x\"") != NULL);
+    CHECK(strstr(f, "right_trigger") == NULL);
+
+    /* B goes back to the page, which listens no more. */
+    tap(0x1B);
+    CHECK(row_value("Test wheel") && !strcmp(row_value("Test wheel"), "player 1, 1 bound"));
+    CHECK(!xbox_JoyListening());
+
+    /* Unplugged but bound: its row (past the listed ones) still opens its
+     * own page, not the listed device at the same index. */
+    f_njoy = 0;
+    CHECK(row_value("046d_c24f") && !strcmp(row_value("046d_c24f"), "unplugged"));
+    CHECK(enhance_menu_select_row("046d_c24f"));
+    tap(0x0D);
+    CHECK(row_value("Id") && !strcmp(row_value("Id"), "046d_c24f (unplugged)"));
+    CHECK(row_value("Left stick X") && !strcmp(row_value("Left stick X"), "Axis 0"));
+    tap(0x1B);
+    memset(&f_jraw, 0, sizeof f_jraw);
+    open_menu();
+}
+
 int main(int argc, char **argv)
 {
     s_pin = argc > 1 && !strcmp(argv[1], "--pin");
@@ -10205,6 +10347,7 @@ int main(int argc, char **argv)
     test_rail_hover_ends();
     test_start_toggle();
     test_mods_list_ctl();
+    test_joy_page();
     test_label_room();
     test_first_row_pointer();
     test_track_still();

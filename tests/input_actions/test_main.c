@@ -123,6 +123,9 @@ void enhance_touch_start(void);
 void enhance_touch_start(void) {}
 void enhance_tilt_start(void);
 void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
@@ -208,13 +211,13 @@ static DWORD f_read_raw(DWORD p, InputRaw *raw)
 }
 
 static const xbox_input_backend k_fake = {
-    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL };
+    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL, NULL, NULL, NULL };
 /* A backend with no host-only buttons at all (a pad without Guide). */
 static const xbox_input_backend k_plain = {
-    NULL, f_get_plain, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL };
+    NULL, f_get_plain, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 /* input_core.c's default; never called here. */
 const xbox_input_backend xbox_input_host_backend = {
-    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 
 static void pad_clear(void)
 {

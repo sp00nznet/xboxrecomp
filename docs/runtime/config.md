@@ -1060,6 +1060,8 @@ table of `src/input/README.md` and no mouse.
 | `input.chord_delay_ms` | int | `0` .. `100`: a member of a host-action pad chord reaches the game this long after its press, so a chord completed inside the window never does ([input.actions], rule 3) | `0` | `RECOMP_INPUT_CHORD_DELAY_MS` |
 | `[input.actions]` | table | an action name to a binding or a list of them; `[]` unbinds (below) | the actions' defaults | none |
 | `[input.pad]` | table | a Duke control to the host pad sources that drive it (below) | the identity: the game sees what it sees with no file | none |
+| `input.joysticks` | bool | wheels, pedals and other joysticks that are not gamepads drive a Duke pad once `[input.joy.<device>]` binds them; `false` lists and opens none (a kill switch: a device with no binding does nothing anyway) | `true` | `RECOMP_INPUT_JOYSTICKS` |
+| `[input.joy.<device>]` | table | a wheel's or joystick's bindings and their tuning (below, "Input: wheels and joysticks") | none | none |
 | `input.pad_deadzone_left` | int | `0` .. `95`: percent of full deflection; the stick is rescaled so it still reaches full. `0` keeps the raw stick | `0` | none (`RECOMP_PAD_DEADZONE` below) |
 | `input.pad_deadzone_right` | int | as above, for the right stick | `0` | none |
 | `input.pad_threshold` | int | `1` .. `100`: percent a trigger or stick direction must reach to press a digital control it is mapped to | `50` | none |
@@ -2254,6 +2256,96 @@ invert = false
   `[TILT] centre ...` at each re-centre. `RECOMP_TRACE=tilt` adds who has
   the axis and the steer once a second; `RECOMP_DEBUG=tilt_nogyro` leaves
   the gyroscope closed.
+
+### Input: wheels and joysticks
+
+Wheels, pedals, shifters and flight sticks (joysticks that are not
+gamepads) drive a Duke pad once a table binds them (`src/input/joy.c`,
+`src/enhance/enhance_joy.c`). The menu's Controls page binds them by
+capture ("Wheels and joysticks": turn the wheel, press the pedal); a table
+can also be written by hand. A device with no binding does nothing, and a
+gamepad works as it always did. SDL hosts only for now (macOS, Linux and
+the Deck, Android): the Windows build reads XInput only, and DirectInput
+wheels come with phase 2 of the change.
+
+```toml
+[input]
+joysticks = true                 # the kill switch (RECOMP_INPUT_JOYSTICKS); default true
+
+[input.joy.046d_c24f]            # the USB vendor and product, in hex
+name = "Logitech G29 Driving Force Racing Wheel"   # the menu writes it; for you
+player = 1                       # the pad it drives, 1 .. 4 (default 1)
+axis0 = "left_x"                 # steering
+axis0_range = 0.5                # full lock at half the wheel's travel
+axis2 = "right_trigger"          # throttle
+axis2_mode = "pedal"
+axis2_invert = true              # this pedal rests at +32767
+axis3 = "left_trigger"           # brake
+axis3_mode = "pedal"
+axis3_invert = true
+button0 = "a"
+hat0_up = "dpad_up"
+```
+
+- **The device key.** `<vvvv>_<pppp>`, the vendor and product in lower-case
+  hex, the same on every host; a device that reports neither is
+  `guid_<32 hex digits>`. Two identical devices share a table.
+- **Sources.** `axis0` .. `axis15`, `button0` .. `button63`, `hat0_up`,
+  `hat0_down`, `hat0_left`, `hat0_right` (hats 0 .. 3). Axis numbers are
+  the host's: SDL on Linux orders them by evdev code, so a table copied
+  from another OS may need binding again.
+- **Targets.** A Duke control by its `[input.pad]` name (`a`, `b`, `x`,
+  `y`, `black`, `white`, `left_trigger`, `right_trigger`, `dpad_up` ..,
+  `start`, `back`, `left_thumb`, `right_thumb`), a stick axis (`left_x`,
+  `left_y`, `right_x`, `right_y`), a stick half (`left_x+`, `left_y-` ...:
+  one direction, 0 to full) or `none`. One source has one target; a
+  target may have several sources (the larger wins).
+- **Axis settings** (`axisN_*`):
+  - `_mode`: `full` (a wheel, a flight stick; signed, the default),
+    `pedal` (rests at one end: 0 at rest, full pressed), `upper` or
+    `lower` (two pedals sharing one centred axis: one side each);
+  - `_invert` (applied first; a pedal resting at +32767 is a pedal with
+    invert);
+  - `_dead_zone`, 0 .. 0.5 (default 0 for `full`, 0.02 for the pedal
+    modes): the travel that reads 0, at the centre or the rest end;
+  - `_range`, the dead zone + 0.05 .. 1 (default 1): the travel that gives
+    full output. A 900-degree wheel at 0.3 reaches full lock at 270
+    degrees;
+  - `_min`, 0 .. 0.5 (default 0): the output just past the dead zone.
+    Xbox games have their own stick dead zone, often a quarter of the
+    travel; `_min = 0.25` makes the first degrees of a turn count. With
+    `_min` over 0 the dead zone is at least 0.005, so a centre that
+    jitters by a few steps does not jump the stick to the minimum.
+
+  Past the dead zone `d` the output is `m + (1 - m) * min(1, (t - d) /
+  (r - d))`. A stick axis gets it times 32767, an analog control (A to
+  White, the triggers: a pedal on A is a pressure-sensitive accelerator)
+  times 255, a digital one a press at `input.pad_threshold`. Buttons and
+  hat directions read 0 or 1: a button on `left_x-` is a full left.
+- **Layering**, as `[input.pad]`: a source is decided whole, its target
+  and every `_` setting, by the highest file that names `axisN`
+  (`buttonN`, `hatN_*`); a setting without its source in the same file is
+  an `[INPUT] config error` line and is ignored. `axis0 = "none"` in your
+  file unbinds a binding from `config.default.toml`. `player` and `as` are
+  single keys, the highest file wins.
+- **`as = "joystick"`.** A wheel SDL already maps as a gamepad (its
+  steering on the left stick) can be moved to this side, where its pedals
+  and buttons bind like any joystick's. `as = "gamepad"` (the default)
+  keeps it a pad.
+- **Merging with a pad.** A wheel on player 1 beside a pad merges into
+  it: buttons ORed, analog values the larger, each stick axis on its own
+  the larger magnitude. A wheel alone makes its player connected.
+- **The log.** `[INPUT] joysticks: on: ...` once when a table binds
+  anything; `[INPUT] joystick opened ...` and `closed` as a bound device
+  comes and goes; an axis in `full` mode that rests at an end gets a line
+  naming `_mode = "pedal"`. `RECOMP_TRACE=joy` adds the devices listed,
+  each binding at start, the moved gamepads and the capture.
+
+The menu's device page shows the device's player, a row per Duke target
+(A on a row starts the capture, X clears it), the tuning rows of a bound
+axis with a live `in % -> out %` readout, and the device's type, key and
+counts. Changes apply at once; Save writes only what differs from
+`config.default.toml`, and "Reset this device" removes its keys.
 
 ### Naming rule
 

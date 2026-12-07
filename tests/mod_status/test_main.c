@@ -213,9 +213,9 @@ static DWORD f_read_raw(DWORD p, InputRaw *raw)
 }
 
 static const xbox_input_backend k_fake = {
-    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL };
+    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL, NULL, NULL, NULL };
 const xbox_input_backend xbox_input_host_backend = {
-    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 
 static void pad_clear(void)
 {

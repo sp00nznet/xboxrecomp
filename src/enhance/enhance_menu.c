@@ -60,6 +60,8 @@
 #include "nv2a_overlay_glyph.h"
 #include "enhance_touch.h"
 #include "enhance_tilt.h"
+#include "enhance_joy.h"
+#include "joy.h"
 #include "tilt.h"
 #include "nv2a_overlay_int.h"
 #include "nv2a_present_chain.h"
@@ -1564,6 +1566,8 @@ enum row_type {
     R_FBASK,            /* "Replace <name>?": ref 0 No, 1 Yes */
     R_FBPREV,           /* an import's preview: ref 0 Apply, 1 Cancel */
     R_PADREC,           /* Recordings: PR_*, or PR_FILE + a file's index */
+    R_JOY,              /* a wheel or joystick: ref indexes s_jl; A opens its page */
+    R_JOYP,             /* a row of a device's page: ref is JR(kind, source, row) */
     R_START             /* the launch page's Start game: Save, then close */
 };
 enum { TINT_NONE, TINT_BAD, TINT_WARN };
@@ -1647,6 +1651,11 @@ static void shaders_check(void)
 }
 static int s_scroll[PAGE_COUNT];
 static int s_mod_sub = -1;          /* the mod whose items the Mods page lists */
+/* The wheel or joystick whose page the Controls page shows ("" for the
+ * page itself), and the page's selection and scroll to give back (as the
+ * Mods list's). */
+static char s_joy_key[XBOX_JOY_KEY_LEN];
+static int s_joy_list_sel, s_joy_list_scroll;
 /* The Mods list's selection and scroll while a mod's page is open: the
  * page uses s_sel[PAGE_MODS] for its own rows, and B gives the list back
  * its row (D6's per-page state; it took the mod's index for a row). */
@@ -1716,7 +1725,7 @@ static int s_npara;
 enum { CAP_OFF, CAP_RELEASE, CAP_ARMED };
 /* What the capture binds: an action (id its id), or a mod's captured
  * control (id the R_CTL ref), a BUTTON or a STICK row. */
-enum { CAP_ACTION, CAP_CTL_BUTTON, CAP_CTL_STICK };
+enum { CAP_ACTION, CAP_CTL_BUTTON, CAP_CTL_STICK, CAP_JOY };
 static struct {
     int phase, id, what;
     uint64_t t0, t_set;
@@ -3212,7 +3221,391 @@ static void padrec_rows(void);
 static int s_fb_page = PAGE_FILES;
 
 /* The list the rows were last built for: the page and its sub-list. */
+/* ---- Controls: wheels and joysticks (input-wheel D7) ---------------------- */
+
+/* The devices the backend lists, refreshed at each build, and the keys the
+ * group's rows name (listed devices, then bound ones not plugged in): an
+ * R_JOY row's ref indexes s_jrow. */
+#define JOY_ROWS (XBOX_JOY_MAX + XBOX_JOY_CFG_MAX)
+static struct xbox_joy_info s_jl[XBOX_JOY_MAX];
+static int s_njl;
+static char s_jrow[JOY_ROWS][XBOX_JOY_KEY_LEN];
+static int s_njrow;
+/* A device's last good read: the peek is a try-lock, and a busy frame
+ * keeps the readout where it was rather than blinking to 0. */
+static struct xbox_joy_raw s_jraw[XBOX_JOY_MAX];
+static struct xbox_joy_capture s_jcap;
+
+/* An R_JOYP row's ref: the row's kind and its target or source. */
+enum { JK_PLAYER = 1, JK_TARGET, JK_MODE, JK_INVERT, JK_DEAD, JK_RANGE, JK_MIN, JK_RESET };
+#define JR(kind, a) ((kind) << 12 | (a))
+#define JR_KIND(ref) ((ref) >> 12)
+#define JR_ARG(ref) ((ref) & 0xfff)
+
+/* D7's order, a racer's first. */
+static const int k_joy_targets[] = {
+    XBOX_JOY_T_LEFT_X, XBOX_JOY_T_LEFT_Y,
+    XBOX_JOY_T_CONTROL + INPUT_RIGHT_TRIGGER, XBOX_JOY_T_CONTROL + INPUT_LEFT_TRIGGER,
+    XBOX_JOY_T_CONTROL + INPUT_A, XBOX_JOY_T_CONTROL + INPUT_B,
+    XBOX_JOY_T_CONTROL + INPUT_X, XBOX_JOY_T_CONTROL + INPUT_Y,
+    XBOX_JOY_T_CONTROL + INPUT_BLACK, XBOX_JOY_T_CONTROL + INPUT_WHITE,
+    XBOX_JOY_T_RIGHT_X, XBOX_JOY_T_RIGHT_Y,
+    XBOX_JOY_T_CONTROL + INPUT_DPAD_UP, XBOX_JOY_T_CONTROL + INPUT_DPAD_DOWN,
+    XBOX_JOY_T_CONTROL + INPUT_DPAD_LEFT, XBOX_JOY_T_CONTROL + INPUT_DPAD_RIGHT,
+    XBOX_JOY_T_CONTROL + INPUT_START, XBOX_JOY_T_CONTROL + INPUT_BACK,
+    XBOX_JOY_T_CONTROL + INPUT_LEFT_THUMB, XBOX_JOY_T_CONTROL + INPUT_RIGHT_THUMB,
+};
+
+static const char *joy_target_label(int t)
+{
+    static const char *const k_ctl[] = {
+        "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Start", "Back", "L3", "R3",
+        "A", "B", "X", "Y", "Black", "White", "Left trigger", "Right trigger",
+    };
+    static const char *const k_stick[] = {
+        "Left stick X", "Left stick Y", "Right stick X", "Right stick Y",
+        /* +Y is up on the Duke side (pad_map inverts SDL's Y). */
+        "Left stick right", "Left stick left", "Left stick up", "Left stick down",
+        "Right stick right", "Right stick left", "Right stick up", "Right stick down",
+    };
+    if (t >= XBOX_JOY_T_CONTROL && t < XBOX_JOY_T_CONTROL + 16)
+        return k_ctl[t - XBOX_JOY_T_CONTROL];
+    if (t >= XBOX_JOY_T_LEFT_X && t < XBOX_JOY_T_COUNT)
+        return k_stick[t - XBOX_JOY_T_LEFT_X];
+    return "-";
+}
+
+static const struct xbox_joy_info *joy_info(const char *key)
+{
+    for (int i = 0; i < s_njl; i++)
+        if (!strcmp(s_jl[i].key, key))
+            return &s_jl[i];
+    return NULL;
+}
+
+/* The device's table as the menu edits it, or the empty one (player 1,
+ * nothing bound) for a device it has none for yet. */
+static const struct xbox_joy_dev_cfg *joy_dev(const char *key)
+{
+    static struct xbox_joy_config empty;
+    const struct xbox_joy_dev_cfg *d = xbox_JoyConfigFindConst(enhance_joy_config(), key);
+    if (d)
+        return d;
+    xbox_JoyConfigDefaults(&empty);
+    return xbox_JoyConfigAdd(&empty, key);
+}
+
+static int joy_nbound(const struct xbox_joy_dev_cfg *d)
+{
+    int n = 0;
+    for (int s = 0; s < XBOX_JOY_SRC_COUNT; s++)
+        n += d->src[s].target != XBOX_JOY_T_NONE;
+    return n;
+}
+
+/* The backend opens every listed device while its page shows (D7), so the
+ * counts, the rest and the Now row are there before anything is bound. */
+static void joy_listen_sync(void)
+{
+    int want = s_state == ST_OPEN && s_page == PAGE_CONTROLS && s_joy_key[0];
+    if (want != xbox_JoyListening())
+        xbox_JoyListen(want);
+    s_njl = xbox_InputJoyList(s_jl, XBOX_JOY_MAX);
+}
+
+static int joy_peek(int dev, struct xbox_joy_raw *raw)
+{
+    if (dev < 0 || dev >= XBOX_JOY_MAX)
+        return 0;
+    switch (xbox_InputJoyPeek(dev, &s_jraw[dev])) {
+    case ERROR_SUCCESS:
+        break;
+    case XBOX_INPUT_BUSY:
+        if (!s_jraw[dev].key[0])
+            return 0;
+        break;
+    default:
+        memset(&s_jraw[dev], 0, sizeof s_jraw[dev]);
+        return 0;
+    }
+    *raw = s_jraw[dev];
+    return 1;
+}
+
+/* The group on the Controls page: shown when a device is listed or the
+ * config binds one (D7). */
+static void joy_group(void)
+{
+    const struct xbox_joy_config *c = enhance_joy_config();
+    s_njrow = 0;
+    for (int i = 0; i < s_njl && s_njrow < JOY_ROWS; i++) {
+        int dup = 0;
+        for (int k = 0; k < s_njrow; k++)
+            dup |= !strcmp(s_jrow[k], s_jl[i].key);
+        if (!dup)
+            snprintf(s_jrow[s_njrow++], XBOX_JOY_KEY_LEN, "%s", s_jl[i].key);
+    }
+    for (int i = 0; i < c->ndev && s_njrow < JOY_ROWS; i++)
+        if (xbox_JoyDevBound(&c->dev[i]) && !joy_info(c->dev[i].key))
+            snprintf(s_jrow[s_njrow++], XBOX_JOY_KEY_LEN, "%s", c->dev[i].key);
+    if (!s_njrow)
+        return;
+    header("Wheels and joysticks");
+    for (int i = 0; i < s_njrow; i++) {
+        const struct xbox_joy_info *in = joy_info(s_jrow[i]);
+        const struct xbox_joy_dev_cfg *d = joy_dev(s_jrow[i]);
+        int nb = joy_nbound(d);
+        struct row *r = row_add(R_JOY, i, 1, in ? in->name : s_jrow[i]);
+        if (!r)
+            return;
+        if (!in)
+            snprintf(r->value, sizeof r->value, "unplugged");
+        else if (nb)
+            snprintf(r->value, sizeof r->value, "player %d, %d bound", d->player, nb);
+        else
+            snprintf(r->value, sizeof r->value, "not bound");
+        snprintf(r->help, sizeof r->help,
+                 "Bind this device's axes, buttons and hats to a pad's controls: A opens "
+                 "its page. A device with nothing bound does nothing");
+    }
+}
+
+/* A target row's value: the sources bound to it ("Axis 0"), a stick's
+ * halves marked. */
+static void joy_target_value(const struct xbox_joy_dev_cfg *d, int t, char *v, size_t n)
+{
+    size_t at = 0;
+    v[0] = 0;
+    for (int s = 0; s < XBOX_JOY_SRC_COUNT && at < n; s++) {
+        int bt = d->src[s].target;
+        char sb[32];
+        if (bt != t && !(xbox_JoyTargetIsStick(t) && xbox_JoyTargetIsHalf(bt)
+                         && xbox_JoyTargetAxisOf(bt) == t))
+            continue;
+        at += (size_t)snprintf(v + at, n - at, "%s%s%s", at ? ", " : "",
+                               xbox_JoySourceLabel(s, sb, sizeof sb),
+                               bt == t ? "" : (bt - XBOX_JOY_T_LEFT_X_POS) % 2 ? " (-)" : " (+)");
+    }
+    if (!v[0])
+        snprintf(v, n, "-");
+}
+
+static void joy_axis_rows(const char *key, int s, const struct xbox_joy_bind *b)
+{
+    static const char *const k_mode[] = { "Full", "Pedal", "Upper half", "Lower half" };
+    const struct xbox_joy_info *in = joy_info(key);
+    struct xbox_joy_raw raw;
+    struct row *r;
+    char sb[32];
+    xbox_JoySourceLabel(s, sb, sizeof sb);
+    if ((r = row_add(R_JOYP, JR(JK_MODE, s), 1, "Mode"))) {
+        snprintf(r->value, sizeof r->value, "%s", k_mode[b->mode % XBOX_JOY_MODE_COUNT]);
+        snprintf(r->help, sizeof r->help,
+                 "%s: Full for a wheel or a stick, Pedal for an axis that rests at one end, "
+                 "Upper or Lower half for two pedals sharing one axis", sb);
+    }
+    if ((r = row_add(R_JOYP, JR(JK_RANGE, s), 1, "Range"))) {
+        snprintf(r->value, sizeof r->value, "%d%%", (int)lroundf(b->range * 100));
+        snprintf(r->help, sizeof r->help,
+                 "The travel that gives full output: a 900-degree wheel at 30%% reaches "
+                 "full lock at 270 degrees");
+    }
+    if ((r = row_add(R_JOYP, JR(JK_DEAD, s), 1, "Dead zone"))) {
+        snprintf(r->value, sizeof r->value, "%d%%", (int)lroundf(b->dead_zone * 100));
+        snprintf(r->help, sizeof r->help, "The travel that reads 0, at the centre or the "
+                                          "rest end");
+    }
+    if ((r = row_add(R_JOYP, JR(JK_MIN, s), 1, "Min output"))) {
+        snprintf(r->value, sizeof r->value, "%d%%", (int)lroundf(b->min * 100));
+        snprintf(r->help, sizeof r->help,
+                 "The output just past the dead zone. Games have their own stick dead "
+                 "zone: 25%% makes the first degrees of a turn count");
+    }
+    if ((r = row_add(R_JOYP, JR(JK_INVERT, s), 1, "Invert")))
+        snprintf(r->value, sizeof r->value, "%s", b->invert ? "On" : "Off");
+    if (in && joy_peek(in->dev, &raw)) {
+        float t = 0, out = xbox_JoyAxisOut(raw.axis[s], b, &t);
+        info("Now", "in %d%% -> out %d%%", (int)lroundf(t * 100), (int)lroundf(out * 100));
+    }
+}
+
+/* A device's page (D7). */
+static void joy_rows(void)
+{
+    const char *key = s_joy_key;
+    const struct xbox_joy_info *in = joy_info(key);
+    const struct xbox_joy_dev_cfg *d = joy_dev(key);
+    struct row *r;
+    char v[VAL_MAX];
+    header(in ? in->name : key);
+    if ((r = row_add(R_JOYP, JR(JK_PLAYER, 0), 1, "Player"))) {
+        snprintf(r->value, sizeof r->value, "%d", d->player);
+        snprintf(r->help, sizeof r->help, "The pad this device drives; beside a pad on the "
+                                          "same player the two merge");
+    }
+    header("Bindings");
+    for (size_t i = 0; i < sizeof k_joy_targets / sizeof k_joy_targets[0]; i++) {
+        int t = k_joy_targets[i];
+        joy_target_value(d, t, v, sizeof v);
+        if (s_cap.phase != CAP_OFF && s_cap.what == CAP_JOY && JR_ARG(s_cap.id) == t)
+            snprintf(v, sizeof v, "...");
+        if (!(r = row_add(R_JOYP, JR(JK_TARGET, t), 1, joy_target_label(t))))
+            return;
+        snprintf(r->value, sizeof r->value, "%s", v);
+        snprintf(r->help, sizeof r->help, "A binds it: move or press what drives it. X clears");
+        for (int s = 0; s < XBOX_JOY_AXES; s++) {
+            int bt = d->src[s].target;
+            if (bt == t || (xbox_JoyTargetIsStick(t) && xbox_JoyTargetIsHalf(bt)
+                            && xbox_JoyTargetAxisOf(bt) == t))
+                joy_axis_rows(key, s, &d->src[s]);
+        }
+    }
+    if ((r = row_add(R_JOYP, JR(JK_RESET, 0), 1, "Reset this device")))
+        snprintf(r->help, sizeof r->help, "Back to the game's defaults; Save removes its keys "
+                                          "from your file");
+    header("Device");
+    if (in) {
+        info("Type", "%s", xbox_JoyTypeName(in->type));
+        info("Id", "%s", key);
+        info("Axes / buttons / hats", "%d / %d / %d", in->naxes, in->nbuttons, in->nhats);
+    } else {
+        info("Id", "%s (unplugged)", key);
+    }
+}
+
+static int joy_row_steps(int ref)
+{
+    int k = JR_KIND(ref);
+    return k == JK_PLAYER || k == JK_MODE || k == JK_INVERT || k == JK_DEAD || k == JK_RANGE
+        || k == JK_MIN;
+}
+
+static void joy_name(void)
+{
+    const struct xbox_joy_info *in = joy_info(s_joy_key);
+    if (in)
+        enhance_joy_set_name(s_joy_key, in->name);
+}
+
+static void joy_row_event(int ref, int dir, int ok, uint64_t now)
+{
+    const struct xbox_joy_dev_cfg *d = joy_dev(s_joy_key);
+    int k = JR_KIND(ref), a = JR_ARG(ref);
+    struct xbox_joy_bind b;
+    if (k == JK_PLAYER) {
+        enhance_joy_set_player(s_joy_key, (d->player - 1 + dir + 4) % 4 + 1);
+        joy_name();
+        return;
+    }
+    if (k == JK_RESET) {
+        if (ok) {
+            enhance_joy_reset_device(s_joy_key);
+            status("Device reset to defaults; Save keeps it");
+        }
+        return;
+    }
+    if (k == JK_TARGET) {
+        if (!ok)
+            return;
+        if (!joy_info(s_joy_key)) {
+            status("Plug the device in to bind it");
+            return;
+        }
+        cap_phase(CAP_RELEASE);
+        s_cap.id = ref;
+        s_cap.what = CAP_JOY;
+        s_cap.t0 = now;
+        xbox_JoyCaptureStart(&s_jcap, a, now);
+        if (a == XBOX_JOY_T_LEFT_X || a == XBOX_JOY_T_RIGHT_X)
+            status("Turn the wheel (or push the stick) to the right (Esc cancels)");
+        else if (xbox_JoyTargetIsStick(a))
+            status("Push forward (up) (Esc cancels)");
+        else if (xbox_JoyTargetIsAnalog(a))
+            status("Press the pedal or a button (Esc cancels)");
+        else
+            status("Press a button (Esc cancels)");
+        return;
+    }
+    if (a >= XBOX_JOY_AXES)
+        return;
+    b = d->src[a];
+    switch (k) {
+    case JK_MODE: {
+        int m = (b.mode + dir + XBOX_JOY_MODE_COUNT) % XBOX_JOY_MODE_COUNT;
+        /* A dead zone left at the old mode's default follows the mode. */
+        if (fabsf(b.dead_zone - xbox_JoyDeadDefault(b.mode)) < 1e-4f)
+            b.dead_zone = xbox_JoyDeadDefault(m);
+        b.mode = (uint8_t)m;
+        break;
+    }
+    case JK_INVERT: b.invert = !b.invert; break;
+    case JK_DEAD: b.dead_zone += dir * 0.01f; break;
+    case JK_RANGE: b.range += dir * 0.05f; break;
+    case JK_MIN: b.min += dir * 0.01f; break;
+    default: return;
+    }
+    enhance_joy_set_bind(s_joy_key, a, &b);
+    joy_name();
+}
+
+static void joy_clear_row(int ref)
+{
+    if (JR_KIND(ref) == JK_TARGET && enhance_joy_clear_target(s_joy_key, JR_ARG(ref)))
+        status("%s: cleared; Save keeps it", joy_target_label(JR_ARG(ref)));
+}
+
+/* CAP_JOY's step (D7): the device's frames through the pure detector. Esc
+ * or B cancels; pad buttons never bind here. */
+static int joy_capture_step(uint32_t held, uint64_t now)
+{
+    struct xbox_joy_raw raw[XBOX_JOY_MAX];
+    int ok[XBOX_JOY_MAX] = { 0 }, rc;
+    struct xbox_joy_pick p;
+    const struct xbox_joy_dev_cfg *d;
+    struct xbox_joy_bind b;
+    char sb[32];
+
+    if (xbox_FramebufferKeyDown(0x1B) || (held & (1u << INPUT_SRC_EAST))) {
+        cap_phase(CAP_OFF);
+        status("Capture cancelled");
+        return 1;
+    }
+    memset(raw, 0, sizeof raw);
+    for (int i = 0; i < s_njl; i++)
+        if (!strcmp(s_jl[i].key, s_joy_key) && s_jl[i].dev >= 0 && s_jl[i].dev < XBOX_JOY_MAX)
+            ok[s_jl[i].dev] = joy_peek(s_jl[i].dev, &raw[s_jl[i].dev]);
+    rc = xbox_JoyCaptureStep(&s_jcap, raw, ok, XBOX_JOY_MAX, now, &p);
+    if (rc < 0) {
+        cap_phase(CAP_OFF);
+        status("Capture timed out");
+        return 1;
+    }
+    if (rc == 0)
+        return 1;
+    cap_phase(CAP_OFF);
+    d = joy_dev(s_joy_key);
+    xbox_JoySourceLabel(p.src, sb, sizeof sb);
+    b = d->src[p.src];
+    if (b.target != XBOX_JOY_T_NONE && xbox_JoyTargetAxisOf(b.target) != JR_ARG(s_cap.id)
+        && b.target != JR_ARG(s_cap.id))
+        status("%s moved from %s", sb, joy_target_label(b.target));
+    else
+        status("%s: %s; Save keeps it", joy_target_label(JR_ARG(s_cap.id)), sb);
+    /* A re-capture of the same source keeps its tuning (D7). */
+    if (b.target == XBOX_JOY_T_NONE)
+        xbox_JoyBindDefaults(&b, p.mode);
+    else if (b.mode != p.mode && fabsf(b.dead_zone - xbox_JoyDeadDefault(b.mode)) < 1e-4f)
+        b.dead_zone = xbox_JoyDeadDefault(p.mode);
+    b.target = (uint8_t)p.target;
+    b.mode = (uint8_t)p.mode;
+    b.invert = (uint8_t)p.invert;
+    enhance_joy_set_bind(s_joy_key, p.src, &b);
+    joy_name();
+    return 1;
+}
+
 static int s_built_page = -1, s_built_mod = -2, s_built_sh = -2, s_built_fb = -1;
+static char s_built_joy[XBOX_JOY_KEY_LEN];
 
 /* Whether the list holds a paragraph's further rows: how many there are
  * hangs on the viewport (text_rows), so the indices after them do too. */
@@ -3316,7 +3709,8 @@ static void build_rows(void)
      * changed the wrong option. Only within one list: a page or sub-list
      * change sets its own selection. */
     int same = s_nrow > 0 && s_built_page == s_page && s_built_mod == s_mod_sub
-            && s_built_sh == s_sh_sub && s_built_fb == s_fb_page;
+            && s_built_sh == s_sh_sub && s_built_fb == s_fb_page
+            && !strcmp(s_built_joy, s_joy_key);
     int was = s_sel[s_page], split = same && rows_split(), id_type = 0, id_ref = 0;
     char id_label[sizeof s_row[0].label] = "";
     if (same && was >= 0 && was < s_nrow) {
@@ -3330,6 +3724,8 @@ static void build_rows(void)
     s_built_mod = s_mod_sub;
     s_built_sh = s_sh_sub;
     s_built_fb = s_fb_page;
+    memcpy(s_built_joy, s_joy_key, sizeof s_built_joy);
+    joy_listen_sync();
     s_nrow = 0;
     s_npara = 0;
     switch (s_page) {
@@ -3458,10 +3854,15 @@ static void build_rows(void)
     case PAGE_CONTROLS: {
         xbox_mouse_opts mo;
         const char *rk;
+        if (s_joy_key[0]) {
+            joy_rows();
+            break;
+        }
         action_groups();
         header("Sticks");
         slot_row("input.pad_square_left");
         slot_row("input.pad_square_right");
+        joy_group();
         /* Only where a finger can play them: a desktop with no touch
          * screen keeps the page it had. */
         if (xbox_TouchOffered()) {
@@ -3624,8 +4025,11 @@ static void build_rows(void)
 /* + KEPT_MAX: an import's keys with no slot, written on Save as they were
  * read (D6). */
 #define KEPT_MAX 64
+/* + JOY_PENDING_MAX: the wheels' and joysticks' tables ([input.joy.*]). */
+#define JOY_PENDING_MAX 256
 #define PENDING_MAX (SLOTS_MAX + ENHANCE_ACTIONS_MAX + MODS_MAX + 2 * REWRITES_MAX \
-                     + NV2A_PRESENT_OVERRIDES_MAX + 2 + CTL_PENDING_MAX + KEPT_MAX)
+                     + NV2A_PRESENT_OVERRIDES_MAX + 2 + CTL_PENDING_MAX + KEPT_MAX \
+                     + JOY_PENDING_MAX)
 static char s_pkey[PENDING_MAX][96];
 static char s_pval[PENDING_MAX][VAL_MAX * 4];
 static int s_pnull[PENDING_MAX];
@@ -3790,6 +4194,24 @@ static int ctl_dirty(int only)
     return n;
 }
 
+/* enhance_joy_pending's keys into the pending arrays. */
+struct joy_emit_ctx {
+    int *n;
+    int max;
+};
+
+static void joy_emit(const char *key, const char *value, void *ud)
+{
+    struct joy_emit_ctx *c = ud;
+    int i = *c->n;
+    if (i >= c->max || i >= PENDING_MAX)
+        return;
+    snprintf(s_pkey[i], sizeof s_pkey[i], "%s", key);
+    snprintf(s_pval[i], sizeof s_pval[i], "%s", value ? value : "");
+    s_pnull[i] = !value;
+    (*c->n)++;
+}
+
 static int collect(void)
 {
     int n = 0;
@@ -3843,6 +4265,12 @@ static int collect(void)
             n++;
             c++;
         }
+    /* The wheels' and joysticks' tables, differences from the defaults
+     * file only. */
+    {
+        struct joy_emit_ctx ctx = { &n, n + JOY_PENDING_MAX };
+        enhance_joy_pending(joy_emit, &ctx);
+    }
     /* The shader parameters that moved: a removed override deletes its
      * key, so the file holds differences from the preset only. */
     for (int i = 0;; i++) {
@@ -3908,7 +4336,7 @@ int enhance_menu_unsaved(void)
     for (int id = 0; id < ENHANCE_ACTIONS_MAX; id++)
         n += binds_dirty(id);
     return n + ctl_dirty(-1) + nv2a_present_chain_overrides_dirty() + shader_edit_unsaved()
-         + s_nkept;
+         + s_nkept + enhance_joy_dirty(NULL);
 }
 
 /* Every missing directory above `path`, outermost first: a user config
@@ -3967,6 +4395,8 @@ static int save(void)
     }
     n = enhance_menu_pending(keys, vals, (int)(sizeof keys / sizeof keys[0]));
     if (!n) {
+        /* A device edited back to what the files hold writes nothing. */
+        enhance_joy_saved();
         if (wrote)
             status("Saved %d change%s", edits, edits == 1 ? "" : "s");
         else
@@ -3993,6 +4423,7 @@ static int save(void)
             xbox_mod_control_mark_saved(m, k);
     nv2a_present_chain_overrides_saved();
     shader_edit_config_saved();
+    enhance_joy_saved();
     s_rw_done = 1;
     s_nkept = 0;
     if (rc > 0) {
@@ -4135,6 +4566,7 @@ static void reset_all(void)
     /* The picker to Off; the profile files stay (D5). */
     shader_edit_reset_defaults();
     sh_reset_state();
+    enhance_joy_reset_all();
     s_nkept = 0;
     status("Reset to defaults; Save keeps it");
 }
@@ -6914,6 +7346,7 @@ void enhance_menu_close(void)
     if (s_state != ST_OPEN)
         return;
     s_state = ST_CLOSING;
+    xbox_JoyListen(0);
     xbox_InputMouseCursorHide(0);
     enhance_input_menu_hold(0);
     s_close_t = s_now;
@@ -7273,6 +7706,7 @@ void enhance_menu_revert(void)
     nv2a_present_chain_override_revert();
     shader_edit_revert();
     sh_reset_state();
+    enhance_joy_revert();
     /* An import's kept keys were never written: dropped with the rest. */
     s_nkept = 0;
     s_need_draw = 1;
@@ -7326,6 +7760,14 @@ static int row_state(const struct row *r)
             st |= ENHANCE_ROW_NONDEFAULT;
         return st;
     }
+    case R_JOY:
+        if (r->ref >= 0 && r->ref < s_njrow && enhance_joy_dirty(s_jrow[r->ref]))
+            st |= ENHANCE_ROW_UNSAVED;
+        return st;
+    case R_JOYP:
+        if (enhance_joy_dirty(s_joy_key))
+            st |= ENHANCE_ROW_UNSAVED;
+        return st;
     case R_PARAM: {
         const struct nv2a_present_param *p = &s_ptab[r->ref];
         float v = p->initial;
@@ -7682,6 +8124,8 @@ static int row_steps(const struct row *r)
         return 0;
     if (r->type == R_MOD || r->type == R_STAGE)
         return 1;
+    if (r->type == R_JOYP)
+        return joy_row_steps(r->ref);
     it = row_item(r, &sl);
     return it && (it->kind == ENHANCE_ITEM_TOGGLE || it->kind == ENHANCE_ITEM_RANGE
                   || it->kind == ENHANCE_ITEM_CHOICE);
@@ -7695,6 +8139,7 @@ static int sub_level(void)
     return (s_page == s_fb_page && s_fb_view != FBV_OFF)
         || (s_page == PAGE_SHADERS && (s_sh_sub != SH_MAIN || s_sh_conf))
         || (s_page == PAGE_MODS && s_mod_sub >= 0)
+        || (s_page == PAGE_CONTROLS && s_joy_key[0])
         || (s_page == PAGE_RECORDINGS && (s_pr_sub[0] || s_pr_del || s_pr_confirm));
 }
 
@@ -7965,6 +8410,10 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             s_sel[PAGE_MODS] = s_mods_list_sel;
             s_scroll[PAGE_MODS] = s_mods_list_scroll;
             s_mod_sub = -1;
+        } else if (s_page == PAGE_CONTROLS && s_joy_key[0]) {
+            s_sel[PAGE_CONTROLS] = s_joy_list_sel;
+            s_scroll[PAGE_CONTROLS] = s_joy_list_scroll;
+            s_joy_key[0] = 0;
         } else if (s_page == PAGE_RECORDINGS && padrec_back()) {
             /* A recording's page back to the list. */
         } else {
@@ -7980,6 +8429,8 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             ctl_drop_last(r);
         if (r && r->type == R_SLOT)
             clear_slot(&s_slot[r->ref]);
+        if (r && r->type == R_JOYP)
+            joy_clear_row(r->ref);
         if (r && r->type == R_STAGE) {
             const struct shader_edit_entry *e = shader_edit_entry(shader_edit_active());
             if (shader_edit_forced()) {
@@ -8049,6 +8500,20 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             break;
         case R_PARAM:
             change_param(r->ref, dir, ok);
+            break;
+        case R_JOY:
+            /* ref indexes s_jrow (deduped listed keys plus bound devices that
+             * are unplugged), not the backend's raw s_jl. */
+            if (ok && r->ref >= 0 && r->ref < s_njrow) {
+                s_joy_list_sel = s_sel[PAGE_CONTROLS];
+                s_joy_list_scroll = s_scroll[PAGE_CONTROLS];
+                snprintf(s_joy_key, sizeof s_joy_key, "%s", s_jrow[r->ref]);
+                s_sel[PAGE_CONTROLS] = 0;
+                s_scroll[PAGE_CONTROLS] = 0;
+            }
+            break;
+        case R_JOYP:
+            joy_row_event(r->ref, dir, ok, now_ms);
             break;
         case R_MODRESET:
             if (ok) {
@@ -8371,6 +8836,8 @@ static int capture_step(uint32_t held, uint64_t now)
             cap_phase(CAP_ARMED);
         return 1;
     }
+    if (s_cap.what == CAP_JOY)
+        return joy_capture_step(held, now);
     for (int vk = 8; vk < 256; vk++) {
         int down = xbox_FramebufferKeyDown(vk) != 0;
         size_t at = 0;
@@ -11012,6 +11479,7 @@ int enhance_menu_set_page(const char *name)
     /* At the page's root: what page_to keeps for LB/RB (a mod's page, a
      * sub-list, the browser, a recording) is closed, as before D6. */
     s_mod_sub = -1;
+    s_joy_key[0] = 0;
     sh_reset_state();
     if (s_fb_page == p)
         files_close();
@@ -11274,6 +11742,8 @@ void enhance_menu_reset_for_test(void)
     memset(s_scroll, 0, sizeof s_scroll);
     s_mod_sub = -1;
     s_mods_list_sel = s_mods_list_scroll = 0;
+    s_joy_key[0] = 0;
+    s_joy_list_sel = s_joy_list_scroll = 0;
     s_rail_cur = 0;
     s_pane_top = s_pane_nl = s_pane_vis = 0;
     s_hb_hover = s_hb_press = -1;

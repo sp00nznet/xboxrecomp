@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include "xinput_xbox.h"
 #include "host_pad.h"
+#include "joy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,16 @@ typedef struct xbox_input_backend {
      * (XBOX_STEAM_INPUT_*) of the pad on port; NULL: xbox and off. */
     int   (*family)(DWORD port);
     int   (*steam_input)(DWORD port);
+    /* Joysticks that are not gamepads (joy.h; openspec input-wheel
+     * D2), last so a positional initializer and the tests' fake backends
+     * leave them NULL: no joysticks. joy_list copies the listed devices;
+     * joy_read reads device index dev on the poll thread (joy.h's
+     * xbox_joy_read_fn); joy_peek only tries the backend's lock (the
+     * menu's readout and capture) and answers XBOX_INPUT_BUSY when it is
+     * taken. */
+    int   (*joy_list)(struct xbox_joy_info *out, int max);
+    DWORD (*joy_read)(int dev, struct xbox_joy_raw *raw);
+    DWORD (*joy_peek)(int dev, struct xbox_joy_raw *raw);
 } xbox_input_backend;
 
 /* The host backend this build uses (xinput_device.c). */

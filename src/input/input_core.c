@@ -19,6 +19,7 @@
  */
 #include "input_backend.h"
 #include "host_pad.h"
+#include "joy.h"
 #include "keyboard.h"
 #include "pad_map.h"
 #include "tilt.h"
@@ -63,6 +64,9 @@ static xbox_input_touch_fn g_touch;
  * while tilt is off (everywhere but a phone or a tablet where the player
  * turned it on). */
 static xbox_input_tilt_fn g_tilt;
+/* Wheels and joysticks (joy.h), merged onto a slot's mapped pad; atomic,
+ * NULL while no device has a binding, which is all a stock probe pays. */
+static xbox_input_joy_fn g_joy;
 /* probe hands the touch source's answer to tilt as its source. */
 _Static_assert(XBOX_TOUCH_SRC_LIVE == XBOX_TILT_SRC_TOUCH
                    && XBOX_TOUCH_SRC_LEFT == XBOX_TILT_SRC_TOUCH_LEFT
@@ -171,6 +175,30 @@ void xbox_InputSetTiltFilter(xbox_input_tilt_fn fn)
     __atomic_store_n(&g_tilt, fn, __ATOMIC_RELEASE);
 }
 
+void xbox_InputSetJoyHook(xbox_input_joy_fn fn)
+{
+    __atomic_store_n(&g_joy, fn, __ATOMIC_RELEASE);
+}
+
+/* A joystick came or went (the backend's rescan): every slot is asked
+ * again at its next read, so a wheel plugged into an empty slot connects
+ * at once instead of after the probe backoff. */
+void xbox_InputJoyChanged(void)
+{
+    for (int p = 0; p < XBOX_MAX_CONTROLLERS; p++)
+        __atomic_store_n(&g_last_probe[p], 0, __ATOMIC_RELAXED);
+}
+
+int xbox_InputJoyList(struct xbox_joy_info *out, int max)
+{
+    return g_be->joy_list ? g_be->joy_list(out, max) : 0;
+}
+
+DWORD xbox_InputJoyPeek(int dev, struct xbox_joy_raw *raw)
+{
+    return g_be->joy_peek ? g_be->joy_peek(dev, raw) : ERROR_DEVICE_NOT_CONNECTED;
+}
+
 /* The controls came or went: slot 0's cached connection is asked again at
  * the next read, so xbox_InputIsConnected(0) follows at once instead of
  * after the probe backoff. */
@@ -191,7 +219,8 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
     DWORD rc;
     int live = touch_read(port, NULL, NULL) != 0;
     unsigned src = XBOX_TILT_SRC_PAD;
-    int t;
+    xbox_input_joy_fn joy;
+    int t, mapped = 0;
 
     memset(raw, 0, sizeof *raw);
     rc = g_be->get_raw(port, raw, &packet, extras);
@@ -200,6 +229,25 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
     if (rc == ERROR_DEVICE_NOT_CONNECTED && (t = touch_read(port, raw, &packet)) != 0) {
         rc = ERROR_SUCCESS;
         src = (unsigned)t;   /* XBOX_TOUCH_SRC_* is XBOX_TILT_SRC_TOUCH* */
+    }
+    /* Wheels and joysticks after the pad's map and before tilt (D3): a
+     * bound device alone makes the slot connected, over an all-zero pad.
+     * Their change count moves the packet, as tilt's does. */
+    if ((joy = __atomic_load_n(&g_joy, __ATOMIC_ACQUIRE)) && g_be->joy_read) {
+        int fed = 0;
+        DWORD jn;
+        if (rc == ERROR_SUCCESS)
+            map_raw(c, raw, &st->Gamepad);
+        else
+            memset(&st->Gamepad, 0, sizeof st->Gamepad);
+        jn = joy(port, &st->Gamepad, &fed, g_be->joy_read);
+        if (fed) {
+            if (rc != ERROR_SUCCESS)
+                packet = 0;
+            rc = ERROR_SUCCESS;
+            packet += jn;
+        }
+        mapped = rc == ERROR_SUCCESS;
     }
     /* Atomic: xbox_InputTouchChanged resets it from the window thread. */
     __atomic_store_n(&g_last_probe[port], g_be->now_ms(), __ATOMIC_RELAXED);
@@ -212,7 +260,8 @@ static DWORD probe(DWORD port, XBOX_INPUT_STATE *st, InputRaw *raw)
         __atomic_store_n(&g_last_probe[port], 0, __ATOMIC_RELAXED);
     if (rc == ERROR_SUCCESS) {
         xbox_input_tilt_fn tilt = __atomic_load_n(&g_tilt, __ATOMIC_ACQUIRE);
-        map_raw(c, raw, &st->Gamepad);
+        if (!mapped)
+            map_raw(c, raw, &st->Gamepad);
         st->dwPacketNumber = packet;
         /* Tilt steers the title only: the raw pad published below, which
          * the menu and the host actions read, stays the pad's. Its change
