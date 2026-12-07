@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <process.h>
 
 static const char source[] = "float4 main():SV_Target{return 1;} float4 other():SV_Target{return 0;}";
 static int failures;
@@ -42,6 +43,13 @@ int main(int argc, char **argv)
     int disabled = argc > 1 && !strcmp(argv[1], "off");
     int unavailable = argc > 1 && !strcmp(argv[1], "unavailable");
     int off = disabled || unavailable, i;
+    if (argc > 1 && !strcmp(argv[1], "warm-child")) {
+        warm = compile(source, NULL, "main", "ps_5_0", 0);
+        if (warm) ID3D10Blob_Release(warm);
+        d3d8_shader_cache_stats(&a);
+        CHECK("fresh process skips the compiler", a.hits == 1 && a.compiles == 0);
+        return failures ? 1 : 0;
+    }
     GetCurrentDirectoryA(sizeof temp, temp);
     snprintf(dir, sizeof dir, "%s/xrdxbc-test-%lu", temp, GetCurrentProcessId());
     if (unavailable) {
@@ -58,6 +66,9 @@ int main(int argc, char **argv)
         !memcmp(ID3D10Blob_GetBufferPointer(cold), ID3D10Blob_GetBufferPointer(warm), ID3D10Blob_GetBufferSize(cold)));
     d3d8_shader_cache_stats(&a);
     CHECK("cold/warm counters", a.compiles == (off ? 2u : 1u) && a.hits == (off ? 0u : 1u));
+    if (!off)
+        CHECK("second process reuses first process bytecode",
+              _spawnl(_P_WAIT, argv[0], argv[0], "warm-child", (char *)NULL) == 0);
     CHECK("WARP device", SUCCEEDED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0,
         D3D11_SDK_VERSION, &device, NULL, NULL)));
     if (device && warm) CHECK("cached blob creates real shader", SUCCEEDED(ID3D11Device_CreatePixelShader(device,
