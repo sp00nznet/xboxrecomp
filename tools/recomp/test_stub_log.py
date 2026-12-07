@@ -55,6 +55,26 @@ def test_stub_calls_the_one_shot_log_and_still_pops():
             "g_esp += 12;") in stubs
 
 
+@pytest.mark.parametrize("prefix", ["recomp", "custom"])
+def test_resolved_targets_remove_stale_stub_file(tmp_path, prefix):
+    batch = BatchTranslator.__new__(BatchTranslator)
+    batch.translator = _FakeTranslator()
+    functions = [(CALLER, {"name": f"sub_{CALLER:08X}"})]
+    first = batch.translate_batch_split(functions, str(tmp_path), prefix=prefix)
+    stub_path = tmp_path / f"{prefix}_stubs_unresolved.c"
+    assert first["unresolved_stubs"] == 1
+    assert f"void sub_{MISSING:08X}(void)" in stub_path.read_text()
+
+    # The next run discovers the real function, so its old stub must no
+    # longer be picked up by builds that glob the generated C files.
+    functions.append((MISSING, {"name": f"sub_{MISSING:08X}"}))
+    second = batch.translate_batch_split(functions, str(tmp_path), prefix=prefix)
+    assert second["unresolved_stubs"] == 0
+    assert not stub_path.exists()
+    assert f"void sub_{MISSING:08X}(void)" in (
+        tmp_path / f"{prefix}_0000.c").read_text()
+
+
 _TYPES_H = r"""
 #include <stdint.h>
 static uint8_t g_stack[64];
