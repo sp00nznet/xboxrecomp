@@ -46,6 +46,12 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
 }
 /* For a scan that offers the executor runs of one method (#365): none taken,
  * so every word comes through nv2a_pb_exec_method. */
+int nv2a_pb_exec_constant_block(uint32_t method, const uint32_t *words, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++)
+        nv2a_pb_exec_method(0, method + 4 * i, words[i]);
+    return 1;
+}
 int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
 {
     (void)method; (void)p; (void)n;
