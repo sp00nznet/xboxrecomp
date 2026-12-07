@@ -4010,6 +4010,7 @@ void xbox_MemoryLayoutShutdown(void)
     if (g_win_window_size)
         win_release_window();
 #endif
+    xbox_ResetGuestGdt();
     fprintf(stderr, "xbox_MemoryLayoutShutdown: released\n");
 }
 

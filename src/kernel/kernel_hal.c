@@ -71,7 +71,7 @@ static void irql_publish(void)
         irql_release_due();
 }
 
-/* How many threads are holding IRQL at or above DISPATCH_LEVEL.
+/* Active IRQL and optional IF masks. A thread may own one of each.
  *
  * The level itself is per-thread, which is right for a guest that asks "what
  * is my IRQL". It is wrong for the question a device model has to answer:
@@ -86,7 +86,7 @@ static void irql_publish(void)
  * and the last one out is what re-opens the gate. */
 static volatile LONG g_irql_raised_count = 0;
 
-/* Non-zero while any thread is at or above DISPATCH_LEVEL. Device models call
+/* Non-zero while any IRQL or IF mask is active. Device models call
  * this before delivering an interrupt; OHCI and the NV2A are level-triggered,
  * so a deferred interrupt is delivered on the next poll rather than lost. */
 int xbox_IrqlBlocksInterrupts(void)
@@ -181,6 +181,11 @@ void xbox_IrqlDumpHolders(void)
  * flag, not on the edge alone, so a thread can never be counted twice or
  * taken off a count it was never on. */
 static XBOX_THREAD_LOCAL int t_irql_counted;
+/* Separate contributions: lowering IRQL must not release a CLI mask, and
+ * STI must not release an IRQL mask. Repeated CLI is still idempotent. */
+static XBOX_THREAD_LOCAL int t_cli_counted;
+static XBOX_THREAD_LOCAL int t_cli_gate;
+static int s_privileged_on;
 
 /* The single-processor DISPATCH_LEVEL guarantee: while one thread (or a DPC)
  * is at DISPATCH_LEVEL or above, no other thread and no DPC runs on the
@@ -364,7 +369,9 @@ static struct {
 static volatile LONG s_irq_points_refused;
 static uint64_t s_irq_last_log_ns;
 
-/* RECOMP_DISPATCH_GATE turns the gate on, and with it the two things that
+/* RECOMP_PRIVILEGED_INSTRUCTIONS requires the gate and safe-point delivery
+ * even when their individual switches are off. Otherwise,
+ * RECOMP_DISPATCH_GATE turns the gate on, and with it the two things that
  * need a holder: interrupts posted to it and run at its safe points
  * (RECOMP_IRQ_SAFE_POINTS=0 turns that off again), and queued DPCs drained
  * on the guest thread at its raise and release (RECOMP_DPC_ON_RAISE=0 leaves
@@ -375,12 +382,14 @@ static void irq_config(void)
 {
     const char *v;
 
+    v = getenv("RECOMP_PRIVILEGED_INSTRUCTIONS");
+    s_privileged_on = v && strcmp(v, "1") == 0;
     v = getenv("RECOMP_DISPATCH_GATE");
-    s_gate_on = (v && *v) ? atoi(v) != 0 : 0;
+    s_gate_on = s_privileged_on || ((v && *v) ? atoi(v) != 0 : 0);
     v = getenv("RECOMP_IRQ_SAFE_POINTS");
-    s_irq_mode = s_gate_on && ((v && *v) ? atoi(v) != 0 : 1);
+    s_irq_mode = s_privileged_on || (s_gate_on && ((v && *v) ? atoi(v) != 0 : 1));
     v = getenv("RECOMP_IRQ_SAFE_FORCE");
-    s_irq_force = (v && *v && *v != '0');
+    s_irq_force = !s_privileged_on && (v && *v && *v != '0');
     v = getenv("RECOMP_IRQ_SAFE_MS");
     s_irq_wait_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 250u)
                     * 1000000ull;
@@ -511,6 +520,7 @@ static void irq_regs_save(IrqRegs *r)
 
 static void irq_regs_restore(const IrqRegs *r)
 {
+    xbox_RestoreInterruptFlag(r->eflags);
     g_eax = r->eax; g_ecx = r->ecx; g_edx = r->edx; g_ebx = r->ebx;
     g_esi = r->esi; g_edi = r->edi; g_ebp = r->ebp; g_esp = r->esp;
     g_seh_ebp = r->seh_ebp; g_eflags = r->eflags; g_df = r->df;
@@ -544,7 +554,8 @@ static void dpc_run_here(void)
 {
     IrqRegs saved;
 
-    if (!xbox_DpcPending() || !t_guest_thread || t_in_dpc || t_in_isr)
+    if (!xbox_DpcPending() || !t_guest_thread || t_in_dpc || t_in_isr
+        || t_cli_counted)
         return;
     if (!xbox_DpcOnRaise())
         return;
@@ -558,8 +569,8 @@ static void dpc_run_here(void)
      * what a DPC's body is atomic against; passive code on another thread
      * may see its intermediate state, as it may on the timer thread. */
     xbox_DpcDrainHere();
-    t_in_dpc = 0;
     irq_regs_restore(&saved);
+    t_in_dpc = 0;
 }
 
 /* Run one posted line here, on the holder. 0 when no worker stack was free
@@ -590,8 +601,8 @@ static int irq_run_line(int line)
     irql = xbox_IrqlEnterInterrupt(16);
     run();
     xbox_IrqlLeaveInterrupt(irql);
-    t_in_isr = 0;
     irq_regs_restore(&saved);
+    t_in_isr = 0;
     xbox_worker_stack_free(slot);
     InterlockedIncrement(&s_irq.on_holder[line]);
     return 1;
@@ -627,7 +638,7 @@ void xbox_IrqSafePoint(void)
         return;
     if (!t_gate_depth)
         return;
-    if (t_in_isr || g_current_irql > DISPATCH_LEVEL) {
+    if (t_cli_counted || t_in_isr || g_current_irql > DISPATCH_LEVEL) {
         InterlockedIncrement(&s_irq_points_refused);
         return;
     }
@@ -657,7 +668,7 @@ static void irq_release_point(void)
     LONG pending = InterlockedCompareExchange(&s_irq_pending, 0, 0);
 
     if ((!pending && !(t_guest_thread && xbox_DpcPending()))
-        || t_in_isr || g_current_irql > DISPATCH_LEVEL)
+        || t_cli_counted || t_in_isr || g_current_irql > DISPATCH_LEVEL)
         return;
     if (!gate_try())
         return;                         /* the new holder has it now */
@@ -936,13 +947,124 @@ void xbox_IrqlLeaveInterrupt(int saved)
  * the guest CPU on in the hope of one (kernel_guest_cpu.c). */
 int xbox_IrqlThisThreadBlocksDpcs(void)
 {
-    return t_irql_counted || t_dispatch_gate_held
+    return t_cli_counted || t_irql_counted || t_dispatch_gate_held
            || g_current_irql >= DISPATCH_LEVEL;
 }
 
 int xbox_IrqlCurrent(void)
 {
     return (int)g_current_irql;
+}
+
+/* Optional IF semantics. This masks interrupt delivery, not device clock
+ * updates or MMIO reads. It does not change the guest's IRQL. */
+int xbox_PrivilegedInstructionsOn(void)
+{
+    irq_config_once();
+    return s_privileged_on;
+}
+
+void xbox_Cli(void)
+{
+    if (!xbox_PrivilegedInstructionsOn())
+        return;
+    g_eflags &= ~0x200u;
+    if (t_cli_counted)
+        return;
+    if (xbox_DispatchGateOn()) {
+        gate_enter();
+        t_cli_gate = 1;
+    }
+    t_cli_counted = 1;
+    InterlockedIncrement(&g_irql_raised_count);
+    InterlockedIncrement(&s_transitions);
+    irql_holder_add(IRQL_CALLER());
+}
+
+void xbox_Sti(void)
+{
+    if (!xbox_PrivilegedInstructionsOn())
+        return;
+    g_eflags |= 0x200u;
+    if (!t_cli_counted)
+        return;
+    t_cli_counted = 0;
+    InterlockedDecrement(&g_irql_raised_count);
+    InterlockedIncrement(&s_transitions);
+    irql_holder_drop();
+    if (t_cli_gate) {
+        t_cli_gate = 0;
+        xbox_IrqSafePoint();
+        gate_leave_raw();
+        if (!t_gate_depth)
+            irql_release_due();
+    }
+}
+
+/* POPFD restores IF too: no explicit STI is needed to release the mask.
+ * Consult the owned mask, not g_eflags, which popfd has already replaced. */
+void xbox_RestoreInterruptFlag(uint32_t flags)
+{
+    if (!xbox_PrivilegedInstructionsOn())
+        return;
+    if (flags & 0x200u)
+        xbox_Sti();
+    else
+        xbox_Cli();
+}
+
+/* `sgdt` in lifted code: a GDTR for a GDT that lives in guest memory.
+ *
+ * There is no descriptor table behind a flat host address space, but titles
+ * read and write one. Burnout 3 contains an INIT-section patch routine
+ * that exchanges slot 1; it is skipped by the kernel version and header
+ * reported on main. The table here has null, flat ring-0 code at 8, flat
+ * data at 0x10, and 128 slots: what a title writes into it is
+ * kept and read back, and nothing else uses it. */
+uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
+
+#define GUEST_GDT_SLOTS 128
+
+static uint32_t s_guest_gdt;
+static INIT_ONCE s_guest_gdt_once = INIT_ONCE_STATIC_INIT;
+
+/* Memory-layout shutdown is quiescent: never retain a VA into a freed heap. */
+void xbox_ResetGuestGdt(void)
+{
+    INIT_ONCE fresh = INIT_ONCE_STATIC_INIT;
+    s_guest_gdt = 0;
+    s_guest_gdt_once = fresh;
+}
+
+static BOOL CALLBACK guest_gdt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    uint32_t *d;
+    (void)once; (void)param; (void)ctx;
+    s_guest_gdt = xbox_HeapAlloc(GUEST_GDT_SLOTS * 8, 16);
+    if (!s_guest_gdt)
+        return FALSE;
+    d = (uint32_t *)((uintptr_t)g_xbox_mem_offset + s_guest_gdt);
+    memset(d, 0, GUEST_GDT_SLOTS * 8);
+    d[2] = 0x0000FFFFu; d[3] = 0x00CF9B00u;
+    d[4] = 0x0000FFFFu; d[5] = 0x00CF9300u;
+    return TRUE;
+}
+
+void xbox_Sgdt(uint32_t va)
+{
+    uint8_t *p = (uint8_t *)((uintptr_t)g_xbox_mem_offset + va);
+    uint16_t limit = GUEST_GDT_SLOTS * 8 - 1;
+    uint32_t base;
+    if (!xbox_PrivilegedInstructionsOn())
+        return;
+    if (!InitOnceExecuteOnce(&s_guest_gdt_once, guest_gdt_init, NULL, NULL)) {
+        fprintf(stderr, "[SGDT] failed to allocate guest GDT\n");
+        abort();
+    }
+    base = s_guest_gdt;
+
+    memcpy(p, &limit, 2);
+    memcpy(p + 2, &base, 4);
 }
 
 /*

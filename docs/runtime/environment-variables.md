@@ -69,6 +69,7 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles; 
 | `RECOMP_CS_MODE=guest` | per-section | Runs critical sections on the guest's own structure (state at +0x10), falling back to the shadow for ones that don't read as critical sections. | `kernel_rtl.c` |
 | `RECOMP_WORKERS` | off | Runs requests of the title's worker threads inline. A bisecting tool for concurrency bugs. | `kernel_bridge.c` |
 | `RECOMP_ASYNC_IO` | off | Reports a read on an asynchronous handle as still in flight. The data is read synchronously either way. | `kernel_bridge.c` |
+| `RECOMP_PRIVILEGED_INSTRUCTIONS=1` | off | Enables lifted `cli`/`sti`, guest GDT storage for `sgdt`, and a selector-8 far jump to the next instruction. Also enables the dispatch gate and safe-point delivery so IF can mask interrupts. | `kernel_hal.c`, `recomp_types.h` |
 | `RECOMP_DISPATCH_GATE=1` | off | The one-CPU gate: guest code runs only at safe points while interrupts are delivered. | `kernel_hal.c` |
 | `RECOMP_IRQ_SAFE_POINTS` | on with the gate | `0` disables safe-point delivery under the gate. | `kernel_hal.c` |
 | `RECOMP_IRQ_SAFE_FORCE` | off | Forces delivery at a safe point. | `kernel_hal.c` |
@@ -78,6 +79,47 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles; 
 | `RECOMP_AC97_READY=1` | off | Reports the AC'97 codec ready and routes the APU aperture to the emulated APU. | `xbox_memory_layout.c`, `templates/new-game/src/main.c` |
 | `RECOMP_DSP_ACK=va[,...]` | off | Guest addresses to acknowledge as the DSP's doorbell. | `xbox_memory_layout.c` |
 | `RECOMP_ETH_LINK=0` | link up | `PhyGetLinkState` reports no cable. With a link and no network card model, a title that waits for DHCP at boot sits through its timeouts. | `kernel_xbox.c` |
+
+### Optional privileged instructions
+
+Regenerate the title with this version of the translator, then set
+`RECOMP_PRIVILEGED_INSTRUCTIONS=1` at launch. Only the exact value `1` enables
+it. Leave it unset or set it to `0` to retain `recomp_unimpl` calls for `cli`,
+`sti`, `sgdt`, and `ljmp`, including port-specific handlers.
+
+When enabled, `cli` clears IF and `sti` sets it; `pushfd` observes IF and
+`popfd` restores it, including `pushfd; cli; ...; popfd` and nested saved
+flags. The IF mask and IRQL mask have independent lifetimes. Re-enabling IF
+does not lower IRQL. Thread exit and the saved context around posted ISRs
+and DPCs release any mask owned by that context.
+
+This option also enables `RECOMP_DISPATCH_GATE` and IRQ safe-point delivery,
+even if those switches are set to `0`, and disables forced delivery beside
+the gate holder (`RECOMP_IRQ_SAFE_FORCE`). While IF is clear, pending device
+interrupts wait through kernel safe points.
+Device clock and register updates continue; this does not make two MMIO
+reads an atomic sample of USB/APU clocks. `sti` is an immediate release in
+this runtime; the x86 one-instruction interrupt shadow is not modeled.
+
+`sgdt` writes a six-byte GDTR for a guest-memory table with 128 slots, null,
+flat ring-0 code at selector 8 and data at selector 0x10. Descriptor edits
+persist until the guest layout is shut down. Only a direct `ljmp` to the
+next instruction with selector 8 falls through; other far jumps still reach
+the unimplemented hook. The table stores descriptors but does not implement
+segmentation or privilege checks.
+
+The runtime regression under `tests/privileged_instructions` generates real
+lifter output and links it to the runtime, using a synthetic XBE. It covers
+default hooks, IF save/restore, IRQL interaction, posted interrupts, and GDT
+storage. Run it with Python (including `capstone`) available to CMake:
+
+```sh
+cmake -S tests/privileged_instructions -B build/privileged_instructions
+cmake --build build/privileged_instructions
+ctest --test-dir build/privileged_instructions --output-on-failure
+```
+
+It is not evidence of an improvement in a commercial title.
 
 ## Graphics: pushbuffer executor
 

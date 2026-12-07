@@ -205,6 +205,7 @@ ptrdiff_t g_xbox_mem_offset;
 RECOMP_TLS int g_df = 0;
 RECOMP_TLS uint32_t g_eflags = 0x00000202u;
 RECOMP_TLS uint32_t g_ebp, g_seh_ebp;
+void xbox_RestoreInterruptFlag(uint32_t flags) { (void)flags; }
 void recomp_unimpl(const char *text, uint32_t va) { (void)text; (void)va; }
 /* xbox_Cpuid reads RECOMP_CPUID_NO_SIMD; the test pins its value per build. */
 #define getenv(name) ((void)(name), (const char *)CPUID_NO_SIMD_ENV)

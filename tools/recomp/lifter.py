@@ -120,6 +120,18 @@ def _func_ident(addr, name):
 
 # ── Operand formatting ──────────────────────────────────────
 
+def _far_jump_offset(op_str):
+    """The offset of a direct far jump (`ljmp 8:0x1d6acc`), or None."""
+    sel, sep, off = (op_str or "").partition(":")
+    if not sep:
+        return None
+    try:
+        int(sel.strip(), 0)
+        return int(off.strip(), 0)
+    except ValueError:
+        return None
+
+
 def _fmt_reg(name, size=4):
     """Format a register name as a C expression."""
     if not name:
@@ -1877,6 +1889,26 @@ class Lifter:
         if m == "wbinvd":
             return ["(void)0; /* wbinvd: coherent host memory, no separate guest cache */"]
 
+        # Optional flat GDT storage for titles that read descriptor tables.
+        # Default execution retains the port's unimplemented-instruction hook.
+        if m == "sgdt" and nops == 1 and ops[0].type == "mem":
+            fallback = self._unimplemented(insn, m)
+            return ["if (xbox_PrivilegedInstructionsOn()) {",
+                    f"    xbox_Sgdt((uint32_t)({_fmt_mem(ops[0])}));",
+                    "} else {", *["    " + line for line in fallback], "}"]
+        # A far jump to the next instruction reloads CS, which a flat host
+        # address space has no use for: it is a fallthrough. Any other far
+        # jump stays unimplemented.
+        if m == "ljmp":
+            target = _far_jump_offset(insn.op_str)
+            if (target is not None and target == insn.address + insn.size
+                    and int(insn.op_str.partition(":")[0].strip(), 0) == 8):
+                fallback = self._unimplemented(insn, m)
+                return ["if (!xbox_PrivilegedInstructionsOn()) {",
+                        *["    " + line for line in fallback],
+                        "} /* flat CS reload: falls through */"]
+            return self._unimplemented(insn, m)
+
         if m in ("stc", "clc", "cmc"):
             if not self.needs_cf:
                 return [f"/* {m}: no adc/sbb in this function consumes CF */"]
@@ -1961,6 +1993,17 @@ class Lifter:
             return [f"xbox_PortOut({port_c}, (uint32_t)"
                     f"({_fmt_operand_read(data)}), {width}); /* {m} "
                     f"{insn.op_str} */"]
+
+        # ── Interrupt flag ──
+        #
+        # Opt-in interrupt flag semantics. The default path still reaches
+        # recomp_unimpl, which some ports override to handle these themselves.
+        if m in ("cli", "sti") and not ops:
+            fn = "xbox_Cli" if m == "cli" else "xbox_Sti"
+            fallback = self._unimplemented(insn, m)
+            return ["if (xbox_PrivilegedInstructionsOn()) {",
+                    f"    {fn}();", "} else {",
+                    *["    " + line for line in fallback], "}"]
 
         # ── Bit scan ──
         # Index of the lowest (bsf) or highest (bsr) set bit. When the source

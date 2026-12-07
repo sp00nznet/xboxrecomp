@@ -767,6 +767,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     xbox_GuestThreadPin("guest-worker");
     guest_cpu_join();
     bridge_run_thread_inline(fn, ctx1, ctx2);
+    xbox_RestoreInterruptFlag(0x200u);
     guest_cpu_part();
 
     fprintf(stderr, "  [KERNEL] worker thread returned (eax=0x%08X)\n", g_eax);
@@ -2483,6 +2484,7 @@ static void bridge_AvSetDisplayMode(void)
 static void bridge_PsTerminateSystemThread(void)
 {
     uint32_t exit_status = STACK_ARG(0);
+    xbox_RestoreInterruptFlag(0x200u);
 
     fprintf(stderr, "  [KERNEL] PsTerminateSystemThread: status=0x%08X%s\n",
             exit_status, g_is_spawned_thread ? " (worker)" : " (main)");
