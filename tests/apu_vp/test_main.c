@@ -18,6 +18,10 @@
  *     so one the title left listed hid every idle voice behind it.
  *   - ssl_*: a stream voice stayed on an empty segment list for good and
  *     replayed a list it had played (RECOMP_APU_SSL_ADVANCE).
+ *   - fe_methods_*: the title's methods ran while the front end was trapped
+ *     on an idle voice, beside the ISR taking that voice out of its list.
+ *   - self_linked_*: an idle voice the ISR had linked to itself but left
+ *     reachable took every trap, and the idle voices after it never got one.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -413,6 +417,94 @@ static void ssl_empty_list_passes_on(void)
           "default: the voice left the empty list");
 }
 
+/* While the front end is trapped, the hardware decodes no method: the
+ * title's wait in the PIO FIFO and run, in order, once the ISR resumes it.
+ * Run at once, they raced the ISR's unlinking of the trapped voice (JSRF lost
+ * a VOICE_ON's voice that way, and with it its level music). */
+static void fe_methods_wait_while_trapped(void)
+{
+    static MCPXAPUState d;
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 3, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 3, "a method did not run on a running front end");
+
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 5, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 6, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 7, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 3 && d.regs[NV_PAPU_FEAV] == 0,
+          "a method ran while the front end was trapped (FECV %u, FEAV %u)",
+          d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+
+    /* A FECTL write that leaves it trapped runs nothing. */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FECV] == 3, "the queue ran while still trapped");
+
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* the ISR resumes */
+    mcpx_apu_fe_resumed(&d);
+    CHECK(d.regs[NV_PAPU_FECV] == 7 && d.regs[NV_PAPU_FEAV] == 6,
+          "the queued methods did not run in order on resume (FECV %u, FEAV %u)",
+          d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 9, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 9, "a method after the resume did not run at once");
+
+    /* The ISR's FECTL write stores "running" before mcpx_apu_fe_resumed
+     * takes the lock. A method from another thread in between must not run
+     * ahead of the ones still queued: it drains them first. */
+    d.regs[NV_PAPU_FEAV] = 0;
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 11, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 12, 4);
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;   /* resumed, not yet drained */
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 13, 4);
+    CHECK(d.regs[NV_PAPU_FECV] == 13 && d.regs[NV_PAPU_FEAV] == 12,
+          "a method between the resume and the drain ran ahead of the queue"
+          " (FECV %u, FEAV %u)", d.regs[NV_PAPU_FECV], d.regs[NV_PAPU_FEAV]);
+    mcpx_apu_fe_resumed(&d);                              /* the late drain */
+    CHECK(d.regs[NV_PAPU_FECV] == 13,
+          "the late drain replayed methods already run (FECV %u)",
+          d.regs[NV_PAPU_FECV]);
+}
+
+/* 2D list 0x13 -> 0x17 -> 0x17 (the ISR linked 0x17 to itself to take it
+ * out, but 0x13 still points at it), then the 3D list's idle 0x20. All idle;
+ * 0x13 trapped last. 0x17 must be cut out and the trap go to 0x20, not to
+ * 0x17 again, which is what left JSRF's DirectSound waiting on 0x20 for good. */
+static void self_linked_idle_voice_is_cut_out(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_FETFORCE1] = NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE;
+    d.regs[NV_PAPU_TVL2D] = 0x13;
+    d.regs[NV_PAPU_TVL3D] = 0x20;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d.vp.idle_trap_last = 0x13;
+    voice_set_mask(&d, 0x13, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0x17);
+    voice_set_mask(&d, 0x17, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0x17);
+    voice_set_mask(&d, 0x20, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+
+    mcpx_apu_vp_frame(&d, mixbins);
+    CHECK((d.regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+              == NV_PAPU_FECTL_FEMETHMODE_TRAPPED, "no idle-voice trap");
+    CHECK(d.regs[NV_PAPU_FEDECPARAM] == 0x20,
+          "trapped on voice 0x%X, expected 0x20 behind the self-linked 0x17",
+          d.regs[NV_PAPU_FEDECPARAM]);
+    CHECK(voice_get_mask(&d, 0x13, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                         NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE) == 0xFFFF,
+          "0x13 still links to the self-linked 0x17");
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -426,6 +518,8 @@ int main(void)
     voice_fields_survive_concurrent_writes();
     idle_traps_take_turns();
     ssl_empty_list_passes_on();
+    fe_methods_wait_while_trapped();
+    self_linked_idle_voice_is_cut_out();
 
     free(s_ram);
     if (s_failures) {
@@ -437,6 +531,8 @@ int main(void)
          "changes ramp across a frame; mono HRTF keeps both output channels; "
          "voice fields survive concurrent writes; "
          "idle-voice traps take turns; "
-         "a stream voice passes through an empty segment list.");
+         "a stream voice passes through an empty segment list; "
+         "methods wait while the front end is trapped; "
+         "a self-linked idle voice is cut out of its list.");
     return 0;
 }
