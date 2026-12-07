@@ -887,11 +887,20 @@ VOID    __stdcall xbox_HalInitiateShutdown(void);
 BOOLEAN __stdcall xbox_HalIsResetOrShutdownPending(void);
 
 KIRQL   __fastcall xbox_KfRaiseIrql(KIRQL NewIrql);
-/* Non-zero while any thread holds IRQL at or above DISPATCH_LEVEL.
+/* Non-zero while any IRQL or optional IF mask is active.
  * Device models ask before delivering an interrupt; raising IRQL masks the
  * line for the whole processor on hardware, not just for one thread. */
 int     xbox_IrqlBlocksInterrupts(void);
 int     xbox_IrqlRaisedCount(void);
+/* RECOMP_PRIVILEGED_INSTRUCTIONS=1: optional IF semantics, with the
+ * dispatch gate and safe-point delivery enabled. IRQL stays independent. */
+int     xbox_PrivilegedInstructionsOn(void);
+void    xbox_RestoreInterruptFlag(uint32_t flags);
+void    xbox_Cli(void);
+void    xbox_Sti(void);
+/* Lifted `sgdt m`: writes a GDTR for a flat GDT in guest memory. */
+void    xbox_Sgdt(uint32_t va);
+void    xbox_ResetGuestGdt(void);
 int     xbox_IrqlEnterInterrupt(int level);     /* around host-run ISRs and DPCs */
 /* The one-CPU DISPATCH gate (kernel_hal.c), on under RECOMP_DISPATCH_GATE=1.
  * Off (the default) the entries below succeed and take nothing. */

@@ -313,9 +313,9 @@ extern RECOMP_TLS uint32_t g_eflags; /* EFLAGS image: pushfd, popfd, calls */
  * here.
  *
  * recomp_pushfd builds the pushed word from g_eflags, with DF from g_df,
- * which std/cld keep. cli and sti do not update IF (they have no lift that
- * touches it), so a pushfd after them reports the IF of the last popfd image:
- * set, unless the guest popped it clear. */
+ * which std/cld keep. With RECOMP_PRIVILEGED_INSTRUCTIONS=1, cli/sti also
+ * update IF and popfd restores the runtime interrupt mask. */
+void xbox_RestoreInterruptFlag(uint32_t flags);
 #define RECOMP_EFL_WRITABLE 0x00247FD5u
 static inline uint32_t recomp_pushfd(void) {
     return (g_eflags & ~0x400u) | 0x2u | (g_df ? 0x400u : 0u);
@@ -323,6 +323,7 @@ static inline uint32_t recomp_pushfd(void) {
 static inline void recomp_popfd(uint32_t v) {
     g_eflags = (v & RECOMP_EFL_WRITABLE) | 0x2u;
     g_df = (int)((v >> 10) & 1u);
+    xbox_RestoreInterruptFlag(g_eflags);
 }
 
 /* cpuid: out[0..3] = eax, ebx, ecx, edx for leaf `leaf` (subleaf unused).
@@ -649,6 +650,15 @@ uint64_t xbox_ReadTimeStampCounter(void);
  * first access to any other. */
 uint32_t xbox_PortIn(uint32_t port, int width);
 void     xbox_PortOut(uint32_t port, uint32_t value, int width);
+
+/* Optional IF semantics, off by default. The enabled runtime also uses the
+ * dispatch gate so interrupts cannot run beside a thread with IF clear. */
+int xbox_PrivilegedInstructionsOn(void);
+void xbox_Cli(void);
+void xbox_Sti(void);
+/* x86 `sgdt m`: the 6-byte GDTR (limit, base) of a flat GDT the runtime
+ * keeps in guest memory. */
+void xbox_Sgdt(uint32_t va);
 
 void recomp_trace_enter(const char *name, uint32_t va);
 #define RECOMP_TRACE_ENTER(name, va) recomp_trace_enter((name), (va))

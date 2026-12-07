@@ -144,6 +144,7 @@ NTSTATUS __stdcall xbox_PsTerminateSystemThread(NTSTATUS ExitStatus)
         "PsTerminateSystemThread: thread %u exiting with status 0x%08X",
         GetCurrentThreadId(), ExitStatus);
 
+    xbox_RestoreInterruptFlag(0x200u);
     ExitThread((DWORD)ExitStatus);
 
     /* ExitThread never returns, but the compiler needs this */
