@@ -213,7 +213,7 @@ class SarWidthTest(unittest.TestCase):
             with open(c, "w") as f:
                 f.write(src)
             exe = os.path.join(tmp, "t.exe")
-            r = subprocess.run([cc, "-w", c, "-o", exe],
+            r = subprocess.run([cc, "-w", c, "-o", exe], cwd=tmp,
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-1500:])
             r = subprocess.run([exe], capture_output=True, text=True)

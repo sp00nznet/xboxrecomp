@@ -64,7 +64,9 @@ def command(cc, sources, output, *, include_dirs=(), defines=(),
                  *('/I' + str(p) for p in include_dirs),
                  *('/D' + str(d) for d in defines), *sources]
                 + (['/c', '/Fo:' + str(output)] if compile_only
-                   else ['/Fe:' + str(output)]))
+                   # Objects beside the program, not in the shared working
+                   # directory, where tests run side by side would collide.
+                   else ['/Fe:' + str(output), '/Fo:' + str(Path(output).parent) + '\\']))
     compile_flags = [f for f in gnu_flags if not _is_link_flag(f)]
     link_flags = ([] if compile_only or targets_msvc_abi(cc)
                   else [f for f in gnu_flags if _is_link_flag(f)])
