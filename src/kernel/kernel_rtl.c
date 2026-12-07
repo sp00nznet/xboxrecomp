@@ -644,12 +644,13 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
              * list entry being nulled too keeps the claim conservative --
              * an initialised one is self-linked, not zero. The claim
              * writes the marker, which is what makes it a guest-bytes
-             * lock from here on; the lock word goes to -1 first, so a
-             * racing Enter that reads the marker sees a free fast lock,
-             * not one frozen mid-claim. */
+             * lock from here on; the lock word goes to 0 (held, no
+             * waiters) first, so a racing Enter that reads the marker
+             * counts itself in and waits. -1 would mark it free while
+             * owned, and the claimant's Leave would take it to -2. */
             if (InterlockedCompareExchange((volatile LONG*)owner,
                                            (LONG)me, 0) == 0) {
-                *(volatile LONG*)lock = -1;         /* free, fast layout */
+                *(volatile LONG*)lock = 0;          /* held by us, no waiters */
                 *(volatile uint32_t*)(g + 0x00) = CS_GUEST_MARKER;
                 *rec = 1;
                 return;

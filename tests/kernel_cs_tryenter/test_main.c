@@ -17,6 +17,8 @@
  *   1. TryEnter on a free section succeeds; Leave releases it.
  *   2. Another thread then takes it with TryEnter, and releases it.
  *   3. While another thread holds it, TryEnter here fails.
+ *   4. A statically zeroed section claimed by Enter reads as held (guest
+ *      LockCount 0, not -1), and after Leave another thread can take it.
  *
  * Runs the real memory layout on the small synthetic XBE from
  * tools/conformance, so no title and no game files are needed.
@@ -232,6 +234,19 @@ int main(int argc, char **argv)
         call(S_LEAVE, STACK_A);
     b_release = 1;
     check(join_b(t), "   the other thread releases it", NULL);
+
+    /* A section the title never initialised: all zero bytes. */
+    memset(G(CS_VA), 0, 0x1C);
+    call(S_ENTER, STACK_A);
+    if (guest)
+        check((int32_t)*G(CS_VA + 0x10) == 0,
+              "4. Enter's claim of a zeroed section leaves it held",
+              "LockCount -1 marks it free while owned");
+    call(S_LEAVE, STACK_A);
+    t = start_b(B_TRY_LEAVE);
+    check(join_b(t), "   the other thread finishes", NULL);
+    check(b_result == 1, "   after Leave, another thread's TryEnter succeeds",
+          "LockCount went to -2: stuck");
 
     printf("\n%d failure(s)\n", failures);
     return failures ? 1 : 0;
