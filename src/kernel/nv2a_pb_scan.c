@@ -44,6 +44,7 @@ static uint32_t s_tot_calls;
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_constant_block(uint32_t method, const uint32_t *words, uint32_t count);
 extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
 
@@ -295,7 +296,17 @@ static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint
 {
     uint32_t n = left < PB_RUN_WORDS ? left : PB_RUN_WORDS;
 
-    if (!s_exec_enabled || !noninc || subch || n < 2 || !nv2a_pb_exec_run(method, p, n))
+    if (!s_exec_enabled || subch || n < 2)
+        return 0;
+    if (!noninc) {
+        if (method < 0x0B80 || method >= 0x0C00 || n > (0x0C00 - method) / 4 ||
+            !nv2a_pb_exec_constant_block(method, p, n))
+            return 0;
+        for (uint32_t i = 0; i < n; i++)
+            note(subch, method + 4 * i, 1);
+        return n;
+    }
+    if (!nv2a_pb_exec_run(method, p, n))
         return 0;
     note(subch, method, n);
     return n;

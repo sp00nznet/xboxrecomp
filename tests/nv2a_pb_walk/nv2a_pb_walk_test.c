@@ -54,6 +54,14 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
     return 0;
 }
 static uint32_t s_runs, s_run_words, s_run_sum;
+static unsigned constant_blocks;
+int nv2a_pb_exec_constant_block(uint32_t method, const uint32_t *words, uint32_t count)
+{
+    constant_blocks++;
+    for (uint32_t i = 0; i < count; i++)
+        nv2a_pb_exec_method(0, method + 4 * i, words[i]);
+    return 1;
+}
 int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
 {
     uint32_t i;
@@ -267,6 +275,18 @@ int main(void)
         nv2a_pb_scan(0xE0C);                               /* in step again */
         CHECK(s_n == n0 + 1);
         expect(n0, 0x0710, 61);
+    }
+
+    {
+        int n0 = s_n;
+        title_sets_get(0xF00);
+        put(0xF00, hdr(4, 0, 0x0B80));
+        for (unsigned i = 0; i < 4; i++) put(0xF04 + 4 * i, 90 + i);
+        nv2a_pb_scan(0xF0C);
+        CHECK(s_n == n0 + 2 && constant_blocks == 1);
+        nv2a_pb_scan(0xF14);
+        CHECK(s_n == n0 + 4 && constant_blocks == 2);
+        for (unsigned i = 0; i < 4; i++) expect(n0 + i, 0x0B80 + 4 * i, 90 + i);
     }
 
     if (!s_fail)

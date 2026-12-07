@@ -4465,7 +4465,7 @@ static int s_exec_inited;
  * setup, the register file, and nv2a_vsh_constant_word. This does the last
  * two, and leaves the word to the dispatcher (returns 0) until the setup has
  * run. RECOMP_PB_CONST_FAST=0 sends every word through the dispatcher. */
-int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+static int constant_fast_enabled(void)
 {
     static int on = -1;
 
@@ -4473,7 +4473,22 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
         const char *e = getenv("RECOMP_PB_CONST_FAST");
         on = !(e && e[0] == '0');
     }
-    if (!on || !s_exec_inited)
+    return on && s_exec_inited;
+}
+
+int nv2a_pb_exec_constant_block(uint32_t method, const uint32_t *words, uint32_t count)
+{
+    if (!constant_fast_enabled() || !count || (method & 3) || method < 0x0B80 ||
+        method >= 0x0C00 || count > (0x0C00 - method) / 4)
+        return 0;
+    memcpy(&s_reg[method / 4], words, count * sizeof(*words));
+    nv2a_vsh_constant_words(words, count);
+    return 1;
+}
+
+int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+{
+    if (!constant_fast_enabled())
         return 0;
     s_reg[(method & 0x1FFCu) / 4] = param;
     nv2a_vsh_constant_word(param);

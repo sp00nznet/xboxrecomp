@@ -56,6 +56,8 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
 
+extern int nv2a_pb_exec_constant_block(uint32_t method, const uint32_t *words, uint32_t count);
+
 static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
 
@@ -103,6 +105,20 @@ int main(void)
         }
     }
 
+    /* A block starts halfway through c[80], crosses into c[81] and
+     * leaves the cursor at the next component for a scalar write. */
+    {
+        const uint32_t words[] = { f2u(3), f2u(4), f2u(5) };
+        nv2a_pb_exec_method(0, 0x1EA4, 80);
+        nv2a_pb_exec_method(0, 0x0B80, f2u(1));
+        nv2a_pb_exec_method(0, 0x0B84, f2u(2));
+        CHECK(!nv2a_pb_exec_constant_block(0x0BFC, words, 3));
+        CHECK(nv2a_pb_exec_constant_block(0x0B88, words, 3));
+        nv2a_pb_exec_method(0, 0x0B94, f2u(6));
+        for (k = 0; k < 6; k++)
+            CHECK(nv2a_vsh_constant(80 + k / 4)[k % 4] == (float)(k + 1));
+    }
+
     /* Timing: 20 million constant words each way, in 32-word runs from
      * c[96], as D3D uploads its shader constants. */
     {
@@ -126,6 +142,16 @@ int main(void)
                 nv2a_pb_exec_method(0, method, i);
         }
         tf = now_s() - t0;
+        {
+            uint32_t block[32];
+            for (i = 0; i < 32; i++) block[i] = i;
+            t0 = now_s();
+            for (i = 0; i < n; i += 32) {
+                if ((i & 127u) == 0) nv2a_pb_exec_method(0, 0x1EA4, 96);
+                nv2a_pb_exec_constant_block(0x0B80u, block, 32);
+            }
+            printf("constant packets: %.2f ns a word\n", (now_s() - t0) * 1e9 / n);
+        }
         printf("constant words: dispatcher %.2f ns a word, short path %.2f ns a word (%.1fx)\n",
                td * 1e9 / n, tf * 1e9 / n, td / tf);
     }
