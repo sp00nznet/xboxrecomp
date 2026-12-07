@@ -249,20 +249,32 @@ def _bytes_from_objdump(dump_text, name):
     mid = stream[first + len(_MARK_BYTES):last].strip()
     return bytes.fromhex(mid.replace(" ", ""))
 
+_procs_of = (None, None)   # (listing, {function name: its lines})
+
+
+def _listing_procs(cod_text):
+    """The listing's functions, split once per listing: a search from the
+    top for every case grows with the square of the corpus (35 s for
+    fpdiff's 1475 cases)."""
+    global _procs_of
+    if _procs_of[0] is not cod_text:
+        procs, cur = {}, None
+        for line in cod_text.replace(chr(13), "").splitlines():
+            m = _COD_PROC.match(line)
+            if m:
+                cur = procs.setdefault(m.group(1), []) if m.group(1) not in procs else None
+            elif _COD_ENDP.match(line):
+                cur = None
+            elif cur is not None:
+                cur.append(line)
+        _procs_of = (cod_text, procs)
+    return _procs_of[1]
+
+
 def _bytes_from_listing(cod_text, name):
     """Pull the bytes between the two nop markers out of one function."""
-    want, inside, chunks = f"_nat_{name}", False, []
-    for line in cod_text.replace(chr(13), "").splitlines():
-        m = _COD_PROC.match(line)
-        if m:
-            inside = (m.group(1) == want)
-            continue
-        if _COD_ENDP.match(line):
-            if inside:
-                break
-            continue
-        if not inside:
-            continue
+    chunks = []
+    for line in _listing_procs(cod_text).get(f"_nat_{name}", ()):
         m = _COD_LINE.match(line)
         if m:
             chunks.append(m.group(2).strip())
