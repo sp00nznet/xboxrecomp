@@ -84,9 +84,12 @@ def _merge_zero_flag(states):
     inherited as itself -- yet both leave ZF as (eax == 0), which is the whole
     of what a je or jne there is asking.
 
-    Unlike the CMP/TEST merge above, these reconstruct their operands rather
-    than reading a snapshot, so the merge only survives when every predecessor
-    names the same destination register. The name carries the width, so
+    The consumer reads the _fa snapshot every one of these setters publishes,
+    masked to its width, next to its write -- not the destination, which the
+    join block may overwrite before the jcc. The merge still
+    requires every predecessor to name the same destination register: _fa
+    alone would allow a wider merge, but keeping the old rule limits this
+    change, and widening it is a follow-up. The name carries the width, so
     `dec al` and `sub eax, ecx` do not merge.
 
     The marker is deliberately narrow: only ZF is answerable from it, and

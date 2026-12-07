@@ -474,10 +474,12 @@ CF_TRACKED = frozenset({
 # separately and _function_needs_cf treats them as CF producers.
 BT_MODIFY = frozenset({"bts", "btr", "btc"})
 
-# Arithmetic that writes its destination and leaves ZF as (destination == 0).
-# A join can unify two different setters from this set when they share a
-# destination register, because a je or jne then means the same thing on both
-# edges. cmp and test are deliberately absent: they write no destination.
+# Arithmetic that writes its destination and leaves ZF as (destination == 0),
+# and publishes that result into _fa. A join can unify two different setters
+# from this set when they share a destination register (a narrower rule than
+# _fa needs, kept to limit the change), because a je or jne then means the
+# same thing on both edges; the consumer reads _fa, not the destination.
+# cmp and test are deliberately absent: they write no destination.
 ZF_FROM_DEST = frozenset({
     "sub", "add", "and", "or", "xor", "inc", "dec", "neg",
     "adc", "sbb", "shl", "shr", "sar",
@@ -622,12 +624,20 @@ def _make_condition(jcc, flag_setter, flag_ops):
     # Only ZF is answerable from it. dec does not write CF, so a jb after the
     # same join would be reading a flag one predecessor never set; returning
     # None there leaves the existing fallback in place.
+    #
+    # The answer is read from _fa, not the destination. Every setter in
+    # ZF_FROM_DEST publishes its result there, masked to its width, next to
+    # the write; the destination itself can be rewritten between the join
+    # and the jcc. BLiNX 1's Round 1 boss, the Dust Keeper, picks its hop
+    # direction at 0x3B590 with rand() % 2 (and eax, 0x80000001; jns; dec;
+    # or; inc), then loads its flags word into eax before the je: reading eax
+    # made the je ask about the flags word, never zero, so the boss hopped
+    # the same way every time.
     if flag_setter == "__zf_from_dest" and flag_ops:
-        dest = _fmt_operand_read(flag_ops[0])
         if jcc in ("je", "jz"):
-            return f"({dest} == 0)", desc
+            return "(_fa == 0)", desc
         if jcc in ("jne", "jnz"):
-            return f"({dest} != 0)", desc
+            return "(_fa != 0)", desc
         return None
 
     # After stc/clc/cmc, CF is _cf (the lift writes it) and nothing else is
