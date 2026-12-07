@@ -114,6 +114,11 @@ class DisasmEngine:
         self.image = image
         self._cs = Cs(CS_ARCH_X86, CS_MODE_32)
         self._cs.detail = True
+        # Mnemonic and operand text only, for block_tail_jump.
+        self._lite = Cs(CS_ARCH_X86, CS_MODE_32)
+        # block_tail_jump results: (addr, max_insns) -> target or None. The
+        # image's bytes never change, and the tail probes ask again each pass.
+        self._tail_jumps: Dict[tuple, Optional[int]] = {}
 
         # Instruction cache: address -> Instruction
         self.instructions: Dict[int, Instruction] = {}
@@ -566,6 +571,12 @@ class DisasmEngine:
         Returns the jump target, or None if the block rets, runs long, or ends
         in something that is not a direct jmp.
         """
+        key = (addr, max_insns)
+        if key not in self._tail_jumps:
+            self._tail_jumps[key] = self._block_tail_jump(addr, max_insns)
+        return self._tail_jumps[key]
+
+    def _block_tail_jump(self, addr, max_insns):
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return None
@@ -577,21 +588,20 @@ class DisasmEngine:
             return None
 
         count = 0
-        for decoded in self._cs.disasm(data, addr):
+        for _, _, mnemonic, op_str in self._lite.disasm_lite(data, addr):
             count += 1
             if count > max_insns:
                 return None
-            mnemonic = decoded.mnemonic.lower()
+            mnemonic = mnemonic.lower()
             if mnemonic in config.RET_MNEMONICS:
                 return None                 # a ret block: not this shape
             if mnemonic in config.JMP_MNEMONICS:
+                # A direct jmp prints its target as a bare number; an
+                # indirect one names a register or memory: nothing to name.
                 try:
-                    ops = decoded.operands
-                except Exception:
+                    return int(op_str, 0) & 0xFFFFFFFF
+                except ValueError:
                     return None
-                if not ops or ops[0].type != CS_OP_IMM:
-                    return None             # indirect: nothing to name
-                return ops[0].imm & 0xFFFFFFFF
         return None
 
     def probes_as_returning_body(self, addr: int,

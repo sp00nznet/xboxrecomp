@@ -56,6 +56,9 @@ class BinaryImage:
 
     Provides methods for reading bytes at virtual addresses,
     translating between VA and file offsets, and querying sections.
+
+    raw_data is fixed once loaded: get_section_data and the engine's
+    block_tail_jump keep answers drawn from it.
     """
     filepath: str
     raw_data: bytes
@@ -70,6 +73,9 @@ class BinaryImage:
     # Lookup tables built after loading
     _section_by_name: Dict[str, SectionInfo] = field(default_factory=dict, repr=False)
     _thunk_to_import: Dict[int, KernelImport] = field(default_factory=dict, repr=False)
+    # get_section_data's result per section layout: the probes ask again and
+    # again.
+    _section_data: Dict[tuple, bytes] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         self._section_by_name = {s.name: s for s in self.sections}
@@ -138,12 +144,18 @@ class BinaryImage:
         that starts in the file bytes (an x86 instruction is at most 15
         bytes); more would hand the sweeps zeros to decode as code.
         """
+        key = (section.raw_addr, section.raw_size, section.virtual_size,
+               section.executable)
+        data = self._section_data.get(key)
+        if data is not None:
+            return data
         data = self.raw_data[section.raw_addr:section.raw_addr + section.raw_size]
         # A BSS-only section (no file bytes) has nothing to finish.
         if (section.executable and section.raw_size > 0
                 and section.virtual_size > section.raw_size):
             data += bytes(min(section.virtual_size - section.raw_size,
                               MAX_INSN_LEN - 1))
+        self._section_data[key] = data
         return data
 
     def get_kernel_import_at_thunk(self, thunk_addr: int) -> Optional[KernelImport]:
