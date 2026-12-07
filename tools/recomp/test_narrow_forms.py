@@ -5,6 +5,8 @@ The conformance fuzzer found each of these lifting wrong:
 - div/idiv on an 8- or 16-bit operand divided edx:eax at 32 bits, so `div cl`
   wrote the whole quotient to eax and the remainder to edx, where x86 puts
   them in al and ah;
+- 32-bit div/idiv read the divisor again after writing eax, so `div eax`
+  gave the wrong remainder and `div [eax+8]` read through the quotient;
 - cwd, and xadd with a register destination, had no lift and went to
   recomp_unimpl, a silent no-op in a title;
 - rol/ror never wrote CF, so a setc or adc after one read whatever carry came
@@ -90,6 +92,23 @@ def _idiv16(a, c, d):
     return (a & 0xffff0000) | q & 0xffff, c, (d & 0xffff0000) | r & 0xffff
 
 
+def _div32_self(a, c, d):
+    n, v = d << 32 | a, a
+    if not v or n // v > 0xffffffff:
+        return None
+    return n // v, c, n % v
+
+
+def _idiv32_self(a, c, d):
+    n, v = _sx(d << 32 | a, 64), _sx(a, 32)
+    if not v:
+        return None
+    q, r = _tdiv(n, v)
+    if not -0x80000000 <= q <= 0x7fffffff:
+        return None
+    return q & 0xffffffff, c, r & 0xffffffff
+
+
 def _cwd(a, c, d):
     return a, c, (d & 0xffff0000) | (0xffff if a & 0x8000 else 0)
 
@@ -125,6 +144,8 @@ FIXTURES = (
     ("idiv_r8", "f6f9", _idiv8),                # idiv cl
     ("div_r16", "66f7f1", _div16),              # div cx
     ("idiv_r16", "66f7f9", _idiv16),            # idiv cx
+    ("div_eax", "f7f0", _div32_self),           # div eax: divisor read once
+    ("idiv_eax", "f7f8", _idiv32_self),         # idiv eax (#318)
     ("cwd", "6699", _cwd),
     ("xadd_r32", "0fc1c8", _xadd32),            # xadd eax, ecx
     ("xadd_r32_setz", "0fc1c80f94c2", _xadd32_setz),  # ...; setz dl
