@@ -133,7 +133,7 @@ int main(void)
     int i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    _putenv("RECOMP_ASYNC_IO=1");
+    putenv((char *)"RECOMP_ASYNC_IO=1");
 
     mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
