@@ -9,6 +9,73 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.5] - 2026-12-09
+
+### Added
+- Wheels, pedal sets and flight sticks that SDL does not map as a gamepad
+  can drive a player's pad: the menu's "Wheels and joysticks" page binds
+  each axis (turn the wheel or press the pedal), with range, dead zone,
+  invert, pedal and minimum output per axis, saved per device as
+  `[input.joy.<vid_pid>]`. An unbound device is listed but never opened,
+  so stock runs and gamepads are unchanged; `input.joysticks`
+  (`RECOMP_INPUT_JOYSTICKS`) turns it off. This first phase covers the SDL
+  hosts (macOS, Linux and the Deck, Android); Windows comes later.
+- Tilt steering on phones: on Android and iOS the accelerometer and
+  gyroscope can drive one stick axis of player 1, with dead zone, range,
+  smoothing, invert and a re-centre button. It is offered only in games
+  that opt in and is off by default; a real pad always wins, and the touch
+  stick holds the axis while touched. The `[tilt]` keys, a Controls-page
+  group and mod API v15 (`tilt_recentre`, `tilt_gate`) come with it.
+  Desktop builds never start the sensors.
+- Mod API v16: a mod can be hidden. It runs, but has no Mods row, status
+  panel or dump entry and no player switch, for a game's own helper mods.
+  A hidden mod with a descriptor, or from a third-party package, is
+  refused. No existing mod sets it.
+- An ASTC stock-texture cache for GPUs without BC textures (pack format v7,
+  `textures.stock`, `RECOMP_TEXTURES_STOCK`): the game's own textures
+  transcoded at their size, answered after the HD pack misses. On a
+  Mali-G57 phone a stage load spends 16 ms on textures instead of 120 ms.
+  GLES only; D3D11 and Metal ignore ASTC entries. Opt-in.
+- GLES shader warm-up: programs are made on a compile thread from a
+  per-game warm list, so a phone's second visit to a stage has no
+  first-time compile hitches, also after a render-scale change.
+  `RECOMP_GLES_WARM` (on by default on the GLES backend) turns it off.
+
+### Changed
+- GLES on Android: one shared fence for the frame's visibility tests,
+  ranged index draws and a zero-copy present through an AHardwareBuffer,
+  about 5 ms less GPU time a frame on a Mali phone. Desktop and
+  deterministic runs keep their old fence placement.
+- Guest CPU hand-offs wake only the thread that can take the CPU, not
+  every waiter, and on Android the guest threads run on the big cores. Auto
+  Modellista's intro on a phone goes from 16-25 to 53-56 flips/s; the
+  order, quantum and windows are unchanged elsewhere.
+- The touch controls are drawn from cached pieces, so moving the stick
+  no longer costs frames, and the Android APK is a release build by
+  default (a debuggable one on request).
+- `render.scale` has no fixed top: the 1..4 cap is gone, so the scale is
+  the player's choice. Only the GPU's limits lower it (its largest texture
+  side, fitted to the game's largest display mode), with one log line; the
+  menu and a save keep the value asked for. Each step multiplies GPU
+  memory and fill, so a high scale can run out of either first.
+
+### Fixed
+- The recompiler's zero-flag test after two paths join (both set ZF from
+  their result) reads the result, not the register, which a `mov` between
+  the join and the jump could change. BLiNX 1's Dust Keeper now opens
+  from either start spot instead of always the same one; BLiNX 2 has a
+  dozen sites that now behave as on hardware. Games must regenerate.
+- `xchg` with a memory operand is atomic, as x86 locks it, so two host
+  threads can no longer both take a guest try-lock (BLiNX 2's ADX one).
+  Device-register addresses keep the plain load and store.
+- Shifts by `cl` leave the flags alone at a masked count of zero, as on
+  x86.
+- Memory read-modify-write instructions read their operand once, and
+  `div`/`idiv` read the divisor once, which fixes `div eax`.
+- An APK built on Windows finds its bundled defaults: the asset list was
+  written with CRLF, so a Windows-built APK had no launch page, menu or
+  game touch layout.
+
 ## [blinx2-v0.17.4] - 2026-12-04
 
 ### Added
