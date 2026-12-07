@@ -308,3 +308,7 @@ Xbox games that use custom vertex/pixel shader programs (via push buffer microco
 3. **Pixel shader combiners** — Xbox uses register combiners instead of pixel shaders. Controlled via `D3DRS_PSALPHAINPUTS*` and `D3DRS_PSFINALCOMBINER*` render states.
 4. **No shader model** — No vs_1_1/ps_1_1. Vertex programs are NV2A microcode, pixel processing uses fixed-function combiners.
 5. **Tile memory** — Xbox has tile-based render targets. Abstracted away by this layer.
+
+### Persistent Windows shader cache
+
+Set `RECOMP_D3D11_SHADER_CACHE=1` and `RECOMP_D3D11_SHADER_CACHE_DIR` to a writable per-user directory to reuse compiled D3D11 shaders between launches. The cache creates the directory if needed. Set `RECOMP_D3D11_SHADER_CACHE_STATS=1` for hit and compile counters. Delete the directory to reclaim the space. Missing or invalid entries are recompiled. Debug shaders, preprocessor dependencies and compiles that produce warnings bypass persistence.
