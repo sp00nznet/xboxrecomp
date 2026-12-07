@@ -229,6 +229,22 @@ def test_main_requires_toml_flag(tmp_path):
     assert not dest.exists()
 
 
+def test_name_with_quotes_stays_valid_toml(tmp_path):
+    dest = tmp_path / "quoted"
+    assert new_game.main([str(dest), "--toml", "--name", 'A "B" \ C',
+                          "--toolkit-tag", "v0.1.0"]) == 0
+    import tomllib
+    doc = tomllib.loads((dest / "game.toml").read_text(encoding="utf-8"))
+    assert doc["game"]["name"] == 'A "B" \ C'
+
+
+def test_bad_arguments_leave_no_copy(tmp_path):
+    dest = tmp_path / "bad"
+    assert new_game.main([str(dest), "--toml", "--title-id", "zz",
+                          "--toolkit-tag", "v0.1.0"]) == 1
+    assert not dest.exists()
+
+
 def test_main_rejects_a_non_template_directory(tmp_path):
     dest = tmp_path / "empty"
     dest.mkdir()

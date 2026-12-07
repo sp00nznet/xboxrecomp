@@ -23,6 +23,7 @@ commit. regen.sh and the README steps stay the documented route.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -310,7 +311,7 @@ def build_values(
     exe = slug.replace("-", "_") + "_recomp"
     app = re.sub(r"[^A-Za-z0-9]", "", name.title()) or slug
     return {
-        "NAME": name,
+        "NAME": json.dumps(name)[1:-1],   # a TOML basic string accepts JSON escapes
         "SLUG": slug,
         "EXE": exe,
         "APP": app,
@@ -378,7 +379,6 @@ def main(argv=None):
     args = parse_args(argv)
     dest = os.path.abspath(args.dir)
     try:
-        copied = prepare_dest(dest)
         values = build_values(
             dest,
             name=args.name,
@@ -393,6 +393,7 @@ def main(argv=None):
             toolkit_commit=args.toolkit_commit,
             llvm_mingw=args.llvm_mingw,
         )
+        copied = prepare_dest(dest)   # only once the values are known good
         path = emit_game_toml(dest, values)
     except Error as exc:
         print(exc, file=sys.stderr)
