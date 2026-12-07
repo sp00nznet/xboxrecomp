@@ -31,8 +31,8 @@
  *
  * Six, not four. In borderless fullscreen each Present blocks until the
  * display's vblank, and with 4 x 512 (43 ms) that jitter took the queue to
- * the low mark, where mcpx_apu_pace_step renders ahead to the high mark in
- * one burst. The voices' play cursors then ran ahead of a title's own
+ * the low mark, and the pacer then rendered ahead to refill it (measured
+ * before v0.18.0's per-frame pacing). The voices' play cursors then ran ahead of a title's own
  * DirectSound stream writes and read its buffer before it was written: Def
  * Jam: Fight for NY crackled all through its opening scene (about 400 such
  * holes in 330 s), with no underrun reported. At 6 x 512 the queue stays
