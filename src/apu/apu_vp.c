@@ -1961,11 +1961,15 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              * reached, the idle voices behind it never reported, and the
              * title spun waiting on one of them (JSRF froze after minutes of
              * play, voice 0x17 behind 0x13 in the 3D list). An idle one is
-             * cut out of the list here, as the routine meant; an active one
-             * ends the walk. */
+             * cut out of the list here, as the routine meant, active or
+             * not: the routine takes out all of a stopped buffer's voices,
+             * the ones still active too, and ending the walk at an active
+             * one cut off the voices behind it for good, the one the title
+             * waited on among them (JSRF froze, 3D list 7 -> 3 -> 3, idle
+             * 0x21 behind 3 never reached). vp_orphans puts those back. */
             if (d->regs[next] == v) {
                 d->regs[next] = 0xFFFF;
-                if (idle) {
+                {
                     static unsigned healed;
                     AcquireSRWLockExclusive(&s_fe_lock);
                     if (voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
@@ -1977,9 +1981,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                                            NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
                                            0xFFFF);
                         if (++healed <= 20)
-                            fprintf(stderr, "[APU] list %d: idle voice %04X links to itself"
+                            fprintf(stderr, "[APU] list %d: %s voice %04X links to itself"
                                             " but is still listed after %04X: unlinked (%u)\n",
-                                    list, v, prev, healed);
+                                    list, idle ? "idle" : "active", v, prev, healed);
                     }
                     ReleaseSRWLockExclusive(&s_fe_lock);
                     break;
