@@ -191,6 +191,18 @@ def _report_unimplemented(stats):
         print(f"    ... and {len(ranked) - 20} more", file=sys.stderr)
 
 
+def _report_function_split(stats):
+    """--split-functions totals, and every function it left whole."""
+    rep = stats.get("function_split")
+    if not rep:
+        return
+    whole = ", ".join(f"{n} {k[len('whole '):]}" for k, n in sorted(rep.items())
+                      if k.startswith("whole"))
+    print(f"Split {rep.get('split', 0)} functions into {rep.get('chunks', 0)} "
+          f"chunks ({rep.get('cross_jumps', 0)} jumps between chunks)"
+          + (f"; left whole: {whole}" if whole else ""), file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Xbox x86 -> C Static Recompiler")
@@ -285,6 +297,16 @@ def main():
                              "a loop that makes no kernel call; it costs a "
                              "load and a branch per edge when the lock is "
                              "off. Off by default: edges stay bare")
+    parser.add_argument("--split-functions", type=int, metavar="LINES",
+                        default=0,
+                        help="Emit each function longer than LINES lines of "
+                             "C as chunk functions of about LINES/2 lines "
+                             "behind a dispatcher under the original name. "
+                             "MSVC's optimiser time grows much faster than a "
+                             "function's size, and it skips optimising huge "
+                             "functions; chunks compile fast and optimised. "
+                             "0 (default) leaves every function whole. See "
+                             "docs/technical/function-splitting.md")
     parser.add_argument("--seh-prolog", metavar="ADDR",
                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
     parser.add_argument("--seh-epilog", metavar="ADDR",
@@ -364,6 +386,7 @@ def main():
             "icall_sites.json"),
         back_edge_yield=args.back_edge_yield,
         entry_stubs=args.entry_stubs,
+        split_functions=args.split_functions,
     )
 
     t_load = time.time() - t0
@@ -532,6 +555,7 @@ def main():
                   f"(addresses called but not detected as functions)",
                   file=sys.stderr)
         _report_unimplemented(stats)
+        _report_function_split(stats)
         for f_path in stats.get("files", []):
             print(f"  {f_path}", file=sys.stderr)
     else:
