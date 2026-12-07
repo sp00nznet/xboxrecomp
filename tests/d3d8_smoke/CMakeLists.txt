@@ -5,6 +5,9 @@ cmake_minimum_required(VERSION 3.20)
 # software conversions can be validated without a D3D11 device.
 
 if(WIN32)
+    add_executable(d3d8_shader_cache test_shader_cache.c)
+    target_link_libraries(d3d8_shader_cache PRIVATE xbox_d3d8)
+
     add_executable(d3d8_gamma test_gamma.c)
     target_link_libraries(d3d8_gamma PRIVATE xbox_d3d8)
 
@@ -30,19 +33,21 @@ if(WIN32)
 
     add_executable(d3d8_a8
         test_a8.c
+        ../../src/d3d/d3d8_shader_cache.c
         ../../src/d3d/d3d8_resources.c
         ../../src/d3d/d3d8_shaders.c
         ../../src/d3d/d3d8_combiners.c
     )
     target_include_directories(d3d8_a8 PRIVATE ../../src/d3d)
-    target_link_libraries(d3d8_a8 PRIVATE platform d3d11 dxgi dxguid d3dcompiler)
+    target_link_libraries(d3d8_a8 PRIVATE platform bcrypt d3d11 dxgi dxguid d3dcompiler)
 
     # Combiner shaders: one compile per HLSL text, and no lookup while the
     # state is unchanged, on WARP.
     add_executable(d3d8_combiner_reuse
         test_combiner_reuse.c
+        ../../src/d3d/d3d8_shader_cache.c
         ../../src/d3d/d3d8_combiners.c
     )
     target_include_directories(d3d8_combiner_reuse PRIVATE ../../src/d3d)
-    target_link_libraries(d3d8_combiner_reuse PRIVATE platform d3d11 dxgi dxguid d3dcompiler)
+    target_link_libraries(d3d8_combiner_reuse PRIVATE platform bcrypt d3d11 dxgi dxguid d3dcompiler)
 endif()

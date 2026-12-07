@@ -34,7 +34,7 @@
 
 #include "d3d8_internal.h"
 #include "d3d8_combiners.h"
-#include <d3dcompiler.h>
+#include "d3d8_shader_cache.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -869,7 +869,7 @@ static ID3D11PixelShader *compile_combiner_shader(const NV2ACombinerState *state
         }
     }
 
-    hr = D3DCompile(hlsl, (SIZE_T)len, "ps_combiner",
+    hr = d3d8_compile_cached(hlsl, (SIZE_T)len, "ps_combiner",
                     NULL, NULL, "main", "ps_5_0",
                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
                     &code, &errors);
