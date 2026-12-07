@@ -447,7 +447,7 @@ int main(void)
     capture_begin();
     xbox_enhance_init(".", NULL);
     out = capture_end();
-    CHECK(s_api && s_api->version == 15u && XBOX_MOD_API_VERSION == 15u);
+    CHECK(s_api && s_api->version == 16u && XBOX_MOD_API_VERSION == 16u);
     HAS(out, "[MOD] 2 running: caller other");
 
     /* 1. From a frame callback: registers back, arguments, frame, eax. */

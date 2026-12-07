@@ -476,7 +476,7 @@ int xbox_mod_describe_wanted(void)
 int xbox_mod_describe_write(const char *path)
 {
     FILE *f = stdout;
-    int i, n = xbox_mod_count(), bad;
+    int i, n = xbox_mod_count(), bad, any = 0;
 
     if (path && *path) {
         f = fopen(path, "wb");
@@ -488,11 +488,14 @@ int xbox_mod_describe_write(const char *path)
     }
     fprintf(f, "{\"schema\": 1, \"api\": %u, \"mods\": [", XBOX_MOD_API_VERSION);
     for (i = 0; i < n; i++) {
-        if (i)
+        /* A hidden mod (v16) is the game's glue: nothing for a launcher. */
+        if (xbox_mod_hidden(i))
+            continue;
+        if (any++)
             fputc(',', f);
         mod(f, i);
     }
-    fputs(n ? "\n]" : "]", f);
+    fputs(any ? "\n]" : "]", f);
     shaders(f);
     fputs("}\n", f);
     bad = ferror(f);

@@ -30,6 +30,10 @@ pin's `mod.h` decide what the mod can call.
 - Off by default. A stock run must print `[ENHANCE] mods=none`. Default-on only if
   the mod does nothing on the stock configuration, and then it calls
   `api->active(mod, 0)`.
+- Glue whose only switch is a toolkit setting elsewhere (a Controls toggle it
+  follows) has no descriptor and sets `.flags = XBOX_MOD_HIDDEN` under
+  `#if XBOX_MOD_API_VERSION >= 16`: it runs, and the Mods page shows no second
+  switch that does nothing. A feature the player chooses is never hidden.
 - A guard to the newest member it uses (`XBOX_MOD_API_VERSION >= N`), and an accessor
   returning NULL below it.
 - All config through the descriptor: an enable setting (`XBOX_SET_ENABLE`,

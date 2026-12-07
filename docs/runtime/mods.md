@@ -72,6 +72,7 @@ struct xbox_mod {
     const struct xbox_mod_desc *desc;          /* what it is and reads; NULL for a v2 mod */
     uint32_t needs;                            /* XBOX_MOD_NEED_*; a declaration for now */
     const char *follows;                       /* a key that turns it on; the mods= line only */
+    uint32_t flags;                            /* v16: XBOX_MOD_HIDDEN */
 };
 ```
 
@@ -86,6 +87,14 @@ until the menu turns it on. Otherwise it does not init.
 descriptor says, so a player's mod never runs because it was built in. The key
 also turns its enable setting on when no config row, env row or
 `display.aspect` sets that setting, so one key runs the mod.
+
+**A hidden mod** (v16, `flags = XBOX_MOD_HIDDEN`) is the game's own glue: it
+inits and runs whatever `mods."<id>"` says, and nothing lists it (no Mods page
+row, status panel or dump entry). It has no player input: `action_register` is
+refused. A failed init shows in the log only. For a mod whose only switch
+is a toolkit setting elsewhere, so the Mods page does not offer a second one
+that does nothing. No descriptor, and not in a third-party package: either
+fails the mod. [Full rule](config.md#mods).
 
 **Threads.** `on_frame`, `on_enable` and `on_setting` run on the guest's frame
 thread. Hooks run on whichever guest thread made the call. `batch_filter` runs on
@@ -125,6 +134,7 @@ thread.
 | [`host_image`, `file_read`](config.md#host-images-and-file-reads-v13) | 13 | Init | The mod's own image for a texture; the bytes of a guest file as it is read. Both follow the mod's state. |
 | (no member) | 14 | | The title's side gains `xbox_mod_register_origins`: [origins](#origins-v14). Nothing changes for a mod. |
 | [`tilt_recentre`, `tilt_gate`](config.md#tilt-steering) | 15 | Any | Tilt steering: take the phone's pose as straight ahead now (a race starting); shut tilt while the player is not driving (a game whose menus read that stick). Both do nothing while tilt is off. |
+| `struct xbox_mod.flags`, `XBOX_MOD_HIDDEN` | 16 | | A mod that runs but is never listed or switched; `mods."<id>"` is ignored. No descriptor, not third-party. |
 
 `mod.h` heads each version's members "check size before using these", and
 `config.md` asks it of `glyph_name` and `status`. At or below a mod's guard
@@ -195,7 +205,7 @@ On those pins a mod uses plain addresses, in named `#define`s.
 
 | | |
 | --- | --- |
-| `mods."<id>" = false` | Leaves a mod out at start. |
+| `mods."<id>" = false` | Leaves a mod out at start (ignored for a hidden mod, v16). |
 | `mods."<id>" = true` | Starts a third-party package (off without it, v14), and turns its enable setting on unless a row sets it. |
 | `mods."<id>.<name>"` | A setting. |
 | `RECOMP_MODS_DESCRIBE=json` | Writes every descriptor [as JSON](config.md#the-descriptor-dump) and exits. No mod inits. |

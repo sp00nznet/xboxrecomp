@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 15u
+#define XBOX_MOD_API_VERSION 16u
 
 struct xbox_mod_api;
 
@@ -130,7 +130,29 @@ struct xbox_mod {
      * that follows what it actually does, live. */
     uint32_t needs;
     const char *follows;
+    /* v16, appended as above (a table written before reads 0).
+     *
+     * flags: XBOX_MOD_HIDDEN marks the game's own glue, not a feature
+     * the player chooses: it inits and runs as any mod (hooks, on_frame,
+     * the mods= token through active or follows), but no listing shows
+     * it (the Mods page, its toggle and items, the status panel, the
+     * descriptor dump) and mods.<id> is read and ignored, so no key or
+     * menu turns it off. A hidden mod has no player input: its
+     * action_register is refused (-1, one [MOD] line), since no page
+     * could free or rebind a key it held. An init that fails is in the
+     * log only: no page shows a hidden mod, failed or not. A mod whose
+     * effect has a player switch elsewhere (a toolkit setting it
+     * follows) uses it, so the Mods page does not show a second switch
+     * that is not the one that counts. Only for a mod with no
+     * descriptor in the game's own table: with a descriptor (settings
+     * the player could not reach) or from a third-party package (which
+     * must stay the player's to turn on, v14) the mod fails, listed with
+     * that reason. */
+    uint32_t flags;
 };
+
+/* struct xbox_mod.flags. */
+#define XBOX_MOD_HIDDEN 0x1u
 
 /* struct xbox_mod.needs. */
 #define XBOX_MOD_NEED_ASPECT 0x01u
@@ -631,6 +653,10 @@ struct xbox_mod_api {
      * the race only. While shut the pad or the touch stick passes as it
      * is. Any thread; the last call wins. */
     void (*tilt_gate)(int open);
+
+    /* ---- version 16 ----------------------------------------------------
+     * No new entry here: struct xbox_mod gains flags and XBOX_MOD_HIDDEN
+     * (above), a mod that runs but is never listed or switched. */
 };
 
 /* glyph_name's flags: one of the two. */
@@ -721,8 +747,8 @@ void xbox_enhance_pad_filter(DWORD port, const struct xbox_host_pad *host,
  *
  * The toolkit keeps the table, each init's result and the enable state.
  * `mods.<name>` (bool, default true; false for a third-party entry, v14)
- * is the persisted key: a mod set false is not inited at start. Index i
- * is the table's. */
+ * is the persisted key: a mod set false is not inited at start (a hidden
+ * one ignores it, v16). Index i is the table's. */
 enum xbox_mod_state {
     XBOX_MOD_ON = 0,
     XBOX_MOD_OFF,           /* off now: by its key at start, or live */
@@ -737,6 +763,11 @@ int xbox_mod_has_on_enable(int i);
 int xbox_mod_enabled(int i);                /* the key's value as set now */
 /* 1 for a third-party entry (xbox_mod_register_origins), else 0. */
 int xbox_mod_third_party(int i);
+/* 1 for a mod XBOX_MOD_HIDDEN keeps out of every listing (v16): a loop
+ * over the table for the player (a page, a panel, the dump) skips it. 0
+ * for one whose flag was refused (a descriptor, a third-party entry): it
+ * fails and is listed with the reason. */
+int xbox_mod_hidden(int i);
 /* The Mods page's toggle as it reads: xbox_mod_enabled, except for a
  * third-party mod whose enable setting is forced (env row,
  * display.aspect), where it is mods.<id> alone (v14). */

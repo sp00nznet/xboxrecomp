@@ -245,6 +245,13 @@ static int api_action_register(const char *name, const char *label,
 {
     if (s_init_owner < 0)
         return -1;
+    /* A hidden mod has no player input (v16): with no Controls group, a
+     * key it held could be neither freed nor bound elsewhere. */
+    if (xbox_mod_hidden(s_init_owner)) {
+        fprintf(stderr, LOGP "%s: action %s refused: a hidden mod has no player input\n",
+                xbox_mod_name(s_init_owner), name ? name : "?");
+        return -1;
+    }
     return enhance_action_register_owned(name, label, defaults, s_init_owner);
 }
 
@@ -770,7 +777,7 @@ void xbox_mod_status_text(int i, char *out, size_t cap)
     if (!out || !cap)
         return;
     out[0] = 0;
-    if (i < 0 || i >= s_count)
+    if (i < 0 || i >= s_count || xbox_mod_hidden(i))
         return;
     status_lock();
     if (__atomic_load_n(&s_state[i], __ATOMIC_RELAXED) == XBOX_MOD_ON)
@@ -2475,6 +2482,33 @@ static int mod_init(int describe)
         if (m->name && *m->name)
             enhance_cfg_owner_add(m->name);
         r->has_desc = m->desc != NULL;
+        if (m->flags & XBOX_MOD_HIDDEN) {
+            /* The game's own glue (v16): it runs whatever mods.<id> says,
+             * so a key the menu once wrote cannot turn it off unseen. A
+             * descriptor's settings would have no page, and a player's
+             * package must stay theirs to turn on: those fail, listed. */
+            if (s_third[i] || m->desc) {
+                snprintf(r->reason, sizeof r->reason, "hidden %s",
+                         s_third[i] ? "from a third-party package" : "with a descriptor");
+                fprintf(stderr, LOGP "%s: %s; left out\n", name, r->reason);
+                /* Its keys are not typos: the line above names the fault,
+                 * as for a refused descriptor. */
+                {
+                    char pre[KEY_MAX];
+                    enhance_cfg_mark_read_prefix(s_key[i]);
+                    snprintf(pre, sizeof pre, "input.controls.%s", name);
+                    enhance_cfg_mark_read_prefix(pre);
+                    if (m->name)
+                        enhance_cfg_mark_read_prefix(m->name);
+                }
+                r->outcome = "failed";
+                s_state[i] = r->start = XBOX_MOD_FAILED;
+                continue;
+            }
+            if (!s_want[i])
+                fprintf(stderr, LOGP "%s: hidden; %s = false ignored\n", name, s_key[i]);
+            s_want[i] = 1;
+        }
         if (r->has_desc) {
             if (!desc_check(r, m) || !desc_resolve(i)) {
                 fprintf(stderr, LOGP "%s: descriptor refused: %s; left out\n", name, r->reason);
@@ -2797,6 +2831,12 @@ int xbox_mod_third_party(int i)
     return i >= 0 && i < s_count && s_third[i];
 }
 
+int xbox_mod_hidden(int i)
+{
+    return i >= 0 && i < s_count && s_table && (s_table[i]->flags & XBOX_MOD_HIDDEN)
+        && !s_third[i] && !s_table[i]->desc;
+}
+
 /* A third-party mod whose enable setting something forces: its switch is
  * mods.<id> alone, which the player can still set (v14). */
 static int third_forced(int i)
@@ -2833,6 +2873,9 @@ enum xbox_mod_state xbox_mod_set_enabled(int i, int on)
 
     if (i < 0 || i >= s_count)
         return XBOX_MOD_FAILED;
+    /* No switch: a hidden mod runs while the game does (v16). */
+    if (xbox_mod_hidden(i))
+        return xbox_mod_state(i);
     on = on != 0;
     if (third_forced(i)) {
         /* Only mods.<id> moves; the forced setting decides whether the mod

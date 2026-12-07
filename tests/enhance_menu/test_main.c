@@ -1126,6 +1126,87 @@ static const struct xbox_mod *const k_hmods[] = { &k_hm, &k_dm, NULL };
 
 static int row_index(const char *label);
 
+/* ---- a hidden mod (mod API v16) ---------------------------------------- */
+
+/* XBOX_MOD_HIDDEN: the game's glue. It inits and runs whatever
+ * mods."<id>" says, and no page, panel or dump lists it; with a
+ * descriptor, or from a third-party package, it fails and is listed. */
+static int s_hid_frames, s_hid_action;
+static const struct xbox_mod k_hid;
+static void hid_frame(void *u) { (void)u; s_hid_frames++; }
+static const struct enhance_item k_hid_item = {
+    .key = "hidmod.knob", .label = "Hidden knob", .kind = ENHANCE_ITEM_TOGGLE,
+    .def = "false" };
+static int hid_init(const struct xbox_mod_api *api)
+{
+    static const char *const defs[] = { "F8", NULL };
+    api->on_frame(hid_frame, NULL);
+    /* No player input: no page could free or rebind its key. */
+    s_hid_action = api->action_register("hidmod.nudge", "Nudge", defs);
+    api->menu_add(&k_hid_item);
+    api->status(&k_hid, "Hidden panel");
+    return 0;
+}
+static const struct xbox_mod k_hid = { "hidmod", hid_init, NULL, NULL, 0, NULL, XBOX_MOD_HIDDEN };
+static const struct xbox_mod k_hidd = { "hidd", dm_init, NULL, &k_dm_desc, 0, NULL,
+                                        XBOX_MOD_HIDDEN };
+static const struct xbox_mod k_hidt = { "hidt", pm_init, NULL, NULL, 0, NULL, XBOX_MOD_HIDDEN };
+
+static void test_mods_hidden(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_hid, &k_pm, &k_hidd, NULL };
+    static const struct xbox_mod *const tp[] = { &k_hidt, NULL };
+    static const unsigned char third[] = { 1 };
+    const char *out, *json;
+    char st[64];
+
+    s_hid_frames = 0;
+    s_hid_action = 0;
+    out = start_with(ARMED "[mods]\nhidmod = false\n", mods);
+    CHECK(strstr(out, "[MOD] hidmod: hidden; mods.hidmod = false ignored\n") != NULL);
+    CHECK(strstr(out, "[MOD] hidmod: off") == NULL);
+    CHECK(s_hid_action == -1);
+    CHECK(strstr(out, "[MOD] hidmod: action hidmod.nudge refused: a hidden mod has no player"
+                      " input\n") != NULL);
+    CHECK(enhance_action_find("hidmod.nudge") < 0);
+    CHECK(strstr(out, "[MOD] hidd: hidden with a descriptor; left out\n") != NULL);
+    CHECK(xbox_mod_hidden(0) && !xbox_mod_hidden(1) && !xbox_mod_hidden(2));
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON && xbox_mod_state(2) == XBOX_MOD_FAILED);
+    CHECK(!strcmp(xbox_mod_fail_reason(2), "hidden with a descriptor"));
+    xbox_mod_frame();
+    CHECK(s_hid_frames == 1);
+    /* No switch: the toggle entry changes nothing, and it still runs. */
+    CHECK(xbox_mod_set_enabled(0, 0) == XBOX_MOD_ON && xbox_mod_enabled(0));
+    xbox_mod_frame();
+    CHECK(s_hid_frames == 2);
+    /* Its status call landed, but there is no panel. */
+    xbox_mod_status_text(0, st, sizeof st);
+    CHECK(st[0] == 0);
+
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_index("hidmod") < 0 && row_index("Hidden knob") < 0);
+    CHECK(row_value("plainmod") != NULL);
+    CHECK(row_index("hidd") >= 0);   /* refused: listed, as failed */
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_index("hidmod") < 0 && row_index("Nudge") < 0);
+    CHECK(!pending_any("mods.hidmod"));
+    open_menu();
+
+    CHECK(xbox_mod_describe_write("hidden.json") == 0);
+    json = read_file("hidden.json");
+    CHECK(strstr(json, "\"plainmod\"") != NULL && strstr(json, "\"hidd\"") != NULL);
+    CHECK(strstr(json, "hidmod") == NULL);
+    remove("hidden.json");
+
+    /* A player's package stays theirs to turn on: hidden is refused. */
+    xbox_mod_register_origins(third);
+    out = start_with(ARMED "[mods]\nhidt = true\n", tp);
+    xbox_mod_register_origins(NULL);
+    CHECK(strstr(out, "[MOD] hidt: hidden from a third-party package; left out\n") != NULL);
+    CHECK(!xbox_mod_hidden(0) && xbox_mod_state(0) == XBOX_MOD_FAILED);
+}
+
 static void test_mods_toggle_help(void)
 {
     start_with(ARMED, k_hmods);
@@ -10260,6 +10341,7 @@ int main(int argc, char **argv)
     test_mods_third_party();
     test_files_import_third_party();
     test_mods_toggle_help();
+    test_mods_hidden();
     test_capture_and_save();
     test_code_default();
     test_code_default_under_defaults();

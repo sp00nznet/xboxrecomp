@@ -209,14 +209,15 @@ static int init(const struct xbox_mod_api *api)
     return 0;
 }
 
+/* Designated: struct xbox_mod gains fields at the end (v4, v16), and the
+ * ones left out read 0 against any toolkit, without a -Wextra warning. */
 static const struct xbox_mod s_mod = {
-    "demo", init, NULL, &k_desc,
+    .name = "demo",
+    .init = init,
+    .desc = &k_desc,
 #ifdef DEMO_MOD_HOOK_VA
-    XBOX_MOD_NEED_HOOK,
-#else
-    0,
+    .needs = XBOX_MOD_NEED_HOOK,
 #endif
-    NULL
 };
 
 const void *demo_mod(void)

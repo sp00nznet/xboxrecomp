@@ -2532,7 +2532,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 15, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 16, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2593,9 +2593,28 @@ there); open (1) is the start. Any thread, the last call wins. Check
   or whose effect hangs on more than one key, should call `api->active()`
   instead: that follows what it actually does, live.
 
-Tables written for v1 to v4 compile unchanged: the new fields are zero.
-`struct xbox_mod` has no size field, so it is a source contract for mods
-linked into the title, not a plugin ABI.
+v16 adds no API member: `struct xbox_mod` gains `flags`, after `follows`.
+`XBOX_MOD_HIDDEN` there marks the game's own glue, not a feature the
+player chooses, such as a mod that only feeds a toolkit setting the
+player turns on elsewhere (AM's `tilt_race` behind Controls > Tilt
+steering). The mod inits and runs as any other (its hooks, `on_frame`,
+the `mods=` line through `active` or `follows`), but nothing lists it:
+no Mods page row, toggle or `menu_add` items, no status panel and no
+entry in the [descriptor dump](#the-descriptor-dump). A hidden mod has no
+player input: `action_register` is refused (-1 and one `[MOD]` line),
+since no Controls group could free or rebind a key it held. An init that
+fails shows in the log only. `mods."<id>"` is read and
+ignored, `false` with one line (`[MOD] <id>: hidden; mods.<id> = false
+ignored`), so neither a key nor the menu can turn it off. Only a mod
+with no descriptor in the game's own table may be hidden: one with a
+descriptor (settings with no page) or from a third-party package (which
+must stay the player's to turn on) fails, `hidden with a descriptor` or
+`hidden from a third-party package`, and is listed with that reason.
+`xbox_mod_hidden(i)` tells a listing which entries to skip.
+
+Tables written for v1 to v4, or before v16, compile unchanged: the new
+fields are zero. `struct xbox_mod` has no size field, so it is a source
+contract for mods linked into the title, not a plugin ABI.
 
 ### Host images and file reads (v13)
 

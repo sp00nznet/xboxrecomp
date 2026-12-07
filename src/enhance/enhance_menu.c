@@ -1238,6 +1238,9 @@ static void build_slots(void)
         int n = xbox_mod_items(m, items, XBOX_MOD_MAX_ITEMS);
         struct enhance_item *t = &s_mod_toggle[m];
         int e = xbox_mod_enable_setting(m);
+        /* The game's glue (mod API v16): no toggle, no rows. */
+        if (xbox_mod_hidden(m))
+            continue;
         if (e >= 0)
             snprintf(s_mod_key[m], sizeof s_mod_key[m], "%s",
                      xbox_mod_setting_key(m, (uint32_t)e));
@@ -3827,7 +3830,10 @@ static void build_rows(void)
         /* The title, as the detail header and the Controls groups show it;
          * the id is for config keys and logs (design: "The id stays"). */
         for (int m = 0; m < xbox_mod_count(); m++) {
-            struct row *r = row_add(R_MOD, m, 1, mod_title(m));
+            struct row *r;
+            if (xbox_mod_hidden(m))
+                continue;
+            r = row_add(R_MOD, m, 1, mod_title(m));
             if (r)
                 snprintf(r->value, sizeof r->value, "%s", xbox_mod_state_name(xbox_mod_state(m)));
             toggle_help(r, m);
