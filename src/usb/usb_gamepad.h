@@ -36,6 +36,16 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max);
 /* Fill in pad `pad`'s 20-byte input report. Returns the byte count written. */
 int usb_gamepad_report(int pad, uint8_t *out, int max);
 
+/* The title has just read pad `pad` (its XInputGetState succeeded): `gp` is
+ * the Xbox XINPUT_GAMEPAD it got (18 bytes) and `packet` its packet number.
+ * Under RECOMP_PAD_CLOCK=reads the pad movie is played and recorded here, on
+ * the title's own thread and counted in its reads of pad 0, so a movie
+ * replays read for read whatever the host's timing. A replay overwrites `gp`
+ * (and returns 1) and moves `packet` when the state changes. A title calls
+ * this from an override of its XInputGetState; without one, use the default
+ * clock. */
+int usb_gamepad_title_read(int pad, uint8_t *gp, uint32_t *packet);
+
 /* The address the host assigned pad `pad` with SET_ADDRESS, 0 until it does,
  * and whether it has been configured. */
 uint8_t usb_gamepad_address(int pad);

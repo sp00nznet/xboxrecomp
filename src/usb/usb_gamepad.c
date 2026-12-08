@@ -707,7 +707,28 @@ static void movie_to_report(const PadMovieInput *in, uint8_t *r)
 /* The movie's clock: the title's flips when the pushbuffer executor runs
  * (RECOMP_PB_EXEC), which is the title's own frame count; otherwise host
  * time in 60ths of a second, which a title that drops frames drifts from
- * but which still moves. RECOMP_PAD_CLOCK=flips|time picks one. */
+ * but which still moves. RECOMP_PAD_CLOCK=flips|time picks one.
+ *
+ * Neither is exact. The movie is applied on the OHCI thread, every 4 ms or
+ * so, and the report reaches the title through an interrupt; the flip count
+ * comes from the executor's thread. So a change lands on the title's frame
+ * N or N+1 by host timing, in recording and in replay alike, and a long
+ * movie of live play drifts. RECOMP_PAD_CLOCK=reads takes the movie to where
+ * the title reads the pad, on its own thread (usb_gamepad_title_read, which
+ * a title override of XInputGetState calls), counted in its reads of pad 0:
+ * what a replay feeds is then what the title read, read for read. */
+static uint32_t s_title_reads;
+
+static int movie_reads_clock(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *c = getenv("RECOMP_PAD_CLOCK");
+        on = c && strcmp(c, "reads") == 0;
+    }
+    return on;
+}
+
 static uint32_t movie_frame(void)
 {
     static int use_flips = -1;
@@ -719,39 +740,27 @@ static uint32_t movie_frame(void)
                             : (pb && *pb && strcmp(pb, "0") != 0);
         t0 = (unsigned long)GetTickCount();
         fprintf(stderr, "  PAD-MOVIE: clock %s\n",
+                movie_reads_clock() ? "title reads" :
                 use_flips ? "flips" : "time (60 Hz)");
         fflush(stderr);
     }
+    if (movie_reads_clock())
+        return s_title_reads;
     if (use_flips)
         return nv2a_pb_exec_flip_count();
     return (uint32_t)(((unsigned long)GetTickCount() - t0) * 3u / 50u);
 }
 
-static void pad_movie_apply(int pad, uint8_t *out)
+/* One sample of pad `pad` at movie frame `frame` while recording: F8/F7 (or
+ * a .wait/.mark trigger file) first add a checkpoint or a mark, then the
+ * state is written if it changed. */
+static void movie_record(int pad, uint32_t frame, const PadMovieInput *in)
 {
-    uint32_t frame;
-
-    if (!s_movie_init)
-        movie_init();
-    if (!s_movie_on && !s_rec_file)
-        return;
-    frame = movie_frame();
-    if (s_movie_on && pad < PAD_MOVIE_PADS) {
-        PadMovieHooks h = { movie_sync, movie_event, NULL };
-        PadMovieInput in;
-        if (pad_movie_step(&s_movie, frame, &h) == PAD_MOVIE_DONE) {
-            s_movie_on = 0;
-        } else {
-            pad_movie_input(&s_movie, pad, &in);
-            movie_to_report(&in, out);
-        }
-    }
-    if (s_rec_file && pad < PAD_MOVIE_PADS) {
+    {
         static int f7, f8, n_cp, n_mark;
         static unsigned long last_look;
         int k7 = xbox_FramebufferKeyDown(0x76), k8 = xbox_FramebufferKeyDown(0x77);
         char wname[PAD_MOVIE_NAME] = "", mname[PAD_MOVIE_NAME] = "";
-        PadMovieInput in;
         unsigned long now = (unsigned long)GetTickCount();
 
         /* <file>.wait / <file>.mark: the same from a script, named by the
@@ -798,9 +807,94 @@ static void pad_movie_apply(int pad, uint8_t *out)
         }
         f7 = k7;
         f8 = k8;
-        report_to_movie(out, &in);
-        pad_movie_rec_input(&s_rec, frame, pad, &in);
+        pad_movie_rec_input(&s_rec, frame, pad, in);
     }
+}
+
+static void pad_movie_apply(int pad, uint8_t *out)
+{
+    uint32_t frame;
+
+    if (!s_movie_init)
+        movie_init();
+    if (movie_reads_clock())
+        return;                 /* usb_gamepad_title_read plays and records */
+    if (!s_movie_on && !s_rec_file)
+        return;
+    frame = movie_frame();
+    if (s_movie_on && pad < PAD_MOVIE_PADS) {
+        PadMovieHooks h = { movie_sync, movie_event, NULL };
+        PadMovieInput in;
+        if (pad_movie_step(&s_movie, frame, &h) == PAD_MOVIE_DONE) {
+            s_movie_on = 0;
+        } else {
+            pad_movie_input(&s_movie, pad, &in);
+            movie_to_report(&in, out);
+        }
+    }
+    if (s_rec_file && pad < PAD_MOVIE_PADS) {
+        PadMovieInput in;
+        report_to_movie(out, &in);
+        movie_record(pad, frame, &in);
+    }
+}
+
+/* Xbox XINPUT_GAMEPAD: wButtons, bAnalogButtons[8], sThumbLX LY RX RY. */
+static void gamepad_to_movie(const uint8_t *gp, PadMovieInput *in)
+{
+    int i;
+    in->digital = gp[0];
+    memcpy(in->analog, gp + 2, 8);
+    for (i = 0; i < 4; i++)
+        in->axis[i] = (int16_t)(gp[10 + 2 * i] | (gp[11 + 2 * i] << 8));
+}
+
+static void movie_to_gamepad(const PadMovieInput *in, uint8_t *gp)
+{
+    int i;
+    gp[0] = in->digital;
+    gp[1] = 0;
+    memcpy(gp + 2, in->analog, 8);
+    for (i = 0; i < 4; i++) {
+        gp[10 + 2 * i] = (uint8_t)((uint16_t)in->axis[i] & 0xFF);
+        gp[11 + 2 * i] = (uint8_t)((uint16_t)in->axis[i] >> 8);
+    }
+}
+
+int usb_gamepad_title_read(int pad, uint8_t *gp, uint32_t *packet)
+{
+    static PadMovieInput last[PAD_MOVIE_PADS];
+    static uint32_t moved[PAD_MOVIE_PADS];
+    PadMovieInput in;
+
+    if (!movie_reads_clock() || pad < 0 || pad >= PAD_MOVIE_PADS)
+        return 0;
+    if (!s_movie_init)
+        movie_init();
+    if (!s_movie_on && !s_rec_file)
+        return 0;
+    if (pad == 0)
+        s_title_reads++;
+    if (s_movie_on) {
+        PadMovieHooks h = { movie_sync, movie_event, NULL };
+        if (pad_movie_step(&s_movie, movie_frame(), &h) == PAD_MOVIE_DONE) {
+            s_movie_on = 0;
+            return 0;
+        }
+        pad_movie_input(&s_movie, pad, &in);
+        movie_to_gamepad(&in, gp);
+        /* A title may skip a state whose packet number has not moved. */
+        if (memcmp(&in, &last[pad], sizeof in) != 0) {
+            last[pad] = in;
+            moved[pad]++;
+        }
+        if (packet)
+            *packet += moved[pad];
+        return 1;
+    }
+    gamepad_to_movie(gp, &in);
+    movie_record(pad, movie_frame(), &in);
+    return 0;
 }
 
 int usb_gamepad_report(int pad, uint8_t *out, int max)
