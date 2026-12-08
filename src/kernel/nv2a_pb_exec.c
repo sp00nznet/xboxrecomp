@@ -273,6 +273,8 @@ typedef struct {
     uint32_t border;                    /* SET_TEXTURE_BORDER_COLOR      */
     int      border_color;              /* FORMAT: BORDER reads `border` */
     int      cube;                      /* FORMAT: six faces, not one    */
+    float    bump[6];                   /* SET_TEXTURE_SET_BUMP_ENV_MAT
+                                         * m00 m01 m10 m11, _SCALE, _OFFSET */
     int      valid;
 } Texture;
 
@@ -2708,9 +2710,10 @@ static void rc_shadow(const Texture *t, float u, float v, float ref,
 }
 
 /* What texture stage `st` contributes, by its SHADER_STAGE_PROGRAM mode
- * (xemu psh.c). Returns 0 when a clip-plane stage kills the pixel. */
+ * (xemu psh.c). `prev` is the stage before's result, NULL for stage 0.
+ * Returns 0 when a clip-plane stage kills the pixel. */
 static int rc_stage_fetch(int st, const float c[4], const float *cx,
-                          const float *cy, float out[4])
+                          const float *cy, const float *prev, float out[4])
 {
     const Texture *t = &s_gpu.texs[st];
     uint32_t mode = (s_gpu.rc.stage_program >> (st * 5)) & 0x1F, j;
@@ -2768,9 +2771,35 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
                 return 0;
         }
         return 1;
+    case 6: case 7: {                             /* BUMPENVMAP, _LUMINANCE */
+        /* The stage before's texel is a signed (du, dv) in its blue and green
+         * bytes: V8U8 and X8L8V8U8 are the bytes of G8B8 and X8R8G8B8, read
+         * as two's complement. The stage's matrix turns it into an offset
+         * of this stage's coordinates; mode 7 then scales the colour by
+         * SCALE * L + OFFSET, L the stage before's red byte. */
+        float d[2], u = c[0] / q, v = c[1] / q;
+        if (!prev) {
+            out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
+            return 1;
+        }
+        for (j = 0; j < 2; j++) {
+            float b = floorf(prev[2 - j] * 255.0f + 0.5f);
+            d[j] = (b >= 128.0f ? b - 256.0f : b) / 127.0f;
+        }
+        u += t->bump[0] * d[0] + t->bump[2] * d[1];
+        v += t->bump[1] * d[0] + t->bump[3] * d[1];
+        rc_texel(t, 0, u, v, NULL, out);
+        if (mode == 7) {
+            float l = t->bump[4] * prev[0] + t->bump[5];
+            l = l < 0.0f ? 0.0f : (l > 1.0f ? 1.0f : l);
+            for (j = 0; j < 3; j++)
+                out[j] *= l;
+        }
+        return 1;
+    }
     default:
-        /* ponytail: bump-env and dot-product modes read zero; they are water
-         * and bump effects -- add them when a title's look depends on one. */
+        /* ponytail: dot-product modes read zero; they are bump effects --
+         * add them when a title's look depends on one. */
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return 1;
     }
@@ -2951,9 +2980,9 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                                 float tcx[4], tcy[4];
                                 xf_tc_step(T, st, l0, l1, l2, 0, tcx);
                                 xf_tc_step(T, st, l0, l1, l2, 1, tcy);
-                                keep = rc_stage_fetch(st, tc, tcx, tcy, t[st]);
+                                keep = rc_stage_fetch(st, tc, tcx, tcy, st ? t[st - 1] : NULL, t[st]);
                             } else {
-                                keep = rc_stage_fetch(st, tc, NULL, NULL, t[st]);
+                                keep = rc_stage_fetch(st, tc, NULL, NULL, st ? t[st - 1] : NULL, t[st]);
                             }
                         }
                         if (!keep)
@@ -4347,6 +4376,11 @@ static void tex_stage_method(uint32_t method, uint32_t param)
         break;
     case 0x1B24:                                  /* SET_TEXTURE_BORDER_COLOR */
         t->border = param;
+        break;
+    case 0x1B28: case 0x1B2C: case 0x1B30: case 0x1B34: /* SET_TEXTURE_SET_BUMP_ENV_MAT */
+    case 0x1B38:                                  /* SET_TEXTURE_SET_BUMP_ENV_SCALE */
+    case 0x1B3C:                                  /* SET_TEXTURE_SET_BUMP_ENV_OFFSET */
+        memcpy(&t->bump[(reg - 0x1B28) / 4], &param, 4);
         break;
     default:
         break;
