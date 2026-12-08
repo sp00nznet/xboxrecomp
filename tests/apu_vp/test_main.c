@@ -24,6 +24,8 @@
  *     reachable took every trap, and the idle voices after it never got one.
  *   - active_self_link_*: the walk ended at an active voice linked to
  *     itself, so the voices behind it were never reached or trapped.
+ *   - lost_chain_*: voices cut off from their list stayed out for good, or
+ *     went back one by one in handle order (RECOMP_APU_ORPHANS).
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -561,6 +563,48 @@ static void active_self_link_frees_the_rest(void)
           "voice 7 still links to voice 3, which DirectSound took out");
 }
 
+/* 2D list 0x10 -> 0x2C -> 0x2B -> 0x2A, all active. Then 0x10 stops
+ * pointing at 0x2C (DirectSound unlinked by its own order and wrote the
+ * wrong voice's link): 0x2C, 0x2B and 0x2A are in no list, so they are
+ * never processed again. They must go back after the end of the list,
+ * whole and in their own order, not one by one in handle order. */
+static void lost_chain_goes_back_whole(void)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    static const uint16_t chain[4] = { 0x10, 0x2C, 0x2B, 0x2A };
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    vp_orphans_reset();
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_VPSGEADDR] = SGE_BASE;
+    d.regs[NV_PAPU_TVL2D] = chain[0];
+    d.regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    d.vp.idle_trap_last = 0xFFFF;
+    for (int i = 0; i < 4; i++) {
+        voice_set_mask(&d, chain[i], NV_PAVS_VOICE_TAR_PITCH_LINK,
+                       NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                       i < 3 ? chain[i + 1] : 0xFFFF);
+        voice_set_mask(&d, chain[i], NV_PAVS_VOICE_PAR_STATE,
+                       NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE, 1);
+        voice_set_mask(&d, chain[i], NV_PAVS_VOICE_PAR_STATE,
+                       NV_PAVS_VOICE_PAR_STATE_PAUSED, 1);
+    }
+    mcpx_apu_vp_frame(&d, mixbins);                 /* the walk sees all four */
+
+    voice_set_mask(&d, 0x10, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, 0xFFFF);
+    for (int f = 0; f < 4; f++)
+        mcpx_apu_vp_frame(&d, mixbins);
+    for (int i = 0; i < 3; i++)
+        CHECK(vp_link(&d, chain[i]) == chain[i + 1],
+              "voice 0x%X links to 0x%X, expected 0x%X: the lost chain did not go"
+              " back whole", chain[i], vp_link(&d, chain[i]), chain[i + 1]);
+    CHECK(vp_link(&d, 0x2A) == 0xFFFF, "the list does not end at 0x2A");
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -577,6 +621,7 @@ int main(void)
     fe_methods_wait_while_trapped();
     self_linked_idle_voice_is_cut_out();
     active_self_link_frees_the_rest();
+    lost_chain_goes_back_whole();
 
     free(s_ram);
     if (s_failures) {
@@ -591,6 +636,7 @@ int main(void)
          "a stream voice passes through an empty segment list; "
          "methods wait while the front end is trapped; "
          "a self-linked idle voice is cut out of its list; "
-         "an active voice DirectSound took out frees the voices behind it.");
+         "an active voice DirectSound took out frees the voices behind it; "
+         "a chain cut off from its list goes back whole.");
     return 0;
 }
