@@ -1155,6 +1155,14 @@ static uint32_t linear_twin(uint32_t fmt)
     case 0x06: return 0x12;                /* A8R8G8B8  -> LIN_A8R8G8B8  */
     case 0x07: return 0x1E;                /* X8R8G8B8  -> LIN_X8R8G8B8  */
     case 0x19: return 0x1F;                /* A8        -> LIN_A8        */
+    /* Signed bump formats: the bytes of the colour format they share a
+     * layout with, read as two's complement by the bump stage. */
+    case 0x08: return 0x1E;                /* X8L8V8U8  -> X8R8G8B8 bytes */
+    case 0x0D: return 0x12;                /* Q8W8V8U8  -> A8R8G8B8 bytes */
+    case 0x09: return 0x18;                /* L6V5U5    -> LIN_L6V5U5    */
+    case 0x0A: return 0x15;                /* V8U8      -> LIN_V8U8      */
+    case 0x28: return 0x15;                /* G8B8      -> LIN_V8U8      */
+    case 0x17: return 0x15;                /* LIN_G8B8  -> LIN_V8U8      */
     default:   return fmt;                 /* already linear, or unhandled */
     }
 }
@@ -1243,8 +1251,26 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
         *argb = ((const uint32_t *)p)[u];
         return 1;
     case 0x1E:                                      /* LIN_X8R8G8B8 */
+    case 0x14:                                      /* LIN_X8L8V8U8: L, V, U in R, G, B */
         *argb = ((const uint32_t *)p)[u] | 0xFF000000u;
         return 1;
+
+    /* Signed bump maps, as the bump stage reads them: U in blue, V in green,
+     * L in red, the signed fields left as raw bits (two's complement bytes). */
+    case 0x15: {                                    /* LIN_V8U8 (= G8B8 bytes) */
+        uint32_t t = ((const uint16_t *)p)[u];
+        *argb = 0xFF000000u | (t & 0xFFFFu);
+        return 1;
+    }
+    case 0x18: {                                    /* LIN_L6V5U5 */
+        /* bit 15-11 U, 10-5 L, 4-0 V (d3d8_resources.c); each signed field
+         * is a byte whose top bit is its sign, as the D3D11 upload makes it. */
+        uint32_t t = ((const uint16_t *)p)[u];
+        uint32_t uu = ((t >> 11) & 0x1Fu) << 3, vv = (t & 0x1Fu) << 3;
+        uint32_t ll = expand((t >> 5) & 0x3Fu, 6);
+        *argb = 0xFF000000u | (ll << 16) | (vv << 8) | uu;
+        return 1;
+    }
 
     /* 8-bit palette index, swizzled. Burnout 3 draws its logo and frontend
      * header art this way; without a case every such quad came out as the

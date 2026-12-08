@@ -114,6 +114,16 @@ static void bump_map(uint32_t word)
         memcpy(s_mem + BUMP_AT + 4u * i, &word, 4);
 }
 
+/* Stage 0 reads the 16x4 16-bit image at BUMP_AT in `fmt`, every texel `word`. */
+static void bump_map16(uint32_t fmt, uint16_t word)
+{
+    uint32_t i;
+    for (i = 0; i < W * H; i++)
+        memcpy(s_mem + BUMP_AT + 2u * i, &word, 2);
+    m(0x1B04, (fmt << 8) | (1u << 16));           /* FORMAT */
+    m(0x1B10, (W * 2u) << 16);                     /* CONTROL1: pitch */
+}
+
 /* A full-surface quad; stage 0's coordinates are the pixel's, stage 1's the
  * pixel's times (su, sv). */
 static void draw_scaled(uint32_t stage_program, float su, float sv)
@@ -228,6 +238,26 @@ int main(void)
     bump(0, 0, 0, 0, 1.5f, 0);                     /* L * SCALE = 1.5 */
     draw(1u | (7u << 5));
     expect("mode 7 above 1", 0, 1.5f);
+
+    /* The signed 16-bit bump formats decode too (they used to read as white,
+     * so the offset was never applied). U = +127 / +15 gives about +1. */
+    bump(4, 0, 0, 0, 0, 0);
+    bump_map16(0x15, 0x007F);                      /* LIN_V8U8: V = 0, U = +127 */
+    draw(1u | (6u << 5));
+    expect("V8U8 du", 4, 1.0f);
+    bump_map16(0x15, 0x8100);                      /* V = -127, U = 0: no du */
+    draw(1u | (6u << 5));
+    expect("V8U8 dv only", 0, 1.0f);
+    bump_map16(0x18, 0x0000u | (15u << 11));       /* LIN_L6V5U5: U = +15 */
+    draw(1u | (6u << 5));
+    {
+        int got = red(0, 1), want;
+        float du = 120.0f / 127.0f;                /* (15 << 3) as a byte */
+        want = ramp((int)(4.0f * du + 0.5f));      /* nearest texel: 3.78 -> 4 */
+        CHECK(got >= want - 1 && got <= want + 1, "L6V5U5 du red %d, want %d",
+              got, want);
+    }
+    texture(0, BUMP_AT);                           /* back to A8R8G8B8 */
 
     /* A swizzled ramp: coordinates 0..1, and so is the offset. */
     texture_swizzled(1, SWZ_AT);
