@@ -11,7 +11,10 @@
  * Stage 1 is a ramp, red = 16 x + 8 at texel x; stage 0 is a flat bump map.
  *   - du = +1, m00 = 4: pixel x reads texel x + 4;
  *   - dv = -1, m10 = -2: the matrix's second row also moves u, by +2;
- *   - mode 7, no offset, L = 255, SCALE 0.5, OFFSET 0: half the ramp.
+ *   - the offset is in the coordinates' own units: texels for these linear
+ *     ramps, normalised for a swizzled one (m00 = 0.25 is 4 of its 16);
+ *   - mode 7, no offset, L = 255, SCALE 0.5, OFFSET 0: half the ramp, alpha
+ *     too; SCALE 1.5 is not clamped to 1 (xemu psh.c; D3D's texbeml).
  *
  * Before, both modes read zero and the stage drew black. */
 #include <stddef.h>
@@ -20,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_backend.h"
+#include "d3d/d3d8_swizzle.h"
 
 #define W 16
 #define H 4
@@ -29,6 +33,8 @@
 #define POS_AT    0x40000u
 #define TC_AT     0x41000u
 #define DIFF_AT   0x42000u
+#define TC1_AT    0x43000u
+#define SWZ_AT    0x44000u
 #define MEM_BYTES 0x50000u
 static uint8_t s_mem[MEM_BYTES];
 
@@ -79,6 +85,18 @@ static void texture(int st, uint32_t at)
     m(0x1B1C + b, ((uint32_t)W << 16) | H);        /* IMAGE_RECT */
 }
 
+/* Stage `st` reads the 16x4 swizzled A8R8G8B8 image at `at`, nearest,
+ * clamped; swizzled textures are addressed 0..1. */
+static void texture_swizzled(int st, uint32_t at)
+{
+    uint32_t b = 0x40u * (uint32_t)st;
+    m(0x1B00 + b, at);                             /* TEXTURE_OFFSET */
+    m(0x1B04 + b, (0x06u << 8) | (1u << 16)        /* FORMAT: A8R8G8B8, */
+                | (4u << 20) | (2u << 24));        /* 2^4 x 2^2 */
+    m(0x1B08 + b, 3u | (3u << 8));                 /* ADDRESS: clamp */
+    m(0x1B14 + b, (1u << 24) | (1u << 16));        /* FILTER: nearest */
+}
+
 /* Stage 1's bump environment: matrix m00 m01 m10 m11, scale, offset. */
 static void bump(float m00, float m01, float m10, float m11, float scale, float offset)
 {
@@ -96,8 +114,9 @@ static void bump_map(uint32_t word)
         memcpy(s_mem + BUMP_AT + 4u * i, &word, 4);
 }
 
-/* A full-surface quad; both stages' coordinates are the pixel's. */
-static void draw(uint32_t stage_program)
+/* A full-surface quad; stage 0's coordinates are the pixel's, stage 1's the
+ * pixel's times (su, sv). */
+static void draw_scaled(uint32_t stage_program, float su, float sv)
 {
     const float c[6][2] = { {0, 0}, {W, 0}, {W, H}, {0, 0}, {W, H}, {0, H} };
     uint32_t i, white = 0xFFFFFFFFu;
@@ -106,8 +125,10 @@ static void draw(uint32_t stage_program)
     m(0x1E70, stage_program);                      /* SHADER_STAGE_PROGRAM */
     for (i = 0; i < 6; i++) {
         float p[3] = { c[i][0], c[i][1], 0.0f }, t[2] = { c[i][0], c[i][1] };
+        float t1[2] = { c[i][0] * su, c[i][1] * sv };
         memcpy(s_mem + POS_AT + 12u * i, p, 12);
         memcpy(s_mem + TC_AT + 8u * i, t, 8);
+        memcpy(s_mem + TC1_AT + 8u * i, t1, 8);
         memcpy(s_mem + DIFF_AT + 4u * i, &white, 4);
     }
     m(0x17FC, 5);                                  /* BEGIN_END: triangles */
@@ -115,11 +136,20 @@ static void draw(uint32_t stage_program)
     m(0x17FC, 0);
 }
 
+static void draw(uint32_t stage_program) { draw_scaled(stage_program, 1.0f, 1.0f); }
+
 static int red(int x, int y)
 {
     uint32_t p;
     memcpy(&p, s_mem + COLOR_AT + 4u * (uint32_t)(y * W + x), 4);
     return (int)((p >> 16) & 0xFFu);
+}
+
+static int alpha(int x, int y)
+{
+    uint32_t p;
+    memcpy(&p, s_mem + COLOR_AT + 4u * (uint32_t)(y * W + x), 4);
+    return (int)(p >> 24);
 }
 
 static int ramp(int x) { return 16 * (x < W - 1 ? x : W - 1) + 8; }
@@ -131,6 +161,7 @@ static void expect(const char *what, int shift, float gain)
     for (y = 0; y < H; y++)
         for (x = 0; x < W; x++) {
             int want = (int)(ramp(x + shift) * gain + 0.5f), got = red(x, y);
+            want = want > 255 ? 255 : want;
             CHECK(got >= want - 1 && got <= want + 1, "%s (%d,%d) red %d, want %d",
                   what, x, y, got, want);
         }
@@ -151,6 +182,7 @@ int main(void)
         for (x = 0; x < W; x++) {
             uint32_t word = 0xFF000000u | ((uint32_t)ramp((int)x) << 16);
             memcpy(s_mem + RAMP_AT + 4u * (y * W + x), &word, 4);
+            memcpy(s_mem + SWZ_AT + 4u * swizzle_offset(x, y, W, H), &word, 4);
         }
 
     m(0x0208, 0x0008);                             /* SURFACE_FORMAT: A8R8G8B8 */
@@ -165,10 +197,10 @@ int main(void)
     m(0x1720, POS_AT);  m(0x1760, 2 | (3 << 4) | (12 << 8));       /* attr 0: float3 */
     m(0x172C, DIFF_AT); m(0x176C, 0 | (4 << 4) | (4 << 8));        /* attr 3: D3DCOLOR */
     m(0x1744, TC_AT);   m(0x1784, 2 | (2 << 4) | (8 << 8));        /* attr 9: float2 */
-    m(0x1748, TC_AT);   m(0x1788, 2 | (2 << 4) | (8 << 8));        /* attr 10: float2 */
+    m(0x1748, TC1_AT);  m(0x1788, 2 | (2 << 4) | (8 << 8));        /* attr 10: float2 */
     m(0x1E60, 0);                                  /* COMBINER_CONTROL: no general stages */
     m(0x0288, 9u);                                 /* final: D = T1 */
-    m(0x028C, 0x20u << 8);                         /* final alpha: 1 */
+    m(0x028C, 0x19u << 8);                         /* final alpha: T1.a */
     texture(0, BUMP_AT);
     texture(1, RAMP_AT);
 
@@ -190,6 +222,21 @@ int main(void)
     bump(0, 0, 0, 0, 0.5f, 0);
     draw(1u | (7u << 5));
     expect("mode 7", 0, 0.5f);
+    CHECK(alpha(5, 1) >= 127 && alpha(5, 1) <= 129, "mode 7 alpha %d, want 128",
+          alpha(5, 1));
+
+    bump(0, 0, 0, 0, 1.5f, 0);                     /* L * SCALE = 1.5 */
+    draw(1u | (7u << 5));
+    expect("mode 7 above 1", 0, 1.5f);
+
+    /* A swizzled ramp: coordinates 0..1, and so is the offset. */
+    texture_swizzled(1, SWZ_AT);
+    draw_scaled(1u | (1u << 5), 1.0f / W, 1.0f / H);
+    expect("swizzled plain", 0, 1.0f);
+    bump_map(0x0000007Fu);                         /* du = +1, dv = 0 */
+    bump(0.25f, 0, 0, 0, 0, 0);
+    draw_scaled(1u | (6u << 5), 1.0f / W, 1.0f / H);
+    expect("swizzled mode 6 du", 4, 1.0f);
 
     if (!s_fail)
         printf("nv2a bump env: ok\n");

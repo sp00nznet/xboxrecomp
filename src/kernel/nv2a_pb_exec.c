@@ -2775,8 +2775,11 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
         /* The stage before's texel is a signed (du, dv) in its blue and green
          * bytes: V8U8 and X8L8V8U8 are the bytes of G8B8 and X8R8G8B8, read
          * as two's complement. The stage's matrix turns it into an offset
-         * of this stage's coordinates; mode 7 then scales the colour by
-         * SCALE * L + OFFSET, L the stage before's red byte. */
+         * of this stage's coordinates, in their own units: normalised for a
+         * swizzled texture, texels for a linear one, since rc_texel scales
+         * after the offset is added (xemu psh.c: norm(pT.xy + dsdt)). Mode 7
+         * then scales the texel, alpha too, by SCALE * L + OFFSET, L the
+         * stage before's red byte, unclamped (xemu; D3D's texbeml). */
         float d[2], u = c[0] / q, v = c[1] / q;
         if (!prev) {
             out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
@@ -2791,8 +2794,7 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
         rc_texel(t, 0, u, v, NULL, out);
         if (mode == 7) {
             float l = t->bump[4] * prev[0] + t->bump[5];
-            l = l < 0.0f ? 0.0f : (l > 1.0f ? 1.0f : l);
-            for (j = 0; j < 3; j++)
+            for (j = 0; j < 4; j++)
                 out[j] *= l;
         }
         return 1;
