@@ -280,6 +280,17 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
         return 0;                       /* auto-repeat of Alt+Enter */
+    /* With the keyboard as a pad, Alt is a game key (a binding can name
+     * it), and Windows' keyboard menu must not take it: a bare Alt (or F10)
+     * puts the window in menu mode, where the keys that follow go to a menu
+     * this window does not have, and Alt held with another key looks for a
+     * mnemonic, beeping, or opens the system menu on Space. Alt+F4 is
+     * SC_CLOSE, not this, and still closes. */
+    if (m == WM_SYSCOMMAND && (w & 0xFFF0) == SC_KEYMENU) {
+        const char *kb = getenv("RECOMP_KEYBOARD");
+        if (kb && *kb && *kb != '0')
+            return 0;
+    }
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:

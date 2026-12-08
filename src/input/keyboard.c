@@ -18,6 +18,7 @@
  */
 #include "keyboard.h"
 #include "input_map.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -175,22 +176,206 @@ void xbox_InputKeyboardBindings(InputBindings *b)
     }
 }
 
+/* ---- the player's bindings ------------------------------------------------
+ *
+ * The map above is what a port gets when it says nothing. A port can hand
+ * in its own layout (xbox_InputKeyboardSetLayout), and the player can move
+ * any one control with RECOMP_KEY_<CONTROL>, so a settings file or launcher
+ * can rebind keys without a rebuild. A key the player names is taken off
+ * whatever control the layout gave it, so RECOMP_KEY_A=E moves E to A
+ * rather than making E press two buttons.
+ *
+ * Two settings that are not controls ride along: "walk", keys that hold the
+ * keyboard's left stick at "walk_scale" of full throw (keys only ever give
+ * full deflection, and some titles run at full and walk below it), and
+ * "diagonal", full or round (input_map.h). */
+
+#define WALK_SLOT INPUT_CONTROL_COUNT          /* bindings slot for walk */
+
+static struct {
+    InputBindings b;
+    uint8_t walk[INPUT_BINDINGS_PER_CONTROL];
+    uint8_t walk_n;
+    float   walk_scale;
+} s_active;
+static volatile int s_active_ready;
+static const char *const *s_layout;            /* "name=keys" pairs, or NULL */
+
+static void control_env_name(const char *control, char *buf, size_t size)
+{
+    int n = snprintf(buf, size, "RECOMP_KEY_%s", control);
+    for (int i = 11; i < n && (size_t)i < size; i++)
+        if (buf[i] >= 'a' && buf[i] <= 'z')
+            buf[i] = (char)(buf[i] - 'a' + 'A');
+}
+
+/* One setting: a control, "walk", "walk_scale" or "diagonal". Returns the
+ * control (WALK_SLOT for walk) whose keys it set, or -1. */
+static int apply_setting(const char *name, const char *value, const char *from)
+{
+    int c = xbox_InputMap_ControlFromName(name);
+    int bad;
+
+    if (!strcmp(name, "walk_scale")) {
+        float f = (float)atof(value);
+        if (f > 0.0f && f <= 1.0f)
+            s_active.walk_scale = f;
+        else
+            fprintf(stderr, "  [KEY] %s: walk_scale %s is not in (0, 1]\n", from, value);
+        return -1;
+    }
+    if (!strcmp(name, "diagonal")) {
+        if (!strcmp(value, "round"))
+            s_active.b.diagonal = INPUT_DIAGONAL_ROUND;
+        else if (!strcmp(value, "full"))
+            s_active.b.diagonal = INPUT_DIAGONAL_FULL;
+        else
+            fprintf(stderr, "  [KEY] %s: diagonal %s is not round or full\n", from, value);
+        return -1;
+    }
+    if (!strcmp(name, "walk")) {
+        InputBindings tmp;
+        memset(&tmp, 0, sizeof tmp);
+        bad = xbox_InputMap_BindingsParse(&tmp, 0, value);
+        memcpy(s_active.walk, tmp.key[0], sizeof s_active.walk);
+        s_active.walk_n = tmp.count[0];
+        c = WALK_SLOT;
+    } else if (c >= 0) {
+        bad = xbox_InputMap_BindingsParse(&s_active.b, c, value);
+    } else {
+        fprintf(stderr, "  [KEY] %s: no control called %s\n", from, name);
+        return -1;
+    }
+    if (bad > 0)
+        fprintf(stderr, "  [KEY] %s: %d of the keys in \"%s\" were not used "
+                "(unknown name, or more than %d)\n", from, bad, value,
+                INPUT_BINDINGS_PER_CONTROL);
+    return c;
+}
+
+static uint8_t *slot_keys(int c, uint8_t **count)
+{
+    if (c == WALK_SLOT) { *count = &s_active.walk_n; return s_active.walk; }
+    *count = &s_active.b.count[c];
+    return s_active.b.key[c];
+}
+
+static void build_active(void)
+{
+    int moved[INPUT_CONTROL_COUNT + 1] = { 0 };
+    char env[64];
+
+    memset(&s_active, 0, sizeof s_active);
+    s_active.walk_scale = 0.5f;
+    if (s_layout) {
+        s_active.b.diagonal = INPUT_DIAGONAL_FULL;
+        for (const char *const *p = s_layout; *p; p++) {
+            char name[32];
+            const char *eq = strchr(*p, '=');
+            size_t n = eq ? (size_t)(eq - *p) : 0;
+            if (!eq || n >= sizeof name)
+                continue;
+            memcpy(name, *p, n);
+            name[n] = 0;
+            apply_setting(name, eq + 1, "layout");
+        }
+    } else {
+        xbox_InputKeyboardBindings(&s_active.b);
+    }
+
+    /* The player's, over the layout. */
+    for (int c = 0; c <= WALK_SLOT; c++) {
+        const char *name = c == WALK_SLOT ? "walk" : xbox_InputMap_ControlName(c);
+        const char *v;
+        control_env_name(name, env, sizeof env);
+        v = getenv(env);
+        if (v && *v)
+            moved[c] = apply_setting(name, v, env) == c;
+    }
+    {
+        const char *v = getenv("RECOMP_KEY_WALK_SCALE");
+        if (v && *v) apply_setting("walk_scale", v, "RECOMP_KEY_WALK_SCALE");
+        v = getenv("RECOMP_KEY_DIAGONAL");
+        if (v && *v) apply_setting("diagonal", v, "RECOMP_KEY_DIAGONAL");
+    }
+
+    /* A key the player gave a control leaves the controls they did not. */
+    for (int c = 0; c <= WALK_SLOT; c++) {
+        uint8_t *cn, *ck;
+        if (!moved[c])
+            continue;
+        ck = slot_keys(c, &cn);
+        for (int i = 0; i < *cn; i++)
+            for (int o = 0; o <= WALK_SLOT; o++) {
+                uint8_t *on, *ok;
+                if (moved[o])
+                    continue;
+                ok = slot_keys(o, &on);
+                for (int j = 0; j < *on; j++)
+                    if (ok[j] == ck[i]) {
+                        memmove(ok + j, ok + j + 1, (size_t)(*on - j - 1));
+                        ok[--(*on)] = 0;
+                        j--;
+                    }
+            }
+    }
+
+    if (getenv("RECOMP_KEY_TRACE")) {
+        char buf[96];
+        for (int c = 0; c < INPUT_CONTROL_COUNT; c++)
+            fprintf(stderr, "  [KEY] %s = %s\n", xbox_InputMap_ControlName(c),
+                    xbox_InputMap_BindingsFormat(&s_active.b, c, buf, sizeof buf));
+        fprintf(stderr, "  [KEY] walk: %d key(s) at %.2f; diagonal %s\n",
+                s_active.walk_n, s_active.walk_scale,
+                s_active.b.diagonal == INPUT_DIAGONAL_ROUND ? "round" : "full");
+    }
+    s_active_ready = 1;
+}
+
+void xbox_InputKeyboardSetLayout(const char *const *pairs)
+{
+    s_layout = pairs;
+    build_active();
+}
+
+void xbox_InputKeyboardReload(void)
+{
+    build_active();
+}
+
+void xbox_InputKeyboardActiveBindings(InputBindings *b)
+{
+    if (!s_active_ready)
+        build_active();
+    *b = s_active.b;
+}
+
 void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
 {
     static DWORD packet;
-    InputBindings b;
     uint8_t down[INPUT_KEY_COUNT];
 
     /* One snapshot of the table, so a poll sees one set of keys. */
     for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
         down[vk] = s_key_down[vk];
-    xbox_InputKeyboardBindings(&b);
+    if (!s_active_ready)
+        build_active();
 
     memset(out, 0, sizeof *out);
     /* Buttons set their bit, analog keys read 255 (a title that reads
      * these as a pressure never sees a press if they are 1), stick keys
      * are full deflection and opposite keys cancel. */
-    xbox_InputMap_KeysResolve(&b, down, &out->Gamepad);
+    xbox_InputMap_KeysResolve(&s_active.b, down, &out->Gamepad);
+
+    /* Walk: the keyboard's left stick at part throw while a walk key is
+     * held. Only the keyboard's own stick; a pad merged later is not
+     * touched. */
+    for (int i = 0; i < s_active.walk_n; i++)
+        if (down[s_active.walk[i]]) {
+            out->Gamepad.sThumbLX = (SHORT)(out->Gamepad.sThumbLX * s_active.walk_scale);
+            out->Gamepad.sThumbLY = (SHORT)(out->Gamepad.sThumbLY * s_active.walk_scale);
+            break;
+        }
 
     /* The title's input layer looks for button edges, so the packet number
      * has to move whenever the state does or a press is never noticed. */
