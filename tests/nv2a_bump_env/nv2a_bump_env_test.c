@@ -238,6 +238,23 @@ int main(void)
     draw_scaled(1u | (6u << 5), 1.0f / W, 1.0f / H);
     expect("swizzled mode 6 du", 4, 1.0f);
 
+    /* Stage 2 bumps by stage 0's texel when OTHER_STAGE_INPUT says so (bits
+     * 16-17), not by stage 1's, which is flat here: before, it read stage 1. */
+    texture(1, COLOR_AT + 0x8000u);                /* stage 1: a flat, zero map */
+    memset(s_mem + COLOR_AT + 0x8000u, 0, 4u * W * H);
+    texture(2, RAMP_AT);
+    m(0x1748 + 4, TC1_AT);  m(0x1788 + 4, 2 | (2 << 4) | (8 << 8)); /* attr 11 */
+    mf(0x1B28 + 0x80, 4); mf(0x1B2C + 0x80, 0); mf(0x1B30 + 0x80, 0); mf(0x1B34 + 0x80, 0);
+    m(0x0288, 0xAu);                               /* final: D = T2 */
+    m(0x028C, 0x1Au << 8);                         /* final alpha: T2.a */
+    bump_map(0x0000007Fu);                         /* stage 0: du = +1 */
+    m(0x1E78, 0);                                  /* stage 2 input: stage 0 */
+    draw(1u | (1u << 5) | (6u << 10));
+    expect("stage 2 reads stage 0", 4, 1.0f);
+    m(0x1E78, 1u << 16);                           /* stage 2 input: stage 1 (flat) */
+    draw(1u | (1u << 5) | (6u << 10));
+    expect("stage 2 reads stage 1", 0, 1.0f);
+
     if (!s_fail)
         printf("nv2a bump env: ok\n");
     return s_fail ? 1 : 0;

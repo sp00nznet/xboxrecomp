@@ -2709,6 +2709,16 @@ static void rc_shadow(const Texture *t, float u, float v, float ref,
         out[j] = r;
 }
 
+/* The stage whose result stage `st` takes as its input (xemu input_tex):
+ * stage 1 always reads stage 0; stages 2 and 3 are wired by
+ * SET_SHADER_OTHER_STAGE_INPUT, bits 16-17 and 20-21. */
+static int rc_input_stage(int st)
+{
+    uint32_t v = s_gpu.rc.other_stage_input;
+    int in = st == 2 ? (int)((v >> 16) & 3) : st == 3 ? (int)((v >> 20) & 3) : 0;
+    return st && in < st ? in : -1;   /* only an earlier stage has a result */
+}
+
 /* What texture stage `st` contributes, by its SHADER_STAGE_PROGRAM mode
  * (xemu psh.c). `prev` is the stage before's result, NULL for stage 0.
  * Returns 0 when a clip-plane stage kills the pixel. */
@@ -2982,9 +2992,9 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                                 float tcx[4], tcy[4];
                                 xf_tc_step(T, st, l0, l1, l2, 0, tcx);
                                 xf_tc_step(T, st, l0, l1, l2, 1, tcy);
-                                keep = rc_stage_fetch(st, tc, tcx, tcy, st ? t[st - 1] : NULL, t[st]);
+                                keep = rc_stage_fetch(st, tc, tcx, tcy, rc_input_stage(st) >= 0 ? t[rc_input_stage(st)] : NULL, t[st]);
                             } else {
-                                keep = rc_stage_fetch(st, tc, NULL, NULL, st ? t[st - 1] : NULL, t[st]);
+                                keep = rc_stage_fetch(st, tc, NULL, NULL, rc_input_stage(st) >= 0 ? t[rc_input_stage(st)] : NULL, t[st]);
                             }
                         }
                         if (!keep)
@@ -4711,6 +4721,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.rc_seen = 1;
         break;
     case 0x1E70: s_gpu.rc.stage_program = param; break;
+    case 0x1E78: s_gpu.rc.other_stage_input = param; break; /* SHADER_OTHER_STAGE_INPUT */
     case 0x17F8: s_gpu.clip_plane_mode = param; break;
 
     /* Alpha test and fog. */
