@@ -188,6 +188,22 @@ depth in the top 24 bits and 0 for the stencil, which is not kept. Float depths 
 map drawn into a w-buffer (`SET_CONTROL0`'s `Z_PERSPECTIVE_ENABLE`) holds
 other numbers than the hardware's. `tests/nv2a_shadow_map` checks it.
 
+## Bump Environment Maps
+
+Stage programs `BUMPENVMAP` (6) and `BUMPENVMAP_LUMINANCE` (7) read the
+stage before's texel as a signed (du, dv) from its blue and green bytes:
+`V8U8` and `X8L8V8U8` are the bytes of `G8B8` and `X8R8G8B8`, read as two's
+complement over 127. The stage's matrix (`SET_TEXTURE_SET_BUMP_ENV_MAT`,
+0x1B28, m00 m01 m10 m11) moves its coordinates by
+(m00 du + m10 dv, m01 du + m11 dv), in the units the stage is addressed in,
+and the moved coordinate is sampled. Mode 7 then scales the colour by
+`_SCALE` (0x1B38) times the stage before's red byte plus `_OFFSET` (0x1B3C),
+clamped to 0..1. The input is always the stage before
+(`SET_SHADER_OTHER_STAGE_INPUT` is not read), and the moved coordinate is
+sampled without the anisotropic gradient. Titles draw water, heat haze and
+screen blurs this way; before this both modes read zero and drew black.
+`tests/nv2a_bump_env` checks it.
+
 ## Anti-Aliased Surfaces
 
 With multisampling on, the surface is 2× (or 2×2) the logical size, and

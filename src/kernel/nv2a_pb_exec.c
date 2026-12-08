@@ -273,6 +273,8 @@ typedef struct {
     uint32_t border;                    /* SET_TEXTURE_BORDER_COLOR      */
     int      border_color;              /* FORMAT: BORDER reads `border` */
     int      cube;                      /* FORMAT: six faces, not one    */
+    float    bump[6];                   /* SET_TEXTURE_SET_BUMP_ENV_MAT
+                                         * m00 m01 m10 m11, _SCALE, _OFFSET */
     int      valid;
 } Texture;
 
@@ -1153,6 +1155,14 @@ static uint32_t linear_twin(uint32_t fmt)
     case 0x06: return 0x12;                /* A8R8G8B8  -> LIN_A8R8G8B8  */
     case 0x07: return 0x1E;                /* X8R8G8B8  -> LIN_X8R8G8B8  */
     case 0x19: return 0x1F;                /* A8        -> LIN_A8        */
+    /* Signed bump formats: the bytes of the colour format they share a
+     * layout with, read as two's complement by the bump stage. */
+    case 0x08: return 0x1E;                /* X8L8V8U8  -> X8R8G8B8 bytes */
+    case 0x0D: return 0x12;                /* Q8W8V8U8  -> A8R8G8B8 bytes */
+    case 0x09: return 0x18;                /* L6V5U5    -> LIN_L6V5U5    */
+    case 0x0A: return 0x15;                /* V8U8      -> LIN_V8U8      */
+    case 0x28: return 0x15;                /* G8B8      -> LIN_V8U8      */
+    case 0x17: return 0x15;                /* LIN_G8B8  -> LIN_V8U8      */
     default:   return fmt;                 /* already linear, or unhandled */
     }
 }
@@ -1241,8 +1251,26 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
         *argb = ((const uint32_t *)p)[u];
         return 1;
     case 0x1E:                                      /* LIN_X8R8G8B8 */
+    case 0x14:                                      /* LIN_X8L8V8U8: L, V, U in R, G, B */
         *argb = ((const uint32_t *)p)[u] | 0xFF000000u;
         return 1;
+
+    /* Signed bump maps, as the bump stage reads them: U in blue, V in green,
+     * L in red, the signed fields left as raw bits (two's complement bytes). */
+    case 0x15: {                                    /* LIN_V8U8 (= G8B8 bytes) */
+        uint32_t t = ((const uint16_t *)p)[u];
+        *argb = 0xFF000000u | (t & 0xFFFFu);
+        return 1;
+    }
+    case 0x18: {                                    /* LIN_L6V5U5 */
+        /* bit 15-11 U, 10-5 L, 4-0 V (d3d8_resources.c); each signed field
+         * is a byte whose top bit is its sign, as the D3D11 upload makes it. */
+        uint32_t t = ((const uint16_t *)p)[u];
+        uint32_t uu = ((t >> 11) & 0x1Fu) << 3, vv = (t & 0x1Fu) << 3;
+        uint32_t ll = expand((t >> 5) & 0x3Fu, 6);
+        *argb = 0xFF000000u | (ll << 16) | (vv << 8) | uu;
+        return 1;
+    }
 
     /* 8-bit palette index, swizzled. Burnout 3 draws its logo and frontend
      * header art this way; without a case every such quad came out as the
@@ -2707,10 +2735,21 @@ static void rc_shadow(const Texture *t, float u, float v, float ref,
         out[j] = r;
 }
 
+/* The stage whose result stage `st` takes as its input (xemu input_tex):
+ * stage 1 always reads stage 0; stages 2 and 3 are wired by
+ * SET_SHADER_OTHER_STAGE_INPUT, bits 16-17 and 20-21. */
+static int rc_input_stage(int st)
+{
+    uint32_t v = s_gpu.rc.other_stage_input;
+    int in = st == 2 ? (int)((v >> 16) & 3) : st == 3 ? (int)((v >> 20) & 3) : 0;
+    return st && in < st ? in : -1;   /* only an earlier stage has a result */
+}
+
 /* What texture stage `st` contributes, by its SHADER_STAGE_PROGRAM mode
- * (xemu psh.c). Returns 0 when a clip-plane stage kills the pixel. */
+ * (xemu psh.c). `prev` is the stage before's result, NULL for stage 0.
+ * Returns 0 when a clip-plane stage kills the pixel. */
 static int rc_stage_fetch(int st, const float c[4], const float *cx,
-                          const float *cy, float out[4])
+                          const float *cy, const float *prev, float out[4])
 {
     const Texture *t = &s_gpu.texs[st];
     uint32_t mode = (s_gpu.rc.stage_program >> (st * 5)) & 0x1F, j;
@@ -2768,9 +2807,37 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
                 return 0;
         }
         return 1;
+    case 6: case 7: {                             /* BUMPENVMAP, _LUMINANCE */
+        /* The stage before's texel is a signed (du, dv) in its blue and green
+         * bytes: V8U8 and X8L8V8U8 are the bytes of G8B8 and X8R8G8B8, read
+         * as two's complement. The stage's matrix turns it into an offset
+         * of this stage's coordinates, in their own units: normalised for a
+         * swizzled texture, texels for a linear one, since rc_texel scales
+         * after the offset is added (xemu psh.c: norm(pT.xy + dsdt)). Mode 7
+         * then scales the texel, alpha too, by SCALE * L + OFFSET, L the
+         * stage before's red byte, unclamped (xemu; D3D's texbeml). */
+        float d[2], u = c[0] / q, v = c[1] / q;
+        if (!prev) {
+            out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
+            return 1;
+        }
+        for (j = 0; j < 2; j++) {
+            float b = floorf(prev[2 - j] * 255.0f + 0.5f);
+            d[j] = (b >= 128.0f ? b - 256.0f : b) / 127.0f;
+        }
+        u += t->bump[0] * d[0] + t->bump[2] * d[1];
+        v += t->bump[1] * d[0] + t->bump[3] * d[1];
+        rc_texel(t, 0, u, v, NULL, out);
+        if (mode == 7) {
+            float l = t->bump[4] * prev[0] + t->bump[5];
+            for (j = 0; j < 4; j++)
+                out[j] *= l;
+        }
+        return 1;
+    }
     default:
-        /* ponytail: bump-env and dot-product modes read zero; they are water
-         * and bump effects -- add them when a title's look depends on one. */
+        /* ponytail: dot-product modes read zero; they are bump effects --
+         * add them when a title's look depends on one. */
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return 1;
     }
@@ -2951,9 +3018,9 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                                 float tcx[4], tcy[4];
                                 xf_tc_step(T, st, l0, l1, l2, 0, tcx);
                                 xf_tc_step(T, st, l0, l1, l2, 1, tcy);
-                                keep = rc_stage_fetch(st, tc, tcx, tcy, t[st]);
+                                keep = rc_stage_fetch(st, tc, tcx, tcy, rc_input_stage(st) >= 0 ? t[rc_input_stage(st)] : NULL, t[st]);
                             } else {
-                                keep = rc_stage_fetch(st, tc, NULL, NULL, t[st]);
+                                keep = rc_stage_fetch(st, tc, NULL, NULL, rc_input_stage(st) >= 0 ? t[rc_input_stage(st)] : NULL, t[st]);
                             }
                         }
                         if (!keep)
@@ -4348,6 +4415,11 @@ static void tex_stage_method(uint32_t method, uint32_t param)
     case 0x1B24:                                  /* SET_TEXTURE_BORDER_COLOR */
         t->border = param;
         break;
+    case 0x1B28: case 0x1B2C: case 0x1B30: case 0x1B34: /* SET_TEXTURE_SET_BUMP_ENV_MAT */
+    case 0x1B38:                                  /* SET_TEXTURE_SET_BUMP_ENV_SCALE */
+    case 0x1B3C:                                  /* SET_TEXTURE_SET_BUMP_ENV_OFFSET */
+        memcpy(&t->bump[(reg - 0x1B28) / 4], &param, 4);
+        break;
     default:
         break;
     }
@@ -4675,6 +4747,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.rc_seen = 1;
         break;
     case 0x1E70: s_gpu.rc.stage_program = param; break;
+    case 0x1E78: s_gpu.rc.other_stage_input = param; break; /* SHADER_OTHER_STAGE_INPUT */
     case 0x17F8: s_gpu.clip_plane_mode = param; break;
 
     /* Alpha test and fog. */
