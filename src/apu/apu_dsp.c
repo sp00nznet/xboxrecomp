@@ -114,6 +114,29 @@ static int mcpx_apu_mixdown_all(void)
     return on;
 }
 
+/* LEAVE THE EFFECT SENDS OUT OF THE DRY MIXDOWN.
+ *
+ * DirectSound's mixbins 10 and up are not speakers: 10 is the I3DL2 reverb
+ * send and 11..30 are FXSEND0..19 (DSMIXBIN_I3DL2 0x400, DSMIXBIN_FXSEND_MASK
+ * 0x7FFFF800). On hardware the GP's effects image reads them and returns
+ * only its processed output. A 3D voice reaches bin 10 as a copy of its dry
+ * signal, so summing bin 10 plays that voice twice, and on the left only.
+ *
+ * Default ON (sends are mixed, as before). RECOMP_APU_MIXDOWN_SENDS=0 leaves
+ * them out. Not the default because the GP is a stub: a title that routes a
+ * voice to an FX send and nowhere else would lose that voice. */
+#define MCPX_FIRST_SEND_MIXBIN 10
+
+static int mcpx_apu_mixdown_sends(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_MIXDOWN_SENDS");
+        on = (e && *e) ? (atoi(e) != 0) : 1;
+    }
+    return on;
+}
+
 /* GPRST (GP region + 0xFFFC): the GP runs only with both reset bits set, as
  * in xemu's gp_write. Nothing else models the GP, so this is kept for the
  * =auto ack alone. Before the first write the GP counts as running: a title
@@ -279,9 +302,15 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
              * mixdown that stops discarding audio. */
             float left, right;
             if (mcpx_apu_mixdown_all()) {
+                /* Measured on JSRF (one 135 s run): its effects sit in bins
+                 * 6 and 7 at equal level and in bin 10 at exactly -6.0 dB,
+                 * with nothing in 2..5 or 8..9. Summing bin 10 made every
+                 * effect 1.5x louder on the left. */
+                const int nbins = mcpx_apu_mixdown_sends()
+                                      ? NUM_MIXBINS : MCPX_FIRST_SEND_MIXBIN;
                 left = 0.0f;
                 right = 0.0f;
-                for (int b = 0; b < NUM_MIXBINS; ++b) {
+                for (int b = 0; b < nbins; ++b) {
                     if (b & 1) right += mixbins[b][i];
                     else       left  += mixbins[b][i];
                 }
