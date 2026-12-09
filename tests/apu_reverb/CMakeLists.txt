@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(apu_reverb_test C)
+set(CMAKE_C_STANDARD 11)
+# The model is self-contained: build it alone, without the runtime.
+add_executable(apu_reverb_test test_main.c ../../src/apu/apu_reverb.c)
+target_include_directories(apu_reverb_test PRIVATE ../../src/apu)
+if(NOT MSVC)
+    target_link_libraries(apu_reverb_test PRIVATE m)
+endif()
+enable_testing()
+add_test(NAME apu_reverb COMMAND apu_reverb_test)

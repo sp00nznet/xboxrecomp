@@ -3,7 +3,7 @@
 Hardware emulation of the Xbox's MCPX APU (Audio Processing Unit), extracted from [xemu](https://github.com/xemu-project/xemu). The APU is a custom chip with three processors:
 
 - **VP (Voice Processor)** — 256 hardware voices, ADPCM/PCM decode, pitch shifting, envelopes, HRTF 3D audio
-- **GP (Global Processor)** — DSP for global effects (reverb, chorus). Currently **stubbed** — effects bypass.
+- **GP (Global Processor)** — DSP for global effects (reverb, chorus). Currently **stubbed** — effects bypass. `RECOMP_APU_REVERB=1` runs the XDK effects image's I3DL2 reverb on the host instead (`apu_reverb.c`).
 - **EP (Encode Processor)** — DSP for AC3/DTS encoding. Currently **stubbed** — passthrough.
 
 Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
@@ -18,6 +18,7 @@ Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
 | `apu_core.c` | 762 | MMIO handlers, frame thread, waveOut output, test tone |
 | `apu_vp.c` | 1,247 | Voice Processor — decode, resample, mix, envelopes, HRTF |
 | `apu_dsp.c` | 90 | GP/EP stubs (mixbin 0/1 passthrough) |
+| `apu_reverb.c` | 470 | Host model of the effects image's I3DL2 reverb (bin 10 in, bins 6..9 out; MIT) |
 | `apu_mmio_hook.c` | 253 | VEH x86-64 instruction decoder for 0xFE800000+ MMIO |
 | `apu_shim.h` | 431 | QEMU compatibility (threads, atomics, clocks → Win32) |
 | `apu_debug.h` | 104 | Debug logging macros |
