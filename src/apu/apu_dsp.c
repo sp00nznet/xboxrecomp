@@ -26,6 +26,7 @@
 #include "apu_reverb.h"
 #include "fpconv.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -235,7 +236,42 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
             buf[i] = *p;
         }
         apu_reverb_write_words(s_reverb, hdr[0], buf, i);
+        if (apu_reverb_loaded(s_reverb)) {
+            float refl, rev;
+            apu_reverb_gains(s_reverb, &refl, &rev);
+            fprintf(stderr, "[APU] reverb: title set reflections %.3f,"
+                            " reverb %.3f (%s)\n", refl, rev,
+                    refl > 0.0f || rev > 0.0f ? "active" : "silent");
+        }
     }
+}
+
+/* Every 10 s while the reverb is audible: its send and output levels. */
+static void reverb_meter(void)
+{
+    double in_sq, out_sq;
+    unsigned frames;
+    float refl, rev;
+
+    apu_reverb_gains(s_reverb, &refl, &rev);
+    if (refl <= 0.0f && rev <= 0.0f) {
+        apu_reverb_take_levels(s_reverb, &in_sq, &out_sq, &frames);
+        return;
+    }
+    {
+        static unsigned count;
+        if (++count < 15000)              /* 1500 frames a second */
+            return;
+        count = 0;
+    }
+    apu_reverb_take_levels(s_reverb, &in_sq, &out_sq, &frames);
+    if (!frames)
+        return;
+    in_sq /= (double)frames * APU_REVERB_FRAME;
+    out_sq /= (double)frames * APU_REVERB_FRAME;
+    fprintf(stderr, "[APU] reverb: last 10 s: send %.1f dBFS, reverb out"
+                    " %.1f dBFS\n", 10.0 * log10(in_sq + 1e-20),
+            10.0 * log10(out_sq + 1e-20));
 }
 
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
@@ -348,6 +384,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             mixbins[APU_REVERB_OUT_BIN + 2], mixbins[APU_REVERB_OUT_BIN + 3],
         };
         apu_reverb_frame(s_reverb, mixbins[APU_REVERB_IN_BIN], out);
+        reverb_meter();
     }
 
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {

@@ -54,6 +54,16 @@ void apu_reverb_write_words(ApuReverb *r, unsigned first,
 /* 1 once a full state block has been written (the image-load command). */
 int apu_reverb_loaded(const ApuReverb *r);
 
+/* Output gains the title last set, as linear factors: the strongest of the
+ * four reflection gains and the two reverb gains. All 0 = the title turned
+ * the reverb off (I3DL2 levels of -10000 mB). */
+void apu_reverb_gains(const ApuReverb *r, float *reflections, float *reverb);
+
+/* Sums of squares of the input (bin 10) and of the output (all channels)
+ * since the last call, and the frames they cover; resets them. */
+void apu_reverb_take_levels(ApuReverb *r, double *in_sq, double *out_sq,
+                            unsigned *frames);
+
 /* One APU frame: reads in[32] (mixbin 10) and ADDS the reverb into
  * out[0..3] (mixbins 6..9), 32 samples each. Does nothing until loaded. */
 void apu_reverb_frame(ApuReverb *r, const float *in, float *const out[4]);

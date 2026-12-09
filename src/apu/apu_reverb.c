@@ -91,6 +91,9 @@ struct ApuReverb {
     float fade_gain, fade_inc;
 
     float T[NTAPS][N];
+
+    double in_sq, out_sq;    /* level meter, see apu_reverb_take_levels */
+    unsigned meter_frames;
 };
 
 static float frac24(uint32_t w)
@@ -158,6 +161,34 @@ void apu_reverb_write_words(ApuReverb *r, unsigned first,
 int apu_reverb_loaded(const ApuReverb *r)
 {
     return r && r->loaded;
+}
+
+void apu_reverb_gains(const ApuReverb *r, float *reflections, float *reverb)
+{
+    float a = 0.0f, b = 0.0f;
+    int k;
+    for (k = 0; k < 4; k++) {
+        float g = 128.0f * r->f[W_OUT_GAIN + k];
+        if (g < 0) g = -g;
+        if (g > a) a = g;
+    }
+    for (k = 4; k < 6; k++) {
+        float g = 128.0f * r->f[W_OUT_GAIN + k];
+        if (g < 0) g = -g;
+        if (g > b) b = g;
+    }
+    *reflections = a;
+    *reverb = b;
+}
+
+void apu_reverb_take_levels(ApuReverb *r, double *in_sq, double *out_sq,
+                            unsigned *frames)
+{
+    *in_sq = r->in_sq;
+    *out_sq = r->out_sq;
+    *frames = r->meter_frames;
+    r->in_sq = r->out_sq = 0.0;
+    r->meter_frames = 0;
 }
 
 /* Tap k: its line and its delay in bytes, from the current words. */
@@ -449,6 +480,8 @@ void apu_reverb_frame(ApuReverb *r, const float *in, float *const out[4])
     }
     for (c = 0; c < nch; c++) {
         float *o = out[c];
+        for (j = 0; j < N; j++)
+            r->out_sq += 2.0 * (double)y[c][j] * y[c][j];
         if (!o)
             continue;
         for (j = 0; j < N; j++) {
@@ -456,6 +489,9 @@ void apu_reverb_frame(ApuReverb *r, const float *in, float *const out[4])
             o[2 * j + 1] += y[c][j];
         }
     }
+    for (j = 0; j < IN_N; j++)
+        r->in_sq += (double)in[j] * in[j];
+    r->meter_frames++;
 
     /* write lines, advance */
     {
