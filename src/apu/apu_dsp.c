@@ -23,6 +23,7 @@
  */
 
 #include "apu_state.h"
+#include "apu_reverb.h"
 #include "fpconv.h"
 
 #include <stdlib.h>
@@ -155,6 +156,88 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
     return (uint32_t *)(mcpx_apu_phys(page) + GP_DOORBELL_OFFSET);
 }
 
+/* ── I3DL2 reverb (RECOMP_APU_REVERB=1) ─────────────────────────────────
+ *
+ * The GP is not emulated, so nothing reads mixbin 10 (DSMIXBIN_I3DL2), the
+ * listener reverb's send. With the switch on, apu_reverb.c does the reverb
+ * of the XDK effects image on the host: it watches the same doorbell the ack
+ * clears, checks the program the title loads (command bit 0), takes the
+ * state words the title copies (command bit 1), and each frame adds its
+ * output to bins 6..9 as the GP program does. Any other program leaves it
+ * off. Default off: it changes what every title using the image sounds like.
+ * Pair it with RECOMP_APU_MIXDOWN_SENDS=0, where that exists, so bin 10 is
+ * not also played dry. */
+#define GP_CMD_HEADER 0x800u       /* x:0 dest, x:1 code words, x:2 src, x:3 count */
+
+static ApuReverb *s_reverb;
+static int s_reverb_image_ok;
+
+static int mcpx_apu_reverb_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_REVERB");
+        on = (e && *e) ? (atoi(e) != 0) : 0;
+    }
+    return on;
+}
+
+/* A dword of GP scratch at byte offset off, through the GPSADDR page table;
+ * NULL when that page is not mapped. */
+static const uint32_t *gp_scratch_dword(MCPXAPUState *d, uint32_t off)
+{
+    uint32_t sge = qatomic_read(&d->regs[NV_PAPU_GPSADDR]);
+    uint32_t idx = off >> 12, page;
+
+    if (!sge || (off & 3) || idx > d->regs[NV_PAPU_GPSMAXSGE])
+        return NULL;
+    page = *(const uint32_t *)mcpx_apu_phys(sge + idx * 8);
+    if (!page || (page & 0xFFF))
+        return NULL;
+    return (const uint32_t *)(mcpx_apu_phys(page) + (off & 0xFFF));
+}
+
+static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
+{
+    static uint32_t buf[APU_REVERB_CODE_WORDS > APU_REVERB_WORDS
+                        ? APU_REVERB_CODE_WORDS : APU_REVERB_WORDS];
+    uint32_t hdr[4];
+    unsigned i, n;
+
+    for (i = 0; i < 4; i++) {
+        const uint32_t *p = gp_scratch_dword(d, GP_CMD_HEADER + 4 * i);
+        if (!p)
+            return;
+        hdr[i] = *p & 0xFFFFFF;
+    }
+    if (cmd & 1) {                         /* program load */
+        int ok = 1;
+        for (i = 0; i < APU_REVERB_CODE_WORDS && ok; i++) {
+            const uint32_t *p =
+                gp_scratch_dword(d, 4 * (APU_REVERB_CODE_FIRST + i));
+            if (p) buf[i] = *p; else ok = 0;
+        }
+        ok = ok && apu_reverb_code_matches(buf, APU_REVERB_CODE_WORDS);
+        if (ok != s_reverb_image_ok || !ok)
+            fprintf(stderr, "[APU] reverb: GP program %s\n",
+                    ok ? "is the XDK effects image; I3DL2 reverb on"
+                       : "not recognised; reverb stays off");
+        s_reverb_image_ok = ok;
+    }
+    if ((cmd & 2) && s_reverb_image_ok && hdr[0] < APU_REVERB_WORDS) {
+        n = hdr[3];
+        if (n > APU_REVERB_WORDS - hdr[0])
+            n = APU_REVERB_WORDS - hdr[0];
+        for (i = 0; i < n; i++) {
+            const uint32_t *p = gp_scratch_dword(d, hdr[2] + 4 * i);
+            if (!p)
+                break;
+            buf[i] = *p;
+        }
+        apu_reverb_write_words(s_reverb, hdr[0], buf, i);
+    }
+}
+
 void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
 {
     int i;
@@ -167,6 +250,8 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
         uint32_t *slot = dsp_ack_auto_slot(d);
         if (slot && *slot) {
             static int shown;
+            if (s_reverb)
+                reverb_doorbell(d, *slot);
             if (shown++ < 3)
                 fprintf(stderr, "[APU] DSP doorbell (auto): command 0x%08X"
                                 " acknowledged\n", *slot);
@@ -208,6 +293,13 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     d->gp.realtime = false;
     d->ep.realtime = false;
 
+    apu_reverb_free(s_reverb);
+    s_reverb = mcpx_apu_reverb_on() ? apu_reverb_new() : NULL;
+    s_reverb_image_ok = 0;
+    if (s_reverb)
+        fprintf(stderr, "[APU] reverb: on (RECOMP_APU_REVERB), waiting for"
+                        " the GP program\n");
+
     fprintf(stderr, "[APU] DSP GP/EP initialized (STUBBED - passthrough mode)\n");
 }
 
@@ -218,6 +310,8 @@ void mcpx_apu_dsp_finalize(MCPXAPUState *d)
 {
     free(d->gp.dsp);
     free(d->ep.dsp);
+    apu_reverb_free(s_reverb);
+    s_reverb = NULL;
     d->gp.dsp = NULL;
     d->ep.dsp = NULL;
 }
@@ -247,6 +341,14 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
      */
 
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+
+    if (s_reverb && s_reverb_image_ok && !s_gp_in_reset) {
+        float *const out[APU_REVERB_OUT_CHANNELS] = {
+            mixbins[APU_REVERB_OUT_BIN],     mixbins[APU_REVERB_OUT_BIN + 1],
+            mixbins[APU_REVERB_OUT_BIN + 2], mixbins[APU_REVERB_OUT_BIN + 3],
+        };
+        apu_reverb_frame(s_reverb, mixbins[APU_REVERB_IN_BIN], out);
+    }
 
     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {

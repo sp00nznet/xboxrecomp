@@ -9,6 +9,7 @@ add_library(xbox_apu STATIC
     apu_core.c
     apu_vp.c
     apu_dsp.c
+    apu_reverb.c
     apu_mmio_hook.c
     apu_xaudio2.c
     apu_sdl2.c
