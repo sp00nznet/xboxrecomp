@@ -797,6 +797,9 @@ static int backend_draws(void)
     return s_backend && s_backend->draw;
 }
 
+static void surface_swizzle_update(void);
+static int s_swz_on;
+
 static void current_surface(Nv2aSurface *out)
 {
     out->color_va        = dma_resolve(s_gpu.color_offset);
@@ -806,6 +809,10 @@ static void current_surface(Nv2aSurface *out)
     out->bytes_per_pixel = surface_bpp();
     out->aa_sx           = s_gpu.aa_sx > 1.5f ? 2 : 1;
     out->aa_sy           = s_gpu.aa_sy > 1.5f ? 2 : 1;
+    surface_swizzle_update();
+    out->swizzled        = s_swz_on;
+    out->swz_width       = 1u << ((s_gpu.format >> 16) & 0xF);
+    out->swz_height      = 1u << ((s_gpu.format >> 24) & 0xF);
 }
 
 /* Render state in the NV2A's own values, gathered from what the executor
@@ -831,6 +838,7 @@ static void current_render_state(Nv2aRenderState *r)
     r->zeta_va           = s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0;
     r->depth_min         = reg_f(0x0394);            /* SET_CLIP_MIN */
     r->depth_max         = reg_f(0x0398);            /* SET_CLIP_MAX */
+    r->zeta_format       = (s_gpu.format >> 4) & 0xF;  /* 1 Z16, 2 Z24S8 */
     r->stencil_enable    = s_reg[0x032C / 4];        /* SET_STENCIL_TEST_ENABLE */
     r->stencil_write_mask = s_reg[0x0360 / 4];       /* SET_STENCIL_MASK */
     r->stencil_func      = s_reg[0x0364 / 4];        /* SET_STENCIL_FUNC */
@@ -856,7 +864,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
     s_gpu.texs[0].color  = tex->color;
     s_gpu.texs[0].addr_u = 3;
     s_gpu.texs[0].addr_v = 3;
-    s_gpu.texs[0].palette = 0;          /* ponytail: no palettised formats */
+    s_gpu.texs[0].palette = tex->palette;   /* P8: the CLUT the stage named */
     s_gpu.texs[0].levels = 1;
     s_gpu.texs[0].filter = 0;
     s_gpu.texs[0].cube   = 0;
@@ -879,7 +887,6 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
  * shadow maps per frame and projects them onto the snow. s_swz_* are set with
  * the surface, before the batch's pixels. RECOMP_SWIZZLED_RT=0 writes
  * row-major. */
-static int s_swz_on;
 static uint32_t s_swz_mx, s_swz_my;
 
 static void surface_swizzle_update(void)
@@ -2323,6 +2330,7 @@ static void backend_flush(int textured)
         tex.addr_v = s_gpu.texs[0].addr_v;
         tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
         tex.filter = s_gpu.texs[0].filter;
+        tex.palette = s_gpu.texs[0].palette;
         batch.texture = &tex;
     }
     s_backend->draw(&surf, &batch);

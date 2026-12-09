@@ -38,6 +38,11 @@ typedef struct {
     uint32_t pitch;             /* bytes per row */
     uint32_t bytes_per_pixel;   /* 2 or 4 */
     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
+    /* Swizzled (SURFACE_FORMAT type 2, render-to-texture): pixel (x, y) is
+     * at the Morton offset of a swz_width x swz_height texture (powers of
+     * two), not at row y; pitch does not apply. */
+    uint32_t swizzled;
+    uint32_t swz_width, swz_height;
 } Nv2aSurface;
 
 /* A texture as the title programmed it. uv in Nv2aVertex are in texels. */
@@ -51,6 +56,7 @@ typedef struct {
      * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
      * 16-23). A back end that ignores them samples level 0. */
     uint32_t levels, filter;
+    uint32_t palette;           /* P8 (format 0x0B): guest address of the CLUT */
 } Nv2aTexture;
 
 typedef struct {
@@ -80,6 +86,10 @@ typedef struct {
      * that ignores these draws that pass over the whole surface. */
     uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
     uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
+    /* SET_SURFACE_FORMAT's zeta format: 1 Z16, 2 Z24S8. Window z is in that
+     * format's units (0..65535 or 0..16777215), as is the clear value's depth
+     * (zstencil & 0xFFFF, or zstencil >> 8). */
+    uint32_t zeta_format;
 } Nv2aRenderState;
 
 typedef struct {
