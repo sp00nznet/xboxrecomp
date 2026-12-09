@@ -280,8 +280,10 @@ static void reverb_doorbell(MCPXAPUState *d, uint32_t cmd)
         if (apu_reverb_loaded(s_reverb)) {
             float refl, rev;
             apu_reverb_gains(s_reverb, &refl, &rev);
+            /* word 120: gain of the first feedback line's one-pole */
             fprintf(stderr, "[APU] reverb: title set reflections %.3f,"
-                            " reverb %.3f (%s)\n", refl, rev,
+                            " reverb %.3f, feedback lines %s (%s)\n", refl, rev,
+                    apu_reverb_word(s_reverb, 120) ? "on" : "off",
                     refl > 0.0f || rev > 0.0f ? "active" : "silent");
         }
     }
