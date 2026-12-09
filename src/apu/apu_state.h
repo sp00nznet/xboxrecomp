@@ -376,6 +376,11 @@ typedef struct MCPXAPUVPSSLData {
     int ssl_seg;
 } MCPXAPUVPSSLData;
 
+/* Source frames of history the windowed-sinc resampler keeps per voice:
+ * twice the widest kernel, 8 zero crossings a side stretched 4 times for a
+ * voice pitched two octaves up. A power of two. */
+#define RS_SINC_RING 64
+
 typedef struct MCPXAPUVoiceFilter {
     uint16_t voice;
     float resample_buf[NUM_SAMPLES_PER_FRAME * 2];
@@ -385,6 +390,13 @@ typedef struct MCPXAPUVoiceFilter {
      * between them, and whether they have been fetched yet. */
     float rs_last[2], rs_next[2], rs_pos;
     int   rs_have;
+    /* Windowed-sinc resampler state (RECOMP_APU_RESAMPLER=sinc): the last
+     * RS_SINC_RING source frames, each written twice (at i and
+     * i + RS_SINC_RING) so the kernel reads any window in one run, and
+     * rs_ring_pos, the oldest frame and the next to be overwritten. rs_pos
+     * and rs_have keep their meaning. */
+    float rs_ring[RS_SINC_RING * 2][2];
+    int   rs_ring_pos;
     sv_filter svf[2];
     HrtfFilter hrtf;
     float gain_prev[8];     /* each bin's gain at the end of the last frame */
