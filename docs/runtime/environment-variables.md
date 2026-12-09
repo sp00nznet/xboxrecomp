@@ -156,6 +156,7 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 | `RECOMP_AUDIO_WAV_SECS=N` | unlimited | Caps the recording. | `apu_core.c` |
 | `RECOMP_MUTE=1` | off | Silences the device only; the mix, pacing and `RECOMP_AUDIO_WAV` carry on. | `apu_core.c` |
 | `RECOMP_APU_HRTF` | on | `0` turns HRTF for 3D voices off. | `apu_vp.c` |
+| `RECOMP_APU_RESAMPLER=<linear\|sinc>` | `linear` | How a voice is resampled from its pitch to the 48 kHz frame rate. `sinc`: a 16-tap Kaiser-windowed sinc (stretched for a voice pitched up, to two octaves), which keeps the source's images about 80 dB down and the top octave flat, where linear interpolation leaves a 15 kHz tone's alias 15 dB down and the tone 3.4 dB low. About ten times the multiply-adds per output; plays 31 source frames (0.7 ms) later. | `apu_vp.c` |
 | `RECOMP_APU_MIXDOWN_ALL` | on | `0` limits the mixdown. | `apu_dsp.c` |
 | `RECOMP_APU_DSP_ACK` | auto | DSP doorbell acknowledgement: `auto` derives it, `0`/`off` disables, or a list of addresses. | `apu_dsp.c` |
 | `RECOMP_AUDIO_BUF_COUNT`, `RECOMP_AUDIO_BUF_SAMPLES` | 6 x 512 (XAudio2), 4 x 512 (SDL2) | Device buffer count (2-8) and size in samples (128-4096). | `apu_sdl2.c`, `apu_xaudio2.c` |

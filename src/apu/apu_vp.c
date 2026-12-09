@@ -104,6 +104,8 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     }
     d->vp.filters[v].rs_have = 0;
     d->vp.filters[v].rs_pos = 0.0f;
+    memset(d->vp.filters[v].rs_ring, 0, sizeof(d->vp.filters[v].rs_ring));
+    d->vp.filters[v].rs_ring_pos = 0;
 }
 
 static bool voice_should_mute(uint16_t v)
@@ -1444,12 +1446,103 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
 }
 
 /* ============================================================
- * Voice resampling (linear interpolation in place of libsamplerate)
+ * Voice resampling (in place of libsamplerate)
  *
- * libsamplerate is stubbed; voice_resample below interpolates linearly
- * between source frames at the pitch's ratio, keeping its position and
- * the last frame across calls in the voice's filter state.
+ * libsamplerate is stubbed; voice_resample below steps through the source
+ * frames at the pitch's ratio, keeping its position and history across
+ * calls in the voice's filter state. It interpolates linearly, or with a
+ * windowed sinc under RECOMP_APU_RESAMPLER=sinc.
  * ============================================================ */
+
+/* RECOMP_APU_RESAMPLER=sinc: interpolate with a Kaiser-windowed sinc
+ * instead of linearly. Linear interpolation (the default) passes the images
+ * of the source spectrum: a 15 kHz tone in 44.1 kHz material at the 48 kHz
+ * frame rate comes out with an 18.9 kHz alias 15 dB below it, and the top
+ * octave droops by up to 3-4 dB. xemu resamples through libsamplerate's
+ * SRC_SINC_FASTEST (the converter type the shim in apu_shim.h still names).
+ * This kernel is shorter -- 8 zero crossings a side, 16 taps for a voice
+ * at or below its source rate -- but keeps images about 80 dB down and the
+ * passband flat to well past 15 kHz, at roughly 40 multiply-adds an output
+ * frame instead of 4. Read once. */
+static int s_rs_sinc = -1;
+
+static bool apu_rs_sinc(void)
+{
+    if (s_rs_sinc < 0) {
+        const char *e = getenv("RECOMP_APU_RESAMPLER");
+        s_rs_sinc = e && strcmp(e, "sinc") == 0;
+    }
+    return s_rs_sinc != 0;
+}
+
+#define RS_SINC_HALF     8      /* zero crossings each side at full band */
+#define RS_SINC_PHASES   256    /* table points per unit of the kernel */
+#define RS_SINC_MAX_STEP 4      /* widest stretch: two octaves up */
+#define RS_SINC_BETA     8.0    /* Kaiser window shape: about 80 dB */
+
+/* Half the kernel, h(t) for t = i / RS_SINC_PHASES in [0, RS_SINC_HALF],
+ * with a zero past the end for the interpolation between points. */
+static float s_rs_kernel[RS_SINC_HALF * RS_SINC_PHASES + 2];
+static bool s_rs_kernel_ready;
+
+static double rs_bessel_i0(double x)
+{
+    double sum = 1.0, term = 1.0, q = x * x / 4.0;
+    for (int k = 1; k < 64 && term > sum * 1e-12; k++) {
+        term *= q / ((double)k * k);
+        sum += term;
+    }
+    return sum;
+}
+
+static void rs_sinc_build_kernel(void)
+{
+    const int n = RS_SINC_HALF * RS_SINC_PHASES;
+    const double norm = rs_bessel_i0(RS_SINC_BETA);
+    for (int i = 0; i <= n; i++) {
+        double t = (double)i / RS_SINC_PHASES;
+        double r = t / RS_SINC_HALF;
+        double w = rs_bessel_i0(RS_SINC_BETA * sqrt(fmax(0.0, 1.0 - r * r))) / norm;
+        double s = i == 0 ? 1.0 : sin(M_PI * t) / (M_PI * t);
+        s_rs_kernel[i] = (float)(s * w);
+    }
+    s_rs_kernel[n] = 0.0f;
+    s_rs_kernel[n + 1] = 0.0f;
+    s_rs_kernel_ready = true;
+}
+
+static inline void rs_sinc_push(MCPXAPUVoiceFilter *f, const float s[2])
+{
+    int p = f->rs_ring_pos;
+    f->rs_ring[p][0] = f->rs_ring[p + RS_SINC_RING][0] = s[0];
+    f->rs_ring[p][1] = f->rs_ring[p + RS_SINC_RING][1] = s[1];
+    f->rs_ring_pos = (p + 1) & (RS_SINC_RING - 1);
+}
+
+/* One output frame at rs_pos past the ring's centre frame. The centre (the
+ * linear path's rs_last) is RS_SINC_RING / 2 - 1 frames behind the newest,
+ * so the sinc path plays 31 source frames (0.7 ms at 44.1 kHz) later than
+ * the linear one; the window never reaches past either end. A voice at or
+ * below its source rate (step <= 1) is filtered at the source's Nyquist;
+ * one pitched up is filtered at the output's, the kernel stretched by the
+ * step (up to RS_SINC_MAX_STEP; past that its highest octaves alias). */
+static inline void rs_sinc_out(const MCPXAPUVoiceFilter *f, float out[2],
+                               float fc, int half)
+{
+    const float (*x)[2] = &f->rs_ring[f->rs_ring_pos + RS_SINC_RING / 2 - 1];
+    const float scale = fc * RS_SINC_PHASES;
+    float l = 0.0f, r = 0.0f;
+    for (int m = -half + 1; m <= half; m++) {
+        float a = fabsf(f->rs_pos - (float)m) * scale;
+        int i = (int)a;
+        if (i >= RS_SINC_HALF * RS_SINC_PHASES) continue;
+        float c = s_rs_kernel[i] + (a - (float)i) * (s_rs_kernel[i + 1] - s_rs_kernel[i]);
+        l += c * x[m][0];
+        r += c * x[m][1];
+    }
+    out[0] = l * fc;
+    out[1] = r * fc;
+}
 
 static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
                           int requested_num, float rate)
@@ -1467,15 +1560,31 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
      * [0,1). Source samples arrive from voice_get_samples in the voice's own
      * units; a shortfall (the voice ended or its stream ran dry) returns the
      * outputs that could be made, and a fetch failure with nothing made is
-     * passed through as it was. */
+     * passed through as it was.
+     *
+     * The sinc path (apu_rs_sinc) fetches exactly the same source frames at
+     * the same times, so streams drain at the same pace; it keeps them in
+     * the voice's ring instead of rs_last/rs_next and plays them a fixed
+     * 31 frames later. The last frames of a voice that ends are not flushed
+     * out of the ring: voice_process drops an ended voice's last frame
+     * anyway. */
     MCPXAPUVoiceFilter *f = &d->vp.filters[v];
     float src[NUM_SAMPLES_PER_FRAME * 4 + 2][2];
     const int max_src = (int)(sizeof(src) / sizeof(src[0]));
-    float step;
-    int need, got, in, out;
+    const bool sinc = apu_rs_sinc();
+    float step, fc = 1.0f;
+    int need, got, in, out, half = RS_SINC_HALF;
 
     if (!(rate > 0.0f)) rate = 1.0f;
     step = 1.0f / rate;
+    if (sinc) {
+        float stretch = step < 1.0f ? 1.0f
+                      : step > (float)RS_SINC_MAX_STEP ? (float)RS_SINC_MAX_STEP
+                      : step;
+        if (!s_rs_kernel_ready) rs_sinc_build_kernel();
+        fc = 1.0f / stretch;
+        half = (int)ceilf((float)RS_SINC_HALF * stretch);
+    }
 
     if (!f->rs_have) {
         got = voice_get_samples(d, v, src, 2);
@@ -1485,6 +1594,10 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
         if (got < 2) return got < 0 ? got : 0;
         f->rs_last[0] = src[0][0]; f->rs_last[1] = src[0][1];
         f->rs_next[0] = src[1][0]; f->rs_next[1] = src[1][1];
+        if (sinc) {
+            rs_sinc_push(f, src[0]);
+            rs_sinc_push(f, src[1]);
+        }
         f->rs_pos = 0.0f;
         f->rs_have = 1;
     }
@@ -1513,13 +1626,21 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
     for (in = 0, out = 0; out < requested_num; out++) {
         while (f->rs_pos >= 1.0f) {
             if (in >= got) goto done;
-            f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
-            f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
+            if (sinc) {
+                rs_sinc_push(f, src[in]);
+            } else {
+                f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
+                f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
+            }
             in++;
             f->rs_pos -= 1.0f;
         }
-        samples[out][0] = f->rs_last[0] + f->rs_pos * (f->rs_next[0] - f->rs_last[0]);
-        samples[out][1] = f->rs_last[1] + f->rs_pos * (f->rs_next[1] - f->rs_last[1]);
+        if (sinc) {
+            rs_sinc_out(f, samples[out], fc, half);
+        } else {
+            samples[out][0] = f->rs_last[0] + f->rs_pos * (f->rs_next[0] - f->rs_last[0]);
+            samples[out][1] = f->rs_last[1] + f->rs_pos * (f->rs_next[1] - f->rs_last[1]);
+        }
         f->rs_pos += step;
     }
 done:
