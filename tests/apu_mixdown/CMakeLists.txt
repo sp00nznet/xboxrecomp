@@ -21,3 +21,15 @@ set_tests_properties(apu_mixdown_all PROPERTIES
 add_test(NAME apu_mixdown_two_bins COMMAND apu_mixdown_test)
 set_tests_properties(apu_mixdown_two_bins PROPERTIES
                      ENVIRONMENT "RECOMP_APU_MIXDOWN_ALL=0;RECOMP_TEST_MIXDOWN_EXPECT=0")
+
+# RECOMP_APU_MIXDOWN_SENDS, also twice for the same reason: =0 must keep a
+# centred 3D voice centred, and the default must still show the imbalance.
+add_executable(apu_mixdown_sends_test test_sends.c)
+target_include_directories(apu_mixdown_sends_test PRIVATE ../../src ../../src/apu)
+target_link_libraries(apu_mixdown_sends_test PRIVATE xboxrecomp)
+add_test(NAME apu_mixdown_sends_off COMMAND apu_mixdown_sends_test)
+set_tests_properties(apu_mixdown_sends_off PROPERTIES
+                     ENVIRONMENT "RECOMP_APU_MIXDOWN_SENDS=0;RECOMP_TEST_SENDS_EXPECT_BALANCED=1")
+add_test(NAME apu_mixdown_sends_on COMMAND apu_mixdown_sends_test)
+set_tests_properties(apu_mixdown_sends_on PROPERTIES
+                     ENVIRONMENT "RECOMP_TEST_SENDS_EXPECT_BALANCED=0")
