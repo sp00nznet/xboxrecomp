@@ -172,9 +172,9 @@ static void test_sewer(int channels)
     free(outs);
 }
 
-/* A parameter change re-runs the set-up (DirectSound's copy clears flag
- * bit 0), then walks the taps: each fades out and back in over 17 frames,
- * 19 taps in all. With a steady (DC) input every frame carries the same
+/* A parameter change (flag word 5: initialised, parameters changed, as
+ * DirectSound writes it after reading the word back) ramps the gains and
+ * walks the taps: each fades out and back in over 17 frames, 19 taps in all. With a steady (DC) input every frame carries the same
  * energy, so the walk shows as dips, and the level comes back after it. */
 #define WALK_FRAMES (19 * 17)
 
@@ -194,7 +194,9 @@ static void test_param_change(void)
     for (f = 0; f < 3000 + WALK_FRAMES + 1000; f++) {
         double e = 0.0;
         if (f == 3000) {
-            w[4] = 4;                         /* as DirectSound sends it */
+            w[4] = apu_reverb_word(r, 4) | 4; /* as DirectSound sends it */
+            if (!(w[4] & 1))
+                check(0, "the reverb reports itself initialised (flag bit 0)");
             apu_reverb_write_words(r, 4, w + 4, 132);
         }
         memset(o, 0, sizeof o);
@@ -222,8 +224,31 @@ static void test_param_change(void)
     apu_reverb_free(r);
 }
 
+/* The DSP lays the delay lines out back to back from word 0 (the delay
+ * memory's scratch offset) and writes each base into the even words 42..68,
+ * where the title reads them back. */
+static void test_bases(void)
+{
+    ApuReverb *r = apu_reverb_new();
+    float in[APU_REVERB_FRAME] = { 0 }, o[4][APU_REVERB_FRAME];
+    float *out[4] = { o[0], o[1], o[2], o[3] };
+    uint32_t want = k_sewer[0];
+    int L, ok = 1;
+
+    apu_reverb_write_words(r, 0, k_sewer, 159);
+    apu_reverb_frame(r, in, out);
+    for (L = 0; L < 14; L++) {
+        if (apu_reverb_word(r, 42 + 2 * L) != want) ok = 0;
+        want += (k_sewer[43 + 2 * L] & 0xFFFFFF) + 1;
+    }
+    check(ok, "line bases are written back after set-up");
+    check(apu_reverb_word(r, 4) & 1, "flag bit 0 is set after set-up");
+    apu_reverb_free(r);
+}
+
 int main(void)
 {
+    test_bases();
     test_signature();
     test_not_loaded();
     test_sewer(4);

@@ -54,6 +54,13 @@ void apu_reverb_write_words(ApuReverb *r, unsigned first,
 /* 1 once a full state block has been written (the image-load command). */
 int apu_reverb_loaded(const ApuReverb *r);
 
+/* State word n as the DSP holds it now: what was written, plus what the
+ * program itself changes (flag word 4, the line bases in words 42..68).
+ * DirectSound reads words 0..69 back from GP X memory before every change. */
+uint32_t apu_reverb_word(const ApuReverb *r, unsigned n);
+#define APU_REVERB_LIVE_FIRST 4u
+#define APU_REVERB_LIVE_LAST  69u
+
 /* Output gains the title last set, as linear factors: the strongest of the
  * four reflection gains and the two reverb gains. All 0 = the title turned
  * the reverb off (I3DL2 levels of -10000 mB). */

@@ -163,6 +163,11 @@ int apu_reverb_loaded(const ApuReverb *r)
     return r && r->loaded;
 }
 
+uint32_t apu_reverb_word(const ApuReverb *r, unsigned n)
+{
+    return (r && n < NW) ? r->w[n] : 0;
+}
+
 void apu_reverb_gains(const ApuReverb *r, float *reflections, float *reverb)
 {
     float a = 0.0f, b = 0.0f;
@@ -231,9 +236,15 @@ static void set_read(ApuReverb *r, int k, int32_t delay)
 static int reverb_init(ApuReverb *r)
 {
     unsigned total = 0, L;
+    uint32_t scratch = r->w[0];          /* where the delay memory starts */
     int k;
     for (L = 0; L < NLINES; L++) {
         uint32_t bytes = (r->w[W_LINES + 2 * L + 1] & 0xFFFFFF) + 1;
+        /* The DSP writes each line's base back into its state, where the
+         * title reads it (apu_reverb_word). */
+        r->w[W_LINES + 2 * L] = scratch & 0xFFFFFF;
+        r->f[W_LINES + 2 * L] = frac24(scratch);
+        scratch += bytes;
         r->len[L] = bytes / 4;
         r->base[L] = total;
         r->wp[L] = 0;
