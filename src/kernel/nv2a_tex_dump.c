@@ -1228,7 +1228,7 @@ void nv2a_tex_mag_note(uint64_t hash, double mag, unsigned render_scale)
 
 unsigned nv2a_tex_mag_draw_id(struct nv2a_tex_mag_draw *draws, unsigned *n,
                               const uint64_t hash[NV2A_TEX_MAG_STAGES],
-                              const uint32_t scale[NV2A_TEX_MAG_STAGES])
+                              const uint32_t scale[NV2A_TEX_MAG_STAGES], unsigned rs)
 {
     struct nv2a_tex_mag_draw *d;
     if (*n >= NV2A_TEX_MAG_DRAWS - 1u) {
@@ -1238,6 +1238,7 @@ unsigned nv2a_tex_mag_draw_id(struct nv2a_tex_mag_draw *draws, unsigned *n,
     d = &draws[*n];
     memcpy(d->hash, hash, sizeof d->hash);
     memcpy(d->scale, scale, sizeof d->scale);
+    d->rs = rs;
     return (*n)++;
 }
 
@@ -1252,13 +1253,14 @@ void nv2a_tex_mag_fold(const struct nv2a_tex_mag_draw *draws, unsigned n,
             const uint32_t *sp = d + NV2A_TEX_MAG_STAGES + k * 4u;
             uint32_t v = d[k];
             uint32_t scale = draws[i].scale[k] ? draws[i].scale[k] : 1u;
+            unsigned rs = draws[i].rs ? draws[i].rs : render_scale;
             double su, sv;
             if (!draws[i].hash[k])
                 continue;
             /* The shader's 2^-lod is host pixels per texel of what is bound;
              * a source texel is `scale` of an entry's. */
             if (v && v < 64u * 1024u)
-                mag_add(draws[i].hash[k], pow(2.0, v / 1024.0 - 32.0) * scale, render_scale);
+                mag_add(draws[i].hash[k], pow(2.0, v / 1024.0 - 32.0) * scale, rs);
             /* Repeats are of the texture, whatever an entry's scale. */
             su = span_of(sp[0], sp[1]);
             sv = span_of(sp[2], sp[3]);

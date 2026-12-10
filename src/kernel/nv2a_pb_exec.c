@@ -1420,6 +1420,10 @@ static void present_pick(void)
     uint32_t stale_w = 0, stale_h = 0;
     int i, pass, at_disp, best = -1, rule = 0;
 
+    /* render.scale is fitted to the display mode, which only a mode set
+     * moves (a presented target can grow with any clip): here, before the
+     * backend's on_flip, so a refit applies in this flip's opts apply. */
+    nv2a_host_scale_frame(disp_w, disp_h);
     /* Field pitch only if no surface since the last mode set has had the
      * display's own. */
     if (gen != s_mode_gen) {

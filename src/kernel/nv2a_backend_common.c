@@ -468,7 +468,7 @@ void nv2a_ps_consts_snap(struct nv2a_ps_consts *pc, const struct nv2a_stage st[4
 
 void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
                          const struct nv2a_stage st[4],
-                         struct nv2a_ps_consts *pc)
+                         struct nv2a_ps_consts *pc, unsigned scale)
 {
     int n;
 
@@ -479,7 +479,7 @@ void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
         pc->tex_mode[n] = (uint32_t)t->mode;
         pc->tex_scale[n][0] = scaled || !t->width ? 1.0f : 1.0f / (float)t->width;
         pc->tex_scale[n][1] = scaled || !t->height ? 1.0f : 1.0f / (float)t->height;
-        pc->tex_scale[n][2] = nv2a_uv_snap(t, nv2a_host_render_scale(), 0);
+        pc->tex_scale[n][2] = nv2a_uv_snap(t, scale, 0);
         memcpy(pc->bump[n], t->bump, sizeof pc->bump[n]);
         pc->bumpls[n][0] = t->bump_scale;
         pc->bumpls[n][1] = t->bump_offset;
@@ -661,6 +661,7 @@ void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale)
     o->ret_drop += (uint64_t)o->nret;
     o->nret = 0;
     o->scale = scale;
+    o->target = 0;
 }
 
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us)
@@ -711,6 +712,7 @@ static void occ_begin(struct nv2a_occ *o)
         return;
     }
     o->ops->begin(o->ops->ctx, q);
+    o->seg_n[o->nseg] = o->target ? o->target : o->scale;
     o->seg[o->nseg++] = q;
     o->open = 1;
 }
@@ -723,13 +725,26 @@ static void occ_end(struct nv2a_occ *o)
     o->open = 0;
 }
 
+void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n)
+{
+    o->target = n;
+    /* With every segment taken the split could only end the open one and
+     * fail to begin the next, dropping the rest of the report's draws.
+     * The open one carries on instead, its later draws divided by the
+     * scale it began at: a count off by the ratio beats one of zero. */
+    if (o->open && o->nseg < NV2A_OCC_SEG && o->seg_n[o->nseg - 1] != (n ? n : o->scale)) {
+        occ_end(o);
+        occ_begin(o);
+    }
+}
+
 /* 1 when every query of the report has its result (summed into *count).
  * delay_us holds a result back as a slow host GPU would. */
 static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
                      int flush, uint64_t now, uint32_t *count)
 {
-    uint64_t sum = 0;
-    int i;
+    uint64_t sum = 0, guest = 0;
+    int i, mixed = 0;
     if (o->delay_us && now - p->t0 < o->delay_us)
         return 0;
     for (i = 0; i < p->n; i++) {
@@ -737,8 +752,14 @@ static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
         if (!o->ops->result(o->ops->ctx, p->q[i], flush, &v))
             return 0;
         sum += v;
+        guest += nv2a_occ_scale_count(v, p->qn[i]);
+        mixed |= p->qn[i] != p->qn[0];
     }
-    *count = nv2a_occ_scale_count(sum, o->scale);
+    /* Queries at one scale are summed, then divided (the rounding of one
+     * count); a test drawn into targets of two scales, each divided by its
+     * own. */
+    *count = mixed ? (guest > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)guest)
+                   : nv2a_occ_scale_count(sum, p->n ? p->qn[0] : o->scale);
     /* A boolean query (GLES's ANY_SAMPLES_PASSED) or its preview on a
      * counting backend: visible reads as NV2A_OCC_VISIBLE, as a fallback. */
     if (o->boolean && *count)
@@ -1137,8 +1158,10 @@ void nv2a_occ_report(struct nv2a_occ *o, uint32_t va, int sync)
         o->ord_next = 0;
     }
     p->ord = o->ord_next++;
-    for (i = 0; i < o->nseg; i++)
+    for (i = 0; i < o->nseg; i++) {
         p->q[i] = o->seg[i];
+        p->qn[i] = o->seg_n[i];
+    }
     /* The report owns them now; a report with no clear before the next one
      * counts from here (the XDK always clears first). */
     o->nseg = 0;
@@ -1188,10 +1211,147 @@ static void pack_apply_off(unsigned off)
     nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, !(off & NV2A_PACK_OFF_WORLD));
 }
 
+/* The device's largest texture side (nv2a_host_set_max_dim), 0 before a
+ * backend sets it; and the render_scale last asked for, which a device
+ * limit that arrives later fits again (the log names the player's value). */
+static uint32_t s_host_max_dim;
+static unsigned s_scale_asked;
+/* The frame the scale is fitted to (nv2a_host_scale_frame): the largest
+ * display mode seen, w << 16 | h, 0 before the first; and whether a flip
+ * has run, after which targets may exist at the scale in use. */
+static atomic_uint s_scale_wh;
+static atomic_int s_scale_live;
+
+/* render.scale lowered to what the frame takes on this device
+ * (nv2a_host_scale_max), with one line when it is: a target past the GPU's
+ * texture limit cannot be made, and the per-target fallback of
+ * nv2a_host_size would leave the frame at one scale and its buffers at
+ * another. Said again only for another value. */
+static void scale_frame(uint32_t *w, uint32_t *h);
+
+static unsigned scale_fit_device(unsigned asked)
+{
+    static unsigned said_asked, said_used;
+    unsigned used, top;
+
+    if (asked <= 1)
+        return asked;
+    top = nv2a_host_scale_max();
+    used = asked > top ? top : asked;
+    if (used != asked && (asked != said_asked || used != said_used)) {
+        said_asked = asked;
+        said_used = used;
+        uint32_t w, h;
+        scale_frame(&w, &h);
+        fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame at that scale is past"
+                " this GPU's %u-texel texture limit; using %u\n", asked,
+                nv2a_host_window_w(w, h, 1), h, nv2a_host_max_dim(), used);
+    }
+    return used;
+}
+
 void nv2a_host_opts_set(const struct nv2a_host_opts *o)
 {
     s_host_opts = *o;
+    s_scale_asked = o->render_scale;
+    s_host_opts.render_scale = scale_fit_device(o->render_scale);
     pack_apply_off(o->pack_off);
+}
+
+static void req_lock(void);
+static void req_unlock(void);
+
+/* Fit the asked scale again after its top moved (a device limit, a larger
+ * display mode). Before the first flip no target exists yet, so the
+ * backend making its device takes the new scale as it is. After it, the
+ * refit is a request like the menu's, applied at the next flip
+ * (nv2a_host_opts_apply): the backends see NV2A_OPT_SCALE and drop every
+ * target, depth buffer and depth-only surface made at the old scale
+ * (scale_drop) and divide occlusion counts by the new one
+ * (nv2a_occ_set_scale), so no buffer of one scale is attached with a
+ * target of another. A request the player already has in flight is left
+ * as it is: its apply fits it to the same top. */
+static void scale_refit(void)
+{
+    unsigned want = scale_fit_device(s_scale_asked);
+
+    if ((want > 1 ? want : 1) == nv2a_host_render_scale())
+        return;
+    if (!atomic_load_explicit(&s_scale_live, memory_order_acquire)) {
+        s_host_opts.render_scale = want;
+        atomic_fetch_add_explicit(&s_opts_gen, 1u, memory_order_release);
+        return;
+    }
+    req_lock();
+    if (!(s_req_mask & NV2A_OPT_SCALE)) {
+        s_req_opts.render_scale = s_scale_asked;
+        s_req_mask |= NV2A_OPT_SCALE;
+    }
+    req_unlock();
+    atomic_store_explicit(&s_req_pending, 1u, memory_order_release);
+}
+
+void nv2a_host_set_max_dim(uint32_t max_dim)
+{
+    s_host_max_dim = max_dim;
+    scale_refit();
+}
+
+uint32_t nv2a_host_max_dim(void)
+{
+    return s_host_max_dim ? s_host_max_dim : NV2A_HOST_MAX_DIM_DEFAULT;
+}
+
+unsigned nv2a_host_render_scale_asked(void)
+{
+    return s_scale_asked;
+}
+
+/* The frame the scale is fitted to: the largest display mode the title
+ * has set, never below 640x480 (the frame at boot, before a mode). Only
+ * ever larger, so the top only comes down: the scale cannot swing between
+ * two values with the modes a title alternates, each swing costing every
+ * target. */
+static void scale_frame(uint32_t *w, uint32_t *h)
+{
+    uint32_t v = atomic_load_explicit(&s_scale_wh, memory_order_relaxed);
+    *w = v >> 16 > 640u ? v >> 16 : 640u;
+    *h = (v & 0xFFFFu) > 480u ? v & 0xFFFFu : 480u;
+}
+
+void nv2a_host_scale_frame(uint32_t w, uint32_t h)
+{
+    uint32_t v = atomic_load_explicit(&s_scale_wh, memory_order_relaxed), nw, nh;
+
+    atomic_store_explicit(&s_scale_live, 1, memory_order_release);
+    if (!w || !h || w >= 65536u || h >= 65536u)
+        return;
+    nw = w > v >> 16 ? w : v >> 16;
+    nh = h > (v & 0xFFFFu) ? h : v & 0xFFFFu;
+    if ((nw << 16 | nh) == v)
+        return;
+    atomic_store_explicit(&s_scale_wh, nw << 16 | nh, memory_order_relaxed);
+    scale_refit();
+}
+
+unsigned nv2a_host_scale_max(void)
+{
+    uint32_t w, h;
+    scale_frame(&w, &h);
+    return nv2a_host_scale_fit(NV2A_HOST_SCALE_LIMIT, nv2a_host_window_w(w, h, 1), h,
+                               nv2a_host_max_dim());
+}
+
+void nv2a_host_target_fail(const char *what, uint32_t hw, uint32_t hh, unsigned n)
+{
+    static unsigned said_n;
+
+    if (n <= 1 || said_n == n)
+        return;
+    said_n = n;
+    fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u host %s could not be made (out of"
+            " video memory?); what is drawn to it is lost. A lower render.scale fits\n", n,
+            hw, hh, what);
 }
 
 static void req_lock(void)
@@ -1316,6 +1476,10 @@ unsigned nv2a_host_opts_apply(void)
     }
 
     /* Scale 0 and 1 both mean guest size: not a change. */
+    if (mask & NV2A_OPT_SCALE) {
+        s_scale_asked = r.render_scale;
+        r.render_scale = scale_fit_device(r.render_scale);
+    }
     if ((mask & NV2A_OPT_SCALE)
         && (r.render_scale > 1 ? r.render_scale : 1) != nv2a_host_render_scale()) {
         s_host_opts.render_scale = r.render_scale;
@@ -1736,12 +1900,22 @@ void nv2a_aspect_box(const uint32_t box[4], uint32_t w, uint32_t h, uint32_t pad
     }
 }
 
+unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t max_dim)
+{
+    unsigned n = scale > 1 ? scale : 1;
+    /* Divided, not stepped down: the scale has no fixed top, so a loop
+     * from it could run for millions of steps. */
+    if (w && max_dim / w < n)
+        n = max_dim / w;
+    if (h && max_dim / h < n)
+        n = max_dim / h;
+    return n > 1 ? n : 1;
+}
+
 unsigned nv2a_host_size(uint32_t w, uint32_t h, unsigned scale, uint32_t max_dim,
                         uint32_t *hw, uint32_t *hh)
 {
-    unsigned n = scale > 1 ? scale : 1;
-    while (n > 1 && ((uint64_t)w * n > max_dim || (uint64_t)h * n > max_dim))
-        n--;
+    unsigned n = nv2a_host_scale_fit(scale, w, h, max_dim);
     *hw = w * n;
     *hh = h * n;
     return n;

@@ -180,17 +180,21 @@ void nv2a_tex_dump_get_stats(struct nv2a_tex_dump_stats *out);
 struct nv2a_tex_mag_draw {
     uint64_t hash[NV2A_TEX_MAG_STAGES];
     uint32_t scale[NV2A_TEX_MAG_STAGES];
+    uint32_t rs;   /* the drawn target's render scale, 0: the fold's */
 };
 
 /* RENV_TEX_MAG_TRACE, read once. */
 int nv2a_tex_mag_on(void);
 /* The next draw id of a frame's records (at most NV2A_TEX_MAG_DRAWS, *n of
- * them taken), with what is bound now. Past the last, the last id: its slots
- * are never folded and the draws count as dropped. */
+ * them taken), with what is bound now and the scale of the target drawn
+ * (rs, which nv2a_host_size may have lowered below render.scale; 0 for the
+ * fold's). Past the last, the last id: its slots are never folded and the
+ * draws count as dropped. */
 unsigned nv2a_tex_mag_draw_id(struct nv2a_tex_mag_draw *draws, unsigned *n,
                               const uint64_t hash[NV2A_TEX_MAG_STAGES],
-                              const uint32_t scale[NV2A_TEX_MAG_STAGES]);
-/* A frame's buffer: n records and their NV2A_TEX_MAG_SLOTS slots each. */
+                              const uint32_t scale[NV2A_TEX_MAG_STAGES], unsigned rs);
+/* A frame's buffer: n records and their NV2A_TEX_MAG_SLOTS slots each;
+ * render_scale stands for a record's rs of 0. */
 void nv2a_tex_mag_fold(const struct nv2a_tex_mag_draw *draws, unsigned n,
                        const uint32_t *slots, unsigned render_scale);
 /* Pixels per texel of a triangle at xy (pixels) and uv (texels), the rule the

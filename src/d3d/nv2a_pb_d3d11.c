@@ -446,9 +446,13 @@ static uint64_t s_draws_prog, s_draws_tex;   /* with a vertex program / a textur
  * pass that samples it lost its pixels (this backend writes nothing back).
  * The Metal backend's size. */
 #define RT_MAX 16
-/* render.scale keeps targets inside D3D11's 2D limit at feature level 11
- * (nv2a_host_size lowers the factor for a larger surface). */
-#define D3D11_MAX_DIM 16384u
+/* render.scale keeps targets inside D3D11's 2D limit: 16384 at feature
+ * level 11_0 and above, 8192 at 10_x (nv2a_host_set_max_dim lowers the
+ * scale to the frame's fit, nv2a_host_size the factor for a larger
+ * surface). */
+#define D3D11_MAX_DIM    16384u
+#define D3D11_MAX_DIM_10 8192u
+static uint32_t s_max_dim = D3D11_MAX_DIM;
 typedef struct {
     uint32_t                offset;     /* color_offset, as the title set it */
     uint32_t                addr;       /* ... resolved to a guest address */
@@ -477,6 +481,9 @@ typedef struct nv2a_stage Stage;
 static RenderTarget s_rt[RT_MAX];
 static RenderTarget *s_drawn;   /* what the last flip presented */
 static RenderTarget *s_cur;     /* the target of the batch being drawn */
+/* Its scale, from the moment on_draw picks it (before s_cur is set): what
+ * the bias, snap and tex-mag of the batch take (nv2a_host_draw_scale). */
+static unsigned s_draw_n;
 static uint64_t      s_tick;
 static uint64_t      s_seq;              /* draw/clear order */
 static uint64_t      s_rtt_binds;        /* textures served from a render target */
@@ -653,10 +660,16 @@ static int init(void)
          * its own filter. The window is the frame's size while that fits the
          * screen (render.scale 1 on the Deck); above it internal_client
          * holds the window to the screen and DXGI shrinks the frame into it,
-         * so the pointer reaches the whole window. */
+         * so the pointer reaches the whole window. The device,
+         * and so its texture limit, comes with the swap chain: sized for
+         * the lowest level's (10_x, 8192), a larger frame is shrunk into
+         * it as one larger than the screen is. */
         UINT ww, wh;
-        bw = nv2a_host_window_w(640, 480, nv2a_host_render_scale());
-        bh = 480u * nv2a_host_render_scale();
+        unsigned sn = nv2a_host_scale_fit(nv2a_host_render_scale(),
+                                          nv2a_host_window_w(640, 480, 1), 480u,
+                                          D3D11_MAX_DIM_10);
+        bw = nv2a_host_window_w(640, 480, sn);
+        bh = 480u * sn;
         internal_client(bw, bh, &ww, &wh);
         r.right = (LONG)ww;
         r.bottom = (LONG)wh;
@@ -698,6 +711,11 @@ static int init(void)
                 (unsigned long)hr);
         return 0;
     }
+    /* The device's level is known only now: a 10_x device lowers
+     * render.scale to its 8192 limit before the first target (the swap
+     * chain above is within it whatever the level). */
+    s_max_dim = fl >= D3D_FEATURE_LEVEL_11_0 ? D3D11_MAX_DIM : D3D11_MAX_DIM_10;
+    nv2a_host_set_max_dim(s_max_dim);
     d3d11_host_swap_chain_made(s_swap);
     IDXGISwapChain_GetBuffer(s_swap, 0, &IID_ID3D11Texture2D, (void **)&s_back);
     if (FAILED(ID3D11DeviceContext_QueryInterface(s_ctx, &IID_ID3D11DeviceContext1,
@@ -861,7 +879,7 @@ static int rt_grow(RenderTarget *rt, UINT w, UINT h)
     unsigned n;
 
     pad = nv2a_host_pad(w, h);
-    n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), D3D11_MAX_DIM, &hw, &hh);
+    n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), s_max_dim, &hw, &hh);
     memset(&td, 0, sizeof td);
     td.Width = hw;
     td.Height = hh;
@@ -871,8 +889,10 @@ static int rt_grow(RenderTarget *rt, UINT w, UINT h)
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex)))
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &tex))) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return 0;
+    }
     if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)tex,
                                                    NULL, &rtv))) {
         ID3D11Texture2D_Release(tex);
@@ -941,12 +961,16 @@ static RenderTarget *zonly_surface(UINT w, UINT h)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
-    unsigned n = nv2a_host_render_scale();
+    unsigned n;
     RenderTarget *z = NULL;
     int i;
 
     if (!v->zeta_offset || !w || !h)
         return NULL;
+    /* The key is the scale the surface is made at, which nv2a_host_size
+     * lowers past the texture limit: z->n holds that, never render.scale. */
+    n = nv2a_host_scale_fit(nv2a_host_render_scale(), w + 2u * nv2a_host_pad(w, h), h,
+                            s_max_dim);
     s_tick++;
     for (i = 0; i < ZONLY_MAX; i++) {
         RenderTarget *c = &s_zonly[i];
@@ -963,7 +987,7 @@ static RenderTarget *zonly_surface(UINT w, UINT h)
         D3D11_TEXTURE2D_DESC td;
         static int said;
         z->pad = nv2a_host_pad(w, h);
-        z->n = nv2a_host_size(w + 2u * z->pad, h, n, D3D11_MAX_DIM, &z->hw, &z->hh);
+        z->n = nv2a_host_size(w + 2u * z->pad, h, n, s_max_dim, &z->hw, &z->hh);
         memset(&td, 0, sizeof td);
         td.Width = z->hw;
         td.Height = z->hh;
@@ -973,8 +997,11 @@ static RenderTarget *zonly_surface(UINT w, UINT h)
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &z->tex)))
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &z->tex))) {
+            nv2a_host_target_fail("depth-only surface", z->hw, z->hh, z->n);
+            z->tex = NULL;
             return NULL;
+        }
         if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)z->tex, NULL,
                                                        &z->rtv))) {
             ID3D11Texture2D_Release(z->tex);
@@ -1083,7 +1110,7 @@ static RenderTarget *surface(void)
     }
     free_rt->pad = nv2a_host_pad(w, h);
     free_rt->n = nv2a_host_size(w + 2u * free_rt->pad, h, nv2a_host_render_scale(),
-                                D3D11_MAX_DIM, &free_rt->hw, &free_rt->hh);
+                                s_max_dim, &free_rt->hw, &free_rt->hh);
     {
         D3D11_TEXTURE2D_DESC td;
         memset(&td, 0, sizeof td);
@@ -1095,8 +1122,11 @@ static RenderTarget *surface(void)
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &free_rt->tex)))
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &free_rt->tex))) {
+            nv2a_host_target_fail("render target", free_rt->hw, free_rt->hh, free_rt->n);
+            free_rt->tex = NULL;
             return NULL;
+        }
         if (FAILED(ID3D11Device_CreateRenderTargetView(
                     s_dev, (ID3D11Resource *)free_rt->tex, NULL, &free_rt->rtv))) {
             ID3D11Texture2D_Release(free_rt->tex);
@@ -1167,6 +1197,7 @@ static int depth_alloc(DepthTarget *e, uint32_t zeta, UINT w, UINT h, int readab
                        ID3D11Texture2D *old)
 {
     D3D11_TEXTURE2D_DESC td;
+    unsigned n;
 
     if (e->tex) {
         if (e->srv)
@@ -1176,7 +1207,7 @@ static int depth_alloc(DepthTarget *e, uint32_t zeta, UINT w, UINT h, int readab
         memset(e, 0, sizeof *e);
     }
     e->pad = nv2a_host_pad(w, h);
-    nv2a_host_size(w + 2u * e->pad, h, nv2a_host_render_scale(), D3D11_MAX_DIM, &e->hw, &e->hh);
+    n = nv2a_host_size(w + 2u * e->pad, h, nv2a_host_render_scale(), s_max_dim, &e->hw, &e->hh);
     memset(&td, 0, sizeof td);
     td.Width = e->hw;
     td.Height = e->hh;
@@ -1186,8 +1217,11 @@ static int depth_alloc(DepthTarget *e, uint32_t zeta, UINT w, UINT h, int readab
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL | (readable ? D3D11_BIND_SHADER_RESOURCE : 0);
-    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &e->tex)))
+    if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &e->tex))) {
+        nv2a_host_target_fail("depth buffer", e->hw, e->hh, n);
+        e->tex = NULL;
         return 0;
+    }
     {
         D3D11_DEPTH_STENCIL_VIEW_DESC dd;
         memset(&dd, 0, sizeof dd);
@@ -1758,8 +1792,8 @@ static ID3D11RasterizerState *rasterizer_state(const struct nv2a_pb_draw *d, int
         else if (v->cull_face == 0x408) *all = 1;
     }
     if (!w)
-        nv2a_depth_bias(v, d->prim, nv2a_pb_gpu_state()->format, nv2a_host_render_scale(),
-                        &zb, &zs);
+        nv2a_depth_bias(v, d->prim, nv2a_pb_gpu_state()->format,
+                        nv2a_host_draw_scale(s_draw_n), &zb, &zs);
     if (zb != 0.0f || zs != 0.0f)
         return rs_biased(c, f, zb, zs);
     return s_rs_sc[c][f];
@@ -2571,7 +2605,7 @@ static int detile_bind(unsigned mask)
 static void mag_pretransformed(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v,
                                uint32_t lo, const uint32_t *idx, uint32_t nidx)
 {
-    unsigned rs = nv2a_host_render_scale();
+    unsigned rs = nv2a_host_draw_scale(s_draw_n);
     uint32_t k, i;
     struct nv2a_tex_span span;
     for (k = 0; k < NV2A_TEX_MAG_STAGES; k++) {
@@ -2601,13 +2635,14 @@ static void mag_pretransformed(const struct nv2a_pb_draw *d, const struct nv2a_p
 
 /* The next draw's id, and the buffer it writes. The depth and colour targets
  * stay what they are. */
-static void mag_draw(void)
+static void mag_draw(unsigned rs)
 {
     D3D11_MAPPED_SUBRESOURCE m;
     unsigned id;
     if (!mag_init())
         return;
-    id = nv2a_tex_mag_draw_id(s_mag_rec[s_mag_cur], &s_mag_n[s_mag_cur], s_mag_hash, s_mag_scale);
+    id = nv2a_tex_mag_draw_id(s_mag_rec[s_mag_cur], &s_mag_n[s_mag_cur], s_mag_hash, s_mag_scale,
+                              rs);
     if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_mag_cb, 0,
                                        D3D11_MAP_WRITE_DISCARD, 0, &m)))
         return;
@@ -3571,7 +3606,7 @@ static int st_w_on(int w, const struct nv2a_pb_draw *d)
     if (!cb && !(cb = make_buffer(sizeof wc, D3D11_BIND_CONSTANT_BUFFER)))
         return 0;
     nv2a_wdepth_consts_fill(nv2a_pb_vsh_state(), d->prim, nv2a_pb_gpu_state()->format,
-                            nv2a_host_render_scale(), &wc);
+                            nv2a_host_draw_scale(s_draw_n), &wc);
     if (!(memo_on() && ok && !memcmp(&shadow, &wc, sizeof wc))) {
         if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)cb, 0,
                                            D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -3612,7 +3647,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         if (bump_trace && v->rc_set && (v->rc_ctl & 0xFF))
             nv2a_bump_trace(v, s_stage, nv2a_pb_gpu_state()->flips);
     }
-    nv2a_ps_consts_fill(v, s_stage, &pc);
+    nv2a_ps_consts_fill(v, s_stage, &pc, nv2a_host_draw_scale(s_draw_n));
     /* The stage loop's views, while nothing they come from has moved: the
      * same decoded stages (s_stage_gen) in the same flip (tex_bind checks
      * the texels once a flip), no texture uploaded or freed and no render
@@ -5416,6 +5451,9 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         skip_note(!rt ? "no render target" : !vs ? "no vertex shader" : "no indices", d);
         return;
     }
+    s_draw_n = rt->n;
+    if (s_occ.ops)
+        nv2a_occ_target_scale(&s_occ, rt->n);
     /* render.ao: before this batch binds anything (a pass rebinds it all),
      * and before the cull and empty-list drops, at the point Metal steps
      * it. A batch that writes nothing (a visibility test's bounding box) is
@@ -5887,7 +5925,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             nv2a_tex_dump_draw(s_mag_hash, hp.bump_src, dump_2d);
         }
         if (mag_shader(d))
-            mag_draw();
+            mag_draw(nv2a_host_draw_scale(s_draw_n));
         else if (nv2a_tex_mag_on() && topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
             mag_pretransformed(d, v, lo, idx, nidx);
         nv2a_pb_cost_mark(&ct, NV2A_COST_PLACE);
@@ -5905,6 +5943,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     }
     rt->last_draw = ++s_seq;
     s_cur = NULL;
+    s_draw_n = 0;
     s_draws += d->batches;
     if (d->program)
         s_draws_prog += d->batches;
@@ -7951,6 +7990,7 @@ static void scale_drop(void)
     /* Both point into s_rt, now zeroed; the stage list is only rebuilt by
      * the next textured batch, and the white-draw log reads it. */
     s_cur = NULL;
+    s_draw_n = 0;
     memset(s_stage_rt, 0, sizeof s_stage_rt);
     /* Queries issued at the old scale are read at it: a count taken at 2x
      * divided by 1 would report four times the samples. Retired results go

@@ -296,10 +296,14 @@ static void set_capture(const struct enhance_item *it, const char *v)
     xbox_InputMouseOpts(&o);
 }
 
+/* The player's value, not the one fitted to the GPU: a 30 run
+ * at 19 on this machine reads, compares and saves as 30, so a save does
+ * not turn the fit into the player's choice. */
 static const char *get_scale(const struct enhance_item *it, char *b, size_t n)
 {
+    unsigned a = nv2a_host_render_scale_asked();
     (void)it;
-    snprintf(b, n, "%u", nv2a_host_render_scale());
+    snprintf(b, n, "%u", a ? a : nv2a_host_render_scale());
     return b;
 }
 
@@ -591,7 +595,9 @@ static const char *prelaunch_unavailable(const struct enhance_item *it)
 #endif
 }
 
-static const struct enhance_item k_items[] = {
+/* Not const: scale_top sets the Render scale row's top to the device's
+ * (k_items[0], nv2a_host_scale_max). */
+static struct enhance_item k_items[] = {
     { ITEM("render.scale", "Render scale", "Render", ENHANCE_ITEM_RANGE), .lo = 1, .hi = 4,
       .step = 1, .set = set_scale, .get = get_scale, .live = ENHANCE_LIVE_FLUSH, .def = "1",
       .help = "Draws the 3D at a multiple of the Xbox resolution: sharper, slower" },
@@ -1213,11 +1219,23 @@ static int dset_slot(int m, uint32_t k)
     return -1;
 }
 
+/* render.scale has no top of its own: the slider ends where
+ * the frame last presented stops fitting this GPU (19 for a 640x480 title
+ * at 16:9 on a 16384 GPU, 12 for a 1280x720 one). Set at every open, since
+ * the backend learns its limit and the frame after boot. The scale in use
+ * is fitted to the same top (nv2a_host_scale_max) whenever either moves, so
+ * a config value past it shows as that top, as the import lowers it. */
+static void scale_top(void)
+{
+    k_items[0].hi = nv2a_host_scale_max();
+}
+
 static void build_slots(void)
 {
     s_nslot = 0;
     s_nset = 0;
     s_pack_off = nv2a_host_opts()->pack_off;
+    scale_top();
     for (int i = 0; i < N_ITEMS; i++)
         slot_add(&k_items[i], page_by_name(k_items[i].page, PAGE_RENDER), -1);
     if (hud_layer_has_mod_table())
@@ -5058,6 +5076,11 @@ static int imp_slot_text(const recomp_cfg *c, const char *key, const struct slot
         if (t != RCFG_INT && t != RCFG_FLOAT)
             return 0;
         x = recomp_cfg_float(c, key, 0);
+        /* render.scale's top is this GPU's (scale_top), not the value's
+         * own bound: a file from a larger GPU lowers to it, as the config
+         * path does (nv2a_host_opts_set). */
+        if (it == &k_items[0] && x > it->hi)
+            x = it->hi;
         if (!(x >= it->lo - 1e-9 && x <= it->hi + 1e-9))
             return 0;
         snprintf(out, n, "%g", x);
@@ -7266,6 +7289,7 @@ static void snapshot_use(int on)
 int enhance_menu_open(uint64_t now_ms)
 {
     s_now = now_ms;
+    scale_top();
     if (!s_built)
         build_slots();
     else {

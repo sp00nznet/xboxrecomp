@@ -47,6 +47,8 @@ struct gles_caps {
     int robustness;            /* glGetGraphicsResetStatus: 3.2 core, KHR or EXT */
     int ubo_align;             /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */
     int max_tex;               /* GL_MAX_TEXTURE_SIZE */
+    int max_rb;                /* GL_MAX_RENDERBUFFER_SIZE */
+    int max_vp[2];             /* GL_MAX_VIEWPORT_DIMS */
     int max_attribs;           /* GL_MAX_VERTEX_ATTRIBS */
     int binary_formats;        /* GL_NUM_PROGRAM_BINARY_FORMATS */
     int surfaceless;           /* 0: current on a 1x1 pbuffer */

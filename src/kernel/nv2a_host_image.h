@@ -66,7 +66,8 @@ void nv2a_host_image_remove(nv2a_host_image_fn fn, void *user);
 unsigned nv2a_host_image_count(void);
 
 /* The first provider's answer for stage t at `scale`, or 0. An answer of
- * no size or no texels counts as a decline. */
+ * no size or no texels, or a side past nv2a_host_max_dim, counts as a
+ * decline; above NV2A_STAGE_LOD_SCALE_MAX no provider is asked. */
 int nv2a_host_image_get(const uint8_t *mem, const struct nv2a_stage *t, uint64_t hash,
                         unsigned scale, struct nv2a_host_image *out);
 

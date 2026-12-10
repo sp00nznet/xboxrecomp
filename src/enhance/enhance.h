@@ -10,7 +10,9 @@
  * options stay all zero, which is stock.
  *
  * Keys read here (docs/runtime/config.md):
- *   render.scale        1..4, internal resolution factor (Metal, D3D11)
+ *   render.scale        1 and up, internal resolution factor (Metal, D3D11,
+ *                       GLES); the GPU's texture limit lowers it
+ *                       (nv2a_host_set_max_dim)
  *   present.filter      nearest | linear | integer
  *   present.fullscreen  borderless desktop fullscreen at start
  *   present.pacing      sleep (the toolkit's default; a game may set its

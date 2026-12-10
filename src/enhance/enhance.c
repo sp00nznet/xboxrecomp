@@ -41,7 +41,6 @@
 #include "shader_profile.h"
 
 #define LOGP "[ENHANCE] "
-#define SCALE_MAX 4
 
 static int path_is_absolute(const char *p)
 {
@@ -423,10 +422,12 @@ int xbox_enhance_init(const char *root, const char *title)
     memset(&o, 0, sizeof o);
 
     scale = enhance_cfg_int("render.scale", 1);
-    if (scale < 1 || scale > SCALE_MAX) {
-        long long c = scale < 1 ? 1 : SCALE_MAX;
-        fprintf(stderr, LOGP "render.scale=%lld out of range 1..%d; using %lld\n",
-                scale, SCALE_MAX, c);
+    /* No top of its own: the GPU's texture limit lowers it
+     * where the backend makes its device (nv2a_host_set_max_dim). */
+    if (scale < 1 || scale > NV2A_HOST_SCALE_LIMIT) {
+        long long c = scale < 1 ? 1 : NV2A_HOST_SCALE_LIMIT;
+        fprintf(stderr, LOGP "render.scale=%lld out of range 1..%u; using %lld\n",
+                scale, NV2A_HOST_SCALE_LIMIT, c);
         scale = c;
     }
     o.render_scale = (unsigned)scale;

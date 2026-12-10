@@ -572,6 +572,13 @@ static void test_navigate(void)
     start_with(ARMED, k_mods);
     f_pad[0].dwPacketNumber = 41;
     st = poll0();
+    /* No fixed top: the Render scale slider ends at the frame's
+     * fit to the GPU's texture limit (19 or more under the default). A
+     * limit that fits 4 here, read at the open, keeps the taps below and
+     * the options generation the Debug page's sum pins. */
+    CHECK(nv2a_host_scale_max() >= 19);
+    nv2a_host_set_max_dim(4 * nv2a_host_window_w(640, 480, 1));
+    CHECK(nv2a_host_scale_max() == 4);
     open_menu();
     CHECK(enhance_menu_is_open());
     CHECK(enhance_menu_page() == 0);
@@ -645,7 +652,7 @@ static void test_navigate(void)
     tap(0x27);
     tap(0x27);
     tap(0x27);
-    CHECK(!strcmp(row_value("Render scale"), "4"));     /* clamped */
+    CHECK(!strcmp(row_value("Render scale"), "4"));     /* the GPU's top */
     tap(0x0D);                                          /* OK wraps */
     CHECK(!strcmp(row_value("Render scale"), "1"));
     CHECK(enhance_menu_unsaved() == 0);
@@ -715,6 +722,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_is_open());
     open_menu();
     CHECK(!enhance_menu_is_open());
+    nv2a_host_set_max_dim(0);                           /* the default again */
 }
 
 /* ---- 3. Mods ------------------------------------------------------------- */
@@ -1279,6 +1287,31 @@ static void test_capture_owned(void)
 }
 
 /* ---- 4. Controls: capture, refusal, clear; 5. Save ----------------------- */
+
+/* The Render scale row is the player's value, not the GPU's fit of it:
+ * a 30 that runs lower here reads 30, is not an edit, and a
+ * save of another key leaves it 30 in the file. */
+static void test_scale_asked(void)
+{
+    const char *f;
+    nv2a_host_set_max_dim(2560);
+    start_with(ARMED "[render]\nscale = 30\n", k_mods);
+    CHECK(nv2a_host_render_scale() < 30 && nv2a_host_render_scale_asked() == 30);
+    open_menu();
+    CHECK(row_value("Render scale") && !strcmp(s_val, "30"));
+    CHECK(enhance_menu_unsaved() == 0);
+    CHECK(enhance_menu_select_row("Scaling filter"));
+    tap(0x27);
+    CHECK(enhance_menu_unsaved() == 1);
+    tap(VK_F5);
+    CHECK(enhance_menu_unsaved() == 0);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "scale = 30") != NULL);
+    CHECK(strstr(f, "scale = 4") == NULL && strstr(f, "scale = 2\n") == NULL);
+    open_menu();
+    nv2a_host_set_max_dim(0);
+    start_with(ARMED, k_mods);
+}
 
 static void test_capture_and_save(void)
 {
@@ -8593,6 +8626,19 @@ static void test_files_import(void)
     files_quit();
     set_env("RECOMP_PRESENT_FILTER", NULL);
 
+    /* A render.scale past this GPU's top (a file from a larger GPU) is
+     * lowered to the top, as the config path does, not skipped. */
+    write_file(EXPORTS "/big-scale.toml", "[render]\nscale = 99999\n");
+    start_with(ARMED, k_mods);
+    open_menu();
+    files_open("Import");
+    CHECK(enhance_menu_select_row("big-scale.toml"));
+    tap(0x0D);
+    CHECK(row_value("Changes") && !strcmp(s_val, "1"));
+    CHECK(!row_value("Skipped") || !strstr(s_val, "render.scale"));
+    files_quit();
+    remove(EXPORTS "/big-scale.toml");
+
     /* A shader profile: copied under a name not taken, never replacing. */
     MKDIR(PROFILES);
     write_file(PROFILES "/later.toml", "version = 1\nname = \"Later\"\nstages = [\"fsr\"]\n");
@@ -10463,6 +10509,7 @@ int main(int argc, char **argv)
     test_pack_beside_config();
     test_pack_long_path();
     test_pack_abs_path();
+    test_scale_asked();
     xbox_mod_shutdown();
     enhance_menu_reset_for_test();
     enhance_actions_reset();

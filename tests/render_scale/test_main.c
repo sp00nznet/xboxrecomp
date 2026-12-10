@@ -247,6 +247,138 @@ static int test_stage_lod(void)
     return 0;
 }
 
+/* nv2a_host_scale_fit, and the device fit of render.scale:
+ * the frame at the scale within the GPU's texture side, hor+ included,
+ * lowered once by opts_set, set_max_dim and apply alike. Leaves the
+ * options stock and the limit unset. */
+static int test_scale_fit(void)
+{
+    struct nv2a_host_opts o;
+
+    /* Pure: asked scale, target size, max dim -> used scale. */
+    CHECK(nv2a_host_scale_fit(0, 640, 480, 16384) == 1);
+    CHECK(nv2a_host_scale_fit(1, 640, 480, 16384) == 1);
+    CHECK(nv2a_host_scale_fit(6, 640, 480, 16384) == 6);
+    CHECK(nv2a_host_scale_fit(25, 640, 480, 16384) == 25);     /* 16000 fits */
+    CHECK(nv2a_host_scale_fit(26, 640, 480, 16384) == 25);
+    CHECK(nv2a_host_scale_fit(100, 854, 480, 16384) == 19);    /* 16:9: 16226 */
+    CHECK(nv2a_host_scale_fit(100, 854, 480, 4096) == 4);      /* a 4096 GLES */
+    CHECK(nv2a_host_scale_fit(100, 480, 854, 4096) == 4);      /* height-bound */
+    CHECK(nv2a_host_scale_fit(8, 20000, 480, 16384) == 1);     /* too big at 1x */
+    CHECK(nv2a_host_scale_fit(8, 0, 0, 16384) == 8);
+    CHECK(nv2a_host_scale_fit(0xFFFFFFFFu, 1, 1, 0xFFFFFFFFu) == 0xFFFFFFFFu);
+
+    /* The device's top for the frame: 4:3 then 16:9 under the default. */
+    CHECK(nv2a_host_max_dim() == NV2A_HOST_MAX_DIM_DEFAULT);
+    CHECK(nv2a_host_scale_max() == 25);
+    memset(&o, 0, sizeof o);
+    o.aspect_w = 16;
+    o.aspect_h = 9;
+    o.render_scale = 6;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_scale_max() == 19);
+    CHECK(nv2a_host_render_scale() == 6);       /* the player's 6 is 6 */
+    o.render_scale = 40;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_render_scale() == 19);      /* 854 * 19 = 16226 */
+
+    /* A smaller device lowers the scale in force when it says so... */
+    nv2a_host_set_max_dim(4096);
+    CHECK(nv2a_host_max_dim() == 4096 && nv2a_host_scale_max() == 4);
+    CHECK(nv2a_host_render_scale() == 4);
+    /* ...fitting the player's 40 again, not the 19 used before. */
+    nv2a_host_set_max_dim(16384);
+    CHECK(nv2a_host_render_scale() == 19);
+    nv2a_host_set_max_dim(4096);
+    CHECK(nv2a_host_render_scale() == 4);
+    /* ...and a later request past it. */
+    o.render_scale = 12;
+    nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_render_scale() == 4);
+    o.render_scale = 3;
+    nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+    CHECK(nv2a_host_opts_apply() & NV2A_OPT_SCALE);
+    CHECK(nv2a_host_render_scale() == 3);
+
+    /* The asked value stays apart from the fit: a caller that sets the
+     * options again (GLES's opts_drop) hands it back, not the fit. */
+    o.render_scale = 40;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_render_scale() == 4 && nv2a_host_render_scale_asked() == 40);
+    o = *nv2a_host_opts();
+    o.render_scale = nv2a_host_render_scale_asked();
+    nv2a_host_opts_set(&o);
+    nv2a_host_set_max_dim(16384);
+    CHECK(nv2a_host_render_scale() == 19);
+
+    /* A draw takes its target's scale, lowered or not, else the frame's. */
+    CHECK(nv2a_host_draw_scale(0) == 19 && nv2a_host_draw_scale(7) == 7);
+
+    /* The top fits the largest display mode set (present_pick, every
+     * flip): a 720p title's 1280x720 (no pad at 16:9) takes 12 at 16384,
+     * not 640x480's 19. The first mode marks the run live, so from there
+     * a refit is a request: nothing moves until the flip's apply reports
+     * NV2A_OPT_SCALE, as for the menu's, and the backends drop every
+     * target of the old scale (scale_drop, nv2a_occ_set_scale). */
+    o.render_scale = 16;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_render_scale() == 16);
+    {
+        uint32_t g = nv2a_host_opts_gen();
+        nv2a_host_scale_frame(1280, 720);
+        CHECK(nv2a_host_scale_max() == 12);
+        CHECK(nv2a_host_render_scale() == 16 && nv2a_host_opts_gen() == g);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE);
+        CHECK(nv2a_host_render_scale() == 12 && nv2a_host_render_scale_asked() == 16);
+        CHECK(nv2a_host_opts_gen() != g);
+
+        /* Only ever larger: the same mode, or a title going back to
+         * 640x480, keeps 12, so alternating modes cannot swing it. */
+        g = nv2a_host_opts_gen();
+        nv2a_host_scale_frame(1280, 720);
+        nv2a_host_scale_frame(640, 480);
+        nv2a_host_scale_frame(0, 0);
+        CHECK(nv2a_host_scale_max() == 12 && !nv2a_host_opts_apply());
+        CHECK(nv2a_host_render_scale() == 12 && nv2a_host_opts_gen() == g);
+
+        /* A device limit after the first flip is a request too. */
+        nv2a_host_set_max_dim(4096);
+        CHECK(nv2a_host_render_scale() == 12);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 3);
+        nv2a_host_set_max_dim(16384);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 12);
+
+        /* The player's request in flight is not overwritten by a refit:
+         * the player's 6 stands, not the 16 fitted to 1080p's 8. */
+        o.render_scale = 6;
+        nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+        nv2a_host_scale_frame(1920, 1080);
+        CHECK(nv2a_host_scale_max() == 8);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 6);
+        CHECK(nv2a_host_render_scale_asked() == 6);
+
+        /* Scale 1 stays as it is through a device or mode change: no
+         * request, no bump. */
+        o.render_scale = 1;
+        nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE);
+        g = nv2a_host_opts_gen();
+        nv2a_host_set_max_dim(2048);
+        nv2a_host_scale_frame(1920, 1080);
+        nv2a_host_set_max_dim(16384);
+        CHECK(!nv2a_host_opts_apply());
+        CHECK(nv2a_host_render_scale() == 1 && nv2a_host_opts_gen() == g);
+    }
+
+    nv2a_host_set_max_dim(0);
+    memset(&o, 0, sizeof o);
+    nv2a_host_opts_set(&o);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_render_scale() == 1 && nv2a_host_max_dim() == 16384);
+    return 0;
+}
+
 int main(void)
 {
     struct nv2a_rect r;
@@ -269,6 +401,13 @@ int main(void)
     /* Clamp: a 4096 surface at 4x does not fit 8192, 2x does. */
     CHECK(nv2a_host_size(4096, 64, 4, 8192, &hw, &hh) == 2 && hw == 8192 && hh == 128);
     CHECK(nv2a_host_size(4096, 4096, 4, 4096, &hw, &hh) == 1 && hw == 4096);
+    /* No fixed top: 6 is 6, and a huge factor is cut by
+     * division, never stepped down, nor overflowed. */
+    CHECK(nv2a_host_size(640, 480, 6, 16384, &hw, &hh) == 6 && hw == 3840 && hh == 2880);
+    CHECK(nv2a_host_size(640, 480, 4000000000u, 16384, &hw, &hh) == 25 && hw == 16000
+          && hh == 12000);
+    if (test_scale_fit())
+        return 1;
 
     /* Hor+ padding: none at stock; at 16:9 the 4:3-shaped targets get
      * round((h*16/9 - w)/2) a side, square ones the same ratio and the
@@ -1750,10 +1889,13 @@ int main(void)
         st[1] = stage(1, 0x06, 2u << 16 | 2u << 24);
         st[2] = stage(4, 0x12, 2u << 16 | 2u << 24);
         st[3] = stage(1, 0x12, 1u << 16 | 1u << 24);
-        nv2a_ps_consts_fill(&v, st, &pc);
+        nv2a_ps_consts_fill(&v, st, &pc, nv2a_host_draw_scale(0));
         CHECK(pc.tex_scale[0][2] == 0.0f && pc.tex_scale[1][2] == 0.0f);   /* scale 1 */
         nv2a_host_opts_set(&o);
-        nv2a_ps_consts_fill(&v, st, &pc);
+        /* A target lowered to 1 on its own snaps as 1x, not as render.scale. */
+        nv2a_ps_consts_fill(&v, st, &pc, 1);
+        CHECK(pc.tex_scale[0][2] == 0.0f);
+        nv2a_ps_consts_fill(&v, st, &pc, nv2a_host_draw_scale(0));
         CHECK(pc.tex_scale[0][0] == 1.0f / 1024.0f && pc.tex_scale[0][1] == 1.0f / 512.0f);
         CHECK(pc.tex_scale[0][2] == 2.0f && pc.tex_scale[0][3] == 0.0f);
         CHECK(pc.tex_scale[1][2] == 0.0f && pc.tex_scale[2][2] == 0.0f && pc.tex_scale[3][2] == 0.0f);

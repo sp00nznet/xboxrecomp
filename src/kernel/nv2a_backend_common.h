@@ -1600,10 +1600,11 @@ void nv2a_ps_consts_snap(struct nv2a_ps_consts *pc, const struct nv2a_stage st[4
 
 /* Fill pc from the combiner registers and the four stages. A stage that
  * samples a render target instead of guest memory is then corrected with
- * nv2a_ps_consts_rt. */
+ * nv2a_ps_consts_rt. scale is that of the target drawn (its rt->n, which
+ * nv2a_host_size may have lowered below render.scale), for the snap. */
 void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
                          const struct nv2a_stage st[4],
-                         struct nv2a_ps_consts *pc);
+                         struct nv2a_ps_consts *pc, unsigned scale);
 
 /* SET_SHADER_OTHER_STAGE_INPUT: the earlier stage whose texel a dependent
  * read in stage n (BUMPENVMAP, ...) takes. Stage 1 always reads stage 0;
@@ -2082,6 +2083,7 @@ struct nv2a_occ_report {
     uint32_t settled;
     int      amend;
     void    *q[NV2A_OCC_SEG];
+    unsigned qn[NV2A_OCC_SEG];          /* each query's target scale (seg_n) */
 };
 
 /* The last completed count at a report address, guest size (after the
@@ -2142,6 +2144,12 @@ struct nv2a_occ {
     /* Render scale of the targets counted (0 or 1 = guest size): a count
      * is samples, N*N of them per guest pixel, so it is divided back. */
     unsigned scale;
+    /* The scale of the target being drawn when the backend has named one
+     * (nv2a_occ_target_scale; 0: scale), and each open query's: a target
+     * too large for the GPU at render.scale is made at a lower one
+     * (nv2a_host_size), and its samples are divided by its own N*N. */
+    unsigned target;
+    unsigned seg_n[NV2A_OCC_SEG];
     /* Test hook: a result is not taken before it is delay_us old. The
      * settles of one frame wait up to settle_us in all for results (0: no
      * wait; NV2A_OCC_SETTLE_US from nv2a_occ_init). */
@@ -2192,6 +2200,10 @@ void nv2a_occ_flip(struct nv2a_occ *o);
  * divided at the new one would be off by the square of the ratio. Call
  * nv2a_occ_settle first, so nothing pending is read at the new scale either. */
 void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale);
+/* The scale of the target the next draws go to (its rt->n). Another than
+ * the open query's ends that query and begins one for it, so no query
+ * counts samples of two scales. */
+void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n);
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
@@ -2227,7 +2239,7 @@ enum nv2a_present_surface {
 };
 
 struct nv2a_host_opts {
-    unsigned render_scale;      /* 0 or 1 = guest size; 2..4 */
+    unsigned render_scale;      /* 0 or 1 = guest size; 2 up to nv2a_host_scale_max */
     unsigned aniso;             /* 0 = stock; 2..16: anisotropic filtering
                                  * on mipmapped textures */
     int      present_filter;    /* enum nv2a_present_filter */
@@ -2306,6 +2318,55 @@ unsigned nv2a_host_pack_status(char *out, size_t n);
 uint32_t nv2a_host_opts_gen(void);
 /* render_scale as a factor: 1 when unset. */
 unsigned nv2a_host_render_scale(void);
+/* The scale a draw goes at: its target's (rt_n, set by nv2a_host_size),
+ * or render.scale with no target. Consumers of the scale (depth bias,
+ * occlusion counts, the 2D snap, tex-mag) take this, not render.scale, so
+ * a target lowered on its own keeps one scale with its buffers. */
+static inline unsigned nv2a_host_draw_scale(unsigned rt_n)
+{
+    return rt_n ? rt_n : nv2a_host_render_scale();
+}
+
+/* render.scale has no fixed top: the one real limit is the
+ * GPU's largest texture side, past which a host target cannot be made.
+ * A backend sets it where it makes its device (D3D11 16384 at feature
+ * level 11_0, 8192 below; Metal 16384; GLES GL_MAX_TEXTURE_SIZE), before
+ * its first frame; until then NV2A_HOST_MAX_DIM_DEFAULT stands in.
+ * nv2a_host_opts_set, nv2a_host_opts_apply, nv2a_host_set_max_dim and
+ * nv2a_host_scale_frame lower render_scale to nv2a_host_scale_max with one
+ * [ENHANCE] line naming the asked and the used value, so the frame and its
+ * buffers keep one scale; a larger target (a widened square, a surface past
+ * the display mode) still falls back to a lower factor of its own in
+ * nv2a_host_size. Once a flip has run, such a refit goes through the
+ * request queue: the backends see NV2A_OPT_SCALE at the next flip and drop
+ * every target, as for the menu. */
+#define NV2A_HOST_MAX_DIM_DEFAULT 16384u
+/* Not a cap a player meets (the device's is far lower): the largest value
+ * enhance.c takes from the config, so every size in guest pixels times the
+ * scale stays well inside 32 bits. */
+#define NV2A_HOST_SCALE_LIMIT     65535u
+void nv2a_host_set_max_dim(uint32_t max_dim);
+uint32_t nv2a_host_max_dim(void);
+/* The largest render scale whose frame fits the device: the largest
+ * display mode set so far (never below 640x480) with its hor+ padding
+ * (display.aspect), 854x480 at 16:9, so 19 at 16384 (25 at 4:3; 12 once a
+ * title sets 1280x720). The menu's Render scale slider ends there. */
+unsigned nv2a_host_scale_max(void);
+/* At each flip (nv2a_pb_exec present_pick), the display mode's frame size
+ * (xbox_GetDisplayMode; 0 when unknown, which changes nothing). A larger
+ * mode than any before lowers the top, and the scale in use is fitted
+ * again through the request queue. The fit frame only grows, so the scale
+ * never swings back and forth with a title's modes. */
+void nv2a_host_scale_frame(uint32_t w, uint32_t h);
+/* A backend's target, depth buffer or depth-only surface of hw x hh host
+ * pixels at factor n that the device would not make: one [ENHANCE] line per
+ * factor (n > 1; at 1 the backend's own log stands), since past the
+ * texture limit the scale's other bound is video memory. */
+void nv2a_host_target_fail(const char *what, uint32_t hw, uint32_t hh, unsigned n);
+/* render_scale as last asked (nv2a_host_opts_set, an apply), before the
+ * device fit: what a caller that sets the options again hands back, so a
+ * later device limit fits the player's value, not an earlier fit. */
+unsigned nv2a_host_render_scale_asked(void);
 
 /* present.vsync: whether a present waits for the display. Each
  * presenter has its own stock answer, which it still works out from
@@ -3333,6 +3394,9 @@ int nv2a_aspect_full_tris_in(const float (*xy)[2], const uint32_t *idx, uint32_t
 void nv2a_aspect_frame_publish(uint32_t w, uint32_t h);
 int nv2a_aspect_frame(uint32_t *w, uint32_t *h);
 
+/* The largest N in 1..scale with w*N and h*N both within max_dim; 1 when
+ * even that does not fit (a target past max_dim at 1x is the guest's). */
+unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t max_dim);
 /* Host size of a guest w x h target at `scale`: w*N x h*N, N lowered for
  * this target until both fit max_dim. Returns the N used (>= 1). */
 unsigned nv2a_host_size(uint32_t w, uint32_t h, unsigned scale, uint32_t max_dim,

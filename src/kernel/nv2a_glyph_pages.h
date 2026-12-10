@@ -26,9 +26,11 @@
  * is declined and goes up from the guest as without the provider. A cell
  * no entry knows (and every cell at a scale the file lacks) is scaled by
  * the integer xBR (nv2a_xbr.h), nearest past 4x; render.scale 1 is
- * declined (stock). A page's composition is kept by its index bytes and
- * scale (a few pages), so a palette animation over the same indices costs
- * one LUT pass per upload, not a new composition.
+ * declined (stock); nv2a_host_image_get never asks past
+ * NV2A_STAGE_LOD_SCALE_MAX (15) nor takes a page past the GPU's side. A
+ * page's composition is kept by its index bytes and scale (a few pages),
+ * so a palette animation over the same indices costs one LUT pass per
+ * upload, not a new composition.
  *
  * Not thread-safe: load and unload before the guest starts or on the
  * walker at a flip; the provider runs on the upload thread.

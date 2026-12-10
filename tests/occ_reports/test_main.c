@@ -854,6 +854,68 @@ static int case_pause(void)
     return 0;
 }
 
+/* render.scale 2 with one target lowered to 1 (past the GPU's limit at 2):
+ * each query is divided by its own target's N*N, and a target of the same
+ * scale opens no new query. */
+static int case_target_scale(void)
+{
+    fresh();
+    nv2a_occ_set_scale(&s_o, 2);
+    s_val = 0;
+    s_mem[A / 4 + 3] = 0xFFFFFFFFu;
+    nv2a_occ_zpass_clear(&s_o);
+    nv2a_occ_zpass(&s_o, 1);
+    nv2a_occ_target_scale(&s_o, 2);
+    CHECK(s_o.nseg == 1);
+    draw(400);                          /* 100 guest pixels at 2x */
+    nv2a_occ_target_scale(&s_o, 1);
+    CHECK(s_o.nseg == 2 && s_o.open);
+    draw(30);                           /* 30 at 1x */
+    nv2a_occ_target_scale(&s_o, 1);
+    CHECK(s_o.nseg == 2);
+    nv2a_occ_zpass(&s_o, 0);
+    nv2a_occ_report(&s_o, A, 0);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(A) == 130 && status_at(A) == 0);
+    /* One scale: summed then divided, as before. */
+    nv2a_occ_target_scale(&s_o, 2);
+    vtest(B, 0, 6);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(B) == 2);
+    CHECK(drained());
+    return 0;
+}
+
+/* Targets of two scales alternating past NV2A_OCC_SEG stretches: the
+ * split stops at the last segment, which counts on, so the report keeps
+ * its draws rather than ending in an overflow. */
+static int case_target_scale_full(void)
+{
+    int i;
+    fresh();
+    nv2a_occ_set_scale(&s_o, 2);
+    s_val = 0;
+    s_mem[A / 4 + 3] = 0xFFFFFFFFu;
+    nv2a_occ_zpass_clear(&s_o);
+    nv2a_occ_zpass(&s_o, 1);
+    for (i = 0; i < NV2A_OCC_SEG; i++) {
+        nv2a_occ_target_scale(&s_o, i & 1 ? 1 : 2);
+        draw(i & 1 ? 30 : 400);         /* 30 or 100 guest pixels */
+    }
+    CHECK(s_o.nseg == NV2A_OCC_SEG && s_o.open && !s_o.ovf);
+    nv2a_occ_target_scale(&s_o, 2);     /* the last segment is at 1x */
+    CHECK(s_o.nseg == NV2A_OCC_SEG && s_o.open && !s_o.ovf);
+    draw(40);
+    nv2a_occ_target_scale(&s_o, 1);
+    draw(5);
+    nv2a_occ_zpass(&s_o, 0);
+    nv2a_occ_report(&s_o, A, 0);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(A) == NV2A_OCC_SEG / 2 * 130 + 45 && status_at(A) == 0);
+    CHECK(drained());
+    return 0;
+}
+
 /* RECOMP_DEBUG=occ_bool, and a GLES backend's any-samples queries: a
  * visible result reads as NV2A_OCC_VISIBLE, a hidden one as 0, and the
  * settle's history holds the same boolean. */
@@ -906,6 +968,8 @@ int main(void)
         { "a checkpoint's ask defers, the walk end settles", case_ckpt_defer },
         { "a host pass inside a test is not counted", case_pause },
         { "boolean results (occ_bool, gles any-samples)", case_boolean },
+        { "each query divided by its target's scale", case_target_scale },
+        { "alternating scales past the segments keep counting", case_target_scale_full },
     };
     unsigned i, fail = 0;
     for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {

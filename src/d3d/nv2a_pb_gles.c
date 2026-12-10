@@ -665,14 +665,19 @@ static void opts_drop(int say)
         o.detile = 0;
         drop = 1;
     }
-    if (drop)
+    if (drop) {
+        /* The player's scale, not the device fit nv2a_host_opts holds:
+         * set as asked, it is fitted again (and a later limit refits it). */
+        o.render_scale = nv2a_host_render_scale_asked();
         nv2a_host_opts_set(&o);
+    }
 }
 
 /* ---- init ---------------------------------------------------------------------- */
 
 static GLuint compile_sh(GLenum type, const char *src, const char *what, const char *desc);
 static void gl_errors_clear(void);
+static uint32_t max_dim(void);
 
 /* The objects every draw needs, made again after a loss. */
 static int base_objects(void)
@@ -755,6 +760,10 @@ static int init(void)
         if (!c->clip_control)
             fprintf(stderr, LOGP "no clip control: clip z is 2z - w (D6)\n");
     }
+    /* render.scale's one limit: the frame at the scale within the
+     * device's texture, renderbuffer and viewport sides (max_dim, which
+     * the targets use). */
+    nv2a_host_set_max_dim(max_dim());
     s_failed = 0;
     s_up = 1;
     return 1;
@@ -870,12 +879,20 @@ typedef struct {
     float          squeeze;   /* hor+: holds the wide frame squeezed (nv2a_rt_squeeze_src) */
 } RenderTarget;
 
-/* Render targets at render.scale stay within GL_MAX_TEXTURE_SIZE
+/* Render targets at render.scale stay within the device's limits
  * (nv2a_host_size lowers the factor for a larger surface), as Metal's
- * METAL_MAX_DIM. */
+ * METAL_MAX_DIM: a colour target is a texture (GL_MAX_TEXTURE_SIZE), its
+ * depth a renderbuffer (GL_MAX_RENDERBUFFER_SIZE), and the draw's viewport
+ * covers it (GL_MAX_VIEWPORT_DIMS). ES only promises 2048 for each and
+ * drivers may differ, so the smallest of the four bounds them all. */
 static uint32_t max_dim(void)
 {
-    int m = gles_host_caps()->max_tex;
+    const struct gles_caps *c = gles_host_caps();
+    const int lim[4] = { c->max_tex, c->max_rb, c->max_vp[0], c->max_vp[1] };
+    int m = 0, i;
+    for (i = 0; i < 4; i++)
+        if (lim[i] > 0 && (!m || lim[i] < m))
+            m = lim[i];
     return m > 0 ? (uint32_t)m : 4096u;
 }
 
@@ -989,6 +1006,7 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     }
     GLCK(GK_FBO, 3);
     if (glGetError() != GL_NO_ERROR) {
+        nv2a_host_target_fail("depth buffer", e->hw, e->hh, e->n);
         glDeleteRenderbuffers(1, &e->rb);
         memset(e, 0, sizeof *e);
         return NULL;
@@ -1173,8 +1191,10 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
     if (!keep)
         rt_sync(rt, rt->pitch, NV2A_WB_GROW);
     memset(&nt, 0, sizeof nt);
-    if (!rt_texture_new(&nt, hw, hh))
+    if (!rt_texture_new(&nt, hw, hh)) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return 0;
+    }
     if (!rt_seed(nt.tex, rt->addr, rt->pitch, w, h, pad, hw, hh))
         rt_clear_black(&nt);
     if (keep)   /* after the seed: the old image wins */
@@ -1221,12 +1241,16 @@ static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
-    unsigned n = nv2a_host_render_scale();
+    unsigned n;
     RenderTarget *z = NULL;
     int i;
 
     if (!v->zeta_offset || !w || !h || w > 4096 || h > 4096)
         return NULL;
+    /* The key is the scale the surface is made at, which nv2a_host_size
+     * lowers past the texture limit: z->n holds that, never render.scale. */
+    n = nv2a_host_scale_fit(nv2a_host_render_scale(), w + 2u * nv2a_host_pad(w, h), h,
+                            max_dim());
     s_tick++;
     for (i = 0; i < ZONLY_MAX; i++) {
         RenderTarget *c = &s_zonly[i];
@@ -1243,8 +1267,10 @@ static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
         static int said;
         uint32_t pad = nv2a_host_pad(w, h), hw, hh;
         unsigned zn = nv2a_host_size(w + 2u * pad, h, n, max_dim(), &hw, &hh);
-        if (!rt_texture_new(z, hw, hh))
+        if (!rt_texture_new(z, hw, hh)) {
+            nv2a_host_target_fail("depth-only surface", hw, hh, zn);
             return NULL;
+        }
         z->pad = pad;
         z->n = zn;
         z->hw = hw;
@@ -1341,8 +1367,10 @@ static RenderTarget *surface(void)
     }
     pad = nv2a_host_pad(w, h);
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), max_dim(), &hw, &hh);
-    if (!rt_texture_new(free_rt, hw, hh))
+    if (!rt_texture_new(free_rt, hw, hh)) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return NULL;
+    }
     free_rt->offset = g->color_offset;
     free_rt->addr = nv2a_pb_dma_resolve(g->color_offset);
     free_rt->w = w;
@@ -3800,11 +3828,13 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
         skip_note("no render target", d);
         return;
     }
+    if (s_occ.ops)
+        nv2a_occ_target_scale(&s_occ, rt->n);
     build_stages();
     stages_cube_rt();
     bump_src = nv2a_bump_sources(s_stage, v->rc_set && (v->rc_ctl & 0xFF),
                                  v->other_stage_input);
-    nv2a_ps_consts_fill(v, s_stage, &mpc.b);
+    nv2a_ps_consts_fill(v, s_stage, &mpc.b, nv2a_host_draw_scale(rt->n));
     for (k = 0; k < 4; k++) {
         const Stage *t = &s_stage[k];
         float b = t->levels > 1 && nv2a_tex_filter_mip(t->filter)
@@ -4286,7 +4316,7 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
         if (c_new)
             end = coff + (uint32_t)sizeof v->c;
         if (s_fs_w) {
-            nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_render_scale(), &wc);
+            nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &wc);
             wd_new = !s_wd_memo.ok || s_wd_memo.lap != s_ring_lap
                      || memcmp(&s_wd_memo.wc, &wc, sizeof wc);
         }
@@ -4411,7 +4441,7 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
         {
             float zb = 0.0f, zs = 0.0f;
             if (!s_fs_w)
-                nv2a_depth_bias(v, d->prim, g->format, nv2a_host_render_scale(), &zb, &zs);
+                nv2a_depth_bias(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &zb, &zs);
             st_enable(GL_POLYGON_OFFSET_FILL, zb != 0.0f || zs != 0.0f, &s_st.pofs);
             if ((zb != 0.0f || zs != 0.0f) && (zb != s_st.pofs_v[0] || zs != s_st.pofs_v[1])) {
                 glPolygonOffset(zs, zb);

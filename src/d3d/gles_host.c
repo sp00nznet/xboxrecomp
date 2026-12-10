@@ -125,6 +125,8 @@ static void caps_read(void)
     if (c.ubo_align < 16)
         c.ubo_align = 16;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &c.max_tex);
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &c.max_rb);
+    glGetIntegerv(GL_MAX_VIEWPORT_DIMS, c.max_vp);
     glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &c.max_attribs);
     glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &c.binary_formats);
     c.surfaceless = s_pbuf == EGL_NO_SURFACE;

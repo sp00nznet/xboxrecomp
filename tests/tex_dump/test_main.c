@@ -483,7 +483,7 @@ static void test_span(void)
     nv2a_tex_mag_set_on(1);
     memset(slots, 0, sizeof slots);
     for (i = 0; i < 10; i++) {
-        uint32_t *d = slots + (size_t)nv2a_tex_mag_draw_id(draws, &n, hash, scale)
+        uint32_t *d = slots + (size_t)nv2a_tex_mag_draw_id(draws, &n, hash, scale, 0)
                       * NV2A_TEX_MAG_SLOTS;
         d[0] = mag_slot_for(0);
         /* TILE: four repeats across, -1.5 to 2.5, three down; one draw in ten
@@ -502,7 +502,7 @@ static void test_span(void)
     }
     /* A cleared pair, and a high below a low: no span reading for TILE. */
     {
-        uint32_t *d = slots + (size_t)nv2a_tex_mag_draw_id(draws, &n, hash, scale)
+        uint32_t *d = slots + (size_t)nv2a_tex_mag_draw_id(draws, &n, hash, scale, 0)
                       * NV2A_TEX_MAG_SLOTS;
         d[4] = 0;
         d[5] = 1;
@@ -565,7 +565,7 @@ static void test_mag(void)
 
     nv2a_tex_mag_set_on(1);
     CHECK(nv2a_tex_mag_on());
-    id = nv2a_tex_mag_draw_id(draws, &n, hash, scale);
+    id = nv2a_tex_mag_draw_id(draws, &n, hash, scale, 0);
     CHECK(id == 0 && n == 1);
     slots[0] = mag_slot_for(-2);          /* stage 0, 4 pixels per texel */
     slots[1] = mag_slot_for(-2);          /* stage 1, the same at entry scale 2 */
@@ -589,7 +589,7 @@ static void test_mag(void)
 
     /* A frame past its slots: the last id is shared and never folded. */
     n = NV2A_TEX_MAG_DRAWS - 1u;
-    CHECK(nv2a_tex_mag_draw_id(draws, &n, hash, scale) == NV2A_TEX_MAG_DRAWS - 1u);
+    CHECK(nv2a_tex_mag_draw_id(draws, &n, hash, scale, 0) == NV2A_TEX_MAG_DRAWS - 1u);
     CHECK(n == NV2A_TEX_MAG_DRAWS - 1u);
 
     /* The sidecar gets the figures after its own, valid JSON, and the next
@@ -622,6 +622,18 @@ static void test_mag(void)
         CHECK(first && strstr(first + 1, "\"mag_max\"") == NULL);
         CHECK(strstr(b, "\"mag_draws\": 3,\n") != NULL);
         free(b);
+    }
+    /* A draw to a target lowered to 1 on its own reads at 1, not at the
+     * fold's render scale. */
+    {
+        uint64_t hd[4] = { 0xD4D4ull, 0, 0, 0 };
+        for (i = 0; i < NV2A_TEX_MAG_SLOTS; i++)
+            slots[i] = 0;
+        n = 0;
+        CHECK(nv2a_tex_mag_draw_id(draws, &n, hd, scale, 1) == 0);
+        slots[0] = mag_slot_for(-2);
+        nv2a_tex_mag_fold(draws, n, slots, 4);
+        CHECK(nv2a_tex_mag_get(hd[0], &mag, NULL, &rs) && FEQ(mag, 4.0) && rs == 1);
     }
     test_mag_quantile();
     test_mag_sidecar_size();

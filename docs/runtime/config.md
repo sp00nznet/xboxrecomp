@@ -169,7 +169,7 @@ the stock settings, `present.pacing = "spin"` included.
 
 | Key | Type | Values | Default | Env override |
 |---|---|---|---|---|
-| `render.scale` | int | internal resolution factor: 1, 2, 3, ... | `1` | `RECOMP_RENDER_SCALE` |
+| `render.scale` | int | internal resolution factor: 1, 2, 3, ... with no fixed top; the one limit is the GPU's largest target side: 16384 on D3D11 at feature level 11_0 and on Metal, 8192 on D3D11 at 10_x, and on GLES the smallest of `GL_MAX_TEXTURE_SIZE`, `GL_MAX_RENDERBUFFER_SIZE` and `GL_MAX_VIEWPORT_DIMS` (GLES makes its scaled targets and depth buffers at that size too). A scale whose frame would not fit (past 19 at 16:9, 25 at 4:3, on a 16384 GPU, for a 640x480 title; past 12 for a 1280x720 one) is lowered to the largest that fits, with one line naming both; the menu and a save keep the value asked for. The frame is the largest display mode the title has set (640x480 until it sets one), so the scale only ever comes down while it runs, never back and forth between modes. A title whose mode is past 640x480 is fitted again at its first flip: as for a change from the menu, every target, depth buffer and depth-only surface made at the old scale is dropped there and made again at the new one as the title draws to it, and occlusion counts follow. A surface larger than the frame drawn at that scale takes a lower factor of its own, and its depth bias, occlusion counts and 2D snap follow it. Each step multiplies GPU memory and fill: a high scale can run out of video memory or speed first; a scaled target the GPU cannot make logs one line, and what is drawn to it is lost | `1` | `RECOMP_RENDER_SCALE` |
 | `render.aniso` | int | anisotropic filtering on mipmapped textures: `0` (off), `2`..`16` | `0` | `RECOMP_RENDER_ANISO` |
 | `render.snap_2d` | bool | above `render.scale` 1, 2D batches sample their textures on the guest grid, as at 1x (no seams between tiles, blockier 2D art); textures a texture pack replaced at a whole multiple of their width, 2x to 15x, are left as with it off | `false` | `RECOMP_RENDER_SNAP_2D` |
 | `render.ao` | bool | ambient occlusion on the 3D scene before the HUD, from the depth buffer, on Metal and D3D11 (the CPU rasteriser ignores it); off is stock, and the backends then make no pass and no samplable depth buffer. Also on the menu's Render page | `false` | `RECOMP_RENDER_AO` |
@@ -408,7 +408,9 @@ within two flips. `RECOMP_DEBUG=opts_at=<flip>:<key>=<value>,...` makes the
 same requests at given flips, to check a switch without the menu; its
 `ao=0|1` entries toggle `render.ao` the way the Render page does.
 
-- **`render.scale = N`** (1..4; outside that it is clamped, with a line).
+- **`render.scale = N`** (1 and up; below 1 is 1, and a scale whose frame
+  is past the GPU's texture limit is lowered to the largest that fits, with
+  a line: see the table above).
   Metal and D3D11 allocate every colour and depth target at N times its
   guest size and draw with an N-times viewport. The pixel-to-NDC mapping
   stays on the guest size, so every vertex program, the pre-transformed

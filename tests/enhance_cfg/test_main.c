@@ -1264,10 +1264,14 @@ static void test_enhance_init(void)
     recomp_env_set(RENV_CONFIG, "ecfg_bad.toml");
     CHECK(xbox_enhance_init(".", NULL) == 0 && o->present_filter == NV2A_PRESENT_NEAREST);
 
-    /* Scale out of range clamps to 1..4. */
+    /* No fixed top: 9 is kept; past the GPU's texture limit
+     * (16384 until a backend says) the frame's largest fit is used. Below 1
+     * clamps to 1. */
     recomp_env_set(RENV_CONFIG, "none");
     recomp_env_set(RENV_RENDER_SCALE, "9");
-    CHECK(xbox_enhance_init(".", NULL) == 0 && o->render_scale == 4);
+    CHECK(xbox_enhance_init(".", NULL) == 0 && o->render_scale == 9);
+    recomp_env_set(RENV_RENDER_SCALE, "99999999");
+    CHECK(xbox_enhance_init(".", NULL) == 0 && o->render_scale == nv2a_host_scale_max());
     recomp_env_set(RENV_RENDER_SCALE, "0");
     CHECK(xbox_enhance_init(".", NULL) == 0 && o->render_scale == 1);
     recomp_env_set(RENV_RENDER_SCALE, "-2");

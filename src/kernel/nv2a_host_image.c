@@ -2,6 +2,7 @@
  * nv2a_host_image.c - host images for guest textures (nv2a_host_image.h).
  */
 #include "nv2a_host_image.h"
+#include "nv2a_backend_common.h"
 #include "nv2a_tex_pack.h"
 
 #include <stdatomic.h>
@@ -65,11 +66,19 @@ int nv2a_host_image_get(const uint8_t *mem, const struct nv2a_stage *t, uint64_t
                         unsigned scale, struct nv2a_host_image *out)
 {
     unsigned i;
+    /* render.scale has no top of its own, so the bounds every
+     * answer needs are kept here, for every provider (a mod's too): past
+     * the scale a stage's LOD key carries the image would sample as a
+     * stock-size texture, and past the GPU's texture side it cannot be
+     * made. The guest texture goes up instead, as with no provider. */
+    if (scale > NV2A_STAGE_LOD_SCALE_MAX)
+        return 0;
     for (i = 0; i < s_n; i++) {
         out->width = out->height = 0;
         out->texels = NULL;
         if (s_prov[i].fn(mem, t, hash, scale, out, s_prov[i].user)) {
-            if (!out->width || !out->height || !out->texels)
+            if (!out->width || !out->height || !out->texels
+                    || out->width > nv2a_host_max_dim() || out->height > nv2a_host_max_dim())
                 continue;
             s_answers++;
             return 1;

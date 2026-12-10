@@ -429,6 +429,11 @@ static int provide(const uint8_t *mem, const struct nv2a_stage *t, uint64_t hash
     if (!s_count || scale < 2 || t->color != s_fmt || t->width != s_page_w
             || t->height != s_page_h || t->levels != 1 || !t->pal_len || t->cube)
         return 0;
+    /* nv2a_host_image_get would refuse a page past the GPU's side: not
+     * composed at all, as a page of that size can be most of a gigabyte. */
+    if ((uint64_t)s_page_w * scale > nv2a_host_max_dim()
+            || (uint64_t)s_page_h * scale > nv2a_host_max_dim())
+        return 0;
     texels = (size_t)s_page_w * s_page_h;
     cols = s_page_w / s_cell_w;
     rows = s_page_h / s_cell_h;

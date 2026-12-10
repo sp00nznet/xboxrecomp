@@ -280,6 +280,7 @@ static uint64_t      s_grows, s_partial_clears;   /* rt_grow, metal_on_clear */
  * open pass, opened by begin_pass and closed here. */
 static void occ_pass_begin(void);
 static void occ_pass_end(void);
+static void occ_target(unsigned n);
 static void occ_after_wait(void);
 static id<MTLBuffer> s_vis;      /* visibility result slots, 8 bytes each */
 static struct OccQuery *s_occ_q;     /* the query counting now, or NULL */
@@ -546,6 +547,11 @@ static int init(void)
         if (@available(macOS 11.0, iOS 16.4, *))
             s_bc = [s_dev supportsBCTextureCompression] ? 1 : 0;
 
+        /* 16384 on every Mac and on the Apple3 (A9) iOS GPUs and later, the
+         * lowest any build of this backend runs on: the frame's fit at
+         * that, the D3D11 backend's at 11_0. */
+        nv2a_host_set_max_dim(METAL_MAX_DIM);
+
         /* The shared options (metal_compile.h): fast math off, safe math,
          * the MSL 3.0 pin. */
         lib = metal_compile_library(s_dev, [NSString stringWithUTF8String:s_msl],
@@ -779,8 +785,10 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     td.usage = MTLTextureUsageRenderTarget | (readable ? MTLTextureUsageShaderRead : 0);
     td.storageMode = MTLStorageModePrivate;
     e->tex = [s_dev newTextureWithDescriptor:td];
-    if (!e->tex)
+    if (!e->tex) {
+        nv2a_host_target_fail("depth buffer", e->hw, e->hh, e->n);
         return NULL;
+    }
     e->readable = readable;
     e->zeta = zeta;
     e->w = w;
@@ -867,8 +875,10 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
      * below need none open. */
     end_encoder();
     tex = rt_texture_new(hw, hh);
-    if (!tex)
+    if (!tex) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return 0;
+    }
     if (!rt_seed(tex, rt->addr, rt->pitch, w, h, pad, hw, hh)) {
         /* A new texture's contents are undefined: a 16-bit surface's margin
          * starts black, as D3D11's does. */
@@ -946,12 +956,16 @@ static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
-    unsigned n = nv2a_host_render_scale();
+    unsigned n;
     RenderTarget *z = NULL;
     int i;
 
     if (!v->zeta_offset || !w || !h || w > 4096 || h > 4096)
         return NULL;
+    /* The key is the scale the surface is made at, which nv2a_host_size
+     * lowers past the texture limit: z->n holds that, never render.scale. */
+    n = nv2a_host_scale_fit(nv2a_host_render_scale(), w + 2u * nv2a_host_pad(w, h), h,
+                            METAL_MAX_DIM);
     s_tick++;
     for (i = 0; i < ZONLY_MAX; i++) {
         RenderTarget *c = &s_zonly[i];
@@ -969,8 +983,10 @@ static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
         z->pad = nv2a_host_pad(w, h);
         z->n = nv2a_host_size(w + 2u * z->pad, h, n, METAL_MAX_DIM, &z->hw, &z->hh);
         z->tex = rt_texture_new(z->hw, z->hh);
-        if (!z->tex)
+        if (!z->tex) {
+            nv2a_host_target_fail("depth-only surface", z->hw, z->hh, z->n);
             return NULL;
+        }
         z->w = w;
         z->h = h;
         if (said++ < 4)
@@ -1082,8 +1098,10 @@ static RenderTarget *surface(void)
     pad = nv2a_host_pad(w, h);
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), METAL_MAX_DIM, &hw, &hh);
     free_rt->tex = rt_texture_new(hw, hh);
-    if (!free_rt->tex)
+    if (!free_rt->tex) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return NULL;
+    }
     free_rt->offset = g->color_offset;
     free_rt->addr = nv2a_pb_dma_resolve(g->color_offset);
     free_rt->w = w;
@@ -2187,7 +2205,7 @@ static int mag_init(void)
 
 /* The next draw's id, and where in the frame's buffer it writes: no id in
  * the shader, the slots start at the buffer offset. */
-static void mag_draw(void)
+static void mag_draw(unsigned rs)
 {
     uint64_t hash[NV2A_TEX_MAG_STAGES];
     uint32_t scale[NV2A_TEX_MAG_STAGES];
@@ -2196,7 +2214,7 @@ static void mag_draw(void)
         hash[k] = s_stage_hash[k];
         scale[k] = s_stage_pack[k][0];
     }
-    id = nv2a_tex_mag_draw_id(s_mag[s_mag_cur].rec, &s_mag[s_mag_cur].n, hash, scale);
+    id = nv2a_tex_mag_draw_id(s_mag[s_mag_cur].rec, &s_mag[s_mag_cur].n, hash, scale, rs);
     [s_enc setFragmentBuffer:s_mag[s_mag_cur].buf
                       offset:(NSUInteger)id * NV2A_TEX_MAG_SLOTS * 4u
                      atIndex:2];
@@ -2205,9 +2223,9 @@ static void mag_draw(void)
 /* A pre-transformed batch's figure: positions in surface pixels (slot 0)
  * and each stage's texcoord (slot 9 + stage), as the vertex ring holds them. */
 static void mag_pretransformed(const float *vf, unsigned nf4, const int *slot,
-                               const uint32_t *idx, uint32_t nidx)
+                               const uint32_t *idx, uint32_t nidx, unsigned rs)
 {
-    unsigned rs = nv2a_host_render_scale(), k, a;
+    unsigned k, a;
     struct nv2a_tex_span span;
     for (k = 0; k < NV2A_TEX_MAG_STAGES; k++) {
         const Stage *t = &s_stage[k];
@@ -3724,6 +3742,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             skip_note("no render target", d);
             return;
         }
+        occ_target(rt->n);
         build_stages();
         stages_cube_rt();
         /* render.ao: before this batch's rings (a pass can wait, under
@@ -3755,7 +3774,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             if (bump_trace && v->rc_set && (v->rc_ctl & 0xFF))
                 nv2a_bump_trace(v, s_stage, g->flips);
         }
-        nv2a_ps_consts_fill(v, s_stage, &mpc.b);
+        nv2a_ps_consts_fill(v, s_stage, &mpc.b, nv2a_host_draw_scale(rt->n));
         for (k = 0; k < 4; k++) {
             /* As the D3D11 MipLODBias: only a mipmapped stage has one. */
             const Stage *t = &s_stage[k];
@@ -4297,7 +4316,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             static float bias_set[2];
             float zb = 0.0f, zs = 0.0f;
             if (!s_fs_w)
-                nv2a_depth_bias(v, d->prim, g->format, nv2a_host_render_scale(), &zb, &zs);
+                nv2a_depth_bias(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &zb, &zs);
             if (bias_enc != s_enc_serial) {
                 bias_enc = s_enc_serial;
                 bias_set[0] = bias_set[1] = 0.0f;
@@ -4351,7 +4370,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         [s_enc setFragmentBytes:&mpc length:sizeof mpc atIndex:0];
         if (s_fs_w) {
             struct nv2a_wdepth_consts wc;
-            nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_render_scale(), &wc);
+            nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &wc);
             [s_enc setFragmentBytes:&wc length:sizeof wc atIndex:1];
         }
         if (s_fs_hex && s_fs_comb) {
@@ -4380,9 +4399,9 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             nv2a_tex_dump_draw(s_stage_hash, bump_src, dump_2d);
         }
         if (s_fs_mag && s_fs_comb)
-            mag_draw();
+            mag_draw(nv2a_host_draw_scale(rt->n));
         else if (nv2a_tex_mag_on() && !d->program && topo == NV2A_TOPO_TRIANGLES)
-            mag_pretransformed(vf, nf4, slot, idx, nidx);
+            mag_pretransformed(vf, nf4, slot, idx, nidx, nv2a_host_draw_scale(rt->n));
         nv2a_pb_cost_mark(&ct, NV2A_COST_PLACE);
         nv2a_census_draw(d, s_census_rc ? s_census_key : NULL, ve ? ve->hash : 0,
                          s_occ_q != NULL);
@@ -5033,6 +5052,14 @@ static void occ_begin(void *ctx, void *qv)
     occ_pass_end();
     s_occ_q = (OccQuery *)qv;
     occ_pass_begin();
+}
+
+/* The draw's target scale to the tracker: a test spanning targets of two
+ * scales counts each in its own query (nv2a_occ_target_scale). */
+static void occ_target(unsigned n)
+{
+    if (s_occ.ops)
+        nv2a_occ_target_scale(&s_occ, n);
 }
 
 static void occ_end(void *ctx, void *qv)

@@ -117,6 +117,17 @@ static void test_providers(void)
           s_calls[1], s_calls[2]);
     CHECK(nv2a_host_image_answers() == 1, "answers %llu",
           (unsigned long long)nv2a_host_image_answers());
+    /* The bounds every provider gets: past the LOD key's scale
+     * none is asked; an answer past the GPU's side is a decline. */
+    CHECK(!nv2a_host_image_get(mem, &st, 0, NV2A_STAGE_LOD_SCALE_MAX + 1, &hi)
+          && s_calls[2] == 1, "a provider asked past the LOD key's scale");
+    nv2a_host_set_max_dim(8);
+    CHECK(!nv2a_host_image_get(mem, &st, 0, 9, &hi) && s_calls[2] == 2,
+          "a 9-wide answer taken on an 8-texel GPU");
+    CHECK(nv2a_host_image_get(mem, &st, 0, 8, &hi) && hi.width == 8, "an 8-wide answer refused");
+    nv2a_host_set_max_dim(0);
+    CHECK(nv2a_host_image_answers() == 2, "answers %llu",
+          (unsigned long long)nv2a_host_image_answers());
 
     g = nv2a_tex_pack_gen();
     nv2a_host_image_remove(prov_answer, &st);   /* never added: no change */

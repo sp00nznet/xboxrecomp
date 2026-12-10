@@ -1108,6 +1108,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_backend_common.c | - | s_req_pack | file_static | keep | - | pack file the menu asked for, host settings |
 | src/kernel/nv2a_backend_common.c | - | s_pack_said | file_static | keep | - | outcome of the last menu pack load, host files |
 | src/kernel/nv2a_backend_common.c | - | s_pack_seq | file_static | keep | - | count of menu pack loads, must not go back |
+| src/kernel/nv2a_backend_common.c | - | s_host_max_dim | file_static | keep | - | GPU largest texture side, set by the backend at device init |
+| src/kernel/nv2a_backend_common.c | - | s_scale_asked | file_static | keep | - | render.scale the player asked for, host setting |
+| src/kernel/nv2a_backend_common.c | scale_fit_device | said_asked | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_backend_common.c | scale_fit_device | said_used | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_backend_common.c | - | s_scale_wh | file_static | keep | - | largest display mode seen, the frame render.scale is fitted to; only grows so the scale cannot swing |
+| src/kernel/nv2a_backend_common.c | - | s_scale_live | file_static | keep | - | a flip has run: refits go through the request queue from then on |
+| src/kernel/nv2a_backend_common.c | nv2a_host_target_fail | said_n | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_backend_common.c | - | s_hud_state | file_static | reset | enhance | HUD layer active flag and guest target size |
 | src/kernel/nv2a_backend_common.c | - | s_frame_wh | file_static | reset | renderer.common | last guest frame size |
 | src/kernel/nv2a_backend_common.c | nv2a_bump_trace | seen | local_static | keep | - | trace dedupe list |
@@ -1952,6 +1959,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_ctx | file_static | keep | - | D3D11 immediate context |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ctx1 | file_static | keep | - | D3D11.1 context for partial clears |
 | src/d3d/nv2a_pb_d3d11.c | - | s_swap | file_static | keep | - | DXGI swap chain |
+| src/d3d/nv2a_pb_d3d11.c | - | s_max_dim | file_static | keep | - | device texture size limit from the feature level |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back | file_static | keep | - | swap chain back buffer |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back_w | file_static | keep | - | back buffer width |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back_h | file_static | keep | - | back buffer height |
@@ -2003,6 +2011,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_rt | file_static | reset | renderer.d3d11 | render targets keyed by guest surface offset/address |
 | src/d3d/nv2a_pb_d3d11.c | - | s_drawn | file_static | reset | renderer.d3d11 | points into s_rt: last presented target |
 | src/d3d/nv2a_pb_d3d11.c | - | s_cur | file_static | reset | renderer.d3d11 | points into s_rt: target being drawn |
+| src/d3d/nv2a_pb_d3d11.c | - | s_draw_n | file_static | reset | renderer.d3d11 | scale of the target being drawn |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tick | file_static | keep | - | monotonic LRU clock |
 | src/d3d/nv2a_pb_d3d11.c | - | s_seq | file_static | keep | - | monotonic draw/clear order |
 | src/d3d/nv2a_pb_d3d11.c | - | s_rtt_binds | file_static | keep | - | stats counter |
@@ -4182,6 +4191,7 @@ change.
 | src/enhance/enhance_menu.c | - | s_pr_acts | file_static | keep | - | Recordings page action confirm (the play waiting on it) |
 | src/enhance/enhance_menu.c | - | s_pr_unmet | file_static | keep | - | Recordings page requires key a refused play needed |
 | src/enhance/enhance_menu.c | - | s_pr_note | file_static | keep | - | Recordings page bug-report note |
+| src/enhance/enhance_menu.c | - | k_items | file_static | keep | - | menu item table; the scale slider top is set from the GPU limit |
 
 ### src/enhance/enhance_padrec.c
 

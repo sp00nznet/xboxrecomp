@@ -59,7 +59,7 @@ int main(void)
     CHECK(st[1].bump_scale == 2.0f && st[1].bump_offset == -1.0f);
     CHECK(st[2].bump_scale == 0.5f && st[2].bump_offset == 0.25f);
 
-    nv2a_ps_consts_fill(&v, st, &pc);
+    nv2a_ps_consts_fill(&v, st, &pc, 1);
     /* The shader takes du' = dot(dudv, bump.xw) = m00 du + m10 dv and
      * dv' = dot(dudv, bump.yz) = m01 du + m11 dv: the D3D formula with the
      * slots 00 01 11 10, so the constants keep the stored order. */
