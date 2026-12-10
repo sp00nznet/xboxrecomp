@@ -16,7 +16,8 @@
  *
  * Covered forms: MOV 88/89 8A/8B, MOV moffs A0-A3, MOVZX 0F B6/B7, MOVSX
  * 0F BE/BF, MOV r/m,imm C6/C7, MOVD/MOVQ 0F 6E/7E between XMM and r/m, and
- * MOVUPS/MOVAPS 0F 10/11 (four dword accesses). Anything else returns 0 and
+ * MOVUPS/MOVAPS 0F 10/11 (four dword accesses), and memory-source AND/TEST.
+ * Anything else returns 0 and
  * logs the faulting RIP plus the first eight opcode bytes once per unique
  * opcode -- stepping an instruction that was not understood corrupts the
  * guest silently, which is far worse than a fault naming the opcode.
@@ -96,6 +97,21 @@ static inline void mmio_x86_put_reg(mmio_ctx_t *uc, int reg, uint64_t v)
 static inline uint64_t mmio_x86_size_mask(int size)
 {
     return size >= 8 ? ~0ULL : (1ULL << (size * 8)) - 1;
+}
+
+/* AND and TEST clear CF/OF and set SF/ZF/PF. AF is undefined. */
+static inline void mmio_x86_logic_flags(mmio_ctx_t *uc, uint64_t v, int size)
+{
+    unsigned low = (unsigned)v & 0xffu;
+    greg_t flags = uc->uc_mcontext.gregs[REG_EFL] & ~(greg_t)0x8c5;
+
+    low ^= low >> 4;
+    low ^= low >> 2;
+    low ^= low >> 1;
+    if (!(low & 1)) flags |= 0x04;
+    if (!v) flags |= 0x40;
+    if (v >> (size * 8 - 1)) flags |= 0x80;
+    uc->uc_mcontext.gregs[REG_EFL] = flags;
 }
 
 /* Read a general register at an operand width. Without a REX prefix, byte
@@ -287,6 +303,30 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
     size = rex_w ? 8 : (has66 ? 2 : 4);
 
     switch (op[0]) {
+    case 0x22: case 0x23:                      /* AND r, r/m */
+    case 0x84: case 0x85:                      /* TEST r/m, r */
+    case 0xF6: case 0xF7:                      /* TEST r/m, imm (/0) */
+        if (op[0] == 0x22 || op[0] == 0x84 || op[0] == 0xF6)
+            size = 1;
+        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
+                              &mod, &reg, &rm, &rip_rel);
+        if (mod == 3)
+            goto undecoded;
+        ilen = 0;
+        if (op[0] == 0xF6 || op[0] == 0xF7) {
+            if ((reg & 7) != 0)
+                goto undecoded;
+            imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
+        } else {
+            imm = mmio_x86_read_operand_reg(uc, reg, size, has_rex);
+        }
+        v = rd(dev, off, size) & imm & mmio_x86_size_mask(size);
+        if (op[0] == 0x22 || op[0] == 0x23)
+            mmio_x86_write_operand_reg(uc, reg, v, size, has_rex);
+        mmio_x86_logic_flags(uc, v, size);
+        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
+        return 1;
+
     case 0x88:                                  /* MOV r/m8, r8   (store) */
     case 0x89: {                                /* MOV r/m, r     (store) */
         if (op[0] == 0x88)
