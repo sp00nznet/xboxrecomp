@@ -2868,15 +2868,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * one of the low bases succeeds -- fatal on arm64 macOS, where all of
          * them sit inside the 4 GB __PAGEZERO segment and none can. */
 #if defined(_WIN32)
-        /* RECOMP_WIN_PLACEHOLDER=1 reserves the whole guest window instead;
-         * see win_reserve_guest_window. Opt-in: so far it has only been run
-         * under Wine/Proton, where the OS-chosen base otherwise lands the
-         * contiguous window and the tiled aperture on taken host ranges
-         * (error 487). Off, the fixed base list below runs as before. The
-         * POSIX span below depends on releasing part of a reservation, which
-         * VirtualFree(MEM_RELEASE) refuses on Windows and on Wine: a non-zero
-         * size fails with ERROR_INVALID_PARAMETER. */
-        if (getenv("RECOMP_WIN_PLACEHOLDER"))
+        /* Wine/Proton can place host mappings in the guest's contiguous or
+         * tiled apertures. Detect Wine by its ntdll export and reserve the
+         * whole guest window before mapping each aperture. Keep the opt-in
+         * on native Windows; the fixed base list remains the fallback. */
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if ((ntdll && GetProcAddress(ntdll, "wine_get_version")) ||
+            getenv("RECOMP_WIN_PLACEHOLDER"))
             g_memory_base = win_reserve_guest_window(g_mapping_handle,
                                                      g_memory_size);
 #else
@@ -2892,8 +2890,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * 0x80000000) needs, which then fails with error 487 and the first
          * touch of the kernel page faults. Larger map sizes push the span
          * above 4 GB, which is why Half-Life 2 (768 MB) never saw it. Doing
-         * this on Windows needs placeholder reservations (VirtualAlloc2),
-         * which is what RECOMP_WIN_PLACEHOLDER above does. */
+         * this on Windows needs the placeholder reservations above. */
         g_span_size = g_memory_size * (size_t)(1 + XBOX_NUM_MIRRORS);
         /* Stop below the contiguous window: at 128 MB the span would
          * otherwise run to 0xE8000000 and hold 0x80000000 against it. */
