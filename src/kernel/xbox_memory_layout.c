@@ -2868,15 +2868,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * one of the low bases succeeds -- fatal on arm64 macOS, where all of
          * them sit inside the 4 GB __PAGEZERO segment and none can. */
 #if defined(_WIN32)
-        /* RECOMP_WIN_PLACEHOLDER=1 reserves the whole guest window instead;
-         * see win_reserve_guest_window. Opt-in: so far it has only been run
-         * under Wine/Proton, where the OS-chosen base otherwise lands the
-         * contiguous window and the tiled aperture on taken host ranges
-         * (error 487). Off, the fixed base list below runs as before. The
-         * POSIX span below depends on releasing part of a reservation, which
-         * VirtualFree(MEM_RELEASE) refuses on Windows and on Wine: a non-zero
-         * size fails with ERROR_INVALID_PARAMETER. */
-        if (getenv("RECOMP_WIN_PLACEHOLDER"))
+        /* Reserve the whole guest window instead; see win_reserve_guest_window.
+         * Enable this automatically under Wine/Proton (detected by the
+         * wine_get_version export in ntdll), where the OS-chosen base can
+         * otherwise land the contiguous window and the tiled aperture on
+         * taken host ranges (error 487). On native Windows it remains opt-in
+         * via RECOMP_WIN_PLACEHOLDER=1. If disabled or if reservation fails,
+         * the fixed base list below runs as before.
+         * The POSIX span below depends on releasing part of a reservation,
+         * which VirtualFree(MEM_RELEASE) refuses on Windows and on Wine:
+         * a non-zero size fails with ERROR_INVALID_PARAMETER. */
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if ((ntdll && GetProcAddress(ntdll, "wine_get_version")) ||
+            getenv("RECOMP_WIN_PLACEHOLDER"))
             g_memory_base = win_reserve_guest_window(g_mapping_handle,
                                                      g_memory_size);
 #else
