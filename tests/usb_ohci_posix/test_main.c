@@ -125,6 +125,21 @@ int main(int argc, char **argv)
         snprintf(detail, sizeof detail, "read 0x%08X", v);
         check(v == 0x10u, "HC1 HcRevision reads OHCI 1.0", detail);
 
+#if defined(__x86_64__) && defined(__linux__)
+        {
+            unsigned char carry, zero;
+            v = 0xffu;
+            __asm__ volatile ("stc; andl %3, %0; setc %1; setz %2"
+                              : "+r" (v), "=qm" (carry), "=qm" (zero)
+                              : "m" (hc0[0]) : "cc");
+            check(v == 0x10u && !carry && !zero,
+                  "folded AND reads the register and sets flags", NULL);
+            __asm__ volatile ("testl $1, %1; setz %0"
+                              : "=qm" (zero) : "m" (hc0[0]) : "cc");
+            check(zero, "folded TEST sets ZF on no matching bits", NULL);
+        }
+#endif
+
         v = hc0[0x48 / 4] & 0xFFu;                /* HcRhDescriptorA.NDP */
         snprintf(detail, sizeof detail, "NDP %u", v);
         check(v >= 1 && v <= 4, "root hub reports its downstream ports",
