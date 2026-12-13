@@ -505,8 +505,11 @@ static volatile LONG g_nv2a_ack_stop = 0;
  * that is not listed still hangs -- run the title and the watchdog sample will
  * name the register.
  */
+#define NV2A_ACK_PFB_FLUSH     0x100410u
+#define NV2A_ACK_PFB_FLUSH_BIT (1u << 16)
+
 static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
-    { 0x100410, 0x00010000u },  /* PFB flush kick, Halo 0x001EF930 */
+    { NV2A_ACK_PFB_FLUSH, NV2A_ACK_PFB_FLUSH_BIT },  /* PFB flush kick, Halo 0x001EF930 */
 
     /* Interrupt status registers. These are write-1-to-clear on hardware, so
      * an ISR "clearing" one writes the pending bit back -- against plain RAM
@@ -1456,8 +1459,6 @@ static void framebuffer_probe_tick(void)
     fflush(stderr);
 }
 
-/* The PFB flush kick (NV2A_ACK above), which D3D's KickOff waits on. */
-#define NV2A_ACK_PFB_FLUSH          0x100410u
 /* The vblank's two status bits, which the vblank-ack thread owns. */
 #define NV2A_ACK_PMC_INTR_0         0x000100u
 #define NV2A_ACK_PMC_INTR_PCRTC     (1u << 24)
@@ -1467,6 +1468,23 @@ static void framebuffer_probe_tick(void)
 #define NV2A_ACK_PGRAPH_INTR        0x400100u
 #define NV2A_ACK_PMC_INTR_PGRAPH    (1u << 12)
 static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
+
+static void nv2a_ack_pfb_flush(volatile LONG *reg, int flip_held)
+{
+    const LONG mask = NV2A_ACK_PFB_FLUSH_BIT;
+
+    if (flip_held || !(*reg & mask))
+        return;
+    if (InterlockedAnd(reg, ~mask) & mask)
+        xbox_Nv2aProgressNotify();
+}
+
+#ifdef NV2A_PROGRESS_FIXTURE
+void xbox_Nv2aAckPfbFlushForTest(volatile LONG *reg, int flip_held)
+{
+    nv2a_ack_pfb_flush(reg, flip_held);
+}
+#endif
 
 /* Clear the request bits "hardware" would clear on its own.
  *
@@ -1488,8 +1506,10 @@ static void nv2a_ack_busy_bits(int flip_held)
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
         uint32_t mask = NV2A_ACK[i].busy_mask, vbl = 0, v;
-        if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
+        if (NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH) {
+            nv2a_ack_pfb_flush((volatile LONG *)r, flip_held);
             continue;
+        }
         /* Once the vblank is delivered its two bits belong to the
          * vblank-ack thread (kernel_bridge.c), which clears them on the
          * DPC's ack. Cleared here too, a pass that landed between the
@@ -1743,8 +1763,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
             if (pgraph_trap_over()
                     || WaitForSingleObject(g_pgraph_acked, 0) == WAIT_OBJECT_0)
                 return 1;
-            if (*flush & (LONG)NV2A_ACK[0].busy_mask)
-                InterlockedAnd(flush, ~(LONG)NV2A_ACK[0].busy_mask);
+            nv2a_ack_pfb_flush(flush, 0);
             now = xbox_HostNowNs();
             if (now - start >= (uint64_t)timeout_ms * 1000000u)
                 break;
