@@ -249,6 +249,15 @@ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
  * resolve into the contiguous window). For the pushbuffer executor. */
 uint32_t xbox_Nv2aFenceWordVa(void);
 
+/* In a title wait hook, snapshot before checking the guest fence predicate.
+ * If still pending, wait with a short timeout, then recheck the predicate.
+ * A notification may concern any fence; guest writes may have no notification.
+ * Call only where a guest thread may block, outside interrupt/dispatch context.
+ * Wait returns nonzero when the snapshot has changed and restores CPU ownership. */
+uint32_t xbox_Nv2aProgressEpoch(void);
+int xbox_Nv2aProgressWait(uint32_t observed, unsigned milliseconds);
+void xbox_Nv2aProgressNotify(void);
+
 void xbox_MemoryLayoutShutdown(void);
 
 /**

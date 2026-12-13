@@ -38,6 +38,8 @@ uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 static uint32_t s_fence_va;                           /* the mirrored fence word, if any */
+static uint32_t notified_value;
+void xbox_Nv2aProgressNotify(void) { memcpy(&notified_value, s_mem + 0x5000, 4); }
 uint32_t xbox_Nv2aFenceWordVa(void) { return s_fence_va; }
 int nv2a_pb_dma_walk(void) { return 1; }             /* RECOMP_PB_WALK=dma: 0x0310 is latched */
 void xbox_FramebufferWindowStart(void) {}
@@ -390,7 +392,7 @@ int main(void)
     {
         uint32_t got;
         memcpy(&got, s_mem + 0x5000, 4);
-        CHECK(got == 0x1234);
+        CHECK(got == 0x1234 && notified_value == got);
     }
 
     /* Method 0x0310 on subchannel 5 is latched into PGRAPH 0x400B10; on the
