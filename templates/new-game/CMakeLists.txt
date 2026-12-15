@@ -96,7 +96,10 @@ if(MSVC)
         /LARGEADDRESSAWARE
     )
     # The generated code files can be very large. Increase object file section limit.
-    target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
+    # /MP: compile the generated chunks in parallel. Without it MSBuild runs
+    # one cl.exe for the whole target, so a 100+ file recompile uses one core
+    # (--parallel only parallelises across projects, not files within one).
+    target_compile_options(${PROJECT_NAME} PRIVATE /bigobj /MP)
 endif()
 
 # ── Game-specific additions ─────────────────────────────────────
