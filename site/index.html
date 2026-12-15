@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#0a0b0a">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <!-- ponytail: shares the wiki's stylesheet; only home-only bits below -->
-<link rel="stylesheet" href="style.css?v=202612151032">
+<link rel="stylesheet" href="style.css?v=202612151041">
 <style>
   main { max-width: 1100px; margin: 0 auto; }
   .hero { grid-template-columns: 1.05fr 1fr; align-items: start; margin-top: 10px; }
@@ -30,6 +30,9 @@
   .tag.era { color: #0a0b0a; background: var(--accent-2); border-color: var(--accent-2); }
   .lead { font-size: 18px; color: var(--muted); margin: 0 0 18px; }
   .panel { border: 1px solid var(--line); background: var(--code-bg); }
+  /* Corner sticker, like a parental advisory label on an album cover */
+  .hero-side { align-self: stretch; display: flex; flex-direction: column; }
+  .advisory { display: block; margin: auto 0 0 auto; padding-top: 16px; width: 132px; height: auto; }
   .panel-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line);
     font: 700 12px var(--mono); letter-spacing: .12em; color: var(--muted); }
   .panel-head a { color: var(--accent); }
@@ -98,9 +101,12 @@
       <a class="btn btn-ghost" href="https://discord.gg/CRpzGWZFcu">Discord</a>
     </div>
 
-    <div class="panel" aria-live="polite">
-      <div class="panel-head"><span>LATEST ON MAIN</span><a href="https://github.com/sp00nznet/xboxrecomp/commits/main">ALL →</a></div>
-      <ul class="log" id="log"><li class="wait">Loading commits…</li></ul>
+    <div class="hero-side">
+      <div class="panel" aria-live="polite">
+        <div class="panel-head"><span>LATEST ON MAIN</span><a href="https://github.com/sp00nznet/xboxrecomp/commits/main">ALL →</a></div>
+        <ul class="log" id="log"><li class="wait">Loading commits…</li></ul>
+      </div>
+      <img class="advisory" src="ai-assisted.svg" width="132" height="88" alt="Human-directed, AI assisted recompilation">
     </div>
   </section>
 
@@ -182,7 +188,7 @@ get('').then(r => {
   s.querySelector('b').textContent = Intl.NumberFormat('en', { notation: 'compact' }).format(r.stargazers_count); s.hidden = false;
 }).catch(() => {});
 </script>
-<script src="site.js?v=202612151032"></script>
+<script src="site.js?v=202612151041"></script>
 <script>
 loadGames().then(gs => {
   const play = gs.filter(g => g.level === 'complete' || g.level === 'playable').length, faces = document.getElementById('gameFaces');
