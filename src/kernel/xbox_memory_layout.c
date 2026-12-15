@@ -3617,6 +3617,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
                     "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
                     XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE);
+            /* The USB host controllers live in this aperture. Nothing else
+             * starts the model, so RECOMP_USB alone did nothing: no [OHCI]
+             * lines and no pad. A no-op unless RECOMP_USB is set. */
+            xbox_OhciInit();
         } else {
             fprintf(stderr, "  WARNING: MCPX aperture at 0x%08X failed "
                     "(error %lu); USB/audio register access will fault\n",
