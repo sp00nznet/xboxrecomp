@@ -61,7 +61,8 @@ set(GAME_SOURCES
 # These are included by the generated .c files:
 #   src/recomp/gen/recomp_funcs.h    - extern declarations for all recompiled functions
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
-#   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
+#   src/recomp/gen/recomp_types.h    - register model, ICALL macros, MEM helpers
+#                                      (written there by tools.recomp; include it from recomp_manual.c too)
 
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
@@ -75,6 +76,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen
     ${XBOXRECOMP_DIR}/include
 )
 
