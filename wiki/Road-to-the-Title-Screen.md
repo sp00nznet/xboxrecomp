@@ -68,4 +68,18 @@ Write down every fix: symptom → cause → fix → what changed. After a while 
 
 Every manual step you repeat is a candidate for an SDK tool. Open an issue or PR for it.
 
+## A real run, stage by stage
+
+One game went from `default.xbe` to its title screen in a day. Each problem below is generic: it can hit any game. Only the addresses differ.
+
+| Stage | What went wrong | Fix |
+|---|---|---|
+| 0 · Builds | Hundreds of calls left as empty stubs after lifting | Disasm ran with `--text-only`. Re-run without it, so the XDK sections (`D3D`, `DSOUND`, …) get lifted too |
+| 0 · Builds | Build used one CPU core | Add `/MP` next to `/bigobj` |
+| 0 · Builds | One generated file took hours to compile | Lift with `--split-functions 1000`. If one file is still slow, build just that file at `/Od` |
+| 0 · Builds | `recomp_manual.c` can't find `recomp_types.h` | Put `src/recomp/gen` on the include path. Include `recomp_types.h`; don't write your own `extern`s |
+| 2 · Hardware init | Froze after 0.2 s. Watchdog `esp` stuck, return addresses in `D3D`, a register holds `0x8000xxxx` | D3D's "wait for the GPU to catch up" loop. Use the documented fix in [D3D8LTCG device context](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/technical/d3d8ltcg-device-context.md#the-same-loop-in-other-titles): only two addresses (the device pointer and the wait function) differ per game |
+| 3 · Assets | Hundreds of failed file opens | Optional files (icons, override archives). The game kept going. See [False alarms](Common-Issues#8-false-alarms-looks-broken-isnt) |
+| 4 · First frame | Needed to see the first frame | `RECOMP_PB_EXEC=1` plus `RECOMP_FB_DUMP=<prefix>`. The title screen showed in the dumps |
+
 Sources: [GETTING_STARTED Step 9](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/GETTING_STARTED.md#step-9-get-to-menus), [lessons-learned.md](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/technical/lessons-learned.md).
