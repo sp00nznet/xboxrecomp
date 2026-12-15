@@ -217,9 +217,14 @@ Steps 2-4.6 all run from inside the `xboxrecomp` clone (that's where `tools/` li
 Point the generated code at **your** project with `--gen-dir`:
 
 ```bash
-py -3 -m tools.recomp game_files/default.xbe --all --split 250 \
+py -3 -m tools.recomp game_files/default.xbe --all --split 250 --split-functions 1000 \
     --gen-dir ../my_xbox_game/src/recomp/gen
 ```
+
+Keep `--split-functions 1000`. MSVC's optimiser slows down sharply on huge
+functions, so one big generated function can hold the whole build for hours
+(2.5 h for a single file in one title). Split into chunks, ten titles built in
+1-4 minutes each. See [function splitting](technical/function-splitting.md).
 
 This is the big one — it can take 5-15 minutes for a large game. Output:
 
