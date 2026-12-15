@@ -379,10 +379,10 @@ All ASCII and Unicode strings found in .rdata, with their cross-references:
 ## Invocation
 
 ```bash
-py -3 -m tools.disasm "path/to/default.xbe" --text-only
+py -3 -m tools.disasm "path/to/default.xbe"
 ```
 
-The `--text-only` flag restricts disassembly to the .text section (game code). Without it, the tool also processes the named library sections (XMV, DSOUND, etc.), which adds time but increases coverage for games that call library code via indirect jumps.
+By default the tool processes .text and the named library sections (D3D, DSOUND, XMV, etc.). Keep that default for a real port: the runtime executes the title's own XDK code, so calls into those sections must be lifted. `--text-only` restricts disassembly to .text; it is faster but leaves every call into a library section as a stub, so use it only for quick experiments.
 
 Additional options:
 - `--output-dir <dir>`: where to write JSON files (default: `output/`)
