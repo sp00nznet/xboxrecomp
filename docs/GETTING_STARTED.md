@@ -296,7 +296,14 @@ not have to build it separately), globs `src/recomp/gen/*.c` with
 `CONFIGURE_DEPENDS`, links the `xboxrecomp` umbrella target plus the Windows
 SDK libraries, and sets `/bigobj` and `/LARGEADDRESSAWARE`.
 
-**2. `src/main.c`** — fill in the three constants from your Step 2 output:
+**2. `src/main.c`** — let the tool fill it in from the XBE (from the toolkit root;
+it never overwrites a `main.c` you already edited):
+
+```bash
+py -3 -m tools.new_game ../my_xbox_game --xbe game_files/default.xbe
+```
+
+Or fill in the three constants by hand from your Step 2 output:
 
 ```c
 #define YOUR_GAME_ENTRY_POINT   0x001D2807          /* XBE entry point VA */

@@ -28,11 +28,13 @@ commit. regen.sh and the README steps stay the documented route.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+from struct import error as struct_error
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -71,7 +73,7 @@ path = "game_files/default.xbe"
 # The certificate's title ID: `package` refuses a dump with another one.
 title_id = @TITLE_ID@
 # Known dumps (sha256 of default.xbe); empty accepts any dump.
-sha256 = []
+sha256 = @SHA256@
 
 [cli]
 # The xboxrecomp-cli ./@SLUG@ runs: the bootstrap clones it at this release
@@ -293,6 +295,7 @@ def build_values(
     toolkit_commit=None,
     llvm_mingw=LLVM_MINGW,
     toolkit_repo=REPO_ROOT,
+    sha256=(),
 ):
     slug = slug_from(slug or os.path.basename(os.path.abspath(dest)))
     name = clean_name(name or os.path.basename(os.path.abspath(dest)), slug)
@@ -326,6 +329,7 @@ def build_values(
         "TOOLKIT_URL": toolkit_url,
         "TOOLKIT_PIN": pin_lines(toolkit_tag, toolkit_commit, toolkit_branch),
         "LLVM_MINGW": llvm_mingw,
+        "SHA256": "[%s]" % ", ".join('"%s"' % h for h in sha256),
     }
 
 
@@ -376,6 +380,13 @@ def parse_args(argv=None):
     parser.add_argument("--toolkit-commit", default=None)
     parser.add_argument("--llvm-mingw", default=LLVM_MINGW)
     parser.add_argument(
+        "--xbe",
+        default=None,
+        metavar="PATH",
+        help="your default.xbe: fill src/main.c (entry point, name, paths) and "
+        "game.toml (title_id, sha256) from it",
+    )
+    parser.add_argument(
         "--fork",
         default=None,
         metavar="URL",
@@ -383,9 +394,47 @@ def parse_args(argv=None):
         "xboxrecomp/ submodule, so SDK fixes go to the fork and PR upstream",
     )
     args = parser.parse_args(argv)
-    if not args.toml and not args.fork:
-        parser.error("pass --toml and/or --fork URL")
+    if not (args.toml or args.fork or args.xbe):
+        parser.error("pass --xbe PATH, --fork URL and/or --toml")
     return args
+
+
+def read_xbe(path):
+    """Entry point, title ID, title name and sha256 straight from the XBE."""
+    from tools.xbe_parser.xbe_parser import XBEParser
+    try:
+        xbe = XBEParser(path).parse()
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except (OSError, ValueError, struct_error) as exc:
+        raise Error("cannot read XBE %s: %s" % (path, exc))
+    return {
+        "entry": xbe.header.entry_point,
+        "title_id": xbe.certificate.title_id,
+        "title_name": xbe.certificate.title_name.strip(),
+        "sha256": digest,
+    }
+
+
+def fill_main_c(dest, info):
+    """Fill templates/new-game src/main.c from the XBE; skip once edited."""
+    path = os.path.join(dest, "src", "main.c")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    old = "#define YOUR_GAME_ENTRY_POINT   0x00000000"
+    if old not in text:
+        return None   # already filled in by hand: never clobber
+    name = info["title_name"] or "Untitled"
+    text = text.replace(old, "#define YOUR_GAME_ENTRY_POINT   0x%08X" % info["entry"])
+    text = text.replace('"game\\\\Your Game Title\\\\default.xbe"', '"game\\\\default.xbe"')
+    text = text.replace('"game\\\\Your Game Title"', '"game"')
+    text = text.replace(" *   Title ID:    0x00000000", " *   Title ID:    0x%08X" % info["title_id"])
+    text = text.replace(" *   Entry point: 0x00000000", " *   Entry point: 0x%08X" % info["entry"])
+    # C string and comment safe: no backslash, quote, % or */
+    text = text.replace("YOUR_GAME_NAME", re.sub(r"[^A-Za-z0-9 :!&'.,()-]", "", name))
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+    return path
 
 
 def check_fork(dest, url):
@@ -434,13 +483,18 @@ def main(argv=None):
     if args.fork and toolkit_url == TOOLKIT_URL:
         toolkit_url = args.fork   # game.toml should clone the same fork
     try:
+        info = read_xbe(args.xbe) if args.xbe else None
         values = None
         if args.toml:
+            title_id = args.title_id
+            if info and title_id == "0":
+                title_id = str(info["title_id"])
             values = build_values(
                 dest,
-                name=args.name,
+                name=args.name or (info["title_name"] if info else ""),
                 slug=args.slug,
-                title_id=args.title_id,
+                title_id=title_id,
+                sha256=[info["sha256"]] if info else (),
                 cli_tag=args.cli_tag,
                 cli_commit=args.cli_commit,
                 cli_url=args.cli_url,
@@ -454,6 +508,7 @@ def main(argv=None):
             check_fork(dest, args.fork)
         copied = prepare_dest(dest)   # only once the inputs are known good
         path = emit_game_toml(dest, values) if values else None
+        main_c = fill_main_c(dest, info) if info else None
         sub = link_fork(dest, args.fork) if args.fork else None
     except Error as exc:
         print(exc, file=sys.stderr)
@@ -462,6 +517,11 @@ def main(argv=None):
         print("copied templates/new-game to %s" % dest)
     if path:
         print("wrote %s" % path)
+    if info:
+        print("XBE: entry 0x%08X, title ID 0x%08X, %r" % (
+            info["entry"], info["title_id"], info["title_name"]))
+        print("filled %s" % main_c if main_c else
+              "src/main.c already edited; left as is")
     if sub:
         print("linked fork %s at %s" % (args.fork, sub))
         print("next: create an EMPTY repo on GitHub for this game, then")

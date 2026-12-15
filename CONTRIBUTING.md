@@ -88,6 +88,8 @@ See the [README](README.md) for the detailed directory tree and architecture dia
    ```
 
    This copies `templates/new-game/`, runs `git init`, and adds your fork as the `xboxrecomp/` submodule. The template's CMake builds against it automatically.
+
+   Add `--xbe path/to/default.xbe` to also fill `src/main.c` (entry point, title name, paths) from the XBE. Add `--toml` for an [xboxrecomp-cli](https://github.com/apexJCL/xboxrecomp-cli) `game.toml` with the title ID and sha256 filled in.
 4. **Push the game repo:**
 
    ```bash
