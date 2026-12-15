@@ -16,7 +16,7 @@ const SITE_ROOT = new URL('.', document.currentScript.src).href;
   f.innerHTML = `
     <div class="sf-top">
       <div class="sf-brand"><img src="${root}icon.svg" alt="" width="36" height="36">
-        <div><b>xboxrecomp</b><small>Unofficial fan project. Not made by, affiliated with, or endorsed by Microsoft or Xbox.</small>
+        <div><b>xboxrecomp</b><small>Unofficial open-source project. Not made by, affiliated with, or endorsed by Microsoft or Xbox.</small>
         <small class="sf-maint">Website: ${a('https://github.com/sp00nznet', '@sp00nznet')} (owner) and ${a('https://github.com/BearddOddity', '@BearddOddity')} (maintainer)</small></div></div>
       <nav aria-label="Project"><h4>Project</h4>${a('', 'Home page')}${a('guide/', 'Wiki')}${a('games/', 'Games')}${a('contributors/', 'Contributors')}${a('https://github.com/sp00nznet/xboxrecomp', 'GitHub')}${a('https://discord.gg/CRpzGWZFcu', 'Discord')}</nav>
       <nav aria-label="Legal"><h4>Legal</h4>${a('license/', 'License')}${a('legal/', 'Legal')}${a('privacy/', 'Privacy')}</nav>
