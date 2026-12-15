@@ -326,3 +326,21 @@ def _init_git(repo):
     _git(repo, "add", "README")
     _git(repo, "commit", "-m", "init")
     _git(repo, "tag", "v1.2.3")
+
+
+def test_fork_links_submodule(tmp_path, monkeypatch):
+    fork = tmp_path / "fork"
+    subprocess.run(["git", "init", "-q", str(fork)], check=True)
+    (fork / "CMakeLists.txt").write_text("# sdk\n")
+    git = ["git", "-C", str(fork), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(git + ["add", "-A"], check=True)
+    subprocess.run(git + ["commit", "-qm", "init"], check=True)
+    dest = tmp_path / "my-game"
+    # local-path submodules need file protocol allowed (git >= 2.38.1)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "always")
+    assert new_game.main([str(dest), "--fork", str(fork)]) == 0
+    assert (dest / "xboxrecomp" / "CMakeLists.txt").exists()
+    assert "xboxrecomp" in (dest / ".gitmodules").read_text()
+    assert not (dest / "game.toml").exists()

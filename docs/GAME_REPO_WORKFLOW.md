@@ -1,0 +1,46 @@
+# Game Repo Workflow (read this first)
+
+> [!IMPORTANT]
+> **Your game goes in its OWN repo. Never commit game work to xboxrecomp.**
+> xboxrecomp stays game-agnostic. Generated C, game-only patches, notes: all live in your game repo.
+> SDK fixes go to *your fork* of xboxrecomp, then back upstream as an opt-in pull request.
+
+```
+  sp00nznet/xboxrecomp  <-- pull request (opt-in, generic fixes only)
+          ^
+          |  fork
+  YOU/xboxrecomp  (your fork)
+          ^
+          |  git submodule at xboxrecomp/
+  YOU/my-game-recomp  (your game repo: template + generated code)
+```
+
+1. **Fork** xboxrecomp on GitHub (Fork button, top right).
+2. **Create an empty repo** on GitHub for your game, e.g. `my-game-recomp`. Private is fine.
+3. **Make the game project, linked to your fork** (run from a clone of xboxrecomp):
+
+   ```bash
+   py -3 -m tools.new_game ../my-game-recomp --fork https://github.com/YOU/xboxrecomp.git
+   ```
+
+   This copies `templates/new-game/`, runs `git init`, and adds your fork as the `xboxrecomp/` submodule. The template's CMake builds against it automatically.
+4. **Push the game repo:**
+
+   ```bash
+   cd ../my-game-recomp
+   git remote add origin https://github.com/YOU/my-game-recomp.git
+   git add -A && git commit -m "init" && git push -u origin HEAD
+   ```
+
+5. **Fixed something in the SDK?** Do it inside `xboxrecomp/` (the submodule), on a branch:
+
+   ```bash
+   cd xboxrecomp
+   git checkout -b fix/my-kernel-import
+   # edit, test, commit
+   git push -u origin fix/my-kernel-import      # goes to YOUR fork
+   ```
+
+   Open a pull request from that branch to `sp00nznet/xboxrecomp`, following [CONTRIBUTING.md](../CONTRIBUTING.md). Then commit the new submodule pointer in your game repo, so the game builds against your fix today.
+
+Rule of thumb: **if the change names a game, it stays in the game repo. If it helps every game, PR it.**

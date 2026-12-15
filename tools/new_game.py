@@ -369,10 +369,38 @@ def parse_args(argv=None):
     parser.add_argument("--toolkit-branch", default=None)
     parser.add_argument("--toolkit-commit", default=None)
     parser.add_argument("--llvm-mingw", default=LLVM_MINGW)
+    parser.add_argument(
+        "--fork",
+        default=None,
+        metavar="URL",
+        help="your fork of xboxrecomp: git init DIR and add the fork as the "
+        "xboxrecomp/ submodule, so SDK fixes go to the fork and PR upstream",
+    )
     args = parser.parse_args(argv)
-    if not args.toml:
-        parser.error("pass --toml to emit game.toml (the templates/new-game option)")
+    if not args.toml and not args.fork:
+        parser.error("pass --toml and/or --fork URL")
     return args
+
+
+def link_fork(dest, url):
+    """git init DEST (if needed) and add URL as the xboxrecomp/ submodule.
+
+    The template's CMakeLists prefers DEST/xboxrecomp when it exists, so the
+    game repo builds against the user's own fork, pinned to a commit.
+    """
+    sub = os.path.join(dest, "xboxrecomp")
+    if os.path.exists(sub):
+        raise Error("%s already exists; not adding the submodule" % sub)
+    try:
+        if not os.path.isdir(os.path.join(dest, ".git")):
+            subprocess.run(["git", "init", "-q", dest], check=True)
+        subprocess.run(
+            ["git", "-C", dest, "submodule", "add", "-q", url, "xboxrecomp"],
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise Error("linking fork failed: %s" % exc)
+    return sub
 
 
 def main(argv=None):
@@ -394,13 +422,21 @@ def main(argv=None):
             llvm_mingw=args.llvm_mingw,
         )
         copied = prepare_dest(dest)   # only once the values are known good
-        path = emit_game_toml(dest, values)
+        path = emit_game_toml(dest, values) if args.toml else None
+        sub = link_fork(dest, args.fork) if args.fork else None
     except Error as exc:
         print(exc, file=sys.stderr)
         return 1
     if copied:
         print("copied templates/new-game to %s" % dest)
-    print("wrote %s" % path)
+    if path:
+        print("wrote %s" % path)
+    if sub:
+        print("linked fork %s at %s" % (args.fork, sub))
+        print("next: create an EMPTY repo on GitHub for this game, then")
+        print("  git -C %s remote add origin <game repo url>" % dest)
+        print("  git -C %s add -A && git -C %s commit -m init && git -C %s push -u origin HEAD"
+              % (dest, dest, dest))
     return 0
 
 

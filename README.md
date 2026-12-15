@@ -20,6 +20,11 @@ on, or find out what people are stuck on before you duplicate the effort.
 
 **Title-agnostic.** The runtime, kernel layer, D3D8 abstraction, NV2A translator, and the Python pipeline (parser → disasm → func_id → abi_analysis → recomp) all derive per-title layout and behavior from the XBE itself. *Burnout 3: Takedown* was the reference title the toolkit was built against, so many docs use its metrics as examples — see `docs/technical/candidate-games.md` for ports in progress.
 
+> [!IMPORTANT]
+> **New here? Your game goes in its OWN repo, never in this one.** Fork xboxrecomp, then run
+> `py -3 -m tools.new_game ../my-game-recomp --fork https://github.com/YOU/xboxrecomp.git`.
+> SDK fixes go back as opt-in pull requests from your fork. See **[Game Repo Workflow](docs/GAME_REPO_WORKFLOW.md)**.
+
 ### Recent Changes
 
 **Current version: v0.19.0 — _"Out of Turn"_ (December 2026).**

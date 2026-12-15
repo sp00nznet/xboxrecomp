@@ -33,7 +33,14 @@ add_compile_definitions(
 #   find_package(xboxrecomp REQUIRED)
 #
 # Adjust this path to point to your xboxrecomp clone:
-set(XBOXRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xboxrecomp" CACHE PATH
+# Default: the xboxrecomp/ submodule (your fork, added by
+# `py -3 -m tools.new_game DIR --fork URL`), else a sibling ../xboxrecomp clone.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/xboxrecomp/CMakeLists.txt")
+    set(_xbr_default "${CMAKE_CURRENT_SOURCE_DIR}/xboxrecomp")
+else()
+    set(_xbr_default "${CMAKE_CURRENT_SOURCE_DIR}/../xboxrecomp")
+endif()
+set(XBOXRECOMP_DIR "${_xbr_default}" CACHE PATH
     "Path to the xboxrecomp toolkit root directory")
 
 # Add xboxrecomp as a subdirectory -- this builds all 6 runtime libraries
