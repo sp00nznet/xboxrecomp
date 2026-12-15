@@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.20)
 # ============================================================================
 # YOUR_GAME_NAME - Static Recompilation
 #
+# This project belongs in its OWN repo, not inside xboxrecomp.
+# See "Where Game Work Lives" in xboxrecomp's CONTRIBUTING.md.
+#
 # Copy this template to your game project root and customize:
 #   1. Change the project name below
 #   2. Set XBOXRECOMP_DIR to where you cloned xboxrecomp

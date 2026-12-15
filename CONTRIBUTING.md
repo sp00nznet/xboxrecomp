@@ -60,13 +60,24 @@ The repository has two halves:
 
 See the [README](README.md) for the detailed directory tree and architecture diagram.
 
+## Where Game Work Lives
+
+**This repo stays game-agnostic.** Nothing specific to one title is committed here.
+
+1. **Every game gets its own repo.** Create a new GitHub repo (for example `my-game-recomp`) from [`templates/new-game/`](templates/new-game/). Your generated C, game-only patches, notes and assets all live there.
+2. **Never commit game files here.** No XBEs, no generated `src/recomp/gen/` output, no title-specific hacks in `src/` or `tools/`.
+3. **Want to contribute back?** Fork xboxrecomp, and link your game repo to your fork (point `XBOXRECOMP_DIR`, or a git submodule, at your fork).
+4. **Every submitted file is opt-in.** A PR carries only the generic files you chose to send: a kernel import, a lifter fix, a doc. Each change must help any game, not just yours, and must follow the rest of this guide.
+
+Rule of thumb: if the fix names a game, it belongs in the game repo. If it would help every game, send it here.
+
 ## How to Contribute
 
 ### Pick a Game and Run the Pipeline
 
 The most valuable contribution is trying the toolkit on a new game. Follow the Quick Start in the README, and report what works and what breaks. Even partial results (e.g., "disassembly finds 2,000 functions but the lifter chokes on SSE2 code in function X") help improve the toolkit.
 
-To get started with a new game project, copy the template from `templates/new-game/` and customize it. See the template files for detailed comments. To also emit a `game.toml` for the optional [xboxrecomp-cli](https://github.com/apexJCL/xboxrecomp-cli) front end, run `py -3 -m tools.new_game DIR --toml` from this toolkit's root.
+To get started with a new game project, copy the template from `templates/new-game/` into **its own repo** (see [Where Game Work Lives](#where-game-work-lives)) and customize it. See the template files for detailed comments. To also emit a `game.toml` for the optional [xboxrecomp-cli](https://github.com/apexJCL/xboxrecomp-cli) front end, run `py -3 -m tools.new_game DIR --toml` from this toolkit's root.
 
 ### Add New Kernel Imports
 
