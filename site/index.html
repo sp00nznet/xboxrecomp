@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#0a0b0a">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <!-- ponytail: shares the wiki's stylesheet; only home-only bits below -->
-<link rel="stylesheet" href="style.css?v=202612151021">
+<link rel="stylesheet" href="style.css?v=202612151032">
 <style>
   main { max-width: 1100px; margin: 0 auto; }
   .hero { grid-template-columns: 1.05fr 1fr; align-items: start; margin-top: 10px; }
@@ -50,6 +50,7 @@
   .crew-faces { display: flex; flex: none; }
   .crew-faces img { width: 38px; height: 38px; margin-left: -8px; border: 2px solid var(--bg-2); background: var(--bg-3); }
   .crew-faces img:first-child { margin-left: 0; }
+  .crew-faces.covers img { width: 32px; height: 46px; object-fit: cover; margin-left: -6px; }
   .credit { display: flex; gap: 24px; align-items: center; padding: 18px 22px; margin: 0 auto 10px;
     border: 1px solid var(--line); background: var(--bg-2); }
   .credit img { display: block; height: auto; }
@@ -111,7 +112,7 @@
   </div>
 
   <a class="crew" href="games/">
-    <span class="crew-faces" id="gameFaces"></span>
+    <span class="crew-faces covers" id="gameFaces"></span>
     <span><b>Games built with it</b><small id="gamesText">See which games work →</small></span>
   </a>
 
@@ -181,13 +182,22 @@ get('').then(r => {
   s.querySelector('b').textContent = Intl.NumberFormat('en', { notation: 'compact' }).format(r.stargazers_count); s.hidden = false;
 }).catch(() => {});
 </script>
-<script src="site.js?v=202612151021"></script>
+<script src="site.js?v=202612151032"></script>
 <script>
 loadGames().then(gs => {
   const play = gs.filter(g => g.level === 'complete' || g.level === 'playable').length, faces = document.getElementById('gameFaces');
-  for (const login of [...new Set(gs.map(g => g.login).filter(Boolean))].slice(0, 10)) {
-    const img = el('img'); img.src = 'https://github.com/' + encodeURIComponent(login) + '.png?size=76'; img.alt = ''; img.title = login; img.loading = 'lazy'; faces.append(img);
-  }
+  // Game covers, best-running first. Same title-id lookup and cache as the Games page.
+  const order = ['complete', 'playable', 'ingame', 'menus', 'booting', 'early'];
+  const best = [...gs].sort((a, b) => order.indexOf(a.level) - order.indexOf(b.level));
+  Promise.all(best.map(g => titleId(g).catch(() => ''))).then(tids => {
+    const seen = new Set(); // two ports of one game share a cover
+    best.forEach((g, i) => {
+      if (!tids[i] || seen.has(tids[i]) || seen.size >= 10) return;
+      seen.add(tids[i]);
+      const img = el('img'); img.src = xdbCover(tids[i]); img.alt = ''; img.title = g.game; img.loading = 'lazy';
+      img.onerror = () => img.remove(); faces.append(img);
+    });
+  });
   document.getElementById('gamesText').textContent = gs.length + ' ports · ' + play + ' playable. See which games work →';
 }).catch(() => {});
 </script>
