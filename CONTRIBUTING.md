@@ -79,9 +79,11 @@ See the [README](README.md) for the detailed directory tree and architecture dia
 
 1. **Fork** xboxrecomp on GitHub (Fork button, top right).
 2. **Create an empty repo** on GitHub for your game, e.g. `my-game-recomp`. Private is fine.
-3. **Make the game project, linked to your fork** (run from a clone of xboxrecomp):
+3. **Make the game project, linked to your fork.** Clone your fork once, then run the tool from it:
 
    ```bash
+   git clone https://github.com/YOU/xboxrecomp.git
+   cd xboxrecomp
    py -3 -m tools.new_game ../my-game-recomp --fork https://github.com/YOU/xboxrecomp.git
    ```
 
@@ -104,6 +106,9 @@ See the [README](README.md) for the detailed directory tree and architecture dia
    ```
 
    Open a pull request from that branch to `sp00nznet/xboxrecomp`, following [CONTRIBUTING.md](CONTRIBUTING.md). Then commit the new submodule pointer in your game repo, so the game builds against your fix today.
+
+6. **Cloning your game repo on another PC?** Use `git clone --recursive`, or run `git submodule update --init` after a plain clone. Without it `xboxrecomp/` is empty and the build falls back to `../xboxrecomp`.
+7. **Getting newer SDK changes:** click "Sync fork" on your fork's GitHub page, then in the game repo run `git submodule update --remote xboxrecomp` and commit the new pointer.
 
 Rule of thumb: **if the change names a game, it stays in the game repo. If it helps every game, PR it.**
 

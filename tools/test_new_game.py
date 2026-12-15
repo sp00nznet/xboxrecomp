@@ -328,19 +328,39 @@ def _init_git(repo):
     _git(repo, "tag", "v1.2.3")
 
 
-def test_fork_links_submodule(tmp_path, monkeypatch):
+def _fake_fork(tmp_path, monkeypatch):
     fork = tmp_path / "fork"
     subprocess.run(["git", "init", "-q", str(fork)], check=True)
     (fork / "CMakeLists.txt").write_text("# sdk\n")
     git = ["git", "-C", str(fork), "-c", "user.name=t", "-c", "user.email=t@t"]
     subprocess.run(git + ["add", "-A"], check=True)
     subprocess.run(git + ["commit", "-qm", "init"], check=True)
-    dest = tmp_path / "my-game"
     # local-path submodules need file protocol allowed (git >= 2.38.1)
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "always")
+    return fork
+
+
+def test_fork_links_submodule(tmp_path, monkeypatch):
+    fork = _fake_fork(tmp_path, monkeypatch)
+    dest = tmp_path / "my-game"
     assert new_game.main([str(dest), "--fork", str(fork)]) == 0
     assert (dest / "xboxrecomp" / "CMakeLists.txt").exists()
     assert "xboxrecomp" in (dest / ".gitmodules").read_text()
     assert not (dest / "game.toml").exists()
+
+
+def test_unreachable_fork_leaves_no_copy(tmp_path):
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--fork", str(tmp_path / "no-such-fork")]) == 1
+    assert not dest.exists()
+
+
+def test_fork_with_toml_points_toolkit_at_fork(tmp_path, monkeypatch):
+    fork = _fake_fork(tmp_path, monkeypatch)
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--fork", str(fork), "--toml",
+                          "--toolkit-tag", "v1.0.0"]) == 0
+    data = load_toml((dest / "game.toml").read_text())
+    assert data["toolkit"]["url"] == str(fork)

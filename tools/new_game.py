@@ -10,6 +10,11 @@ external front end without running `xbr new`. It never overwrites a file.
 
     py -3 -m tools.new_game ../mygame --toml
 
+    py -3 -m tools.new_game ../mygame --fork https://github.com/YOU/xboxrecomp.git
+
+--fork git-inits DIR and adds the user's fork as the xboxrecomp/ submodule
+(see docs/GAME_REPO_WORKFLOW.md). Both options can be combined.
+
 Run from the toolkit root. If DIR is absent, the template is copied first.
 If DIR already exists (the usual `cp -r` result), only game.toml is added.
 
@@ -343,8 +348,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog="py -3 -m tools.new_game",
         description=(
-            "optional game.toml for a templates/new-game project, matching "
-            "the xboxrecomp-cli starter schema. The default copy path is unchanged."
+            "start a templates/new-game project: --fork links it to your "
+            "xboxrecomp fork as a submodule; --toml emits an xboxrecomp-cli "
+            "game.toml. The default copy path is unchanged."
         ),
     )
     parser.add_argument("dir", help="the game project directory (created if absent)")
@@ -382,15 +388,33 @@ def parse_args(argv=None):
     return args
 
 
+def check_fork(dest, url):
+    """Fail before anything is written: DEST/xboxrecomp must be free, URL reachable."""
+    sub = os.path.join(dest, "xboxrecomp")
+    if os.path.exists(sub):
+        raise Error("%s already exists; not adding the submodule" % sub)
+    try:
+        result = subprocess.run(
+            ["git", "ls-remote", "--heads", url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as exc:
+        raise Error("git not found: %s" % exc)
+    if result.returncode != 0:
+        raise Error(
+            "cannot reach fork %s (fork xboxrecomp on GitHub first): %s"
+            % (url, result.stderr.strip())
+        )
+
+
 def link_fork(dest, url):
     """git init DEST (if needed) and add URL as the xboxrecomp/ submodule.
 
     The template's CMakeLists prefers DEST/xboxrecomp when it exists, so the
     game repo builds against the user's own fork, pinned to a commit.
     """
-    sub = os.path.join(dest, "xboxrecomp")
-    if os.path.exists(sub):
-        raise Error("%s already exists; not adding the submodule" % sub)
     try:
         if not os.path.isdir(os.path.join(dest, ".git")):
             subprocess.run(["git", "init", "-q", dest], check=True)
@@ -400,29 +424,36 @@ def link_fork(dest, url):
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise Error("linking fork failed: %s" % exc)
-    return sub
+    return os.path.join(dest, "xboxrecomp")
 
 
 def main(argv=None):
     args = parse_args(argv)
     dest = os.path.abspath(args.dir)
+    toolkit_url = args.toolkit_url
+    if args.fork and toolkit_url == TOOLKIT_URL:
+        toolkit_url = args.fork   # game.toml should clone the same fork
     try:
-        values = build_values(
-            dest,
-            name=args.name,
-            slug=args.slug,
-            title_id=args.title_id,
-            cli_tag=args.cli_tag,
-            cli_commit=args.cli_commit,
-            cli_url=args.cli_url,
-            toolkit_url=args.toolkit_url,
-            toolkit_tag=args.toolkit_tag,
-            toolkit_branch=args.toolkit_branch,
-            toolkit_commit=args.toolkit_commit,
-            llvm_mingw=args.llvm_mingw,
-        )
-        copied = prepare_dest(dest)   # only once the values are known good
-        path = emit_game_toml(dest, values) if args.toml else None
+        values = None
+        if args.toml:
+            values = build_values(
+                dest,
+                name=args.name,
+                slug=args.slug,
+                title_id=args.title_id,
+                cli_tag=args.cli_tag,
+                cli_commit=args.cli_commit,
+                cli_url=args.cli_url,
+                toolkit_url=toolkit_url,
+                toolkit_tag=args.toolkit_tag,
+                toolkit_branch=args.toolkit_branch,
+                toolkit_commit=args.toolkit_commit,
+                llvm_mingw=args.llvm_mingw,
+            )
+        if args.fork:
+            check_fork(dest, args.fork)
+        copied = prepare_dest(dest)   # only once the inputs are known good
+        path = emit_game_toml(dest, values) if values else None
         sub = link_fork(dest, args.fork) if args.fork else None
     except Error as exc:
         print(exc, file=sys.stderr)
