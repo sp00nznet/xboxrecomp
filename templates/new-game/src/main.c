@@ -325,12 +325,32 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         game_dir = YOUR_GAME_DIR;
         snprintf(xbe_path, sizeof(xbe_path), "%s", YOUR_GAME_XBE_PATH);
     }
+    /* Relative paths count from the folder you run in: a double-click runs
+     * in the exe's folder, a terminal wherever it is. If the XBE is not
+     * there, try the exe's folder before giving up. */
+    if (GetFileAttributesA(xbe_path) == INVALID_FILE_ATTRIBUTES) {
+        char exe_dir[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
+        char *slash = (n && n < sizeof(exe_dir)) ? strrchr(exe_dir, '\\') : NULL;
+        if (slash) {
+            char cwd[MAX_PATH];
+            *slash = 0;
+            GetCurrentDirectoryA(sizeof(cwd), cwd);
+            if (SetCurrentDirectoryA(exe_dir)) {
+                if (GetFileAttributesA(xbe_path) != INVALID_FILE_ATTRIBUTES)
+                    printf("XBE not found from %s; running from the exe's folder %s\n",
+                           cwd, exe_dir);
+                else
+                    SetCurrentDirectoryA(cwd);
+            }
+        }
+    }
     printf("Game dir: %s\n", game_dir);
 
     /* Step 1: Load XBE */
     if (!load_xbe(xbe_path, &xbe_data, &xbe_size)) {
         MessageBoxA(NULL, "Failed to load default.xbe.\n"
-                    "Place the game files in the 'game' subdirectory,\n"
+                    "Put the game files in a 'game' folder beside the .exe,\n"
                     "or set RECOMP_GAME_DIR to the extracted game folder.",
                     "Recomp", MB_ICONERROR);
         return 1;
