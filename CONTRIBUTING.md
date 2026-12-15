@@ -185,7 +185,7 @@ it, or already stuck on it.
 - **Kernel gaps**: If a game needs an unimplemented kernel ordinal, file an issue with the ordinal number and which game needs it.
 - **Lifter failures**: If the lifter produces incorrect C for a function, include the original disassembly and the generated C output.
 - **Pull requests**: Fork the repo, make your changes on a branch, and open a PR. Describe what you changed and which game(s) you tested with.
-- **One feature per pull request.** Don't bundle unrelated changes. Start each PR's branch from upstream `main` and bring over only that feature's commits (`git cherry-pick`), so it can be reviewed and merged on its own.
+- **One feature per pull request.** A feature can touch many files (code, docs, tests, templates) in one PR. What we don't want is a big cluster of unrelated changes or several new features at once: those can't be reviewed properly, and one of them can quietly break the game-agnostic design. Start each PR's branch from upstream `main` and bring over only that feature's commits (`git cherry-pick`).
 
 ## Credit
 
