@@ -199,6 +199,8 @@ def test_main_copies_template_and_emits(tmp_path):
     assert (dest / "src" / "main.c").is_file()
     assert (dest / "src" / "recomp_manual.c").is_file()
     assert (dest / ".gitignore").is_file()
+    env = (dest / "recomp.env").read_text(encoding="utf-8")
+    assert "\nRECOMP_FB_WINDOW=1\n" in env and "\n#RECOMP_PB_EXEC=1\n" in env
     doc = load_toml((dest / "game.toml").read_text(encoding="utf-8"))
     assert doc["game"]["slug"] == "my-xbox-game"
     assert doc["game"]["name"] == "My Xbox Game"

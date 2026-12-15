@@ -17,6 +17,8 @@
  *   - Set YOUR_GAME_ENTRY_POINT to the XBE entry point address
  *   - Set YOUR_GAME_XBE_PATH to where the XBE file lives
  *   - Set YOUR_GAME_DIR to the game data directory
+ *   - Put the RECOMP_* switches your game needs in recomp.env (game folder);
+ *     make one with `py -3 -m tools.env_table recomp.env` from xboxrecomp
  *   - Add any CRT global pre-initialization your game needs
  *   - Customize the VEH handler for game-specific crash diagnosis
  *
@@ -302,6 +304,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Unbuffered output for immediate visibility during debugging */
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+
+    /* This game's RECOMP_* switches (recomp.env), applied before anything
+     * reads one. recomp.env beside the exe wins (a copied or shipped build);
+     * otherwise the game folder's copy, so an edit there needs no rebuild. */
+    if (recomp_env_load(NULL) < 0) {
+#ifdef RECOMP_ENV_FILE_DEFAULT
+        recomp_env_load(RECOMP_ENV_FILE_DEFAULT);
+#endif
+    }
 
     printf("=== YOUR_GAME_NAME - Static Recompilation ===\n");
     printf("Loading XBE...\n");

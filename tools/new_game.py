@@ -10,6 +10,9 @@ external front end without running `xbr new`. It never overwrites a file.
 
     py -3 -m tools.new_game ../mygame --toml
 
+A newly copied project also gets recomp.env, the game's RECOMP_* switches
+(tools/env_table.py), all off except the window.
+
 Run from the toolkit root. If DIR is absent, the template is copied first.
 If DIR already exists (the usual `cp -r` result), only game.toml is added.
 
@@ -324,6 +327,13 @@ def build_values(
     }
 
 
+def write_env(dest):
+    """recomp.env: every RECOMP_* switch, commented out (tools/env_table.py)."""
+    from tools import env_table
+    path = os.path.join(dest, "recomp.env")
+    return None if os.path.exists(path) else env_table.write(path)
+
+
 def prepare_dest(dest, template_dir=TEMPLATE_DIR):
     """Copy templates/new-game when DIR is new; otherwise leave it as-is."""
     if os.path.exists(dest):
@@ -394,12 +404,15 @@ def main(argv=None):
             llvm_mingw=args.llvm_mingw,
         )
         copied = prepare_dest(dest)   # only once the values are known good
+        env = write_env(dest) if copied else None
         path = emit_game_toml(dest, values)
     except Error as exc:
         print(exc, file=sys.stderr)
         return 1
     if copied:
         print("copied templates/new-game to %s" % dest)
+    if env:
+        print("wrote %s (this game's RECOMP_* switches; all off but the window)" % env)
     print("wrote %s" % path)
     return 0
 

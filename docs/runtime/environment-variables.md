@@ -14,6 +14,21 @@ How to read the tables:
 - **Where** is the source file that reads it, so the code is one search away.
 - Values are text. A flag is "set" when the variable exists, unless the entry says `1` or non-zero is required.
 
+## Set them once per game: recomp.env
+
+A game repo keeps the switches its title needs in `recomp.env`, one `KEY=VALUE` per line, so nobody sets them in the shell by hand. The exe applies the file first thing at start (`recomp_env_load()`, `src/kernel/recomp_env.c`) and prints one `[ENV]` line per switch, so every log shows what was on.
+
+- **Make one:** `py -3 -m tools.env_table ../my_game/recomp.env` from the toolkit root. It lists every switch on this page, commented out, except `RECOMP_FB_WINDOW=1`. `tools.new_game` writes it for a new project.
+- **Turn a switch on:** remove the `#`. Replace placeholders (`<va>`, `N`, `1..8`, `a|b`) with a real value; a line still holding one is skipped with a warning.
+- **Which file:** `recomp.env` beside the `.exe` first, then the game folder's copy (the template bakes its path in), or any file named by `RECOMP_ENV_FILE`.
+- **Shell wins:** a variable already set in the shell is kept, so one run can still try something without editing the file.
+
+The file belongs to the game, never to the toolkit: what one title needs stays in that title's repo.
+
+| Variable | Default | What it does | Where |
+|---|---|---|---|
+| `RECOMP_ENV_FILE=<path>` | `recomp.env` beside the `.exe` | Reads the switches from this file instead. Set it in the shell: inside a switch file it has no effect. | `recomp_env.c` |
+
 ## Bring-up and diagnostics
 
 Start here when a title does not run. See [Step 6: Iterative Debugging](../pipeline/06-debugging.md) for the workflow these belong to.
