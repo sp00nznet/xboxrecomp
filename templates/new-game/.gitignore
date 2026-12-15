@@ -47,3 +47,6 @@ game/
 # OS
 Thumbs.db
 .DS_Store
+
+# tools.env_probe: logs and pictures of the game's last frames
+env_probe/

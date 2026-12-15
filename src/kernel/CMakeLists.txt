@@ -11,6 +11,7 @@ set(KERNEL_SOURCES
     kernel_memory.c
     kernel_file.c
     kernel_missing.c
+    recomp_env.c
     kernel_thread.c
     kernel_sync.c
     kernel_hal.c

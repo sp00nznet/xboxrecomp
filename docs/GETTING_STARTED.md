@@ -307,6 +307,13 @@ named after your entry point VA.
 **3. Game data** — put the extracted `default.xbe` and data files where
 `YOUR_GAME_DIR` points, relative to the `.exe`.
 
+**4. Runtime switches** — `recomp.env` in your game folder holds the `RECOMP_*`
+switches this game needs, one `KEY=VALUE` per line. `tools.new_game` writes it
+when it copies the template, with every switch off except the window;
+for a hand copy run `py -3 -m tools.env_table ../my_xbox_game/recomp.env` from
+the toolkit root. The exe applies it at start and prints `[ENV]` lines. See
+[recomp.env](runtime/environment-variables.md#set-them-once-per-game-recompenv).
+
 ## Step 7: Build and Crash
 
 From `my_xbox_game/` — **not** from the toolkit clone:
