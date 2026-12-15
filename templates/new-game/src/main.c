@@ -17,6 +17,7 @@
  *   - Set YOUR_GAME_ENTRY_POINT to the XBE entry point address
  *   - Set YOUR_GAME_XBE_PATH to where the XBE file lives
  *   - Set YOUR_GAME_DIR to the game data directory
+ *     (or set RECOMP_GAME_DIR at run time; it wins and implies default.xbe)
  *   - Add any CRT global pre-initialization your game needs
  *   - Customize the VEH handler for game-specific crash diagnosis
  *
@@ -314,10 +315,43 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     SymInitialize(GetCurrentProcess(), NULL, TRUE);
     AddVectoredExceptionHandler(1, veh_handler);
 
+    /* RECOMP_GAME_DIR overrides where the extracted game lives, so the exe
+     * can run from its build folder without copying or linking the game. */
+    const char *game_dir = getenv("RECOMP_GAME_DIR");
+    char xbe_path[MAX_PATH];
+    if (game_dir && *game_dir) {
+        snprintf(xbe_path, sizeof(xbe_path), "%s\\default.xbe", game_dir);
+    } else {
+        game_dir = YOUR_GAME_DIR;
+        snprintf(xbe_path, sizeof(xbe_path), "%s", YOUR_GAME_XBE_PATH);
+    }
+    /* Relative paths count from the folder you run in: a double-click runs
+     * in the exe's folder, a terminal wherever it is. If the XBE is not
+     * there, try the exe's folder before giving up. */
+    if (GetFileAttributesA(xbe_path) == INVALID_FILE_ATTRIBUTES) {
+        char exe_dir[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
+        char *slash = (n && n < sizeof(exe_dir)) ? strrchr(exe_dir, '\\') : NULL;
+        if (slash) {
+            char cwd[MAX_PATH];
+            *slash = 0;
+            GetCurrentDirectoryA(sizeof(cwd), cwd);
+            if (SetCurrentDirectoryA(exe_dir)) {
+                if (GetFileAttributesA(xbe_path) != INVALID_FILE_ATTRIBUTES)
+                    printf("XBE not found from %s; running from the exe's folder %s\n",
+                           cwd, exe_dir);
+                else
+                    SetCurrentDirectoryA(cwd);
+            }
+        }
+    }
+    printf("Game dir: %s\n", game_dir);
+
     /* Step 1: Load XBE */
-    if (!load_xbe(YOUR_GAME_XBE_PATH, &xbe_data, &xbe_size)) {
+    if (!load_xbe(xbe_path, &xbe_data, &xbe_size)) {
         MessageBoxA(NULL, "Failed to load default.xbe.\n"
-                    "Place the game files in the 'game' subdirectory.",
+                    "Put the game files in a 'game' folder beside the .exe,\n"
+                    "or set RECOMP_GAME_DIR to the extracted game folder.",
                     "Recomp", MB_ICONERROR);
         return 1;
     }
@@ -356,7 +390,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Step 4: Set game directory for file I/O path translation */
     {
         extern void xbox_path_init(const char *game_dir, const char *save_dir);
-        xbox_path_init(YOUR_GAME_DIR, NULL);
+        xbox_path_init(game_dir, NULL);
     }
 
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */

@@ -46,6 +46,7 @@ Start here when a title does not run. See [Step 6: Iterative Debugging](../pipel
 | `RECOMP_MISSING_FILES` | list | `0` turns the missing-file report off, `all` lists every miss, otherwise the default report. | `kernel_missing.c` |
 | `RECOMP_MISSING_FILES_LIST=<path>` | off | Writes the missing-file list to that path on exit. | `kernel_missing.c` |
 | `RECOMP_CMDLINE=<text>` | off | Command line handed to the title, as a launcher would (`+map intro`). | `kernel_bridge.c` |
+| `RECOMP_GAME_DIR=<dir>` | off | The extracted game folder for a `templates/new-game` exe; loads `default.xbe` from it. Wins over `YOUR_GAME_DIR`, so the exe runs from its build folder. | `templates/new-game/src/main.c` |
 
 ## Memory and kernel
 

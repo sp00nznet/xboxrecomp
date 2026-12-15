@@ -305,7 +305,11 @@ handler, load the XBE, `xbox_MemoryLayoutInit`, `xbox_kernel_init`,
 named after your entry point VA.
 
 **3. Game data** — put the extracted `default.xbe` and data files where
-`YOUR_GAME_DIR` points, relative to the `.exe`.
+`YOUR_GAME_DIR` points. Relative paths count from the folder you run in; if the
+XBE is not there, the `.exe`'s own folder is tried. Or leave them where they are and set
+`RECOMP_GAME_DIR` to that folder before running (for example
+`$env:RECOMP_GAME_DIR = "D:\Games\MyGame"` in PowerShell); it then loads
+`default.xbe` from there too.
 
 ## Step 7: Build and Crash
 
