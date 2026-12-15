@@ -6,8 +6,15 @@
 <title>License · xboxrecomp</title>
 <meta name="description" content="xboxrecomp is MIT licensed, with a few LGPL-2.1 files from xemu. Plain-language summary and full text.">
 <link rel="icon" type="image/svg+xml" href="../icon.svg">
-<link rel="stylesheet" href="../style.css?v=202612151021">
+<link rel="stylesheet" href="../style.css?v=202612151050">
 <script>document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');</script>
+<style>
+  .badge-box { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; margin: 12px 0 18px; }
+  .badge-box img { flex: none; }
+  .badge-box > div { flex: 1 1 280px; }
+  .badge-btns { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .badge-btns .btn { font: inherit; cursor: pointer; }
+</style>
 </head>
 <body>
 <header class="topbar">
@@ -59,6 +66,23 @@
 <h2>This website</h2>
 <p>The website's own text and code use the same MIT License. The Xbox logo is a Microsoft trademark and is not covered. Contributor avatars belong to their owners.</p>
 
+<h2 id="badge">Free badge: AI assisted recompilation</h2>
+<div class="badge-box">
+  <img src="../ai-assisted.svg" width="180" height="120" alt="Human-directed, AI assisted recompilation">
+  <div>
+    <p><b>Free for anyone, for anything.</b> Use it in your own project, change it, share it. No credit needed. It is public domain under <a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0</a>, shared by <a href="https://github.com/BearddOddity">@BearddOddity</a>.</p>
+    <p class="badge-btns">
+      <a class="btn btn-primary" href="../ai-assisted.svg" download="ai-assisted-recompilation.svg">Download SVG</a>
+      <button class="btn btn-ghost" type="button" data-copy="svg">Copy SVG code</button>
+    </p>
+  </div>
+</div>
+<p>Or paste one of these into your README or web page:</p>
+<pre><code id="badge-md"></code></pre>
+<p class="badge-btns"><button class="btn btn-ghost" type="button" data-copy="badge-md">Copy Markdown</button></p>
+<pre><code id="badge-html"></code></pre>
+<p class="badge-btns"><button class="btn btn-ghost" type="button" data-copy="badge-html">Copy HTML</button></p>
+
 <h2>Full MIT License text</h2>
 <pre><code>MIT License
 
@@ -87,6 +111,21 @@ SOFTWARE.</code></pre>
 </article>
 </main>
 <footer class="site-foot" id="site-foot"></footer>
-<script src="../site.js?v=202612151021"></script>
+<script src="../site.js?v=202612151050"></script>
+<script>
+// Badge snippets point at wherever this site is hosted, so they keep working after a move.
+const svgUrl = new URL('../ai-assisted.svg', location.href).href, alt = 'Human-directed, AI assisted recompilation';
+document.getElementById('badge-md').textContent = `![${alt}](${svgUrl})`;
+document.getElementById('badge-html').textContent = `<img src="${svgUrl}" width="132" alt="${alt}">`;
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-copy]'); if (!b) return;
+  const k = b.dataset.copy, label = b.dataset.label ||= b.textContent;
+  try {
+    const text = k === 'svg' ? await fetch(svgUrl).then(r => r.text()) : document.getElementById(k).textContent;
+    await navigator.clipboard.writeText(text); b.textContent = 'Copied ✓';
+  } catch { b.textContent = 'Copy failed'; }
+  setTimeout(() => b.textContent = label, 2000);
+});
+</script>
 </body>
 </html>
