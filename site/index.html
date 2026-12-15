@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#0a0b0a">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <!-- ponytail: shares the wiki's stylesheet; only home-only bits below -->
-<link rel="stylesheet" href="style.css?v=202612151050">
+<link rel="stylesheet" href="style.css?v=202612151054">
 <style>
   main { max-width: 1100px; margin: 0 auto; }
   .hero { grid-template-columns: 1.05fr 1fr; align-items: start; margin-top: 10px; }
@@ -57,7 +57,9 @@
   .crew-faces.covers img { width: 32px; height: 46px; object-fit: cover; margin-left: -6px; }
   .credit { display: flex; gap: 24px; align-items: center; padding: 18px 22px; margin: 0 auto 10px;
     border: 1px solid var(--line); background: var(--bg-2); }
-  .credit img { display: block; height: auto; }
+  .credit a.credit-mark { border: 0; }
+  .credit-mark { flex: none; font-weight: 700; font-size: 20px; letter-spacing: .08em; text-transform: uppercase; color: var(--text); }
+  .credit-mark small { display: block; color: var(--muted); font: 600 12px var(--mono); letter-spacing: .12em; }
   .credit p { margin: 0; color: var(--muted); font-size: 14px; }
   .foot { max-width: none; align-items: center; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
   .foot nav { display: flex; gap: 16px; }
@@ -129,8 +131,9 @@
   </a>
 
   <section class="credit">
-    <a href="https://www.xbox.com/" aria-label="Xbox official website"><img src="xbox-logo.png" alt="Xbox logo" width="180"></a>
-    <p>Xbox and the Xbox logo are trademarks of Microsoft. Thanks to <a href="https://www.xbox.com/">Xbox</a> for the console these games were made for.<br>xboxrecomp is a fan project. It is not made by, affiliated with, or endorsed by Microsoft or Xbox. You must own the games you recompile.</p>
+    <!-- ponytail: plain text until Microsoft gives written permission for the 2001 logo (copy kept outside the site) -->
+    <a class="credit-mark" href="https://www.xbox.com/">Original Xbox<small>2001</small></a>
+    <p>Xbox is a trademark of the Microsoft group of companies. Thanks to <a href="https://www.xbox.com/">Xbox</a> for the console these games were made for.<br>xboxrecomp is a fan project. It is not made by, affiliated with, or endorsed by Microsoft or Xbox. You must own the games you recompile.</p>
   </section>
 
 </main>
@@ -189,7 +192,7 @@ get('').then(r => {
   s.querySelector('b').textContent = Intl.NumberFormat('en', { notation: 'compact' }).format(r.stargazers_count); s.hidden = false;
 }).catch(() => {});
 </script>
-<script src="site.js?v=202612151050"></script>
+<script src="site.js?v=202612151054"></script>
 <script>
 loadGames().then(gs => {
   const play = gs.filter(g => g.level === 'complete' || g.level === 'playable').length, faces = document.getElementById('gameFaces');
