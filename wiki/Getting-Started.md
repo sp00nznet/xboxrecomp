@@ -62,14 +62,14 @@ Run 1–6 from the xboxrecomp folder.
    #define YOUR_GAME_XBE_PATH      "game/default.xbe"
    #define YOUR_GAME_DIR           "game"
    ```
-   Then copy `default.xbe` and the game data to where `YOUR_GAME_DIR` points, relative to the `.exe`.
+   Then copy `default.xbe` and the game data to where `YOUR_GAME_DIR` points. These paths are relative to the **folder you run the `.exe` from**, not the `.exe` itself.
 9. **Build** from the game repo, not from xboxrecomp:
    ```
    cd ../mygame
    cmake -S . -B build
    cmake --build build --config Release
    ```
-10. **Run it, watch it crash.** Go to [[Common Issues]], then [[Road to the Title Screen]].
+10. **Run it, watch it crash.** Use the [first run command](Common-Issues#first-run-command) so you get a window and a log. Then go to [[Common Issues]] and [[Road to the Title Screen]].
 
 ## What to expect
 

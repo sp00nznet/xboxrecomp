@@ -26,7 +26,7 @@
 
 ## Good places to help
 
-- **Kernel imports** — game logs `[KERNEL] Unimplemented ordinal XXX`? Implement it in `src/kernel/`, register it in `kernel_thunks.c`.
+- **Kernel imports** — stderr shows `[KERNEL] WARNING: no bridge for ordinal N`? Implement it in `src/kernel/`. Then wire it up in `src/kernel/kernel_bridge.c`: a `bridge_…` function, a case in `bridge_for_ordinal()`, and its argument size in `stdcall_args_for_ordinal()`. (Upstream CONTRIBUTING.md still says `kernel_thunks.c`; that's the old table.)
 - **Lifter** (`tools/recomp/lifter.py`) — SSE, x87 edge cases, jump tables. Fixed a lift? Add a test case.
 - **Runtime** — D3D8 states, audio, NV2A, input.
 - **Formats** — document any Xbox file format you figure out.

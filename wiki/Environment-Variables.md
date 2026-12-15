@@ -11,8 +11,17 @@ Full list (70+), with defaults and source files: [environment-variables.md](http
 | Shell | Example |
 |---|---|
 | Windows cmd | `set RECOMP_WAIT_LOG=1` then run the `.exe` |
-| PowerShell | `$env:RECOMP_WAIT_LOG=1` |
+| PowerShell | `$env:RECOMP_WAIT_LOG=1` (lasts until you close the window; clear with `$env:RECOMP_WAIT_LOG=$null`) |
 | Git Bash / Linux / macOS | `RECOMP_WAIT_LOG=1 ./mygame` |
+
+Saving a log? Use PowerShell 7 or cmd. **Windows PowerShell 5.1** saves `2>` as UTF-16, which the log tools can't read. See [Which shell](Common-Issues#which-shell-should-i-use).
+
+## First run
+
+| Variable | What it does |
+|---|---|
+| `RECOMP_FB_WINDOW=1` | Opens a window showing the frame buffer. **Off by default: no window without it.** On Windows *any* value turns it on, even `0`. To turn it off, remove it |
+| `RECOMP_WATCHDOG_SECS=10` | Good starting value while bringing a game up (see below) |
 
 ## Finding why it's stuck
 

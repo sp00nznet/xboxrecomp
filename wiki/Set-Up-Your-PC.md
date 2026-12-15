@@ -33,6 +33,11 @@ Open **PowerShell** (Start menu → type "PowerShell"). Run these one at a time:
    ```
    py -3 -m pip install capstone
    ```
+7. PowerShell 7, for running games and saving logs (the built-in PowerShell 5.1 saves logs the tools can't read):
+   ```
+   winget install -e --id Microsoft.PowerShell
+   ```
+   Open it by typing `pwsh`. See [which shell](Common-Issues#which-shell-should-i-use).
 
 ### Option B: installers by hand
 
