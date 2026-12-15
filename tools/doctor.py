@@ -20,6 +20,11 @@ import os
 import re
 from collections import Counter
 
+try:
+    from tools.logtext import read_log
+except ImportError:   # run as `py -3 tools/doctor.py`
+    from logtext import read_log
+
 
 DEFAULTS = {
     "functions": os.path.join("tools", "disasm", "output", "functions.json"),
@@ -169,17 +174,16 @@ def parse_runtime_log(path):
     if not path or not os.path.exists(path):
         return {name: {} for name, _ in _LOG_PATTERNS}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                for name, pattern in _LOG_PATTERNS:
-                    match = pattern.search(line)
-                    if match:
-                        value = " ".join(match.group(1).strip().split())[:160]
-                        if name == "kernel_stub":
-                            ordinal = re.search(r"\bordinal\s+\d+\b", line, re.I)
-                            if ordinal:
-                                value = " ".join(ordinal.group().lower().split())
-                        counters[name][value] += 1
+        for line in read_log(path).splitlines():
+            for name, pattern in _LOG_PATTERNS:
+                match = pattern.search(line)
+                if match:
+                    value = " ".join(match.group(1).strip().split())[:160]
+                    if name == "kernel_stub":
+                        ordinal = re.search(r"\bordinal\s+\d+\b", line, re.I)
+                        if ordinal:
+                            value = " ".join(ordinal.group().lower().split())
+                    counters[name][value] += 1
     except OSError:
         pass
     return {name: dict(counter.most_common()) for name, counter in counters.items()}
