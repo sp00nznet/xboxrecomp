@@ -1,0 +1,1 @@
+Wiki pages summarize the docs in the [xboxrecomp repo](https://github.com/sp00nznet/xboxrecomp). If they disagree, **the repo docs win**. Found a mistake? Tell us on [Discord](https://discord.gg/CRpzGWZFcu) or open an issue.
