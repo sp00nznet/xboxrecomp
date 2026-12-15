@@ -21,7 +21,7 @@ translation against one for OpenGL, so a title that renders there may not
 render elsewhere yet. If you are on Linux or macOS you can still do the whole
 analysis half, and reports of what breaks on the OpenGL path are welcome.
 
-- **Python 3.10+** with `capstone` installed (`pip install capstone`)
+- **Python 3.10+** with `capstone` installed (`py -3 -m pip install capstone`: plain `pip` can belong to a different Python than `py -3`)
 - **CMake 3.20+**
 - A C compiler: **Visual Studio 2022** (MSVC, C/C++ desktop workload) on
   Windows; GCC or Clang elsewhere
@@ -101,12 +101,13 @@ game_files/
 ## Step 2: Parse the XBE
 
 ```bash
-py -3 -m tools.xbe_parser game_files/default.xbe --json game_files/mygame_analysis.json
+py -3 -m tools.xbe_parser game_files/default.xbe --json game_files/default_analysis.json
 ```
 
 The `--json` file is **required by Step 3** — the disassembler reads the section
-layout from it. Name it `<anything>_analysis.json` and keep it next to the XBE;
-Step 3 finds it automatically.
+layout from it. Name it `<xbe name>_analysis.json` (here `default_analysis.json`)
+and keep it next to the XBE; Step 3 finds it automatically. That exact name
+always wins; any other `*_analysis.json` in the folder is only a fallback.
 
 This outputs:
 - **Entry point** — where execution starts (e.g., `0x001D2807`)
@@ -119,8 +120,13 @@ This outputs:
 ## Step 3: Disassemble
 
 ```bash
-py -3 -m tools.disasm game_files/default.xbe --text-only -v
+py -3 -m tools.disasm game_files/default.xbe -v
 ```
+
+Do **not** add `--text-only`. The runtime runs the title's own XDK library code
+(D3D, DSOUND, XNET...), so those sections must be lifted too. With
+`--text-only`, every call into them becomes an empty stub (hundreds, in a
+typical title).
 
 This typically takes 30-60 seconds for a 2-3 MB .text section. Output goes to `tools/disasm/output/`:
 
