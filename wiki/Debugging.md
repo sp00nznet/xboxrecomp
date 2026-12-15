@@ -9,7 +9,7 @@
 1. **Run** the game in a terminal, from the folder that holds your `game` folder. Save stderr: `.\my_game.exe 2> stderr.txt` (see [first run command](Common-Issues#first-run-command)). Use PowerShell 7 or cmd. Windows PowerShell 5.1 saves UTF-16 logs, and the tools can't read them.
 2. **Read stderr.** Look for `[ICALL]`, `[KERNEL]`, `SKIP-READ`, crash dumps.
 3. **Was it an indirect call to garbage?** Check the ICALL trace. Yes → find the bad vtable or missing function.
-4. **No?** Check the crash address against the [cheat sheet](Common-Issues#7-crash-address-cheat-sheet).
+4. **No?** Look up the `Xbox VA of fault` in the [[Crash Address Cheat Sheet]].
 5. **Find the guest function** that crashed (map file, `symbolize.py`, `stackwalk.py`).
 6. **Read its generated C.** What was it trying to do? Which globals does it need?
 7. **Apply the smallest fix:**

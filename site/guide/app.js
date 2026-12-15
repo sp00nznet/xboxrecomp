@@ -30,10 +30,11 @@ const ICONS = {
   level: '<path d="M5 20v-5M12 20V9M19 20V4"/>',
   list: '<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+  pin: '<path d="M12 21s-7-6.5-7-12a7 7 0 0 1 14 0c0 5.5-7 12-7 12z"/><circle cx="12" cy="9" r="2.5"/>',
 };
 const PAGE_ICON = {
   'Home': 'list', 'Is-This-For-Me': 'compass', 'Set-Up-Your-PC': 'wrench', 'Your-First-Run': 'play',
-  'Game-Repo-Workflow': 'folder', 'Getting-Started': 'rocket', 'Common-Issues': 'alert', 'Debugging': 'bug',
+  'Game-Repo-Workflow': 'folder', 'Getting-Started': 'rocket', 'Common-Issues': 'alert', 'Debugging': 'bug', 'Crash-Address-Cheat-Sheet': 'pin',
   'Road-to-the-Title-Screen': 'flag', 'Asking-for-Help': 'chat', 'How-It-Works': 'gear', 'Choosing-a-Game': 'target',
   'Environment-Variables': 'sliders', 'Tools': 'box', 'xboxrecomp-CLI': 'terminal', 'Glossary': 'book', 'FAQ': 'help',
   'Contributing': 'heart',
@@ -147,6 +148,11 @@ function enhance(root) {
   });
   // In-page anchors (#1-setup) -> keep them on this page.
   root.querySelectorAll('a[href^="#"]:not([href^="#/"])').forEach(a => a.setAttribute('href', `#/${current}${a.getAttribute('href')}`));
+  // Page links as GitHub wikis write them (Debugging, Common-Issues#7-crash-...) -> site routes.
+  root.querySelectorAll('a[href]').forEach(a => {
+    const m = a.getAttribute('href').match(/^([\w-]+)(#[\w-]*)?$/);
+    if (m) a.setAttribute('href', `#/${m[1]}${m[2] || ''}`);
+  });
   root.querySelectorAll('a[href^="http"]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
 }
 

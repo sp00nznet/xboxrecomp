@@ -12,6 +12,7 @@
 **When things break**
 - [[Common Issues]]
 - [[Debugging]]
+- [[Crash Address Cheat Sheet]]
 - [[Road to the Title Screen]]
 - [[Asking for Help]]
 

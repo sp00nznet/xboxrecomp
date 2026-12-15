@@ -51,7 +51,7 @@ Copy, fill in, paste:
 
 - **Paste text, not screenshots** of errors. Text can be searched.
 - **Long logs:** attach a file, or paste the **first error** and the 20 lines before it.
-- **Crash at runtime?** Include the crash address, the last `[ICALL]` and `[KERNEL]` lines.
+- **Crash at runtime?** Include the whole `[CRASH]` block (it has the address), plus the last `[ICALL]` and `[KERNEL]` lines. Look the address up in the [[Crash Address Cheat Sheet]] first.
 - **One problem per question.**
 - **Say what changed** since it last worked.
 

@@ -16,7 +16,7 @@ Still stuck? Check [[Debugging]] for the method, or ask in the [Discord](https:/
 | Starting the `.exe`: crash or error | [4. First run](#4-first-run-boot) |
 | Starting the `.exe`: frozen or black screen | [5. Hangs](#5-hangs-and-black-screens) |
 | Playing, after minutes or hours | [6. Later](#6-later-minutes-or-hours-in) |
-| I only have a crash address | [7. Crash addresses](#7-crash-address-cheat-sheet) |
+| I only have a crash address | [[Crash Address Cheat Sheet]] |
 | Something *looks* broken but the game runs | [8. False alarms](#8-false-alarms-looks-broken-isnt) |
 
 ---
@@ -91,9 +91,9 @@ Still stuck? Check [[Debugging]] for the method, or ask in the [Discord](https:/
 | `[KERNEL] WARNING: no bridge for ordinal N (slot S), returning 0` | The game calls a kernel function the bridge doesn't have yet | In `src/kernel/kernel_bridge.c`: add a `bridge_…` function, a case in `bridge_for_ordinal()`, and its argument size in `stdcall_args_for_ordinal()`. A missing argument size also corrupts the stack; stderr warns about it. See [[Contributing]] |
 | `Failed to load default.xbe` box, `Cannot open XBE: …` in stderr, or game files not found | `YOUR_GAME_XBE_PATH` and `YOUR_GAME_DIR` are relative to the **folder you run from**, not the `.exe`'s folder. A double-click runs from the `.exe`'s folder; a terminal runs from wherever you are | `cd` into the folder that holds your `game` folder, then run. From Git Bash use `cd E:/game`, not `cd /e/game` |
 | `RECOMP_MISSING_FILES` lists files | Game asked for files that aren't there | Copy the full extracted disc, not only `default.xbe` |
-| Crash at `0x00000000` | A global pointer never got set (init was stubbed or failed) | Trace back to the function that should set it. Fix that, not the reader |
-| Crash at `0xFD……` | GPU (NV2A) register access | Make sure the crash handler is installed before any lifted code runs |
-| Crash at `0xFE……` | Audio (APU) register access | Init the APU and MMIO hooks; try `RECOMP_AC97_READY=1` |
+| Crash at `0x00000000` | A global pointer never got set (init was stubbed or failed) | Trace back to the function that should set it. Fix that, not the reader. More ranges: [[Crash Address Cheat Sheet]] |
+| Crash at `0xFD……` | GPU (NV2A) register access, and the register area failed to map | Look for `WARNING: NV2A aperture` at startup. The toolkit maps this area as plain memory, so it should not crash |
+| Crash at `0xFE8……` | Audio (APU) or other chipset register access that wasn't handled | Your crash handler must call `xbox_VehMmioFault` first (current template does). Then try `RECOMP_AC97_READY=1`. See [[Crash Address Cheat Sheet]] |
 | `SKIP-READ` in stderr | Read from unmapped memory | Check mirror views. Often a host pointer used as an Xbox address |
 | Override in `recomp_manual.c` is ignored | You wrapped it (`sub_X_gen`) | **Replace** it: define `sub_X` itself. See [replace, don't wrap](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/pipeline/05-runtime.md#replace-dont-wrap) |
 | Override's return value "doesn't stick" | Hand-written `extern uint32_t g_eax;` (wrong variable) | `#include "recomp_types.h"` and delete your own `extern`s |
@@ -160,20 +160,7 @@ RECOMP_FB_WINDOW=1 RECOMP_WATCHDOG_SECS=10 ./my_game.exe 2> stderr.txt
 
 ## 7. Crash address cheat sheet
 
-| Crash address | Likely cause |
-|---|---|
-| `0x00000000`–`0x0000FFFF` | NULL pointer |
-| `0x00010000`–`0x00780000` | Xbox code/data; uninitialized global |
-| `0x00780000`–`0x00F80000` | Stack corruption or overflow |
-| `0x00F80000`–`0x04000000` | Heap; failed or stale allocation |
-| `0x76XXXXXX` | Mirror view that Windows wouldn't map |
-| `0x80000000`+ | Code expects kernel memory |
-| `0xFD000000`+ | NV2A GPU registers |
-| `0xCDCDCDCD` | Uninitialized heap (MSVC debug fill) |
-| `0xDDDDDDDD` | Freed heap (MSVC debug fill) |
-| Garbage like `0x1C45BA68` as a call target | Corrupted vtable |
-
-Source: [06-debugging.md](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/pipeline/06-debugging.md#memory-access-violations).
+**Moved to its own page: [[Crash Address Cheat Sheet]].** It shows how to read a crash report, and what every address range means.
 
 ---
 

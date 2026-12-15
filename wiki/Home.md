@@ -25,6 +25,7 @@
 | Recompile my game | [[Getting Started]] |
 | Fix an error message | [[Common Issues]] |
 | Find out why it crashes | [[Debugging]] |
+| Understand a crash address | [[Crash Address Cheat Sheet]] |
 | Get from booting to the menu | [[Road to the Title Screen]] |
 | Ask someone | [[Asking for Help]] |
 | Send a fix back | [[Contributing]] |
@@ -41,6 +42,7 @@
 **When things break**
 - [[Common Issues]]: symptom → cause → fix, for every stage
 - [[Debugging]]: tools and the fix loop
+- [[Crash Address Cheat Sheet]]: read a crash report, look up the address
 - [[Road to the Title Screen]]: the bring-up stages and how to know each is done
 - [[Asking for Help]]: where to ask, plus a copy-paste template
 
