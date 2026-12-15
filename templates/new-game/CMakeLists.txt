@@ -62,7 +62,7 @@ set(GAME_SOURCES
 #   src/recomp/gen/recomp_funcs.h    - extern declarations for all recompiled functions
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/gen/recomp_types.h    - register model, ICALL macros, MEM helpers
-#                                      (copied there by tools.recomp; recomp_manual.c includes it too)
+#                                      (written there by tools.recomp; include it from recomp_manual.c too)
 
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
