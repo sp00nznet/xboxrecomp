@@ -1,12 +1,12 @@
-# Publishes the wiki pages (wiki/*.md) as a styled guide site on GitHub Pages,
-# and copies them into the GitHub Wiki.
+# Publishes the website (site/) on GitHub Pages, with the wiki pages (wiki/*.md)
+# as its Wiki section, and copies those pages into the GitHub Wiki.
 # One-time setup: Settings -> Pages -> Source: "GitHub Actions".
 name: Guide site
 
 on:
   push:
     branches: [main]
-    paths: ['wiki/**']
+    paths: ['wiki/**', 'site/**']
   workflow_dispatch:
 
 permissions:
@@ -28,9 +28,10 @@ jobs:
       - uses: actions/checkout@v7
       - name: Assemble site
         run: |
-          mkdir -p _site/pages
-          cp wiki/site/* _site/
-          find wiki -maxdepth 1 -name '*.md' ! -name README.md -exec cp {} _site/pages/ \;
+          mkdir -p _site
+          cp -r site/. _site/
+          mkdir -p _site/guide/pages
+          find wiki -maxdepth 1 -name '*.md' ! -name README.md -exec cp {} _site/guide/pages/ \;
           touch _site/.nojekyll
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5

@@ -1,0 +1,17 @@
+name: Add a game to the Games page
+description: Ask for a port to be listed on the website. A moderator or maintainer reviews it first.
+title: "[Review] Add game: "
+labels: ["game listing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The **Add your game** button on the website's Games page fills this in for you.
+        Nothing is listed until a moderator or maintainer approves it.
+  - type: textarea
+    id: details
+    attributes:
+      label: Game details
+      description: Filled in by the website. Add anything a reviewer should know.
+    validations:
+      required: true

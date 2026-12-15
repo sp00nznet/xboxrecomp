@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>License · xboxrecomp</title>
+<meta name="description" content="xboxrecomp is MIT licensed, with a few LGPL-2.1 files from xemu. Plain-language summary and full text.">
+<link rel="icon" type="image/svg+xml" href="../icon.svg">
+<link rel="stylesheet" href="../style.css?v=202612151021">
+<script>document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');</script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="../">
+    <img class="brand-icon" src="../icon.svg" alt="" width="32" height="32">
+    <span>xboxrecomp</span>
+  </a>
+  <span class="unofficial" title="Fan project. Not made by or affiliated with Microsoft or Xbox.">UNOFFICIAL FAN PROJECT</span>
+  <nav class="topnav" style="margin-left:auto" aria-label="Site"><a href="../">Home page</a><a href="../guide/">Wiki</a><a href="../games/">Games</a><a href="../contributors/">Contributors</a></nav>
+  <button class="icon-btn" id="themeBtn" aria-label="Switch light or dark theme">
+    <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    <svg class="moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
+  </button>
+</header>
+<main class="doc-page">
+<article class="content">
+<h1>License</h1>
+<p class="updated">PLAIN-LANGUAGE SUMMARY · NOT LEGAL ADVICE</p>
+<p class="lead"><b>xboxrecomp is free and open source under the MIT License.</b> A few files come from xemu and keep their LGPL-2.1 license. The <a href="https://github.com/sp00nznet/xboxrecomp/blob/main/LICENSE">LICENSE</a> and <a href="https://github.com/sp00nznet/xboxrecomp/blob/main/NOTICE">NOTICE</a> files in the repo are what count.</p>
+</article>
+<div class="cards3">
+  <div class="scard"><h3>You can</h3><ul><li>Use it for anything, commercial work included</li><li>Copy, change and share it</li><li>Use it in your own game ports</li></ul></div>
+  <div class="scard"><h3>You must</h3><ul><li>Keep the copyright and license notice in copies</li><li>For the LGPL files: keep their notices and source, and let users relink</li></ul></div>
+  <div class="scard warn"><h3>No warranty</h3><ul><li>It comes "as is"</li><li>The authors are not liable for problems it causes</li></ul></div>
+</div>
+<article class="content">
+<h2>Who owns what</h2>
+<table>
+<thead><tr><th>Part</th><th>License</th><th>Copyright</th></tr></thead>
+<tbody>
+<tr><td>Everything not listed below</td><td>MIT</td><td>sp00nz and contributors</td></tr>
+<tr><td>MCPX APU sources in <code>src/apu/</code></td><td>LGPL-2.1-or-later</td><td>espes; Jannik Vogel; Matt Borgerson</td></tr>
+<tr><td><code>src/nv2a/nv2a_regs.h</code>, <code>nv2a_core.c</code>, <code>nv2a_state.h</code></td><td>LGPL-2.1-or-later</td><td>espes; Jannik Vogel; Matt Borgerson</td></tr>
+</tbody>
+</table>
+<p>The LGPL files were taken from <a href="https://github.com/xemu-project/xemu">xemu</a> and are that project's work. The LGPL lets MIT or closed code link to them, so <b>a recompiled game is not affected</b>. Not every file in those folders is from xemu: <a href="https://github.com/sp00nznet/xboxrecomp/blob/main/NOTICE">NOTICE</a> has the exact list.</p>
+
+<h2>Credited, not copied</h2>
+<ul>
+<li><b>Texture unswizzling</b> (<code>d3d8_swizzle.h</code>) uses Fabian Giesen's published technique. xemu's code is cited as the pointer to it.</li>
+<li><b>Register combiners</b> (<code>d3d8_combiners.h</code>) cite xemu as a reference for how the hardware behaves.</li>
+<li>xemu, Cxbx-Reloaded and xboxdevwiki were used as <b>references for hardware facts</b> only. No code was copied from them.</li>
+</ul>
+<p>Think a file copies someone's code instead of their idea? <a href="https://github.com/sp00nznet/xboxrecomp/issues">Open an issue</a>. The project will rewrite or relicense it.</p>
+
+<h2>Games are not covered</h2>
+<p>This license covers the toolkit only. It gives you <b>no rights to any game</b>. Games, their code and their assets belong to their publishers. See <a href="../legal/">Legal</a>.</p>
+
+<h2>This website</h2>
+<p>The website's own text and code use the same MIT License. The Xbox logo is a Microsoft trademark and is not covered. Contributor avatars belong to their owners.</p>
+
+<h2>Full MIT License text</h2>
+<pre><code>MIT License
+
+Copyright (c) 2026 sp00nz
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the &quot;Software&quot;), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</code></pre>
+
+<h2>LGPL-2.1 text</h2>
+<p>Read it in the repo at <a href="https://github.com/sp00nznet/xboxrecomp/blob/main/LICENSES/LGPL-2.1.txt">LICENSES/LGPL-2.1.txt</a>, or the official copy at <a href="https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html">gnu.org</a>.</p>
+</article>
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+<script src="../site.js?v=202612151021"></script>
+</body>
+</html>

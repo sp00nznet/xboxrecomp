@@ -1,4 +1,4 @@
-// xboxrecomp guide: renders the wiki's Markdown pages (pages/*.md) in the browser.
+// xboxrecomp wiki site: renders the wiki's Markdown pages (pages/*.md) in the browser.
 // The wiki stays the single source of text; this file only adds layout, icons and search.
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -28,10 +28,11 @@ const ICONS = {
   heart: '<path d="M12 20s-8-5-8-11a4.5 4.5 0 0 1 8-2.5A4.5 4.5 0 0 1 20 9c0 6-8 11-8 11z"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   level: '<path d="M5 20v-5M12 20V9M19 20V4"/>',
+  list: '<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
 };
 const PAGE_ICON = {
-  'Home': 'home', 'Is-This-For-Me': 'compass', 'Set-Up-Your-PC': 'wrench', 'Your-First-Run': 'play',
+  'Home': 'list', 'Is-This-For-Me': 'compass', 'Set-Up-Your-PC': 'wrench', 'Your-First-Run': 'play',
   'Game-Repo-Workflow': 'folder', 'Getting-Started': 'rocket', 'Common-Issues': 'alert', 'Debugging': 'bug',
   'Road-to-the-Title-Screen': 'flag', 'Asking-for-Help': 'chat', 'How-It-Works': 'gear', 'Choosing-a-Game': 'target',
   'Environment-Variables': 'sliders', 'Tools': 'box', 'xboxrecomp-CLI': 'terminal', 'Glossary': 'book', 'FAQ': 'help',
@@ -47,46 +48,6 @@ const cssify = svg => svg.replace(/<[a-z][^>]*>/g, tag => {
   return css.length ? tag.replace(/\s*(\/?)>$/, ` style="${css.join(';')}"$1>`) : tag;
 });
 
-// Hero picture: disc -> code -> running window. Drawn here so it follows the theme colours.
-const HERO_ART = cssify(`
-<svg class="art" viewBox="0 0 520 300" role="img" aria-label="An Xbox disc becomes C code, which becomes a native program">
-  <defs>
-    <linearGradient id="g1" x1="0" x2="1" y1="0" y2="1"><stop offset="0" stop-color="var(--accent)"/><stop offset="1" stop-color="#0b7d5e"/></linearGradient>
-    <linearGradient id="g2" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="var(--bg-3)"/><stop offset="1" stop-color="var(--bg-2)"/></linearGradient>
-  </defs>
-  <circle cx="260" cy="150" r="140" fill="var(--accent)" opacity=".06"/>
-  <g transform="translate(70 150)">
-    <circle r="58" fill="url(#g2)" stroke="var(--line)" stroke-width="2"/>
-    <circle r="44" fill="none" stroke="var(--accent)" stroke-width="1.5" opacity=".35"/>
-    <circle r="30" fill="none" stroke="var(--accent)" stroke-width="1.5" opacity=".5"/>
-    <circle r="12" fill="var(--bg)" stroke="var(--line)" stroke-width="2"/>
-    <path d="M-40 -30 A50 50 0 0 1 -5 -50" stroke="#fff" stroke-width="5" stroke-linecap="round" opacity=".18" fill="none"/>
-    <text y="88" text-anchor="middle" font-family="var(--mono)" font-size="14" fill="var(--muted)">default.xbe</text>
-  </g>
-  <g fill="none" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 9">
-    <path d="M140 150h50"/><path d="M330 150h50"/>
-  </g>
-  <path d="M188 142l10 8-10 8M378 142l10 8-10 8" fill="none" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <g transform="translate(205 85)">
-    <rect width="120" height="130" rx="14" fill="url(#g2)" stroke="var(--line)" stroke-width="2"/>
-    <circle cx="18" cy="18" r="4" fill="#ef5350"/><circle cx="32" cy="18" r="4" fill="var(--accent-2)"/><circle cx="46" cy="18" r="4" fill="var(--accent)"/>
-    <text x="16" y="52" font-family="var(--mono)" font-size="13" fill="var(--muted)">mov eax,1</text>
-    <text x="16" y="72" font-family="var(--mono)" font-size="13" fill="var(--muted)">call 0x1D28</text>
-    <rect x="16" y="84" width="88" height="2" fill="var(--line)"/>
-    <text x="16" y="104" font-family="var(--mono)" font-size="13" fill="var(--accent)">eax = 1;</text>
-    <text x="16" y="122" font-family="var(--mono)" font-size="13" fill="var(--accent)">sub_1D28();</text>
-    <text x="60" y="160" text-anchor="middle" font-family="var(--mono)" font-size="14" fill="var(--muted)">x86 → C</text>
-  </g>
-  <g transform="translate(395 92)">
-    <rect width="110" height="82" rx="10" fill="url(#g1)"/>
-    <rect x="6" y="6" width="98" height="70" rx="6" fill="var(--bg)" opacity=".9"/>
-    <path d="M47 27v28l22-14z" fill="var(--accent)"/>
-    <path d="M40 82h30l6 18H34z" fill="var(--line)"/>
-    <rect x="24" y="100" width="62" height="6" rx="3" fill="var(--line)"/>
-    <text x="55" y="128" text-anchor="middle" font-family="var(--mono)" font-size="14" fill="var(--muted)">game.exe</text>
-  </g>
-</svg>`);
-
 // Pipeline picture for How It Works.
 function pipelineSvg() {
   const steps = [['XBE', 'your game'], ['parse', 'xbe_parser'], ['find', 'disasm'], ['label', 'func_id'],
@@ -94,11 +55,11 @@ function pipelineSvg() {
   const w = 96, gap = 14;
   const boxes = steps.map(([t, s], i) => {
     const x = i * (w + gap), last = i === steps.length - 1, first = i === 0;
-    const fill = last ? 'var(--accent)' : 'var(--bg-2)', col = last ? '#fff' : 'var(--text)';
+    const fill = last ? 'var(--accent)' : 'var(--bg-2)', col = last ? 'var(--on-accent)' : 'var(--text)';
     return `<g transform="translate(${x} 10)">
       <rect width="${w}" height="64" rx="12" fill="${fill}" stroke="${first || last ? 'var(--accent)' : 'var(--line)'}" stroke-width="2"/>
       <text x="${w / 2}" y="30" text-anchor="middle" font-family="var(--font)" font-weight="700" font-size="16" fill="${col}">${t}</text>
-      <text x="${w / 2}" y="50" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="${last ? '#fff' : 'var(--muted)'}">${s}</text>
+      <text x="${w / 2}" y="50" text-anchor="middle" font-family="var(--mono)" font-size="11" fill="${last ? 'var(--on-accent)' : 'var(--muted)'}">${s}</text>
       ${last ? '' : `<path d="M${w + 3} 32h${gap - 6}" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round"/>`}
     </g>`;
   }).join('');
@@ -199,9 +160,9 @@ async function buildSidebar() {
     const link = line.match(/^-\s*\[\[(.+?)\]\]/);
     if (sec) { if (!first) html += `<h4>${sec[1]}</h4>`; first = false; }
     else if (link) {
-      const p = slug(link[1]);
-      order.push([p, link[1]]);
-      html += `<a href="#/${p}" data-page="${p}">${pageIcon(p)}<span>${link[1]}</span></a>`;
+      const p = slug(link[1]), label = p === 'Home' ? 'Index' : link[1]; // wiki needs Home.md; the site calls it Index
+      order.push([p, label]);
+      html += `<a href="#/${p}" data-page="${p}">${pageIcon(p)}<span>${label}</span></a>`;
     } else if (line.trim().startsWith('[')) {
       html += `<div class="side-links">${marked.parseInline(line)}</div>`;
     }
@@ -210,36 +171,34 @@ async function buildSidebar() {
   $('#sidebar').querySelectorAll('a[href^="http"]').forEach(a => { a.target = '_blank'; a.rel = 'noopener'; });
 }
 
-// ---------- Home ----------
+// ---------- Index (Home.md) ----------
+// Builds the index from Home.md's "All pages" list: **Group** lines, then "- [[Page]]: what it covers".
 function renderHome(md, root) {
-  const steps = [...md.matchAll(/\d\.\s*\[\[(.+?)\]\]\s*\((.+?)\):\s*(.+)/g)];
-  const rows = [...md.matchAll(/^\|\s*([^|]+?)\s*\|\s*\[\[(.+?)\]\]\s*\|$/gm)];
+  const all = (md.split(/^## All pages\s*$/m)[1] || '').split(/^## /m)[0];
+  const groups = [];
+  for (const line of all.split('\n')) {
+    const g = line.match(/^\*\*(.+)\*\*\s*$/), it = line.match(/^-\s*\[\[(.+?)\]\]:?\s*(.*)$/);
+    if (g) groups.push({ name: g[1], items: [] });
+    else if (it && groups.length) groups.at(-1).items.push([it[1], it[2].replace(/\*\*/g, '')]);
+  }
+  let n = 0;
   $('#hero').innerHTML = `
-    <section class="hero">
-      <div>
-        <h1>Turn an original Xbox game into a <span>native program</span>.</h1>
-        <p>xboxrecomp translates a game's x86 code into C, then builds it for Windows, Linux or macOS. No emulator. This guide walks you through it, one step at a time.</p>
-        <a class="btn btn-primary" href="#/Is-This-For-Me">${icon('compass')}Start here</a>
-        <a class="btn btn-ghost" href="#/Your-First-Run">${icon('play')}Try it without a game</a>
-      </div>
-      ${HERO_ART}
+    <section class="index-head">
+      <h1>Wiki index</h1>
+      <p>Every page, grouped by when you need it. New here? Go top to bottom in <b>Start</b>. Press <kbd>/</kbd> to search.</p>
     </section>
-    <h2 class="section-title">Your first hour</h2>
-    <div class="steps">${steps.map(([, page, time, desc], i) => `
-      <a class="step" href="#/${slug(page)}">
-        <span class="num">0${i + 1}</span>
-        <span class="ico">${pageIcon(slug(page))}</span>
-        <h3>${page}</h3><p>${marked.parseInline(wikiLinks(desc.replace(/\*\*/g, '')))}</p>
-        <span class="time">${time}</span>
-      </a>`).join('')}
-    </div>
-    <h2 class="section-title">Which page do I need?</h2>
-    <div class="cards">${rows.map(([, want, page]) => `
-      <a class="card" href="#/${slug(page)}">${pageIcon(slug(page))}<span><b>${want}</b><small>${page}</small></span></a>`).join('')}
+    <div class="index-grid">${groups.map(g => `
+      <section class="index-group">
+        <h2 class="section-title">${g.name}</h2>
+        ${g.items.map(([page, desc]) => `
+        <a class="index-item" href="#/${slug(page)}">${pageIcon(slug(page))}
+          <span><b>${page}</b>${desc ? `<small>${marked.parseInline(desc)}</small>` : ''}</span><i>${String(++n).padStart(2, '0')}</i></a>`).join('')}
+      </section>`).join('')}
     </div>`;
-  // Drop the parts the hero already shows; keep the rest of Home (rules, full docs).
+  // The index replaces the intro, the first-hour tip and the two page lists; keep the rules and docs table.
   root.querySelector('h1')?.remove();
   root.querySelector('p')?.remove();
+  root.querySelector('ul')?.remove();
   root.querySelector('.callout.tip')?.remove();
   for (const title of ['which-page-do-i-need', 'all-pages']) {
     const h = root.querySelector(`#${title}`);
@@ -255,6 +214,7 @@ async function route() {
   const changed = page !== current || !$('#content').innerHTML;
   current = page || 'Home';
   document.body.classList.remove('nav-open');
+  document.body.classList.toggle('no-side', current === 'Home'); // the index is its own map: no sidebar
   $('#scrim').hidden = true;
   if (changed) {
     $('#content').innerHTML = '<p class="loading">Loading…</p>';
@@ -270,7 +230,7 @@ async function route() {
       if (current === 'How-It-Works') $('#the-pipeline')?.insertAdjacentHTML('afterend', pipelineSvg());
     }
     const title = $('#content h1')?.textContent;
-    document.title = (current === 'Home' ? '' : (title || current) + ' · ') + 'xboxrecomp Guide';
+    document.title = (current === 'Home' ? 'Index · ' : (title || current) + ' · ') + 'xboxrecomp Wiki';
     document.querySelectorAll('.sidebar a').forEach(a => a.classList.toggle('active', a.dataset.page === current));
     const i = order.findIndex(([p]) => p === current);
     const prev = order[i - 1], next = order[i + 1];
