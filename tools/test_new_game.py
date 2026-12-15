@@ -366,7 +366,7 @@ def test_fork_with_toml_points_toolkit_at_fork(tmp_path, monkeypatch):
     assert data["toolkit"]["url"] == str(fork)
 
 
-def _fake_xbe(path, entry=0x00113889, title_id=0x4541038A, name="Test: Game"):
+def _fake_xbe(path, entry=0x00012345, title_id=0x12345678, name="Test: Game"):
     import struct
     from tools.xbe_parser.xbe_parser import ENTRY_RETAIL_XOR
     data = bytearray(0x1000)
@@ -388,13 +388,13 @@ def test_xbe_fills_main_c_and_toml(tmp_path):
     assert new_game.main([str(dest), "--xbe", str(xbe), "--toml",
                           "--toolkit-tag", "v1.0.0"]) == 0
     main_c = (dest / "src" / "main.c").read_text()
-    assert "#define YOUR_GAME_ENTRY_POINT   0x00113889" in main_c
+    assert "#define YOUR_GAME_ENTRY_POINT   0x00012345" in main_c
     assert '"game\\\\default.xbe"' in main_c
-    assert "Title ID:    0x4541038A" in main_c
+    assert "Title ID:    0x12345678" in main_c
     assert "=== Test: Game - Static Recompilation ===" in main_c
     assert "Your Game Title" not in main_c
     data = load_toml((dest / "game.toml").read_text())
-    assert data["xbe"]["title_id"] == 0x4541038A
+    assert data["xbe"]["title_id"] == 0x12345678
     assert data["xbe"]["sha256"] == [hashlib.sha256(xbe.read_bytes()).hexdigest()]
     assert data["game"]["name"] == "Test: Game"
 
@@ -404,7 +404,7 @@ def test_xbe_never_clobbers_edited_main_c(tmp_path):
     dest = tmp_path / "my-game"
     assert new_game.main([str(dest), "--xbe", str(xbe)]) == 0
     main_c = dest / "src" / "main.c"
-    main_c.write_text(main_c.read_text().replace("0x00113889", "0x00000001"))
+    main_c.write_text(main_c.read_text().replace("0x00012345", "0x00000001"))
     before = main_c.read_text()
     assert new_game.main([str(dest), "--xbe", str(xbe)]) == 0
     assert main_c.read_text() == before
