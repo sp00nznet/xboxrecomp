@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy · xboxrecomp</title>
+<meta name="description" content="xboxrecomp collects nothing about you. What your browser stores and which services it talks to.">
+<link rel="icon" type="image/svg+xml" href="../icon.svg">
+<link rel="stylesheet" href="../style.css?v=202612151103">
+<script>document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');</script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="../">
+    <img class="brand-icon" src="../icon.svg" alt="" width="32" height="32">
+    <span>xboxrecomp</span>
+  </a>
+  <span class="unofficial" title="Unofficial open-source project. Not made by or affiliated with Microsoft or Xbox.">UNOFFICIAL OPEN-SOURCE PROJECT</span>
+  <nav class="topnav" style="margin-left:auto" aria-label="Site"><a href="../">Home page</a><a href="../guide/">Wiki</a><a href="../games/">Games</a><a href="../contributors/">Contributors</a></nav>
+  <button class="icon-btn" id="themeBtn" aria-label="Switch light or dark theme">
+    <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    <svg class="moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
+  </button>
+</header>
+<main class="doc-page">
+<article class="content">
+<h1>Privacy</h1>
+<p class="updated">LAST UPDATED · 15 DECEMBER 2026</p>
+<p class="lead"><b>We don't collect anything about you.</b> No accounts, no cookies, no analytics, no ads, no tracking.</p>
+</article>
+<div class="cards3">
+  <div class="scard"><h3>No tracking</h3><ul><li>No cookies or analytics</li><li>No ads, no accounts</li></ul></div>
+  <div class="scard"><h3>Your browser only</h3><ul><li>Your theme choice</li><li>A 15-minute copy of GitHub data</li></ul></div>
+  <div class="scard warn"><h3>Some parts load from others</h3><ul><li>GitHub hosts the site and data</li><li>jsDelivr serves one script</li></ul></div>
+</div>
+<article class="content">
+<h2>What your browser stores</h2>
+<table>
+<thead><tr><th>Name</th><th>What it is</th><th>How long</th></tr></thead>
+<tbody>
+<tr><td><code>theme</code></td><td>Your light or dark choice</td><td>Until you clear it</td></tr>
+<tr><td><code>gh:…</code></td><td>A copy of public GitHub data (commits, release, contributors) so pages load fast</td><td>Refreshed after 15 minutes</td></tr>
+</tbody>
+</table>
+<p>This is saved in your browser's local storage. <b>It never leaves your computer</b>, and we never see it. Clear it any time by clearing this site's data in your browser.</p>
+
+<h2>Services your browser talks to</h2>
+<table>
+<thead><tr><th>Service</th><th>Why</th><th>Their policy</th></tr></thead>
+<tbody>
+<tr><td>GitHub Pages</td><td>Hosts this website</td><td><a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a></td></tr>
+<tr><td>GitHub API and raw files</td><td>Live commits, release, contributor and games lists, avatars, and game covers (from xemu's Xbox Database on GitHub)</td><td><a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a></td></tr>
+<tr><td>jsDelivr</td><td>Serves the Markdown reader used by the wiki and contributors pages</td><td><a href="https://www.jsdelivr.com/terms/privacy-policy-jsdelivr-net">jsDelivr Privacy Policy</a></td></tr>
+<tr><td>Discord</td><td>Only if you click a Discord link</td><td><a href="https://discord.com/privacy">Discord Privacy Policy</a></td></tr>
+</tbody>
+</table>
+<p>Like any web host, these services may log basic request details, such as your IP address. We don't receive those logs.</p>
+
+<h2>Changes</h2>
+<p>If this ever changes, for example if analytics are added, this page will be updated first.</p>
+
+<h2>Questions</h2>
+<p><a href="https://github.com/sp00nznet/xboxrecomp/issues">Open an issue on GitHub</a> or ask on <a href="https://discord.gg/CRpzGWZFcu">Discord</a>.</p>
+</article>
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+<script src="../site.js?v=202612151103"></script>
+</body>
+</html>

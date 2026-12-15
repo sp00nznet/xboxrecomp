@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xboxrecomp</title>
+<meta name="description" content="xboxrecomp turns original Xbox games into native programs for Windows, Linux and macOS. No emulation. Unofficial open-source project.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="xboxrecomp">
+<meta property="og:title" content="xboxrecomp: original Xbox games, running natively">
+<meta property="og:description" content="Unofficial open-source project. Turns an original Xbox game's default.xbe into C, then into a native program for Windows, Linux or macOS. No emulator.">
+<meta property="og:url" content="https://sp00nznet.github.io/xboxrecomp/">
+<meta property="og:image" content="https://sp00nznet.github.io/xboxrecomp/social-card.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0a0b0a">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<!-- ponytail: shares the wiki's stylesheet; only home-only bits below -->
+<link rel="stylesheet" href="style.css?v=202612151103">
+<style>
+  main { max-width: 1100px; margin: 0 auto; }
+  .hero { grid-template-columns: 1.05fr 1fr; align-items: start; margin-top: 10px; }
+  .chips, .tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; }
+  .chip, .tag { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px; font: 700 12px var(--mono);
+    border: 1px solid var(--line); background: var(--bg-2); color: var(--muted); }
+  a.chip:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
+  .chip.live { color: var(--accent); border-color: var(--accent); }
+  .chip.live::before { content: ""; width: 7px; height: 7px; background: var(--accent); box-shadow: var(--glow); animation: pulse 2s infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .chip b { color: var(--text); font-weight: 700; }
+  .tag.era { color: #0a0b0a; background: var(--accent-2); border-color: var(--accent-2); }
+  .lead { font-size: 18px; color: var(--muted); margin: 0 0 18px; }
+  .panel { border: 1px solid var(--line); background: var(--code-bg); }
+  /* Corner sticker, like a parental advisory label on an album cover */
+  .hero-side { align-self: stretch; display: flex; flex-direction: column; }
+  .advisory { display: block; margin: auto 0 0 auto; padding-top: 16px; width: 132px; border: 0; }
+  .advisory img { display: block; width: 100%; height: auto; }
+  .panel-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line);
+    font: 700 12px var(--mono); letter-spacing: .12em; color: var(--muted); }
+  .panel-head a { color: var(--accent); }
+  .log { list-style: none; margin: 0; padding: 6px 0; font: 13px/1.45 var(--mono); }
+  .log li a { display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; padding: 8px 16px; color: var(--text); }
+  .log li a:hover { background: var(--accent-soft); text-decoration: none; }
+  .log .sha { color: var(--accent); }
+  .log .msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log .age { color: var(--muted); }
+  .log .wait { padding: 8px 16px; color: var(--muted); }
+  .steps { grid-template-columns: repeat(3, 1fr); }
+  .step p { font-size: 14.5px; }
+  .crew { display: flex; align-items: center; gap: 18px; padding: 16px 20px; margin: 0 0 16px; border: 1px solid var(--line); background: var(--bg-2); color: var(--text);
+    clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut)); }
+  .crew:hover { border-color: var(--accent); text-decoration: none; box-shadow: inset 0 0 0 1px var(--accent), inset 0 0 24px var(--accent-soft); }
+  .crew b { display: block; text-transform: uppercase; letter-spacing: .08em; font-size: 14px; }
+  .crew small { color: var(--accent); font: 700 12px var(--mono); letter-spacing: .06em; }
+  .crew-faces { display: flex; flex: none; }
+  .crew-faces img { width: 38px; height: 38px; margin-left: -8px; border: 2px solid var(--bg-2); background: var(--bg-3); }
+  .crew-faces img:first-child { margin-left: 0; }
+  .crew-faces.covers img { width: 32px; height: 46px; object-fit: cover; margin-left: -6px; }
+  .credit { display: flex; gap: 24px; align-items: center; padding: 18px 22px; margin: 0 auto 10px;
+    border: 1px solid var(--line); background: var(--bg-2); }
+  .credit a.credit-mark { border: 0; }
+  .credit-mark { flex: none; font-weight: 700; font-size: 20px; letter-spacing: .08em; text-transform: uppercase; color: var(--text); }
+  .credit-mark small { display: block; color: var(--muted); font: 600 12px var(--mono); letter-spacing: .12em; }
+  .credit p { margin: 0; color: var(--muted); font-size: 14px; }
+  .foot { max-width: none; align-items: center; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+  .foot nav { display: flex; gap: 16px; }
+  @media (max-width: 900px) { .steps { grid-template-columns: 1fr; } .credit { flex-direction: column; align-items: flex-start; } }
+</style>
+<script>
+  // Old guide links (site root + #/Page) now live under /guide/.
+  if (location.hash.startsWith('#/')) location.replace('guide/' + location.hash);
+  document.documentElement.dataset.theme = localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');</script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="./">
+    <img class="brand-icon" src="icon.svg" alt="" width="32" height="32">
+    <span>xboxrecomp</span>
+  </a>
+  <span class="unofficial" title="Unofficial open-source project. Not made by or affiliated with Microsoft or Xbox.">UNOFFICIAL OPEN-SOURCE PROJECT</span>
+  <button class="icon-btn" id="themeBtn" style="margin-left:auto" aria-label="Switch light or dark theme">
+    <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    <svg class="moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
+  </button>
+</header>
+
+<main>
+  <section class="hero">
+    <div>
+      <div class="chips">
+        <span class="chip live">LIVE FROM MAIN</span>
+        <a class="chip" id="rel" href="https://github.com/sp00nznet/xboxrecomp/releases">RELEASE <b>v0.19.0</b></a>
+        <a class="chip" id="head" href="https://github.com/sp00nznet/xboxrecomp/commits/main">MAIN <b>…</b></a>
+        <a class="chip" id="stars" href="https://github.com/sp00nznet/xboxrecomp/stargazers" hidden>★ <b></b></a>
+      </div>
+      <h1>Original Xbox games, <span>running natively.</span></h1>
+      <p class="lead">Turns a game's <code>default.xbe</code> into C, then into a native program. No emulator. The <a href="guide/">wiki</a> covers the rest.</p>
+      <div class="tags">
+        <span class="tag era">Original Xbox · 2001–2005 only</span>
+        <span class="tag">Windows</span><span class="tag">Linux</span><span class="tag">macOS</span>
+        <span class="tag">x86-64</span><span class="tag">arm64</span>
+      </div>
+      <a class="btn btn-primary" href="guide/#/Is-This-For-Me">Read the wiki</a>
+      <a class="btn btn-ghost" href="https://github.com/sp00nznet/xboxrecomp">GitHub</a>
+      <a class="btn btn-ghost" href="https://discord.gg/CRpzGWZFcu">Discord</a>
+    </div>
+
+    <div class="hero-side">
+      <div class="panel" aria-live="polite">
+        <div class="panel-head"><span>LATEST ON MAIN</span><a href="https://github.com/sp00nznet/xboxrecomp/commits/main">ALL →</a></div>
+        <ul class="log" id="log"><li class="wait">Loading commits…</li></ul>
+      </div>
+      <a class="advisory" href="license/#badge" title="Free to use: get this badge"><img src="ai-assisted.svg" width="132" height="88" alt="Human-directed, AI assisted recompilation"></a>
+    </div>
+  </section>
+
+  <h2 class="section-title">How it works</h2>
+  <div class="steps">
+    <a class="step" href="guide/#/How-It-Works"><span class="num">01</span><h3>Read the XBE</h3><p>Parse your own game's executable.</p></a>
+    <a class="step" href="guide/#/How-It-Works"><span class="num">02</span><h3>Lift to C</h3><p>Every x86 function becomes C code.</p></a>
+    <a class="step" href="guide/#/Road-to-the-Title-Screen"><span class="num">03</span><h3>Build and run</h3><p>Compile into a native program.</p></a>
+  </div>
+
+  <a class="crew" href="games/">
+    <span class="crew-faces covers" id="gameFaces"></span>
+    <span><b>Games built with it</b><small id="gamesText">See which games work →</small></span>
+  </a>
+
+  <a class="crew" href="contributors/">
+    <span class="crew-faces" id="faces"></span>
+    <span><b>Built by the community</b><small id="crewText">Meet everyone who has helped →</small></span>
+  </a>
+
+  <section class="credit">
+    <!-- ponytail: plain text until Microsoft gives written permission for the 2001 logo (copy kept outside the site) -->
+    <a class="credit-mark" href="https://www.xbox.com/">Original Xbox<small>2001</small></a>
+    <p>Xbox is a trademark of the Microsoft group of companies. Thanks to <a href="https://www.xbox.com/">Xbox</a> for the console these games were made for.<br>xboxrecomp is an unofficial open-source project. It is not made by, affiliated with, or endorsed by Microsoft or Xbox. You must own the games you recompile.</p>
+  </section>
+
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+
+<script>
+
+// Live info from upstream main. Unauthenticated API = 60 calls/hour per visitor,
+// so cache for 15 min. ponytail: no token, no build step; static values stay if the API fails.
+const API = 'https://api.github.com/repos/sp00nznet/xboxrecomp';
+const ago = d => {
+  const s = (Date.now() - new Date(d)) / 1000, rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  for (const [u, n] of [['year', 31536e3], ['month', 2592e3], ['day', 864e2], ['hour', 3600], ['minute', 60]])
+    if (s >= n) return rtf.format(-Math.floor(s / n), u);
+  return 'just now';
+};
+async function get(path) {
+  const key = 'gh:' + path, hit = JSON.parse(localStorage.getItem(key) || 'null');
+  if (hit && Date.now() - hit.t < 15 * 60e3) return hit.v;
+  const r = await fetch(API + path);
+  if (!r.ok) throw new Error(r.status);
+  const v = await r.json();
+  localStorage.setItem(key, JSON.stringify({ t: Date.now(), v }));
+  return v;
+}
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+get('/commits?sha=main&per_page=6').then(cs => {
+  const log = document.getElementById('log'); log.replaceChildren();
+  for (const c of cs) {
+    const a = el('a'); a.href = c.html_url;
+    a.append(el('span', 'sha', c.sha.slice(0, 7)), el('span', 'msg', c.commit.message.split('\n')[0]), el('span', 'age', ago(c.commit.committer.date)));
+    const li = el('li'); li.append(a); log.append(li);
+  }
+  const head = document.querySelector('#head b'); head.textContent = cs[0].sha.slice(0, 7) + ' · ' + ago(cs[0].commit.committer.date);
+}).catch(() => {
+  document.getElementById('log').replaceChildren(el('li', 'wait', 'Could not load commits right now. Use “ALL →” to see them on GitHub.'));
+  document.querySelector('#head b').textContent = 'on GitHub';
+});
+
+get('/releases/latest').then(r => {
+  const a = document.getElementById('rel'); a.href = r.html_url;
+  a.querySelector('b').textContent = r.tag_name; a.title = (r.name || r.tag_name) + ' · ' + ago(r.published_at);
+}).catch(() => {});
+
+get('/contributors?per_page=100').then(cs => {
+  const faces = document.getElementById('faces');
+  for (const c of cs.filter(c => c.type === 'User').slice(0, 10)) {
+    const img = el('img'); img.src = c.avatar_url + '&s=76'; img.alt = ''; img.title = c.login; img.loading = 'lazy'; faces.append(img);
+  }
+  document.getElementById('crewText').textContent = (cs.length >= 100 ? '100+' : cs.length) + ' people have sent code. Meet everyone →';
+}).catch(() => {});
+
+get('').then(r => {
+  const s = document.getElementById('stars');
+  s.querySelector('b').textContent = Intl.NumberFormat('en', { notation: 'compact' }).format(r.stargazers_count); s.hidden = false;
+}).catch(() => {});
+</script>
+<script src="site.js?v=202612151103"></script>
+<script>
+loadGames().then(gs => {
+  const play = gs.filter(g => g.level === 'complete' || g.level === 'playable').length, faces = document.getElementById('gameFaces');
+  // Game covers, best-running first. Same title-id lookup and cache as the Games page.
+  const order = ['complete', 'playable', 'ingame', 'menus', 'booting', 'early'];
+  const best = [...gs].sort((a, b) => order.indexOf(a.level) - order.indexOf(b.level));
+  Promise.all(best.map(g => titleId(g).catch(() => ''))).then(tids => {
+    const seen = new Set(); // two ports of one game share a cover
+    best.forEach((g, i) => {
+      if (!tids[i] || seen.has(tids[i]) || seen.size >= 10) return;
+      seen.add(tids[i]);
+      const img = el('img'); img.src = xdbCover(tids[i]); img.alt = ''; img.title = g.game; img.loading = 'lazy';
+      img.onerror = () => img.remove(); faces.append(img);
+    });
+  });
+  document.getElementById('gamesText').textContent = gs.length + ' ports · ' + play + ' playable. See which games work →';
+}).catch(() => {});
+</script>
+</body>
+</html>
