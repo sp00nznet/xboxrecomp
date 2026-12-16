@@ -1,6 +1,6 @@
 """Write a game's recomp.env: every RECOMP_* switch, ready to turn on.
 
-The exe reads recomp.env (beside it) at start and applies each KEY=VALUE
+The exe reads recomp.env (beside it, else the game folder's copy) at start and applies each KEY=VALUE
 line, so a game repo commits the switches its title needs once instead of
 every player setting them in the shell (src/kernel/recomp_env.c).
 
@@ -34,7 +34,7 @@ NOT_IN_FILE = {"RECOMP_ENV_FILE"}
 HEADER = """\
 # recomp.env: runtime switches for this game.
 #
-# The exe applies these at start (the build copies this file beside it).
+# The exe applies these at start: a recomp.env beside the exe, else this one.
 # One KEY=VALUE per line. Remove the # in front of a switch to turn it on.
 # A switch set in your shell wins over this file for that run.
 # <...>, N and a|b are placeholders: put a real value there.
