@@ -20,10 +20,10 @@ void *recomp_lookup_manual(ULONG a) { (void)a; abort(); }
 static uint8_t *mem;
 
 /* NtDeviceIoControlFile (ordinal 196) on the synthetic DVD handle, with a
- * 44-byte SCSI_PASS_THROUGH_DIRECT for READ DVD STRUCTURE (0xAD) of `format`
+ * 44-byte SCSI_PASS_THROUGH_DIRECT for READ DVD STRUCTURE (0xAD) of `layer`/`format`
  * whose `len`-byte DataBuffer (and 16 bytes past it) starts out as 0xCC. 1 when the call
  * returned STATUS_SUCCESS with ScsiStatus GOOD. */
-static int read_dvd_structure(uint32_t format, uint32_t len)
+static int read_dvd_structure(uint32_t layer, uint32_t format, uint32_t len)
 {
     uint32_t *sp;
     memset(mem + 0x30000, 0, 44);
@@ -31,6 +31,7 @@ static int read_dvd_structure(uint32_t format, uint32_t len)
     *(uint32_t *)(mem + 0x30000 + 12) = len;            /* DataTransferLength */
     *(uint32_t *)(mem + 0x30000 + 20) = 0x31000;        /* DataBuffer */
     mem[0x30000 + 28] = 0xAD;                           /* READ DVD STRUCTURE */
+    mem[0x30000 + 28 + 6] = (uint8_t)layer;
     mem[0x30000 + 28 + 7] = (uint8_t)format;
     memset(mem + 0x31000, 0xCC, len + 16);              /* and past it: no overrun */
 
@@ -65,29 +66,44 @@ int main(void)
 
     /* Default: GOOD, and the DataBuffer zeroed. */
     unsetenv("RECOMP_DVD_STRUCTURE");
-    ok &= read_dvd_structure(0x00, 64);
+    ok &= read_dvd_structure(0, 0x00, 64);
     for (i = 0; i < 64; i++)
         if (d[i]) { puts("FAIL DataBuffer not zeroed"); ok = 0; break; }
 
     /* RECOMP_DVD_STRUCTURE: a DVD-ROM drive's reply. */
     setenv("RECOMP_DVD_STRUCTURE", "1", 1);
-    ok &= read_dvd_structure(0x00, 2052);               /* physical format */
+    ok &= read_dvd_structure(0, 0x00, 2052);               /* physical format */
     if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 1 || d[5] != 0x0F || d[6] != 1
         || d[8] | d[9] | d[10] | d[11]                  /* start sector 0 */
         || d[12] != 0x00 || d[13] != 0x3A || d[14] != 0x4D || d[15] != 0x4F
         || memcmp(d + 12, d + 16, 4)                    /* layer 0 ends there too */
         || d[2051] != 0) { puts("FAIL physical format reply"); ok = 0; }
-    ok &= read_dvd_structure(0x01, 8);                  /* copyright: none */
+    ok &= read_dvd_structure(0, 0x01, 8);                  /* copyright: none */
     if (d[0] != 0 || d[1] != 6 || d[4] || d[5]) { puts("FAIL copyright reply"); ok = 0; }
-    ok &= read_dvd_structure(0x00, 4);                  /* short buffer: no overrun */
+    ok &= read_dvd_structure(0, 0x00, 4);                  /* short buffer: no overrun */
     if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 0xCC) { puts("FAIL short buffer"); ok = 0; }
-    ok &= read_dvd_structure(0x30, 16);                 /* unknown format: zeros */
+    ok &= read_dvd_structure(0, 0x30, 16);                 /* unknown format: zeros */
     for (i = 0; i < 16; i++)
         if (d[i]) { puts("FAIL unknown format not zeroed"); ok = 0; break; }
+
+    /* The Xbox security-sector read: TimeDate from the XBE certificate at
+     * +0x4AB, SHA-1(uint32 0x4CB, bytes 4..0x4CF) at +0x4CF. */
+    {
+        static const uint8_t want[20] = {
+            0x06, 0x21, 0xB5, 0xB8, 0x00, 0x00, 0xA0, 0xA6, 0x41, 0x3C,
+            0x46, 0x99, 0x0D, 0x17, 0xE7, 0x82, 0x21, 0x5D, 0x04, 0x2C };
+        *(uint32_t *)(mem + 0x10118) = 0x11000;         /* certificate */
+        *(uint32_t *)(mem + 0x11004) = 0x12345678;      /* its TimeDate */
+        ok &= read_dvd_structure(0xFE, 0x00, 0x664);
+        if (*(const uint32_t *)(d + 0x4AB) != 0x12345678 || memcmp(d + 0x4CF, want, 20)
+            || d[0x4E3] != 0 || d[0x663] != 0 || d[0x664] != 0xCC) {
+            puts("FAIL security sector reply"); ok = 0;
+        }
+    }
     unsetenv("RECOMP_DVD_STRUCTURE");
 
     VirtualFree(mem, 0, MEM_RELEASE);
     if (!ok) return 1;
-    puts("PASS: DVD READ DVD STRUCTURE: zeroed by default, a drive's reply with RECOMP_DVD_STRUCTURE");
+    puts("PASS: DVD READ DVD STRUCTURE: zeroed by default, a drive's reply (and the Xbox security sector) with RECOMP_DVD_STRUCTURE");
     return 0;
 }

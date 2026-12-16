@@ -5211,7 +5211,8 @@ static void bridge_IoCreateFile(void)
  * instead of with zeros. Off unless RECOMP_DVD_STRUCTURE is set: titles that
  * pass their media check on zeros keep doing so, and a title that rejects
  * zeros (five tries, then HalReturnToFirmware) gets the reply an emulated
- * ATAPI drive gives (QEMU/xemu hw/ide/atapi.c, ide_dvd_read_structure).
+ * ATAPI drive gives (QEMU/xemu hw/ide/atapi.c, ide_dvd_read_structure),
+ * and the Xbox security-sector read gets a reply XAPI's check accepts.
  * Returns the bytes written to the data buffer. */
 #define DVD_STRUCTURE_SECTORS 3820880u   /* an Xbox game partition, 2048-byte */
 
@@ -5220,12 +5221,44 @@ static int bridge_dvd_structure_enabled(void)
     return getenv("RECOMP_DVD_STRUCTURE") != NULL;   /* a handful of calls */
 }
 
+/* The Xbox security-sector read: READ DVD STRUCTURE format 0, layer 0xFE
+ * (CDB AD 00 FF 02 FD FF FE 00 06 64 C0), 0x664 bytes. XAPI's media check
+ * accepts the reply when
+ *   - the dword at +0x4AB is the XBE certificate's TimeDate (cert +4),
+ *   - +0x4CF holds SHA-1(uint32 0x4CB, then the 0x4CB bytes from +4),
+ *   - XcVerifyPKCS1Signature passes on +0x4E3 (it always does here).
+ * Everything else stays zero: there is no disc to describe. */
+#define DVD_SS_SIGNED_LEN 0x4CBu
+
+static uint32_t bridge_dvd_security_sector(uint32_t buf, uint32_t len)
+{
+    uint8_t ss[4 + DVD_SS_SIGNED_LEN + 20];
+    uint32_t cert = BRIDGE_MEM32(0x00010118u);        /* XBE header: certificate */
+    uint32_t n32 = DVD_SS_SIGNED_LEN, i;
+    XBOX_SHA_CONTEXT sha;
+
+    memset(ss, 0, sizeof(ss));
+    ss[0] = (uint8_t)((len - 2) >> 8);                /* length, excluding itself */
+    ss[1] = (uint8_t)(len - 2);
+    if (cert)
+        memcpy(ss + 0x4AB, (const void *)((uintptr_t)cert + 4 + g_xbox_mem_offset), 4);
+    xbox_XcSHAInit(&sha);
+    xbox_XcSHAUpdate(&sha, (const UCHAR *)&n32, 4);   /* little-endian, as on the Xbox */
+    xbox_XcSHAUpdate(&sha, ss + 4, DVD_SS_SIGNED_LEN);
+    xbox_XcSHAFinal(&sha, ss + 4 + DVD_SS_SIGNED_LEN);
+    for (i = 0; i < len; i++)
+        BRIDGE_MEM8(buf + i) = i < sizeof(ss) ? ss[i] : 0;
+    return len;
+}
+
 static uint32_t bridge_dvd_structure(uint32_t buf, uint32_t len,
                                      uint32_t format, uint32_t layer)
 {
     uint8_t reply[2052];
     uint32_t n = 0, i;
 
+    if (format == 0x00 && layer == 0xFE && len >= 4 + DVD_SS_SIGNED_LEN + 20)
+        return bridge_dvd_security_sector(buf, len);
     memset(reply, 0, sizeof(reply));
     switch (format) {
     case 0x00:                       /* physical format information */
