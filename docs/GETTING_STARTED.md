@@ -36,6 +36,13 @@ analysis half, and reports of what breaks on the OpenGL path are welcome.
 > no `py` either; `python` works there.
 - A tool to extract ISO files ([extract-xiso](https://github.com/XboxDev/extract-xiso) or [xdvdfs](https://github.com/antangelo/xdvdfs))
 
+**Check your PC in one command.** From the xboxrecomp folder run
+`py -3 -m tools.setup_check` (`python3 -m tools.setup_check` on Linux/macOS).
+It checks everything above and prints one PASS, WARN or FAIL line each, with a
+plain "Fix:" line under every problem. Add `--xbe path\to\default.xbe` to check
+your game file too. The same report is saved to `setup_check.log`. If
+`capstone` is missing the check still runs and tells you how to install it.
+
 Optional but very helpful:
 - **xemu** — Xbox emulator for live debugging via GDB stub
 - **Ghidra/IDA** — for manual analysis of tricky functions

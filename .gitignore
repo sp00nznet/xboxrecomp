@@ -10,6 +10,9 @@ tools/func_id/output/
 tools/recomp/output/
 tools/abi_analysis/output/
 
+# tools.setup_check report
+setup_check.log
+
 # Game files (user provides their own)
 game_files/
 *.xbe

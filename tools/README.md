@@ -10,6 +10,8 @@ pip install capstone    # x86 disassembly engine
 
 Python 3.10+ required. On Windows, use `py -3` instead of `python3`.
 
+Not sure your PC is ready? `py -3 -m tools.setup_check` checks Python, packages, Git, CMake, the compiler and this checkout, and says how to fix each problem.
+
 ## Pipeline Overview
 
 ```
