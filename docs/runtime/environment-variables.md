@@ -78,6 +78,7 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles; 
 | `RECOMP_AC97_READY=1` | off | Reports the AC'97 codec ready and routes the APU aperture to the emulated APU. | `xbox_memory_layout.c`, `templates/new-game/src/main.c` |
 | `RECOMP_DSP_ACK=va[,...]` | off | Guest addresses to acknowledge as the DSP's doorbell. | `xbox_memory_layout.c` |
 | `RECOMP_ETH_LINK=0` | link up | `PhyGetLinkState` reports no cable. With a link and no network card model, a title that waits for DHCP at boot sits through its timeouts. | `kernel_xbox.c` |
+| `RECOMP_DVD_STRUCTURE=1` | zeroed | Answers READ DVD STRUCTURE (SCSI `0xAD`) on the DVD device the way a DVD-ROM drive does (physical format, copyright, manufacturing, format list) instead of with zeros. For a title whose media check reads it, rejects zeros, and quick-reboots (`[EXIT] HalReturnToFirmware routine=2`). | `kernel_bridge.c` |
 
 ## Graphics: pushbuffer executor
 

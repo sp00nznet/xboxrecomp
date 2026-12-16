@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define setenv(k, v, o) _putenv_s(k, v)
+#define unsetenv(k)     _putenv_s(k, "")   /* an empty value removes it */
+#endif
+
 typedef void (*guest_fn)(void);
 extern guest_fn recomp_lookup_kernel(uint32_t);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
@@ -12,27 +17,22 @@ extern ptrdiff_t g_xbox_mem_offset;
 void *recomp_lookup(ULONG a) { (void)a; abort(); }
 void *recomp_lookup_manual(ULONG a) { (void)a; abort(); }
 
-/* NtDeviceIoControlFile (ordinal 196) on the synthetic DVD handle, with a
- * 44-byte SCSI_PASS_THROUGH_DIRECT whose CDB opcode is `opcode` and whose
- * DataBuffer starts out filled with 0xCC. */
-int main(void)
-{
-    uint8_t *mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    uint32_t *sp;
-    uint32_t i;
-    int ok = 1;
-    if (!mem) return 10;
-    g_xbox_mem_offset = (ptrdiff_t)mem;
-    *(uint32_t *)(mem + 0x10000) = 0x800000C4;          /* ordinal 196 */
-    xbox_kernel_set_thunk_address(0x10000, 1);
-    xbox_kernel_bridge_init();
+static uint8_t *mem;
 
+/* NtDeviceIoControlFile (ordinal 196) on the synthetic DVD handle, with a
+ * 44-byte SCSI_PASS_THROUGH_DIRECT for READ DVD STRUCTURE (0xAD) of `format`
+ * whose `len`-byte DataBuffer (and 16 bytes past it) starts out as 0xCC. 1 when the call
+ * returned STATUS_SUCCESS with ScsiStatus GOOD. */
+static int read_dvd_structure(uint32_t format, uint32_t len)
+{
+    uint32_t *sp;
     memset(mem + 0x30000, 0, 44);
     mem[0x30000 + 2] = 0x02;                            /* ScsiStatus: CHECK CONDITION */
-    *(uint32_t *)(mem + 0x30000 + 12) = 64;             /* DataTransferLength */
+    *(uint32_t *)(mem + 0x30000 + 12) = len;            /* DataTransferLength */
     *(uint32_t *)(mem + 0x30000 + 20) = 0x31000;        /* DataBuffer */
     mem[0x30000 + 28] = 0xAD;                           /* READ DVD STRUCTURE */
-    memset(mem + 0x31000, 0xCC, 64);
+    mem[0x30000 + 28 + 7] = (uint8_t)format;
+    memset(mem + 0x31000, 0xCC, len + 16);              /* and past it: no overrun */
 
     sp = (uint32_t *)(mem + 0x20000);
     memset(sp, 0, 64);
@@ -45,13 +45,49 @@ int main(void)
     g_esp = 0x20000;
     recomp_lookup_kernel(*(uint32_t *)(mem + 0x10000))();
 
-    if (g_eax != 0 || g_esp != 0x2002C) { fprintf(stderr, "FAIL status=%08X esp=%08X\n", g_eax, g_esp); ok = 0; }
-    if (mem[0x30000 + 2] != 0) { puts("FAIL ScsiStatus not GOOD"); ok = 0; }
+    if (g_eax != 0 || g_esp != 0x2002C) { fprintf(stderr, "FAIL status=%08X esp=%08X\n", g_eax, g_esp); return 0; }
+    if (mem[0x30000 + 2] != 0) { puts("FAIL ScsiStatus not GOOD"); return 0; }
+    return 1;
+}
+
+int main(void)
+{
+    const uint8_t *d;
+    uint32_t i;
+    int ok = 1;
+    mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!mem) return 10;
+    d = mem + 0x31000;
+    g_xbox_mem_offset = (ptrdiff_t)mem;
+    *(uint32_t *)(mem + 0x10000) = 0x800000C4;          /* ordinal 196 */
+    xbox_kernel_set_thunk_address(0x10000, 1);
+    xbox_kernel_bridge_init();
+
+    /* Default: GOOD, and the DataBuffer zeroed. */
+    unsetenv("RECOMP_DVD_STRUCTURE");
+    ok &= read_dvd_structure(0x00, 64);
     for (i = 0; i < 64; i++)
-        if (mem[0x31000 + i]) { puts("FAIL DataBuffer not zeroed"); ok = 0; break; }
+        if (d[i]) { puts("FAIL DataBuffer not zeroed"); ok = 0; break; }
+
+    /* RECOMP_DVD_STRUCTURE: a DVD-ROM drive's reply. */
+    setenv("RECOMP_DVD_STRUCTURE", "1", 1);
+    ok &= read_dvd_structure(0x00, 2052);               /* physical format */
+    if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 1 || d[5] != 0x0F || d[6] != 1
+        || d[8] | d[9] | d[10] | d[11]                  /* start sector 0 */
+        || d[12] != 0x00 || d[13] != 0x3A || d[14] != 0x4D || d[15] != 0x4F
+        || memcmp(d + 12, d + 16, 4)                    /* layer 0 ends there too */
+        || d[2051] != 0) { puts("FAIL physical format reply"); ok = 0; }
+    ok &= read_dvd_structure(0x01, 8);                  /* copyright: none */
+    if (d[0] != 0 || d[1] != 6 || d[4] || d[5]) { puts("FAIL copyright reply"); ok = 0; }
+    ok &= read_dvd_structure(0x00, 4);                  /* short buffer: no overrun */
+    if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 0xCC) { puts("FAIL short buffer"); ok = 0; }
+    ok &= read_dvd_structure(0x30, 16);                 /* unknown format: zeros */
+    for (i = 0; i < 16; i++)
+        if (d[i]) { puts("FAIL unknown format not zeroed"); ok = 0; break; }
+    unsetenv("RECOMP_DVD_STRUCTURE");
 
     VirtualFree(mem, 0, MEM_RELEASE);
     if (!ok) return 1;
-    puts("PASS: DVD SCSI pass-through returns GOOD with a zeroed DataBuffer");
+    puts("PASS: DVD READ DVD STRUCTURE: zeroed by default, a drive's reply with RECOMP_DVD_STRUCTURE");
     return 0;
 }
