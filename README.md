@@ -261,7 +261,7 @@ py -3 -m tools.recomp game_files/default.xbe --all --split 250 --gen-dir ../myga
 cd ../mygame
 cmake -S . -B build
 cmake --build build --config Release
-build\Release\your_game_recomp.exe          # named after project() in your CMakeLists
+build\Release\mygame_recomp.exe            # project() in CMakeLists; tools.new_game names it <folder>_recomp
 ```
 
 ### An optional front end

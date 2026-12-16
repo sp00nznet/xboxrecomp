@@ -203,6 +203,10 @@ def test_main_copies_template_and_emits(tmp_path):
     assert doc["game"]["slug"] == "my-xbox-game"
     assert doc["game"]["name"] == "My Xbox Game"
     assert doc["build"]["exe"] == "my_xbox_game_recomp"
+    # the CMake target, so the built exe, matches game.toml's build.exe
+    cmake = (dest / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "project(my_xbox_game_recomp C)" in cmake
+    assert "your_game_recomp" not in cmake
     assert doc["toolkit"]["tag"] == "v0.18.0"
     # Defaults lock the schema revision we matched.
     assert doc["cli"]["tag"] == new_game.CLI_TAG

@@ -270,6 +270,18 @@ def copy_template(dest, template_dir=TEMPLATE_DIR):
     return dest
 
 
+def name_project(dest, slug):
+    """Name the CMake target (and so the exe) after the game: <slug>_recomp."""
+    path = os.path.join(dest, "CMakeLists.txt")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    exe = slug.replace("-", "_") + "_recomp"
+    text = text.replace("project(your_game_recomp C)", "project(%s C)" % exe, 1)
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+    return exe
+
+
 def emit_game_toml(dest, values):
     path = os.path.join(dest, "game.toml")
     if os.path.exists(path):
@@ -504,9 +516,11 @@ def main(argv=None):
                 toolkit_commit=args.toolkit_commit,
                 llvm_mingw=args.llvm_mingw,
             )
+        slug = values["SLUG"] if values else slug_from(args.slug or os.path.basename(os.path.abspath(dest)))
         if args.fork:
             check_fork(dest, args.fork)
         copied = prepare_dest(dest)   # only once the inputs are known good
+        exe = name_project(dest, slug) if copied else None
         path = emit_game_toml(dest, values) if values else None
         main_c = fill_main_c(dest, info) if info else None
         sub = link_fork(dest, args.fork) if args.fork else None
@@ -515,6 +529,8 @@ def main(argv=None):
         return 1
     if copied:
         print("copied templates/new-game to %s" % dest)
+    if exe:
+        print("CMake target and exe: %s" % exe)
     if path:
         print("wrote %s" % path)
     if info:
