@@ -18,6 +18,13 @@ write sequence at +0x30 and the GPU word's pointer at +0x34. When no wait reads
 the stock offsets, the shifted ones are tried, and the switch takes the
 offset form (RECOMP_D3D_DEVICE=<va>:0x30:0x34).
 
+A title can have more than one global that waits like this (a wrapper of
+its own around D3D, say), and the busiest one need not be the device: on one
+title the global with eight such waits was not it and the one with a single
+wait was. So a global the code also loads where it writes the GPU's
+semaphore-release command -- the pushbuffer header 0x00041D70, which is how
+D3D asks the GPU to move that word -- ranks first.
+
 Nothing here names a game.
 """
 
@@ -27,10 +34,14 @@ import argparse
 import sys
 from collections import Counter
 
-from capstone import CS_ARCH_X86, CS_MODE_32, CS_OP_MEM, CS_OP_REG, Cs
+from capstone import CS_ARCH_X86, CS_MODE_32, CS_OP_IMM, CS_OP_MEM, CS_OP_REG, Cs
 
 DATA_SECTIONS = {".data", ".data1", ".rdata", ".idata", ".edata", ".reloc", ".tls"}
 WINDOW = 16   # instructions between the loads that still count as one wait
+RELEASE_WINDOW = 64   # instructions from a global's load to the release header
+# Pushbuffer header: one parameter, subchannel 0, method 0x1D70
+# (BACK_END_WRITE_SEMAPHORE_RELEASE) -- the command that moves the GPU word.
+SEMAPHORE_RELEASE = 0x00041D70
 
 
 # (write sequence, GPU word pointer) offsets in the device: stock XDK D3D first.
@@ -40,19 +51,24 @@ OFFSETS = ((0x2C, 0x30), (0x30, 0x34))
 def find(code, is_global, put=0x2C, get=0x30):
     """code: [(va, bytes)] of executable sections. is_global(va) -> bool.
 
-    Returns [(global_va, waits)], most waits first, for globals that are
-    also read at +put (the write sequence) somewhere.
+    Returns [(global_va, waits)] for globals that are also read at +put (the
+    write sequence) somewhere: those loaded near a semaphore-release command
+    first, then by most waits.
     """
     cs = Cs(CS_ARCH_X86, CS_MODE_32)
     cs.detail = True
     cs.skipdata = True
-    waits, seq = Counter(), set()
+    waits, seq, release = Counter(), set(), set()
     for base, data in code:
         dev, sem = {}, {}   # reg -> (global, insn index)
+        loads = {}          # global -> insn index of its latest load
         for i, insn in enumerate(cs.disasm(data, base)):
             if insn.id == 0:          # skipped data
-                dev.clear(); sem.clear()
+                dev.clear(); sem.clear(); loads.clear()
                 continue
+            if any(op.type == CS_OP_IMM and op.imm & 0xFFFFFFFF == SEMAPHORE_RELEASE
+                   for op in insn.operands):
+                release.update(g for g, at in loads.items() if i - at <= RELEASE_WINDOW)
             new_dev = new_sem = None
             for op in insn.operands:
                 if op.type != CS_OP_MEM:
@@ -71,6 +87,7 @@ def find(code, is_global, put=0x2C, get=0x30):
                 if (insn.mnemonic == "mov" and not m.base and not m.index
                         and m.segment == 0 and is_global(m.disp & 0xFFFFFFFF)):
                     new_dev = m.disp & 0xFFFFFFFF
+                    loads[new_dev] = i
             for r in insn.regs_access()[1]:
                 dev.pop(r, None); sem.pop(r, None)
             if (new_dev is not None or new_sem is not None) and insn.operands:
@@ -80,7 +97,8 @@ def find(code, is_global, put=0x2C, get=0x30):
                         dev[dst.reg] = (new_dev, i)
                     else:
                         sem[dst.reg] = (new_sem, i)
-    return [(g, n) for g, n in waits.most_common() if g in seq]
+    found = [(g, n) for g, n in waits.most_common() if g in seq]
+    return sorted(found, key=lambda gn: gn[0] not in release)   # stable: waits order kept
 
 
 def find_in_xbe(path):

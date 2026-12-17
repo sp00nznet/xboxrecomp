@@ -61,3 +61,19 @@ def test_switch_value_forms():
     from tools.d3d_wait import switch_value
     assert switch_value(0x00123450, (0x2C, 0x30)) == "0x00123450"
     assert switch_value(0x00123460, (0x30, 0x34)) == "0x00123460:0x30:0x34"
+
+
+# The device's own code writes the semaphore-release header; a busier wrapper
+# global that never does ranks after it.
+RELEASER = bytes.fromhex(
+    "8B3590341200"   # mov esi,[0x00123490]
+    "8B06"           # mov eax,[esi]
+    "C74008701D0400" # mov dword [eax+8],0x00041D70
+    "C3")
+WAIT_90 = WAIT.replace(bytes.fromhex("50341200"), bytes.fromhex("90341200"))
+
+
+def test_global_near_the_semaphore_release_ranks_first():
+    code = [(0x00011000, WAIT), (0x00012000, WAIT), (0x00013000, WAIT_90),
+            (0x00014000, RELEASER)]
+    assert find(code, in_data) == [(0x00123490, 1), (0x00123450, 2)]
