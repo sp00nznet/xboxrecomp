@@ -4245,6 +4245,51 @@ static int bridge_is_cdrom_device(const char *path)
 
 /* Open a file by delegating to the ported xbox_NtCreateFile kernel HLE.
  * bridge_create_file_impl, below, wraps this with the per-attempt log. */
+/* RECOMP_SKIP_MOVIES=1: an intro movie's file is "not found".
+ *
+ * A title's movie player can stall a first boot on a black screen (its
+ * decoder or presentation path not yet working here), and most titles skip a
+ * movie whose file is missing and go on to the next one, then the title
+ * screen. A bring-up switch, off unless set: the movies are the title's own
+ * output. The value may instead list the extensions, e.g. ".xmv,.bik". */
+static RECOMP_TLS int g_movie_skipped;   /* this open was a skipped movie */
+
+static int bridge_skip_movie(const XBOX_ANSI_STRING *name)
+{
+    static const char *list;
+    static int init;
+    char ext[8];
+    const char *dot = NULL, *p;
+    unsigned i, n;
+
+    if (!init) {
+        const char *e = getenv("RECOMP_SKIP_MOVIES");
+        list = (e && *e && *e != '0') ? (*e == '.' ? e : ".xmv,.bik,.sfd,.wmv") : NULL;
+        init = 1;
+    }
+    if (!list || !name->Buffer)
+        return 0;
+    for (i = 0; i < name->Length; i++)
+        if (name->Buffer[i] == '.') dot = name->Buffer + i;
+        else if (name->Buffer[i] == '\\') dot = NULL;
+    if (!dot)
+        return 0;
+    n = (unsigned)(name->Buffer + name->Length - dot);
+    if (n < 2 || n >= sizeof ext)
+        return 0;
+    for (i = 0; i < n; i++)
+        ext[i] = (char)tolower((unsigned char)dot[i]);
+    ext[n] = 0;
+    for (p = list; (p = strstr(p, ext)) != NULL; p += n)
+        if (p[n] == 0 || p[n] == ',') {
+            fprintf(stderr, "  [FILE] RECOMP_SKIP_MOVIES: %.*s reported missing\n",
+                    (int)name->Length, name->Buffer);
+            g_movie_skipped = 1;
+            return 1;
+        }
+    return 0;
+}
+
 static NTSTATUS bridge_create_file_open(
     uint32_t handle_va, ACCESS_MASK access, uint32_t obj_attrs_va,
     uint32_t iostatus_va, ULONG file_attrs, ULONG share,
@@ -4270,6 +4315,11 @@ static NTSTATUS bridge_create_file_open(
             BRIDGE_MEM32(handle_va) = BRIDGE_CDROM_HANDLE;
         bridge_write_iostatus(iostatus_va, 0, 1 /* FILE_OPENED */);
         return 0;
+    }
+
+    if (bridge_skip_movie(&name)) {
+        bridge_write_iostatus(iostatus_va, STATUS_OBJECT_NAME_NOT_FOUND, 0);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
     memset(&ios, 0, sizeof(ios));
@@ -4304,6 +4354,12 @@ static NTSTATUS bridge_create_file_impl(
                                           iostatus_va, file_attrs, share,
                                           disposition, options, &name);
     uint32_t status = (uint32_t)st;
+
+    /* A skipped movie said so already; it is not a missing file. */
+    if (g_movie_skipped) {
+        g_movie_skipped = 0;
+        return st;
+    }
 
     /* Paired with the [PATH] line the translation just printed: that says what
      * was asked for, this says whether it opened. A failed open is not itself
