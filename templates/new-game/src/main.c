@@ -17,10 +17,10 @@
  *   - Set YOUR_GAME_ENTRY_POINT to the XBE entry point address
  *   - Set YOUR_GAME_XBE_PATH to where the XBE file lives
  *   - Set YOUR_GAME_DIR to the game data directory
- *   - Put the RECOMP_* switches your game needs in recomp.env (game folder);
- *     make one with `py -3 -m tools.env_table recomp.env` from xboxrecomp
  *   - Add any CRT global pre-initialization your game needs
  *   - Customize the VEH handler for game-specific crash diagnosis
+ *   - Put the RECOMP_* switches your game needs in recomp.env (game folder);
+ *     make one with `py -3 -m tools.env_table recomp.env` from xboxrecomp
  *
  * XBE Details (fill in from xbe_parser output):
  *   Title:       YOUR_GAME_NAME

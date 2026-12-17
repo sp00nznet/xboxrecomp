@@ -254,6 +254,17 @@ def test_main_rejects_a_non_template_directory(tmp_path):
     assert not (dest / "game.toml").exists()
 
 
+def test_a_new_copy_gets_recomp_env_and_says_so(tmp_path, capsys):
+    dest = tmp_path / "game"
+    assert new_game.prepare_dest(str(dest)) is True
+    assert (dest / "recomp.env").is_file()
+    assert "recomp.env (this game's RECOMP_* switches" in capsys.readouterr().out
+    # an existing project is left alone: no new recomp.env
+    (dest / "recomp.env").unlink()
+    assert new_game.prepare_dest(str(dest)) is False
+    assert not (dest / "recomp.env").exists()
+
+
 def test_default_toolkit_pin_exact_tag(tmp_path):
     repo = tmp_path / "tk"
     _init_git(repo)
