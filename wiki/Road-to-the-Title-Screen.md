@@ -68,6 +68,10 @@ Write down every fix: symptom → cause → fix → what changed. After a while 
 
 Every manual step you repeat is a candidate for an SDK tool. Open an issue or PR for it.
 
+## 17 games, side by side
+
+We ran the same automated steps on 17 retail games: 10 reached a title screen or menu. The switch recipes, timings and open puzzles are on [[What 17 Games Taught Us]].
+
 ## A real run, stage by stage
 
 One game went from `default.xbe` to its title screen in a day. Each problem below is generic: it can hit any game. Only the addresses differ.

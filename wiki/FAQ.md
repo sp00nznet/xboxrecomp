@@ -98,6 +98,7 @@ Step by step: [[Getting Started]].
 - A first build: a few evenings.
 - A full port: weeks to months.
 - Example: Burnout 3 took about two weeks to draw its 3D tracks.
+- With the first-boot tools, 10 of 17 test games reached a title screen from a fresh build. See [[What 17 Games Taught Us]].
 
 ---
 

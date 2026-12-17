@@ -2,7 +2,7 @@
 
 > **Level:** Beginner · **Time:** 20–40 minutes (mostly downloads)
 
-**TL;DR:** Install Python, Capstone, CMake, Git and a C compiler. Then run the check at the bottom.
+**TL;DR:** Install Python, Capstone, CMake, Git and a C compiler. Then run [[Check Your PC]].
 
 ---
 
@@ -79,7 +79,15 @@ Planning to send fixes back? Clone **your fork** instead. See [[Game Repo Workfl
 
 ## Check that it all works
 
-Run each line. Each should print a version, not an error:
+**Easiest:** from the xboxrecomp folder run
+
+```
+py -3 -m tools.setup_check
+```
+
+It prints PASS, WARN or FAIL for every tool above, with a fix under each problem. See [[Check Your PC]].
+
+**By hand:** run each line. Each should print a version, not an error:
 
 ```
 py -3 --version

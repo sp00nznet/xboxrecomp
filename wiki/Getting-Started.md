@@ -17,7 +17,7 @@ The Python steps run anywhere. The OS only matters for building and running the 
 | **macOS** | Clang | OpenGL 3.3 | Run `bash tools/macos/setup.sh` |
 
 Also:
-- **Python 3.10+** and `pip install capstone`
+- **Python 3.10+** and `py -3 -m pip install capstone` (plain `pip` may install into a different Python)
 - **CMake 3.20+**, Git
 - A game disc image **you own**
 
@@ -25,7 +25,7 @@ Also:
 
 ## Before you start
 
-New? Do [[Set Up Your PC]] and [[Your First Run]] first.
+New? Do [[Set Up Your PC]] and [[Your First Run]] first. Not sure your PC is ready? Run `py -3 -m tools.setup_check` ([[Check Your PC]]).
 
 Then set up your game repo: [[Game Repo Workflow]]. The examples below call it `../mygame`.
 
@@ -40,9 +40,9 @@ Run 1–6 from the xboxrecomp folder.
    ```
 3. **Find functions.**
    ```
-   py -3 -m tools.disasm game_files/default.xbe --text-only
+   py -3 -m tools.disasm game_files/default.xbe -v
    ```
-   Code in XDK sections too? Add `--extra-sections XIPS,DOLBY` (example) or drop `--text-only`.
+   **Don't add `--text-only`.** The game's own D3D and audio code lives in XDK sections and must be lifted too. In one real game, `--text-only` left 343 calls as empty stubs.
 4. **Label library functions.**
    ```
    py -3 -m tools.func_id game_files/default.xbe -v
@@ -54,8 +54,9 @@ Run 1–6 from the xboxrecomp folder.
 6. **Optional: real names with Ghidra.** Do this before step 7. See [ghidra_naming](https://github.com/sp00nznet/xboxrecomp/blob/main/tools/ghidra_naming/README.md).
 7. **Lift to C.** Writes the code straight into your game repo.
    ```
-   py -3 -m tools.recomp game_files/default.xbe --all --split 250 --gen-dir ../mygame/src/recomp/gen
+   py -3 -m tools.recomp game_files/default.xbe --all --split 250 --split-functions 1000 --gen-dir ../mygame/src/recomp/gen
    ```
+   **Keep `--split-functions 1000`.** It cuts huge functions into chunks. Without it, one file can take hours to compile. See [function splitting](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/technical/function-splitting.md).
 8. **Fill in `main.c`.** In `../mygame/src/main.c`, set the three constants from step 2's output:
    ```c
    #define YOUR_GAME_ENTRY_POINT   0x001D2807          /* XBE entry point VA */
