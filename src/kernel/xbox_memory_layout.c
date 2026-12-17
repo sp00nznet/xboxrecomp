@@ -2695,6 +2695,12 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
      * CPU loop polling a global is exactly the case neither of those covers.
      */
     xbox_PeekSample("peek");
+    /* With RECOMP_WAIT_LOG, every thread still inside a wait: the one blocked
+     * forever is otherwise the one wait the log never shows. */
+    {
+        extern void xbox_WaitLogDumpBlocked(void);
+        xbox_WaitLogDumpBlocked();
+    }
     /* The pushbuffer pointers, unconditionally.
      *
      * "Extend the table as more handshakes turn up -- run the title and the
