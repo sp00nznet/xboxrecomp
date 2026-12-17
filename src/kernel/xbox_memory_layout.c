@@ -1028,6 +1028,7 @@ static struct {
     uint32_t device_ptr_va;
     uint32_t put_off;
     uint32_t get_ptr_off;
+    int      gpu_only;   /* RECOMP_D3D_DEVICE's: write only a contiguous word */
 } g_fence_mirrors[XBOX_MAX_FENCE_MIRRORS];
 static int g_fence_mirror_count = 0;
 
@@ -1039,6 +1040,7 @@ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
     g_fence_mirrors[g_fence_mirror_count].device_ptr_va = device_ptr_va;
     g_fence_mirrors[g_fence_mirror_count].put_off = put_off;
     g_fence_mirrors[g_fence_mirror_count].get_ptr_off = get_ptr_off;
+    g_fence_mirrors[g_fence_mirror_count].gpu_only = 0;
     g_fence_mirror_count++;
     fprintf(stderr, "  NV2A fence mirror: device at 0x%08X,"
             " PUT +0x%X -> *(GET +0x%X)\n",
@@ -1270,6 +1272,18 @@ static void frame_counters_tick(void)
         frame_counter_bump(i);
 }
 
+/* A word the GPU writes lives in contiguous memory (MmAllocateContiguous-
+ * Memory), aligned. Anything else at the end of a device chain means the
+ * chain is not built yet or the global is not the device pointer: a guest
+ * global that holds a heap pointer instead leads +0x30 to ordinary title
+ * data, and writing the fence there would corrupt it. A wrong address from
+ * tools.d3d_wait, or one read before D3D has built the device, is enough. */
+static int gpu_word_ok(uint32_t va)
+{
+    return va >= 0x80000000u && va - 0x80000000u <= 0x04000000u - 4u
+           && !(va & 3u) && fence_readable(va, 4);
+}
+
 /* Guest VA of the title's GPU fence word, found through the first registered
  * mirror, or 0 when none is registered or the chain does not resolve into the
  * contiguous window (where a GPU-visible word has to be). Read-only: the
@@ -1288,11 +1302,79 @@ uint32_t xbox_Nv2aFenceWordVa(void)
             continue;
         get_ptr = *(volatile uint32_t *)((uintptr_t)(dev + g_fence_mirrors[i].get_ptr_off)
                                          + g_memory_offset);
-        if (get_ptr >= 0x80000000u && get_ptr - 0x80000000u <= 0x04000000u - 4u
-                && !(get_ptr & 3u) && fence_readable(get_ptr, 4))
+        if (gpu_word_ok(get_ptr))
             return get_ptr;
     }
     return 0;
+}
+
+/*
+ * RECOMP_D3D_DEVICE=0x<va>: the guest global that holds the XDK D3D device
+ * pointer (py -3 -m tools.d3d_wait <xbe> finds it). D3D waits for the GPU by
+ * comparing its write sequence at device+0x2C with the word device+0x30
+ * points to, which only the GPU moves; nothing moves it here, so the title
+ * spins at its first fence or ring-space check with no frames.
+ *
+ * With RECOMP_PB_EXEC the executor writes its semaphore releases (0x1D70)
+ * into that word, so the wait sees real progress. Without it, or with
+ * RECOMP_D3D_CAUGHT_UP=1, a fence mirror copies +0x2C into it every tick:
+ * the GPU always reads as caught up. See d3d8ltcg-device-context.md.
+ *
+ * A title with its own D3D keeps the same pair at other offsets:
+ * RECOMP_D3D_DEVICE=0x<va>:0x<put>:0x<get> names them (the write sequence at
+ * device+put, the pointer to the GPU-read word at device+get).
+ */
+static uint32_t g_d3d_device_va;    /* set only when the executor feeds it */
+static uint32_t g_d3d_put_off = 0x2C, g_d3d_get_off = 0x30;
+
+static void d3d_device_init(void)
+{
+    const char *e = getenv("RECOMP_D3D_DEVICE");
+    char *end = NULL;
+    uint32_t va = e ? (uint32_t)strtoul(e, &end, 0) : 0;
+
+    g_d3d_device_va = 0;
+    g_d3d_put_off = 0x2C;
+    g_d3d_get_off = 0x30;
+    if (!va)
+        return;
+    if (end && *end == ':') {
+        g_d3d_put_off = (uint32_t)strtoul(end + 1, &end, 0);
+        if (*end == ':')
+            g_d3d_get_off = (uint32_t)strtoul(end + 1, NULL, 0);
+    }
+    if (getenv("RECOMP_PB_EXEC") && !getenv("RECOMP_D3D_CAUGHT_UP")) {
+        g_d3d_device_va = va;
+        fprintf(stderr, "  D3D device pointer at 0x%08X: the pushbuffer"
+                        " executor writes its GPU semaphore\n", va);
+    } else {
+        /* The address is a guess (tools.d3d_wait), so this mirror writes
+         * only a word where a GPU semaphore can be. A project's own
+         * xbox_Nv2aMirrorFence keeps writing wherever it was told. */
+        if (xbox_Nv2aMirrorFence(va, g_d3d_put_off, g_d3d_get_off) == 0)
+            g_fence_mirrors[g_fence_mirror_count - 1].gpu_only = 1;
+    }
+}
+
+uint32_t xbox_D3dSemaphoreVa(void)
+{
+    static uint32_t last;
+    uint32_t dev, sem;
+
+    if (!g_d3d_device_va || !fence_readable(g_d3d_device_va, 4))
+        return 0;
+    dev = *(volatile uint32_t *)((uintptr_t)g_d3d_device_va + g_memory_offset);
+    if (!fence_readable(dev + g_d3d_get_off, 4))
+        return 0;
+    /* Re-read every time: D3D rewrites the field on device reset. */
+    sem = *(volatile uint32_t *)((uintptr_t)(dev + g_d3d_get_off) + g_memory_offset);
+    if (!gpu_word_ok(sem))
+        return 0;
+    if (sem != last) {
+        last = sem;
+        fprintf(stderr, "  [D3D] GPU semaphore at 0x%08X\n", sem);
+    }
+    return sem;
 }
 
 static void fence_mirrors_tick(void)
@@ -1309,7 +1391,8 @@ static void fence_mirrors_tick(void)
             continue;
         get_ptr = *(volatile uint32_t *)((uintptr_t)(dev + g_fence_mirrors[i].get_ptr_off)
                                          + g_memory_offset);
-        if (!fence_readable(get_ptr, 4))
+        if (g_fence_mirrors[i].gpu_only ? !gpu_word_ok(get_ptr)
+                                        : !fence_readable(get_ptr, 4))
             continue;
         {
             volatile uint32_t *fence =
@@ -1933,6 +2016,7 @@ static void xbox_Nv2aAckStart(void)
 {
     dsp_ack_init();
     poke_init();
+    d3d_device_init();
     g_nv2a_ack_stop = 0;
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
