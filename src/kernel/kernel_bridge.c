@@ -5207,6 +5207,97 @@ static void bridge_IoCreateFile(void)
 #define XBOX_DISK_TRACKS_PER_CYL     255u
 #define XBOX_DISK_CYLINDERS          1216u    /* ~10 GB, a retail 8 GB drive */
 
+/* READ DVD STRUCTURE (SCSI 0xAD) answered the way a DVD-ROM drive answers it,
+ * instead of with zeros. Off unless RECOMP_DVD_STRUCTURE is set: titles that
+ * pass their media check on zeros keep doing so, and a title that rejects
+ * zeros (five tries, then HalReturnToFirmware) gets the reply an emulated
+ * ATAPI drive gives (QEMU/xemu hw/ide/atapi.c, ide_dvd_read_structure),
+ * and the Xbox security-sector read gets a reply XAPI's check accepts.
+ * Returns the bytes written to the data buffer. */
+#define DVD_STRUCTURE_SECTORS 3820880u   /* an Xbox game partition, 2048-byte */
+
+static int bridge_dvd_structure_enabled(void)
+{
+    return getenv("RECOMP_DVD_STRUCTURE") != NULL;   /* a handful of calls */
+}
+
+/* The Xbox security-sector read: READ DVD STRUCTURE format 0, layer 0xFE
+ * (CDB AD 00 FF 02 FD FF FE 00 06 64 C0), 0x664 bytes. XAPI's media check
+ * accepts the reply when
+ *   - the dword at +0x4AB is the XBE certificate's TimeDate (cert +4),
+ *   - +0x4CF holds SHA-1(uint32 0x4CB, then the 0x4CB bytes from +4),
+ *   - XcVerifyPKCS1Signature passes on +0x4E3 (it always does here).
+ * Everything else stays zero: there is no disc to describe. */
+#define DVD_SS_SIGNED_LEN 0x4CBu
+
+static uint32_t bridge_dvd_security_sector(uint32_t buf, uint32_t len)
+{
+    uint8_t ss[4 + DVD_SS_SIGNED_LEN + 20];
+    uint32_t cert = BRIDGE_MEM32(0x00010118u);        /* XBE header: certificate */
+    uint32_t n32 = DVD_SS_SIGNED_LEN, i;
+    XBOX_SHA_CONTEXT sha;
+
+    memset(ss, 0, sizeof(ss));
+    ss[0] = (uint8_t)((len - 2) >> 8);                /* length, excluding itself */
+    ss[1] = (uint8_t)(len - 2);
+    if (cert)
+        memcpy(ss + 0x4AB, (const void *)((uintptr_t)cert + 4 + g_xbox_mem_offset), 4);
+    xbox_XcSHAInit(&sha);
+    xbox_XcSHAUpdate(&sha, (const UCHAR *)&n32, 4);   /* little-endian, as on the Xbox */
+    xbox_XcSHAUpdate(&sha, ss + 4, DVD_SS_SIGNED_LEN);
+    xbox_XcSHAFinal(&sha, ss + 4 + DVD_SS_SIGNED_LEN);
+    for (i = 0; i < len; i++)
+        BRIDGE_MEM8(buf + i) = i < sizeof(ss) ? ss[i] : 0;
+    return len;
+}
+
+static uint32_t bridge_dvd_structure(uint32_t buf, uint32_t len,
+                                     uint32_t format, uint32_t layer)
+{
+    uint8_t reply[2052];
+    uint32_t n = 0, i;
+
+    if (format == 0x00 && layer == 0xFE && len >= 4 + DVD_SS_SIGNED_LEN + 20)
+        return bridge_dvd_security_sector(buf, len);
+    memset(reply, 0, sizeof(reply));
+    switch (format) {
+    case 0x00:                       /* physical format information */
+        if (layer != 0)
+            break;
+        reply[4] = 1;                /* DVD-ROM, part version 1 */
+        reply[5] = 0x0F;             /* 120 mm, rate unspecified */
+        reply[6] = 1;                /* one layer, read-only */
+        /* start sector 0; end and layer-0 end: the last sector */
+        reply[12] = reply[16] = (uint8_t)((DVD_STRUCTURE_SECTORS - 1) >> 24);
+        reply[13] = reply[17] = (uint8_t)((DVD_STRUCTURE_SECTORS - 1) >> 16);
+        reply[14] = reply[18] = (uint8_t)((DVD_STRUCTURE_SECTORS - 1) >> 8);
+        reply[15] = reply[19] = (uint8_t)(DVD_STRUCTURE_SECTORS - 1);
+        n = 2048 + 4;
+        break;
+    case 0x01:                       /* copyright: none, no region lock */
+        n = 4 + 4;
+        break;
+    case 0x04:                       /* manufacturing information: empty */
+        n = 2048 + 4;
+        break;
+    case 0xFF:                       /* the formats above, readable */
+        reply[4] = 0x00; reply[5] = 0x40; reply[6] = 0x08; reply[7] = 0x04;
+        reply[8] = 0x01; reply[9] = 0x40; reply[10] = 0x00; reply[11] = 0x08;
+        reply[12] = 0x04; reply[13] = 0x40; reply[14] = 0x08; reply[15] = 0x04;
+        n = 12 + 4;
+        break;
+    default:
+        break;                       /* zeros, as without the switch */
+    }
+    if (n) {
+        reply[0] = (uint8_t)((n - 2) >> 8);   /* length, excluding itself */
+        reply[1] = (uint8_t)(n - 2);
+    }
+    for (i = 0; i < len; i++)
+        BRIDGE_MEM8(buf + i) = i < sizeof(reply) ? reply[i] : 0;
+    return n < len ? n : len;
+}
+
 static void bridge_NtDeviceIoControlFile(void)
 {
     uint32_t handle  = STACK_ARG(0);
@@ -5294,8 +5385,25 @@ static void bridge_NtDeviceIoControlFile(void)
             uint32_t data_len = BRIDGE_MEM32(in_va + 12);
             uint32_t i;
 
-            fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
-                            "-> zeroed\n", BRIDGE_MEM8(in_va + 28), data_len);
+            uint32_t op = BRIDGE_MEM8(in_va + 28);
+
+            if (op == 0xAD) {
+                /* CDB: [6] layer, [7] format, [8..9] allocation length */
+                uint32_t layer  = BRIDGE_MEM8(in_va + 34);
+                uint32_t format = BRIDGE_MEM8(in_va + 35);
+                int drive = bridge_dvd_structure_enabled() && data_va;
+
+                fprintf(stderr, "  [FILE] DVD READ DVD STRUCTURE format 0x%02X "
+                        "layer %u, %u bytes -> %s\n", format, layer, data_len,
+                        drive ? "drive reply (RECOMP_DVD_STRUCTURE)" : "zeroed");
+                if (drive) {
+                    bridge_dvd_structure(data_va, data_len, format, layer);
+                    data_va = 0;     /* filled: skip the zeroing below */
+                }
+            } else {
+                fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
+                                "-> zeroed\n", op, data_len);
+            }
             if (data_va)
                 for (i = 0; i < data_len; i++)
                     BRIDGE_MEM8(data_va + i) = 0;
