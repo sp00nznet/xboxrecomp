@@ -603,19 +603,6 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
  * VP MMIO read/write (exposed to apu_core.c)
  * ============================================================ */
 
-uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
-{
-    (void)opaque; (void)size;
-
-    switch (addr) {
-    case NV1BA0_PIO_FREE:
-        return 0x80; /* Always pretend queue is empty */
-    default:
-        break;
-    }
-    return 0;
-}
-
 /* The front end's method queue while it is trapped.
  *
  * On an idle voice the front end traps (SE2FE_IDLE_VOICE) and DirectSound's
@@ -683,6 +670,31 @@ void mcpx_apu_vp_write(void *opaque, hwaddr addr, uint64_t val,
         fe_method(d, (uint32_t)addr, (uint32_t)val);
     }
     ReleaseSRWLockExclusive(&s_fe_lock);
+}
+
+/* PIO_FREE: the bytes free in the PIO FIFO, 4 a method. The methods that wait
+ * behind a trap count: DirectSound takes no voice out of a list until this
+ * says a start it sent has run. */
+#define PIO_FIFO_BYTES 0x80u
+
+uint64_t mcpx_apu_vp_read(void *opaque, hwaddr addr, unsigned int size)
+{
+    MCPXAPUState *d = (MCPXAPUState *)opaque;
+    unsigned used;
+    (void)size;
+
+    switch (addr) {
+    case NV1BA0_PIO_FREE:
+        AcquireSRWLockExclusive(&s_fe_lock);
+        if (s_feq_n && !fe_trapped(d))
+            fe_drain(d);
+        used = 4u * (unsigned)s_feq_n;
+        ReleaseSRWLockExclusive(&s_fe_lock);
+        return used < PIO_FIFO_BYTES ? PIO_FIFO_BYTES - used : 0;
+    default:
+        break;
+    }
+    return 0;
 }
 
 /* FECTL was written: if the front end runs again, the methods the title

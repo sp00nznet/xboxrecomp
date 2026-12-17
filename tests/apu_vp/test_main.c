@@ -22,6 +22,9 @@
  *     on an idle voice, beside the ISR taking that voice out of its list.
  *   - self_linked_*: an idle voice the ISR had linked to itself but left
  *     reachable took every trap, and the idle voices after it never got one.
+ *   - pio_free_*, voice_started_*: PIO_FREE said the FIFO was empty with methods
+ *     waiting behind a trap, so DirectSound took a voice out of its list before
+ *     a start it had sent had run.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -505,6 +508,73 @@ static void self_linked_idle_voice_is_cut_out(void)
           "0x13 still links to the self-linked 0x17");
 }
 
+static uint16_t link_of(MCPXAPUState *d, uint16_t v)
+{
+    return (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                    NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+}
+
+static void link_to(MCPXAPUState *d, uint16_t v, uint16_t next)
+{
+    voice_set_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                   NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE, next);
+}
+
+/* PIO_FREE counts the methods that wait behind a trap: 4 bytes each of the 0x80. */
+static void pio_free_counts_waiting_methods(void)
+{
+    static MCPXAPUState d;
+    int i;
+
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    CHECK(mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) == 0x80, "a running front end is not empty");
+
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    for (i = 1; i <= 40; i++) {
+        unsigned want = i < 32 ? 0x80 - 4 * i : 0, got;
+        mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_CURRENT_VOICE, 5, 4);
+        got = (unsigned)mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4);
+        CHECK(got == want, "PIO_FREE 0x%X with %d methods waiting, expected 0x%X", got, i, want);
+    }
+    d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+    mcpx_apu_fe_resumed(&d);
+    CHECK(mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) == 0x80, "not empty after the resume");
+}
+
+/* The title starts 0x13 at the top of 2D list 0x17 -> 0x20 while the front end is
+ * trapped on the idle 0x17. DirectSound takes no voice out until PIO_FREE says the
+ * start has run; taken out sooner, 0x17 is what 0x13 gets linked to, and 0x20 is lost. */
+static void voice_started_behind_a_trap_loses_none(void)
+{
+    static MCPXAPUState d;
+    int pass;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    d.regs[NV_PAPU_TVL2D] = 0x17;
+    d.regs[NV_PAPU_TVL3D] = 0xFFFF;
+    d.regs[NV_PAPU_TVLMP] = 0xFFFF;
+    link_to(&d, 0x17, 0x20);
+    link_to(&d, 0x20, 0xFFFF);
+
+    d.regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_SET_ANTECEDENT_VOICE, 0x1FFFF, 4);
+    mcpx_apu_vp_write(&d, NV1BA0_PIO_VOICE_ON, 0x13, 4);
+    for (pass = 0; pass < 2; pass++) {              /* the interrupt routine, twice */
+        if (mcpx_apu_vp_read(&d, NV1BA0_PIO_FREE, 4) == 0x80 && link_of(&d, 0x17) != 0x17) {
+            link_to(&d, 0x13, 0x20);
+            link_to(&d, 0x17, 0x17);
+        }
+        d.regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FEMETHMODE;
+        mcpx_apu_fe_resumed(&d);
+    }
+    CHECK(d.regs[NV_PAPU_TVL2D] == 0x13, "0x13 is not at the list's top");
+    CHECK(link_of(&d, 0x13) == 0x20, "0x13 links to 0x%X: 0x20 fell off the list",
+          link_of(&d, 0x13));
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -520,6 +590,8 @@ int main(void)
     ssl_empty_list_passes_on();
     fe_methods_wait_while_trapped();
     self_linked_idle_voice_is_cut_out();
+    pio_free_counts_waiting_methods();
+    voice_started_behind_a_trap_loses_none();
 
     free(s_ram);
     if (s_failures) {
@@ -533,6 +605,8 @@ int main(void)
          "idle-voice traps take turns; "
          "a stream voice passes through an empty segment list; "
          "methods wait while the front end is trapped; "
-         "a self-linked idle voice is cut out of its list.");
+         "a self-linked idle voice is cut out of its list; "
+         "PIO_FREE counts the methods that wait; "
+         "a voice started behind a trap loses none.");
     return 0;
 }
