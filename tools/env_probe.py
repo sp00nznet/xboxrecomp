@@ -1,0 +1,486 @@
+"""Cycle runtime switches and lock in the ones that get a game further.
+
+Runs the game once as it is (twice, to see how much a run varies), then once
+more per candidate switch, each for a fixed time. A switch is kept when the
+run gets further than the best so far; later candidates are tried on top of
+the kept ones, so a switch that only helps after another one still shows.
+At the end each kept switch is tried once more without it; one the game does
+just as well without is dropped. With --lock the rest go into recomp.env.
+
+"Further" is read from what every title's log has, in this order:
+  0. a run that does not crash (or bug check) beats one that does
+  1. alive    seconds before it crashed or exited (capped at --secs)
+  2. files    distinct game files opened ([FILE] ... -> 0x00000000)
+  3. lit      percent of the run's last frame that is not black
+  4. flips    frames presented ([GPU] ... flips, with RECOMP_PB_EXEC)
+  5. threads  guest threads started (PsCreateSystemThreadEx #N)
+A gain counts only when it is bigger than the two plain runs differ by,
+bigger than 10% of the best so far, for flips more than 2 (one or two
+extra flips are luck, not a fix) and for lit more than 5 points.
+
+A title that quits before a gate (a media check, say) shows nothing for the
+switches tried before the one that opens it, so those get a second pass on
+top of what was kept (--passes, default 2).
+
+A candidate that crashes after getting further than the best (more files,
+threads or flips before the crash) is not a dead end: it moved the title on
+to the next thing it needs. Once the pass is done, the other candidates are
+tried on top of it (--branches, default 1), and a pair that runs without
+crashing and beats the best is kept. Turning on D3D's GPU wait, for one,
+can carry a title into its audio start-up, which crashes until the APU
+switch is on too.
+
+Run it from the folder you run the game from (the one holding game/):
+
+    py -3 -m tools.env_probe build/Release/my_game.exe
+    py -3 -m tools.env_probe build/Release/my_game.exe --secs 60 --lock
+    py -3 -m tools.env_probe my_game.exe --only RECOMP_PB_EXEC=1,RECOMP_VBLANK=1
+
+Every run's log is kept in env_probe/ for a closer look, with its last
+frame (RECOMP_FB_DUMP, when RECOMP_PB_EXEC draws). best_frame.bmp comes
+from one last run with every pick, --final-secs long (90), since many titles
+show their menu only after an intro and a frame count cannot tell a title
+screen from a splash. The candidates are
+the documented switches that each fix a class of titles; nothing here names a
+game. A switch already on in recomp.env is not tried again, nor one the exe
+does not read (built from a runtime older than the switch). When
+game/default.xbe (--xbe) uses the stock D3D library, RECOMP_D3D_DEVICE with
+the title's own device pointer (tools.d3d_wait) is tried first.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+try:
+    from tools.logtext import read_log
+except ImportError:   # run as `py -3 tools/env_probe.py`
+    from logtext import read_log
+
+# Documented boot fixers (docs/runtime/environment-variables.md), GPU first:
+# PGRAPH_TRAP and VBLANK usually only matter once the pushbuffer executes.
+CANDIDATES = [
+    "RECOMP_PB_EXEC=1",
+    "RECOMP_VBLANK=1",
+    "RECOMP_PGRAPH_TRAP=1",
+    "RECOMP_AC97_READY=1",
+    "RECOMP_ETH_LINK=0",
+    "RECOMP_DVD_STRUCTURE=1",
+    "RECOMP_USB=1",
+    "RECOMP_TITLE_KEVENTS=1",
+    "RECOMP_DISPATCH_GATE=1",
+    "RECOMP_GUEST_LOCK=1",
+    "RECOMP_CS_MODE=single",
+    "RECOMP_CS_MODE=guest",
+    "RECOMP_HEAP_RECLAIM=1",
+    "RECOMP_EXT_VMA=1",
+    "RECOMP_CONTIG_AVOID_IMAGE=1",
+    "RECOMP_WIN_PLACEHOLDER=1",
+    "RECOMP_CPUID_NO_SIMD=1",
+    "RECOMP_FLIP_PACING=1",
+    "RECOMP_APU_SSL_ADVANCE=1",
+    "RECOMP_ASYNC_IO=1",
+    "RECOMP_IO_APC_DEFER=1",
+    "RECOMP_SKIP_MOVIES=1",
+    # Bundles, tried as one candidate: GPU switches that each show nothing
+    # alone on some titles (no frames until the pushbuffer runs AND vblank or
+    # the one-CPU gate delivers its interrupt), so one at a time never keeps them.
+    "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1",
+    "RECOMP_PB_EXEC=1+RECOMP_DISPATCH_GATE=1",
+    "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1+RECOMP_PGRAPH_TRAP=1+RECOMP_DISPATCH_GATE=1",
+    # D3D waits on an event its GPU interrupt sets: at startup (vblank), and
+    # when the GPU is far behind (a "signal me" software method it patches into
+    # the pushbuffer). The wait only blocks with TITLE_KEVENTS, only ends with
+    # VBLANK and PGRAPH_TRAP raising the interrupt, and the far-behind test
+    # reads the kick latch that only the dma walk writes: each alone shows
+    # nothing or hangs. Seen on a loading screen that never ended; with the
+    # read-callback fix the title reached its main menu.
+    "RECOMP_PB_WALK=dma+RECOMP_TITLE_KEVENTS=1+RECOMP_PGRAPH_TRAP=1+RECOMP_VBLANK=1",
+    "RECOMP_PB_WALK=dma+RECOMP_TITLE_KEVENTS=1+RECOMP_PGRAPH_TRAP=1+RECOMP_VBLANK=1"
+    "+RECOMP_IO_APC_DEFER=1",
+]
+
+# Files come before flips: a loading or black screen can flip thousands of
+# times a second, so a switch that lets the title open five times the files at
+# a few percent fewer flips got further, not less far.
+METRICS = ("alive", "files", "lit", "flips", "threads")
+
+
+def d3d_candidates(xbe):
+    """RECOMP_D3D_DEVICE, both ways, when tools.d3d_wait finds the title's
+    D3D device pointer: every title on the stock D3D library stalls at its
+    first GPU wait without it, and the address differs per title."""
+    if not os.path.isfile(xbe):
+        return []
+    try:
+        from tools.d3d_wait import find_offsets_in_xbe, switch_value
+        found, offs = find_offsets_in_xbe(xbe)
+    except Exception as e:   # no capstone, or not an XBE
+        print("tools.d3d_wait could not read %s (%s): skipping RECOMP_D3D_DEVICE" % (xbe, e))
+        return []
+    if not found:
+        return []
+    dev = "RECOMP_D3D_DEVICE=" + switch_value(found[0][0], offs)
+    print("%s: D3D device pointer found (tools.d3d_wait), tried first" % xbe)
+    # Past its GPU wait a title goes on to create its DirectSound object, which
+    # needs the APU: without RECOMP_AC97_READY the stock DSOUND library is left
+    # with a half-built object and crashes releasing it (seen on two titles in
+    # a row, same registers). So the GPU switches are also tried with it.
+    return [dev, "RECOMP_PB_EXEC=1+" + dev,
+            "RECOMP_PB_EXEC=1+%s+RECOMP_AC97_READY=1" % dev,
+            "RECOMP_PB_EXEC=1+%s+RECOMP_D3D_CAUGHT_UP=1" % dev]
+
+
+def not_in_exe(exe, tries):
+    """The candidates naming a switch the exe never reads. Every switch is a
+    getenv("RECOMP_...") string in the runtime linked into the exe, so an exe
+    built from an older runtime simply lacks the newer names: trying those
+    only costs a run each. An exe with no RECOMP_ string at all (a launcher,
+    a script) is not judged."""
+    try:
+        with open(exe, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    if b"RECOMP_" not in data:
+        return []
+    return [c for c in tries if any(k.encode() not in data for k, _ in pairs(c))]
+
+
+def pairs(item):
+    """[(KEY, VALUE)] of one candidate: KEY=VALUE, or several joined by '+'."""
+    return [tuple(p.split("=", 1)) for p in item.split("+")]
+
+
+def switches(items):
+    """{KEY: VALUE} for a list of candidates; later ones win."""
+    return dict(kv for item in items for kv in pairs(item))
+
+_FILE_OK = re.compile(r"\[FILE\] (.+?) \(disp \d+ opts .*?-> 0x00000000\s*$", re.M)
+_THREAD = re.compile(r"PsCreateSystemThreadEx #(\d+)")
+_FLIPS = re.compile(r"\[GPU\] [\d.]+ fps \((\d+) flips\)")
+_EXIT = re.compile(r"\[EXIT\] (.+?)\s*$|\*\*\* (KeBugCheck(?:Ex)?: code=0x[0-9A-Fa-f]+)", re.M)
+_ACTIVE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(\S.*?)\s*$")
+
+
+def bmp_lit(path, step=8):
+    """Percent of the picture that is not black (every step-th pixel), from
+    an uncompressed 24/32-bit BMP; 0 when there is no picture. A title screen
+    and a black screen can show the same file and frame counts (one title
+    opened the same files either way, and drew its title only with
+    RECOMP_HEAP_RECLAIM)."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read()
+        off, w, h, bpp = (struct.unpack_from("<I", d, 10)[0], struct.unpack_from("<i", d, 18)[0],
+                          abs(struct.unpack_from("<i", d, 22)[0]), struct.unpack_from("<H", d, 28)[0])
+    except (OSError, TypeError, struct.error):
+        return 0
+    if bpp not in (24, 32) or w <= 0 or h <= 0:
+        return 0
+    bpx, row = bpp // 8, (w * (bpp // 8) + 3) & ~3
+    seen = lit = 0
+    for y in range(0, h, step):
+        for x in range(0, w, step):
+            i = off + y * row + x * bpx
+            if i + 3 > len(d):
+                continue
+            seen += 1
+            lit += d[i] > 16 or d[i + 1] > 16 or d[i + 2] > 16
+    return 100 * lit // seen if seen else 0
+
+
+def measure(log_text, alive, crashed):
+    """Progress numbers for one run's log."""
+    return {
+        "alive": int(alive),
+        "flips": max((int(n) for n in _FLIPS.findall(log_text)), default=0),
+        "files": len(set(_FILE_OK.findall(log_text))),
+        "threads": max((int(n) for n in _THREAD.findall(log_text)), default=0),
+        # a bug check is the title giving up, even when the process lives on
+        "crashed": crashed or "[CRASH]" in log_text or "KeBugCheck" in log_text,
+        # the title's own exit, reboot or bug check ([EXIT] HalReturnToFirmware ...)
+        "exit": "".join((_EXIT.findall(log_text) or [("", "")])[-1]),
+    }
+
+
+MIN_GAIN = 0.10   # of the larger of the two values compared
+MIN_ABS = {"flips": 2, "lit": 5}   # a gain must exceed this too: 0 -> 1 flip is 100%, and luck
+
+
+def further(new, best, noise):
+    """True when `new` got further than `best` by more than run-to-run noise.
+
+    Metrics are compared in METRICS order; the first one that differs by more
+    than its noise, and by more than MIN_GAIN of the larger value, decides.
+    A run that did not crash beats one that did, whatever the numbers.
+    """
+    if new["crashed"] != best["crashed"]:
+        return best["crashed"]   # not crashing beats any score that did
+    if best["flips"] > MIN_ABS["flips"] and new["flips"] <= MIN_ABS["flips"]:
+        return False   # more files, but drawing stopped: a regression
+    for key in METRICS:
+        n, b = new.get(key, 0), best.get(key, 0)
+        gain = n - b
+        floor = max(noise.get(key, 0), MIN_GAIN * max(n, b), MIN_ABS.get(key, 0))
+        if abs(gain) > floor:
+            return gain > 0
+    return False
+
+
+def crashed_further(new, best, noise):
+    """True when `new` crashed but only after getting past where `best` stops:
+    more files, threads or flips than the best run, crash or no crash."""
+    if not new["crashed"] or best["crashed"]:
+        return False
+    return further(dict(new, crashed=False, alive=best["alive"]), best, noise)
+
+
+_END = (b"[EXIT]", b"KeBugCheck")   # the title is done, though the process lives on
+
+
+def run_once(cmd, extra_env, secs, log_path, cwd=None):
+    """Run the game up to `secs`; stop it at its first [EXIT] or bug check line,
+    so `alive` is when the title gave up, not when the process got round to
+    closing."""
+    env = dict(os.environ)
+    env.update(extra_env)
+    # A picture says what a frame count cannot (title screen or splash), so
+    # every run leaves its last frame beside its log (with RECOMP_PB_EXEC).
+    shot = os.path.abspath(log_path[:-4] if log_path.endswith(".log") else log_path) + "_frame"
+    env.setdefault("RECOMP_FB_DUMP", shot)
+    start = time.monotonic()
+    code, seen = None, b""
+    with open(log_path, "wb") as log, open(log_path, "rb") as tail:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                env=env, cwd=cwd)
+        while time.monotonic() - start < secs:
+            code = proc.poll()
+            seen = seen[-16:] + tail.read()
+            if code is not None or any(m in seen for m in _END):
+                break
+            time.sleep(0.1)
+        alive = time.monotonic() - start
+        if code is None:
+            proc.kill()
+            proc.wait()
+    crashed = code not in (None, 0)
+    m = measure(read_log(log_path), min(alive, secs), crashed)
+    frames = sorted(glob.glob(glob.escape(shot) + "*.bmp"))
+    for f in frames[:-1]:
+        os.remove(f)          # one picture per run is plenty
+    m["shot"] = frames[-1] if frames else None
+    m["lit"] = bmp_lit(m["shot"])
+    return m
+
+
+def active_switches(env_path):
+    """{KEY: VALUE} already on in recomp.env."""
+    out = {}
+    if env_path and os.path.exists(env_path):
+        for line in read_log(env_path).splitlines():
+            m = _ACTIVE.match(line)
+            if m and not line.lstrip().startswith("#"):
+                out[m.group(1)] = m.group(2)
+    return out
+
+
+def lock(env_path, kept, notes):
+    """Turn kept switches on in recomp.env: uncomment its line, or append."""
+    text = read_log(env_path) if os.path.exists(env_path) else ""
+    lines = text.splitlines()
+    stamp = datetime.date.today().isoformat()
+    for key, value in switches(kept).items():
+        item = next(i for i in kept if (key, value) in pairs(i))
+        note = "# env_probe %s: %s" % (stamp, notes[item])
+        pat = re.compile(r"^\s*#\s*%s\s*=" % re.escape(key))
+        for i, line in enumerate(lines):
+            if pat.match(line):
+                lines[i:i + 1] = [note, "%s=%s" % (key, value)]
+                break
+        else:
+            lines += [note, "%s=%s" % (key, value)]
+    with open(env_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _fmt(m):
+    s = " ".join("%s %d" % (k, m[k]) for k in METRICS)
+    s += " CRASH" if m["crashed"] else ""
+    return s + (" (exit: %s)" % m["exit"] if m["exit"] else "")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", nargs="+", help="the game's exe (and any arguments)")
+    ap.add_argument("--secs", type=float, default=30, help="seconds per run (30)")
+    ap.add_argument("--env", default="recomp.env",
+                    help="the game's recomp.env, read and (with --lock) written")
+    ap.add_argument("--only", default="",
+                    help="comma-separated KEY=VALUE list to try instead of the defaults;"
+                         " A=1+B=1 tries two switches as one candidate")
+    ap.add_argument("--logs", default="env_probe", help="folder for each run's log")
+    ap.add_argument("--lock", action="store_true",
+                    help="write the switches that helped into --env")
+    ap.add_argument("--passes", type=int, default=2,
+                    help="passes over the switches; a pass after the first only"
+                         " retries those tried before the last KEEP (2)")
+    ap.add_argument("--branches", type=int, default=1,
+                    help="candidates that crash after getting further, each"
+                         " tried with the others on top (1; 0 = off)")
+    ap.add_argument("--final-secs", type=float, default=90,
+                    help="one last run with every kept switch, this long, for the"
+                         " picture: many titles reach their menu after --secs (90; 0 = off)")
+    ap.add_argument("--xbe", default=os.path.join("game", "default.xbe"),
+                    help="the title's XBE, read for its D3D device pointer"
+                         " (game/default.xbe)")
+    args = ap.parse_args(argv)
+
+    on = active_switches(args.env)
+    tries = ([c.strip() for c in args.only.split(",") if c.strip()]
+             or d3d_candidates(args.xbe) + CANDIDATES)
+    for c in tries:
+        if not all("=" in p for p in c.split("+")):
+            print("skipped %r: want KEY=VALUE (or KEY=VALUE+KEY=VALUE)" % c)
+    tries = [c for c in tries
+             if all("=" in p for p in c.split("+"))
+             and not all(k in on for k, _ in pairs(c))]
+    if not args.only:
+        missing = not_in_exe(args.cmd[0], tries)
+        if missing:
+            print("skipped %d switch(es) %s does not read (built from an older"
+                  " runtime?): %s" % (len(missing), args.cmd[0], ", ".join(missing)))
+            tries = [c for c in tries if c not in missing]
+    os.makedirs(args.logs, exist_ok=True)
+    print("recomp.env: %s (%d switch(es) already on)" % (args.env, len(on)))
+    print("%d candidate(s), %gs each, plus 2 plain runs and a check of the picks:"
+          " about %d min" % (len(tries), args.secs, (len(tries) + 5) * args.secs // 60 + 1))
+
+    plain = [run_once(args.cmd, {}, args.secs, os.path.join(args.logs, "plain%d.log" % i))
+             for i in (1, 2)]
+    noise = {k: abs(plain[0][k] - plain[1][k]) for k in METRICS}
+    best = max(plain, key=lambda m: tuple(m[k] for k in METRICS))
+    print("plain run:     %s   (run-to-run noise: %s)"
+          % (_fmt(best), ", ".join("%s %d" % (k, noise[k]) for k in METRICS)))
+
+    if best["alive"] < 1:
+        print("NOTE: the game ends within a second (%s). Look at %s first: a switch"
+              " can only help if the title gets past that point."
+              % (best["exit"] or "no [EXIT] line; see the log",
+                 os.path.join(args.logs, "plain1.log")))
+    print("(each switch is tried on top of the ones kept above it)")
+    kept, notes, branches = [], {}, []
+    todo, run_no = list(tries), 0
+    for pass_no in range(1, max(args.passes, 1) + 1):
+        last_keep = -1
+        if pass_no > 1:
+            print("\nPass %d: the switches tried before the last KEEP, again on top of: %s"
+                  % (pass_no, ", ".join(kept)))
+        for idx, item in enumerate(todo):
+            extra = switches(kept + [item])
+            if extra == switches(kept):
+                continue   # a bundle of switches already kept
+            run_no += 1
+            log = os.path.join(args.logs, "%02d_%s.log" % (run_no, re.sub(r"\W", "_", item)))
+            m = run_once(args.cmd, extra, args.secs, log)
+            if further(m, best, noise):
+                gains = ", ".join("%s %+d" % (k, m[k] - best[k]) for k in METRICS
+                                  if m[k] != best[k])
+                notes[item] = gains
+                kept.append(item)
+                best = m
+                last_keep = idx
+                verdict = "KEEP (%s)" % gains
+            elif crashed_further(m, best, noise):
+                if item not in branches:
+                    branches.append(item)
+                verdict = "crashed further on (tried with the others below)"
+            elif m["crashed"] and not best["crashed"]:
+                verdict = "crashed"
+            else:
+                verdict = "no gain"
+            print("%-28s %s   %s" % (item, _fmt(m), verdict))
+        # A switch that did nothing before a later KEEP may help on top of it:
+        # the GPU switches show nothing while the title still fails its media
+        # check, so the ones tried before the last KEEP get one more go.
+        todo = [c for c in todo[:max(last_keep, 0)] if c not in kept]
+        if not todo:
+            break
+
+    for base in branches[:max(args.branches, 0)]:
+        if all(k in switches(kept) for k, _ in pairs(base)):
+            continue   # kept since, on top of something else
+        print("\nOn top of %s (it crashed after getting further):" % base)
+        for item in tries:
+            if item == base or item in kept or len(pairs(item)) > 1:
+                continue   # bundles were tried; the singles cover them here
+            extra = switches(kept + [base, item])
+            if extra == switches(kept + [base]):
+                continue
+            log = os.path.join(args.logs, "branch_%s__%s.log"
+                               % (re.sub(r"\W", "_", base), re.sub(r"\W", "_", item)))
+            m = run_once(args.cmd, extra, args.secs, log)
+            if not m["crashed"] and further(m, best, noise):
+                gains = ", ".join("%s %+d" % (k, m[k] - best[k]) for k in METRICS
+                                  if m[k] != best[k])
+                notes[base] = "with %s: %s" % (item, gains)
+                notes[item] = "with %s: %s" % (base, gains)
+                kept += [base, item]
+                best = m
+                print("  + %-24s %s   KEEP both (%s)" % (item, _fmt(m), gains))
+                break
+            print("  + %-24s %s   %s" % (item, _fmt(m),
+                                         "crashed" if m["crashed"] else "no gain"))
+
+    if len(kept) > 1:
+        print("\nCheck: each kept switch left out once")
+        for item in list(kept):
+            rest = [c for c in kept if c != item]
+            log = os.path.join(args.logs, "check_without_%s.log" % re.sub(r"\W", "_", item))
+            m = run_once(args.cmd, switches(rest), args.secs, log)
+            if further(best, m, noise):
+                verdict = "needed"
+            else:
+                kept.remove(item)
+                verdict = "DROP (no worse without it)"
+            print("without %-20s %s   %s" % (item, _fmt(m), verdict))
+
+    print()
+    if not kept:
+        print("No switch got the game further. recomp.env unchanged.")
+        return 0
+    print("Helped: %s" % ", ".join(kept))
+    if args.final_secs > args.secs:
+        # The picks are judged in --secs runs, but a title often shows its menu
+        # only after its intro (one reached it at 45 s with 30 s runs, so the
+        # saved frame was a blank loading screen). One longer run with them all
+        # gives the picture that says how far the title really gets.
+        m = run_once(args.cmd, switches(kept), args.final_secs,
+                     os.path.join(args.logs, "final.log"))
+        print("final run, %gs: %s" % (args.final_secs, _fmt(m)))
+        if m.get("shot"):
+            best = m
+    if best.get("shot"):
+        pic = os.path.join(args.logs, "best_frame.bmp")
+        shutil.copyfile(best["shot"], pic)
+        print("Last frame of the best run: %s (is it the title screen?)" % pic)
+    if args.lock:
+        lock(args.env, kept, notes)
+        print("Locked into %s." % args.env)
+    else:
+        print("Run again with --lock to write them into %s." % args.env)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
