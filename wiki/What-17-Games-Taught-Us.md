@@ -2,7 +2,7 @@
 
 > **Level:** Beginner to Intermediate · **Read:** 10 min · New words? See the [[Glossary]].
 
-**We took 17 retail Xbox games from a fresh `default.xbe` towards their title screen, using only the toolkit.** 10 reached a title screen or menu. This page is what we learned, so your first game goes faster.
+**We took 17 retail Xbox games from a fresh `default.xbe` towards their title screen, using only the toolkit.** 11 reached a title screen or menu. This page is what we learned, so your first game goes faster.
 
 Games are named only as examples. Every fix below is generic: it can hit any game, and every switch is off unless you turn it on.
 
@@ -18,8 +18,7 @@ Games are named only as examples. Every fix below is generic: it can hit any gam
 
 | Result | Count | Examples |
 |---|---|---|
-| Title screen or menu | 10 | Backyard Wrestling 1 and 2, 50 Cent: Bulletproof, Constantine, Fallout: Brotherhood of Steel, Van Helsing, Marvel Nemesis, Red Dead Revolver, Wreckless, True Crime: NYC |
-| Splash or legal screen only | 1 | X-Men Legends |
+| Title screen or menu | 11 | Backyard Wrestling 1 and 2, 50 Cent: Bulletproof, Constantine, Fallout: Brotherhood of Steel, Van Helsing, Marvel Nemesis, Red Dead Revolver, Wreckless, True Crime: NYC, X-Men Legends |
 | Stuck before a useful picture | 6 | Burnout 3, Halo, Hulk, 3 Lord of the Rings games |
 
 Two games (Wreckless, Van Helsing) were proven again from a clean SDK checkout and a brand-new project, with no hand edits.
@@ -78,6 +77,7 @@ A game that runs but never draws is usually stuck in D3D's "wait for the GPU" lo
 
 - `tools.d3d_wait` reads the device address from the XBE. No disassembler needed.
 - Some games keep the two fields 4 bytes later. `d3d_wait` spots that and prints the offset form for you.
+- A game can have more than one global that waits like the device. The busiest is not always the right one. `d3d_wait` puts first the one whose code sends the GPU's semaphore-release command, which is the real device.
 
 ### 3. Fix one thing, the next thing shows
 
@@ -124,7 +124,7 @@ Want to help? These are open. Each is a symptom any game might show.
 
 | Symptom | What we know so far |
 |---|---|
-| Waits for room in the command buffer after its splash | D3D waits on a GPU semaphore that the GPU model never releases |
+| Menu shows, but its button labels are not drawn | Text drawing; not traced yet |
 | Black after the intro movie, game still running | The renderer skips many GPU command kinds this game uses |
 | Spins on a GPU flush with a zeroed device pointer | D3D's device pointer is 0 when the wait starts |
 | Loader waits on an event nothing sets | No switch moves it yet |
