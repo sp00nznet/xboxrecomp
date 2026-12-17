@@ -213,6 +213,62 @@ static int wait_log_on(void)
     return on;
 }
 
+/* The waits in progress right now, one slot each. A wait that never ends
+ * never reaches wait_log, so a thread blocked forever would be invisible;
+ * the watchdog prints these instead (xbox_WaitLogDumpBlocked). A slot is
+ * freed when its wait returns, so threads that come and go never fill it. */
+#define WAIT_SLOTS 64
+static struct {
+    volatile LONG tid;
+    const char *who;
+    HANDLE h;
+    DWORD ms;
+    ULONGLONG t0;
+} g_wait_slot[WAIT_SLOTS];
+
+static int wait_begin(const char *who, HANDLE h, DWORD ms, ULONGLONG t0)
+{
+    LONG tid = (LONG)GetCurrentThreadId();
+    int i;
+    for (i = 0; i < WAIT_SLOTS; i++)
+        if (InterlockedCompareExchange(&g_wait_slot[i].tid, tid, 0) == 0) {
+            g_wait_slot[i].who = who;
+            g_wait_slot[i].h = h;
+            g_wait_slot[i].ms = ms;
+            g_wait_slot[i].t0 = t0;
+            return i;
+        }
+    return -1;   /* more waits than slots: that wait just is not listed */
+}
+
+static void wait_end(int slot)
+{
+    if (slot >= 0) {
+        g_wait_slot[slot].t0 = 0;
+        InterlockedExchange(&g_wait_slot[slot].tid, 0);
+    }
+}
+
+void xbox_WaitLogDumpBlocked(void)
+{
+    ULONGLONG now = GetTickCount64();
+    int i, n = 0;
+    if (!wait_log_on())
+        return;
+    for (i = 0; i < WAIT_SLOTS; i++) {
+        ULONGLONG t0 = g_wait_slot[i].t0;
+        if (!g_wait_slot[i].tid || !t0 || now - t0 < 500)
+            continue;
+        fprintf(stderr, "  [WAIT] still blocked: %s tid=%lu handle=%p timeout=%lu ms for %llu ms\n",
+                g_wait_slot[i].who, (unsigned long)g_wait_slot[i].tid,
+                (void *)g_wait_slot[i].h, (unsigned long)g_wait_slot[i].ms,
+                (unsigned long long)(now - t0));
+        n++;
+    }
+    if (!n)
+        fprintf(stderr, "  [WAIT] no thread blocked in a wait for 500 ms or more\n");
+}
+
 static void wait_log(const char *who, HANDLE h, DWORD ms, DWORD result,
                      ULONGLONG t0)
 {
@@ -231,7 +287,9 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObject(
 {
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
+    int slot = t0 ? wait_begin("NtWaitForSingleObject", Handle, ms, t0) : -1;
     DWORD result = WaitForSingleObjectEx(Handle, ms, Alertable);
+    wait_end(slot);
     if (wait_log_on())
         wait_log("NtWaitForSingleObject", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
@@ -254,7 +312,9 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
     (void)WaitMode;
 
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
+    int slot = t0 ? wait_begin("NtWaitForSingleObjectEx", Handle, ms, t0) : -1;
     result = WaitForSingleObjectEx(Handle, ms, Alertable);
+    wait_end(slot);
     if (wait_log_on())
         wait_log("NtWaitForSingleObjectEx", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
@@ -274,7 +334,14 @@ NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsEx(
     /* WaitType: 0 = WaitAll, 1 = WaitAny (matches NT definitions) */
     bWaitAll = (WaitType == 0) ? TRUE : FALSE;
 
-    result = WaitForMultipleObjectsEx(Count, Handles, bWaitAll, ms, Alertable);
+    {
+        ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
+        int slot = t0 && Count ? wait_begin(bWaitAll ? "NtWaitForMultipleObjectsEx(all)"
+                                                     : "NtWaitForMultipleObjectsEx(any)",
+                                            Handles[0], ms, t0) : -1;
+        result = WaitForMultipleObjectsEx(Count, Handles, bWaitAll, ms, Alertable);
+        wait_end(slot);
+    }
     return xbox_wait_result_to_ntstatus(result, Count);
 }
 
@@ -302,7 +369,9 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
     HANDLE hObject = (HANDLE)Object;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
+    int slot = t0 ? wait_begin("KeWaitForSingleObject", hObject, ms, t0) : -1;
     DWORD result = WaitForSingleObjectEx(hObject, ms, Alertable);
+    wait_end(slot);
     if (wait_log_on())
         wait_log("KeWaitForSingleObject", hObject, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
@@ -326,8 +395,13 @@ NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
 
     /* Objects[] is an array of PVOID which we treat as HANDLE[] */
+    ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
+    int slot = t0 && Count ? wait_begin(bWaitAll ? "KeWaitForMultipleObjects(all)"
+                                                 : "KeWaitForMultipleObjects(any)",
+                                        ((HANDLE *)Objects)[0], ms, t0) : -1;
     DWORD result = WaitForMultipleObjectsEx(Count, (HANDLE*)Objects,
                                             bWaitAll, ms, Alertable);
+    wait_end(slot);
     return xbox_wait_result_to_ntstatus(result, Count);
 }
 
