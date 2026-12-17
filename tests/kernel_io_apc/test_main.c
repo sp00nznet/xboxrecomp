@@ -3,8 +3,9 @@
  *
  * ReadFileEx hands NtReadFile an APC routine. On hardware it runs in the
  * thread's next alertable wait, which then returns STATUS_USER_APC. The
- * runtime runs it inline by default; xbox_SetDeferredIoApc(1) gives the
- * hardware behaviour, which Fallout: Brotherhood of Steel's streamer needs.
+ * runtime runs it inline by default; xbox_SetDeferredIoApc(1), or
+ * RECOMP_IO_APC_DEFER=1 without a code change, gives the hardware
+ * behaviour, which Fallout: Brotherhood of Steel's streamer needs.
  *
  * Both paths are driven the way a title drives them: through the thunk
  * table, with a buffer standing in for guest memory, as tests/kernel_bridge
@@ -18,6 +19,7 @@
  *   - deferred: the routine has not run when NtReadFile returns; an alertable
  *     user-mode NtWaitForSingleObjectEx runs it and returns STATUS_USER_APC;
  *     esp is exact after both calls.
+ *   - RECOMP_IO_APC_DEFER=1 defers it the same way with the call undone.
  */
 #include "kernel.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS */
@@ -201,6 +203,26 @@ int main(void)
              g_esp, STACK_VA + 4 + 16);
     check(g_esp == STACK_VA + 4 + 16,
           "deferred: esp is exactly past the wait's arguments", detail);
+
+    /* The switch, with the call undone. */
+    xbox_SetDeferredIoApc(0);
+#ifdef _WIN32
+    _putenv("RECOMP_IO_APC_DEFER=1");
+#else
+    setenv("RECOMP_IO_APC_DEFER", "1", 1);
+#endif
+    apc_runs = 0;
+    read_with_apc(h);
+    check(apc_runs == 0, "RECOMP_IO_APC_DEFER=1: the APC waits for the next wait",
+          NULL);
+    {
+        uint32_t args[4] = { h, 1, 1, TIMEOUT_VA };
+        memset(mem + TIMEOUT_VA, 0, 8);
+        call(2, args, 4);
+    }
+    snprintf(detail, sizeof detail, "status 0x%08X, runs %d", g_eax, apc_runs);
+    check(g_eax == 0xC0u && apc_runs == 1,
+          "RECOMP_IO_APC_DEFER=1: the alertable wait runs it", detail);
 
 done:
     DeleteFileA(file);

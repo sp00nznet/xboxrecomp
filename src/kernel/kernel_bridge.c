@@ -469,6 +469,18 @@ static RECOMP_TLS int g_io_apc_count = 0;
 
 void xbox_SetDeferredIoApc(int on) { g_defer_io_apc = on; }
 
+/* The same, from the switch file: RECOMP_IO_APC_DEFER=1 defers I/O completion
+ * APCs to the issuing thread's next alertable wait without a code change, so
+ * env_probe can find the titles that need it. */
+static int io_apc_deferred(void)
+{
+    const char *v;
+    if (g_defer_io_apc)
+        return 1;
+    v = getenv("RECOMP_IO_APC_DEFER");   /* per completion: cheap next to the read */
+    return v && *v && *v != '0';
+}
+
 static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode);
 
 struct bridge_thread_start {
@@ -4508,7 +4520,8 @@ static void bridge_NtOpenFile(void)
  * and asserts "setup for new cache file failed (#0)".
  *
  * ponytail: by default the APC runs inline here rather than at the next
- * alertable wait (xbox_SetDeferredIoApc(1) defers it, as the hardware does).
+ * alertable wait (xbox_SetDeferredIoApc(1) or RECOMP_IO_APC_DEFER=1 defers it,
+ * as the hardware does).
  * The data really is ready by then, so the observable result matches; a title
  * that depends on the APC *not* having run yet would notice, and Fallout:
  * Brotherhood of Steel does (see bridge_run_io_apcs). Deferral made no
@@ -4570,7 +4583,7 @@ static void bridge_complete_file_io(uint32_t event_token, uint32_t apc_routine,
         if (ev) SetEvent(ev);
     }
     if (apc_routine) {
-        if (g_defer_io_apc && g_io_apc_count < IO_APC_QUEUE) {
+        if (io_apc_deferred() && g_io_apc_count < IO_APC_QUEUE) {
             uint32_t *q = g_io_apc[g_io_apc_count++];
             q[0] = apc_routine; q[1] = apc_context; q[2] = iostatus;
         } else {
