@@ -6,7 +6,8 @@
  *
  *   (unset), 0, off  off
  *   1, generic       Raw Input HID joystick/gamepad fallback
- *   steam2026        Steam Controller 2026 vendor reports (VID 0x28DE)
+ *   triton           Steam Controller 2026 vendor reports (codename
+ *                    Triton, VID 0x28DE)
  *   all              every profile
  *
  * A new controller is one row in hid_vendor_profiles[] (hid_profiles.c):
@@ -24,7 +25,7 @@ extern "C" {
 #endif
 
 #define HID_PROFILE_GENERIC   0x1u
-#define HID_PROFILE_STEAM2026 0x2u
+#define HID_PROFILE_TRITON 0x2u
 
 typedef struct HidVendorProfile {
     const char *name;               /* RECOMP_HID token */
@@ -46,7 +47,7 @@ extern const int hid_vendor_profile_count;
  * stderr and ignored. NULL, "", "0" and "off" give 0. */
 unsigned hid_profiles_parse(const char *env);
 
-int hid_decode_steam2026(const unsigned char *report, unsigned len,
+int hid_decode_triton(const unsigned char *report, unsigned len,
                          XBOX_INPUT_STATE *out);
 
 #ifdef __cplusplus

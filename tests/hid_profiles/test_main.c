@@ -19,17 +19,17 @@ static int g_fail, g_checks;
                    printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 #define G HID_PROFILE_GENERIC
-#define S HID_PROFILE_STEAM2026
+#define S HID_PROFILE_TRITON
 
 static void parse_cases(void)
 {
     static const struct { const char *env; unsigned want; } c[] = {
         { NULL, 0 }, { "", 0 }, { "0", 0 }, { "off", 0 }, { "OFF,0", 0 },
         { "1", G }, { "generic", G }, { "GENERIC", G },
-        { "steam2026", S }, { "Steam2026", S },
-        { "1,steam2026", G | S }, { " steam2026 , generic ", G | S },
+        { "triton", S }, { "Triton", S },
+        { "1,triton", G | S }, { " triton , generic ", G | S },
         { "all", G | S },
-        { "bogus", 0 }, { "bogus,steam2026", S }, { ",,", 0 },
+        { "bogus", 0 }, { "bogus,triton", S }, { ",,", 0 },
     };
     size_t i;
     for (i = 0; i < sizeof c / sizeof c[0]; i++) {
@@ -47,18 +47,18 @@ static void table(void)
         CHECK(p->name && p->decode && p->frame > 0 && p->npids > 0,
               "profile %d is incomplete", i);
         CHECK(p->bit != G, "profile %s reuses the generic bit", p->name);
-        if (strcmp(p->name, "steam2026") == 0) {
+        if (strcmp(p->name, "triton") == 0) {
             int pids = 0;
             found = 1;
-            CHECK(p->vid == 0x28DE, "steam2026 vid 0x%04X", p->vid);
+            CHECK(p->vid == 0x28DE, "triton vid 0x%04X", p->vid);
             for (k = 0; k < p->npids; k++)
                 pids |= p->pids[k] == 0x1302 ? 1 : p->pids[k] == 0x1303 ? 2
                       : p->pids[k] == 0x1304 ? 4 : 0;
-            CHECK(pids == 7, "steam2026 must list PIDs 1302/1303/1304");
-            CHECK(p->frame == 54, "steam2026 frame %u", p->frame);
+            CHECK(pids == 7, "triton must list PIDs 1302/1303/1304");
+            CHECK(p->frame == 54, "triton frame %u", p->frame);
         }
     }
-    CHECK(found, "steam2026 profile missing");
+    CHECK(found, "triton profile missing");
 }
 
 static void put16(unsigned char *p, unsigned v)
@@ -67,7 +67,7 @@ static void put16(unsigned char *p, unsigned v)
     p[1] = (unsigned char)(v >> 8);
 }
 
-static void steam2026_decode(void)
+static void triton_decode(void)
 {
     unsigned char r[54];
     XBOX_INPUT_STATE st;
@@ -86,7 +86,7 @@ static void steam2026_decode(void)
     put16(r + 16, 32767);
 
     memset(&st, 0, sizeof st);
-    CHECK(hid_decode_steam2026(r, sizeof r, &st) == 1, "0x42 not decoded");
+    CHECK(hid_decode_triton(r, sizeof r, &st) == 1, "0x42 not decoded");
     CHECK(g->bAnalogButtons[XBOX_BUTTON_A] == 255, "A");
     CHECK(g->bAnalogButtons[XBOX_BUTTON_B] == 0, "B should be up");
     CHECK(g->bAnalogButtons[XBOX_BUTTON_BLACK] == 255, "left bumper = Black");
@@ -107,7 +107,7 @@ static void steam2026_decode(void)
     put16(r + 4, 0);
     put16(r + 8, 16384);
     memset(&st, 0, sizeof st);
-    CHECK(hid_decode_steam2026(r, sizeof r, &st) == 1, "0x42 not decoded");
+    CHECK(hid_decode_triton(r, sizeof r, &st) == 1, "0x42 not decoded");
     CHECK(g->bAnalogButtons[XBOX_BUTTON_WHITE] == 255, "right bumper = White");
     CHECK(g->bAnalogButtons[XBOX_BUTTON_BLACK] == 0, "Black should be up");
     CHECK(g->bAnalogButtons[XBOX_BUTTON_RTRIGGER] == 128, "RT half %u",
@@ -115,18 +115,18 @@ static void steam2026_decode(void)
 
     r[0] = 0x45;
     memset(&st, 0, sizeof st);
-    CHECK(hid_decode_steam2026(r, sizeof r, &st) == 1, "0x45 shares the layout");
+    CHECK(hid_decode_triton(r, sizeof r, &st) == 1, "0x45 shares the layout");
     r[0] = 0x43;
-    CHECK(hid_decode_steam2026(r, sizeof r, &st) == 0, "0x43 is not a pad report");
+    CHECK(hid_decode_triton(r, sizeof r, &st) == 0, "0x43 is not a pad report");
     r[0] = 0x42;
-    CHECK(hid_decode_steam2026(r, 17, &st) == 0, "short report accepted");
+    CHECK(hid_decode_triton(r, 17, &st) == 0, "short report accepted");
 }
 
 int main(void)
 {
     parse_cases();
     table();
-    steam2026_decode();
+    triton_decode();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;
 }

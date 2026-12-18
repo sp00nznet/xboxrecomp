@@ -217,12 +217,12 @@ only fills in when XInput reports no device.
 | Profile | Reads |
 |---|---|
 | `generic` (or `1`) | Generic Desktop joysticks, gamepads and multi-axis controllers through Raw Input and the HID parser |
-| `steam2026` | Steam Controller 2026 vendor reports (Triton family, `VID 0x28DE`, PIDs `0x1302` wired, `0x1303` BLE, `0x1304` puck), when Steam Input is not giving a virtual Xbox pad |
+| `triton` | Steam Controller 2026 vendor reports (codename Triton, `VID 0x28DE`, PIDs `0x1302` wired, `0x1303` BLE, `0x1304` puck), when Steam Input is not giving a virtual Xbox pad |
 | `all` | Every profile above |
 
 Each profile is opt-in. `RECOMP_HID=1` is the generic profile alone and
-does not open vendor devices; `RECOMP_HID=steam2026` does not start the
-Raw Input listener. Name both to get both: `RECOMP_HID=generic,steam2026`.
+does not open vendor devices; `RECOMP_HID=triton` does not start the
+Raw Input listener. Name both to get both: `RECOMP_HID=generic,triton`.
 
 **Adding a controller** is one row in `hid_vendor_profiles[]`
 (`hid_profiles.c`): its `RECOMP_HID` name, a new `HID_PROFILE_*` bit, the USB
@@ -256,7 +256,7 @@ Triggers scale to 0..255. Paddles, touchpads, grip and the Steam/QAM buttons
 are not mapped.
 
 The reader logs `[HID] vendor path`, `[HID] vendor opened`, the first raw
-reports, and a `[HID] vendor state (steam2026)` line whenever a button or
+reports, and a `[HID] vendor state (triton)` line whenever a button or
 trigger changes.
 
 ## Bindings, remapping and deadzones

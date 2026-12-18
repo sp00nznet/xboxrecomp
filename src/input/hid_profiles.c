@@ -11,14 +11,14 @@
 /* ---- Steam Controller 2026 (Triton family) ----------------------------- */
 
 /* 0x1302 wired, 0x1303 Bluetooth LE, 0x1304 wireless puck. */
-static const unsigned short steam2026_pids[] = { 0x1302, 0x1303, 0x1304 };
+static const unsigned short triton_pids[] = { 0x1302, 0x1303, 0x1304 };
 
 static unsigned le16(const unsigned char *p)
 {
     return (unsigned)p[0] | ((unsigned)p[1] << 8);
 }
 
-static BYTE steam2026_trigger(unsigned raw)
+static BYTE triton_trigger(unsigned raw)
 {
     if (raw > 32767u)
         raw = 32767u;
@@ -29,7 +29,7 @@ static BYTE steam2026_trigger(unsigned raw)
  * 2..5, triggers 6..7 and 8..9 (0..32767), sticks 10..17 (signed, Y
  * positive up, as on the Xbox pad). Paddles, touchpads, grip and the
  * Steam/QAM buttons are not mapped. */
-int hid_decode_steam2026(const unsigned char *r, unsigned len,
+int hid_decode_triton(const unsigned char *r, unsigned len,
                          XBOX_INPUT_STATE *out)
 {
     unsigned long btn;
@@ -42,8 +42,8 @@ int hid_decode_steam2026(const unsigned char *r, unsigned len,
 
     g = &out->Gamepad;
     btn = (unsigned long)le16(r + 2) | ((unsigned long)le16(r + 4) << 16);
-    g->bAnalogButtons[XBOX_BUTTON_LTRIGGER] = steam2026_trigger(le16(r + 6));
-    g->bAnalogButtons[XBOX_BUTTON_RTRIGGER] = steam2026_trigger(le16(r + 8));
+    g->bAnalogButtons[XBOX_BUTTON_LTRIGGER] = triton_trigger(le16(r + 6));
+    g->bAnalogButtons[XBOX_BUTTON_RTRIGGER] = triton_trigger(le16(r + 8));
     g->sThumbLX = (SHORT)le16(r + 10);
     g->sThumbLY = (SHORT)le16(r + 12);
     g->sThumbRX = (SHORT)le16(r + 14);
@@ -70,9 +70,9 @@ int hid_decode_steam2026(const unsigned char *r, unsigned len,
 /* ---- the profile table: add a controller here --------------------------- */
 
 const HidVendorProfile hid_vendor_profiles[] = {
-    { "steam2026", HID_PROFILE_STEAM2026, 0x28DE, steam2026_pids,
-      (int)(sizeof steam2026_pids / sizeof steam2026_pids[0]), 54,
-      hid_decode_steam2026 },
+    { "triton", HID_PROFILE_TRITON, 0x28DE, triton_pids,
+      (int)(sizeof triton_pids / sizeof triton_pids[0]), 54,
+      hid_decode_triton },
 };
 const int hid_vendor_profile_count =
     (int)(sizeof hid_vendor_profiles / sizeof hid_vendor_profiles[0]);

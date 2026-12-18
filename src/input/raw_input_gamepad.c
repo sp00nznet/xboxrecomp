@@ -7,7 +7,7 @@
  * This covers controllers that XInput does not enumerate (RECOMP_HID=generic).
  *
  * Controllers that send vendor-defined reports instead are read through
- * their profile in hid_profiles.c (RECOMP_HID=steam2026, ...): the device
+ * their profile in hid_profiles.c (RECOMP_HID=triton, ...): the device
  * is opened by USB VID/PID and its reports go through the profile's
  * decoder. Each profile is opt-in; see hid_profiles.h.
  */
