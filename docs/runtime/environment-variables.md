@@ -166,6 +166,7 @@ See [xbox_input](../../src/input/README.md).
 
 | Variable | Default | What it does | Where |
 |---|---|---|---|
+| `RECOMP_HID=<profiles>` | off | Windows only. Comma-separated controller profiles for port 0 when XInput has no pad. `1` or `generic`: Raw Input HID joysticks and gamepads. `steam2026`: Steam Controller 2026 vendor reports (`VID 0x28DE`, PIDs `0x1302`/`0x1303`/`0x1304`). `all`: every profile. Each profile is opt-in: `1` never turns on a vendor profile. Unknown names are logged and ignored. See [xbox_input](../../src/input/README.md). | `hid_profiles.c`, `raw_input_gamepad.c`, `xinput_device.c` |
 | `RECOMP_KEYBOARD` | off | Keyboard acts as a controller. | `keyboard.c`, `usb_gamepad.c` |
 | `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. | `mkb_input.c` |
 | `RECOMP_KEY_TRACE` | off | Prints the first 40 key-downs. | `keyboard_sdl.c`, `fb_present.c` |
