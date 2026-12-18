@@ -104,5 +104,5 @@ Get `<va>` with `py -3 -m tools.d3d_wait game\default.xbe`. `env_probe` finds th
 
 | Variable | What it does |
 |---|---|
-| `RECOMP_HID=<profiles>` | Windows. Reads controllers XInput cannot see. A list of profiles, each off until you name it: `generic` (or `1`) for plain USB gamepads, `steam2026` for the 2026 Steam Controller without Steam Input, `all` for every profile. Example: `RECOMP_HID=generic,steam2026` |
+| `RECOMP_HID=<profiles>` | Windows. Reads controllers XInput cannot see. A list of profiles, each off until you name it: `generic` (or `1`) for plain USB gamepads, `triton` for the Steam Controller 2026 (codename Triton) without Steam Input, `all` for every profile. Example: `RECOMP_HID=generic,triton` |
 | `RECOMP_KEYBOARD=1` | Keyboard acts as controller 1 |
