@@ -71,6 +71,16 @@ static unsigned hid_profile_mask(void)
     static unsigned mask;
     if (!InterlockedCompareExchange(&parsed, 0, 0)) {
         mask = hid_profiles_parse(getenv("RECOMP_HID"));
+        if (mask) {
+            int i;
+            fprintf(stderr, "  [HID] RECOMP_HID profiles:%s",
+                    (mask & HID_PROFILE_GENERIC) ? " generic" : "");
+            for (i = 0; i < hid_vendor_profile_count; i++)
+                if (mask & hid_vendor_profiles[i].bit)
+                    fprintf(stderr, " %s", hid_vendor_profiles[i].name);
+            fprintf(stderr, "\n");
+            fflush(stderr);
+        }
         InterlockedExchange(&parsed, 1);
     }
     return mask;

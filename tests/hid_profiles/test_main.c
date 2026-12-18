@@ -24,7 +24,7 @@ static int g_fail, g_checks;
 static void parse_cases(void)
 {
     static const struct { const char *env; unsigned want; } c[] = {
-        { NULL, 0 }, { "", 0 }, { "0", 0 },
+        { NULL, 0 }, { "", 0 }, { "0", 0 }, { "off", 0 }, { "OFF,0", 0 },
         { "1", G }, { "generic", G }, { "GENERIC", G },
         { "steam2026", S }, { "Steam2026", S },
         { "1,steam2026", G | S }, { " steam2026 , generic ", G | S },

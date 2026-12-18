@@ -112,7 +112,7 @@ unsigned hid_profiles_parse(const char *env)
         n = (size_t)(p - t);
         while (n && (t[n - 1] == ' ' || t[n - 1] == '\t'))
             n--;
-        if (!n || token_is(t, n, "0"))
+        if (!n || token_is(t, n, "0") || token_is(t, n, "off"))
             continue;
 
         if (token_is(t, n, "1") || token_is(t, n, "generic")) {

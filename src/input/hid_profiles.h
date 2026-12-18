@@ -4,10 +4,10 @@
  * RECOMP_HID is a comma-separated list of controller profiles. Each profile
  * is opt-in, so naming one never changes how another is read:
  *
- *   (unset), 0       off
+ *   (unset), 0, off  off
  *   1, generic       Raw Input HID joystick/gamepad fallback
  *   steam2026        Steam Controller 2026 vendor reports (VID 0x28DE)
- *   all              every profile below
+ *   all              every profile
  *
  * A new controller is one row in hid_vendor_profiles[] (hid_profiles.c):
  * its RECOMP_HID name, USB VID/PIDs and a report decoder. No Windows
@@ -43,7 +43,7 @@ extern const HidVendorProfile hid_vendor_profiles[];
 extern const int hid_vendor_profile_count;
 
 /* RECOMP_HID text to a HID_PROFILE_* mask. Unknown names are reported on
- * stderr and ignored. NULL, "" and "0" give 0 (off). */
+ * stderr and ignored. NULL, "", "0" and "off" give 0. */
 unsigned hid_profiles_parse(const char *env);
 
 int hid_decode_steam2026(const unsigned char *report, unsigned len,
