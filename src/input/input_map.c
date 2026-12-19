@@ -298,7 +298,7 @@ void xbox_InputMap_PadMapDefaults(InputPadMap *m)
         INPUT_SRC_START, INPUT_SRC_BACK,
         INPUT_SRC_LEFT_STICK_CLICK, INPUT_SRC_RIGHT_STICK_CLICK,
         INPUT_SRC_SOUTH, INPUT_SRC_EAST, INPUT_SRC_WEST, INPUT_SRC_NORTH,
-        INPUT_SRC_LEFT_SHOULDER, INPUT_SRC_RIGHT_SHOULDER,
+        INPUT_SRC_RIGHT_SHOULDER, INPUT_SRC_LEFT_SHOULDER,  /* Black, White: White is on the left */
         INPUT_SRC_LEFT_TRIGGER, INPUT_SRC_RIGHT_TRIGGER,
     };
     memcpy(m->source, identity, sizeof(identity));

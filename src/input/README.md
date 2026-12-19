@@ -231,10 +231,10 @@ player choose their controls, on the same key table as the keyboard map above:
   physical stick or none. `InputRaw.src[]` is 0..32767 (a button is 0 or
   32767; missing and negative read as 0); sticks are signed with Y positive
   upwards. Face buttons and shoulders come out as 0/255, triggers keep their
-  travel. `xbox_InputMap_PadMapDefaults` is the identity (shoulders as Black
-  and White, as `xinput_device.c` maps them) with 15% stick deadzones, a 5%
-  trigger threshold and a 50% press threshold; it is an initializer, applied
-  only by a port that calls it.
+  travel. `xbox_InputMap_PadMapDefaults` is the identity (White on the left
+  shoulder and Black on the right, as `xinput_device.c` maps them) with 15%
+  stick deadzones, a 5% trigger threshold and a 50% press threshold; it is an
+  initializer, applied only by a port that calls it.
 - **Deadzones.** `xbox_InputMap_ApplyStick` is radial: inside the deadzone the
   stick is centred, beyond it the range is stretched so full deflection stays
   full and the direction is kept. `xbox_InputMap_ApplyTrigger` zeroes a
