@@ -367,6 +367,16 @@ static struct {
     uint32_t batches_ffp;
 } s_gpu;
 
+/* Where the executor's time went since the last periodic report, in host
+ * nanoseconds: draws, and inside them the vertex transform and the pixel runs
+ * (on the executor alone, or shared with the raster workers); clears. What is
+ * left of the wall time is walking the pushbuffer, waiting for the title and
+ * flipping. A clock read per batch stage, never per pixel. */
+static struct {
+    uint64_t draw, vertex, px_serial, px_pooled, clear, since;
+    uint32_t serial_runs, pooled_runs;
+} s_gpu_time;
+
 /* The last value written to every Kelvin method, as the GPU's register file
  * would hold it. State the executor does not model explicitly (lights,
  * material colours, cull and clip state handed to a back end) is read from
@@ -3274,7 +3284,20 @@ static void xf_queue_flush(void)
         return;
     for (i = 0; i < s_xfq_n; i++)
         s_xfq_tris[i] = s_xfq[i].t;
-    xf_rows_parallel(s_xfq_tris, s_xfq_n, s_xfq_px, &cnt);
+    {
+        /* The same test xf_rows_parallel makes. */
+        int pooled = s_xfq_px >= NV_RASTER_MT_MIN_PIXELS && raster_pool_size() > 1;
+        uint64_t t0 = xbox_HostNowNs();
+        xf_rows_parallel(s_xfq_tris, s_xfq_n, s_xfq_px, &cnt);
+        t0 = xbox_HostNowNs() - t0;
+        if (pooled) {
+            s_gpu_time.px_pooled += t0;
+            s_gpu_time.pooled_runs++;
+        } else {
+            s_gpu_time.px_serial += t0;
+            s_gpu_time.serial_runs++;
+        }
+    }
     s_gpu.xf_depth_fail += cnt.depth_fail;
     s_gpu.xf_pixels += cnt.pixels;
     s_gpu.zpass_count += cnt.zpass;
@@ -3612,12 +3635,15 @@ static void xf_set_viewport(void)
 static void raster_batch_program(void)
 {
     uint32_t i, n = s_gpu.idx_count;
+    uint64_t t0;
 
     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
         return;
+    t0 = xbox_HostNowNs();
     for (i = 0; i < n; i++)
         if (!transform_vertex(s_gpu.idx[i], &s_xf[i]))
             return;                                    /* no program loaded */
+    s_gpu_time.vertex += xbox_HostNowNs() - t0;
     xf_set_viewport();
     {
         const VertexAttr *tc = texcoord_attr();
@@ -3936,8 +3962,9 @@ static void draw_primitive(void)
 
     {
         uint32_t t0 = s_gpu.tris_drawn;
-        uint64_t p0 = s_gpu.pixels;
+        uint64_t p0 = s_gpu.pixels, ns = xbox_HostNowNs();
         raster_batch();
+        s_gpu_time.draw += xbox_HostNowNs() - ns;
         if (s_ftrace == 2) {
             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
@@ -4454,6 +4481,43 @@ static void flip_hold_report(void)
     h->held_ns = 0;
 }
 
+/* The time line of the periodic [GPU] report (see s_gpu_time), then reset.
+ * "draws" holds vertices, pixels and the rest of a batch (clipping, triangle
+ * setup, screen-space batches); "other" is the wall time outside draws and
+ * clears. A draw-bound executor shows other near 0; a title the executor is
+ * waiting on shows it near the wall time. */
+static void gpu_time_report(void)
+{
+    uint64_t now = xbox_HostNowNs();
+
+    if (s_gpu_time.since && now > s_gpu_time.since) {
+        uint64_t wall = now - s_gpu_time.since;
+        uint64_t px = s_gpu_time.px_serial + s_gpu_time.px_pooled;
+        uint64_t busy = s_gpu_time.draw + s_gpu_time.clear;
+        uint64_t rest = s_gpu_time.draw > s_gpu_time.vertex + px
+                      ? s_gpu_time.draw - s_gpu_time.vertex - px : 0;
+        fprintf(stderr, "[GPU] time %.0f ms: draws %.0f (vertices %.0f, pixels"
+                        " %.0f on the executor in %u runs + %.0f pooled in %u,"
+                        " rest %.0f), clears %.0f, other %.0f\n",
+                wall / 1e6, s_gpu_time.draw / 1e6, s_gpu_time.vertex / 1e6,
+                s_gpu_time.px_serial / 1e6, s_gpu_time.serial_runs,
+                s_gpu_time.px_pooled / 1e6, s_gpu_time.pooled_runs, rest / 1e6,
+                s_gpu_time.clear / 1e6, wall > busy ? (wall - busy) / 1e6 : 0.0);
+    }
+    memset(&s_gpu_time, 0, sizeof s_gpu_time);
+    s_gpu_time.since = now;
+}
+
+/* What gpu_time_report would print, for tests: ns[] is draw, vertex, pixels
+ * on the executor, pixels pooled, clear; runs[] executor, pooled. */
+void nv2a_gpu_time(uint64_t ns[5], uint32_t runs[2])
+{
+    ns[0] = s_gpu_time.draw;      ns[1] = s_gpu_time.vertex;
+    ns[2] = s_gpu_time.px_serial; ns[3] = s_gpu_time.px_pooled;
+    ns[4] = s_gpu_time.clear;
+    runs[0] = s_gpu_time.serial_runs; runs[1] = s_gpu_time.pooled_runs;
+}
+
 static int s_exec_inited;
 
 /* SET_TRANSFORM_CONSTANT(i), 0x0B80..0x0BFC on the 3D subchannel, without
@@ -4717,7 +4781,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case NV097_SET_BLEND_FUNC_DFACTOR:
         s_gpu.blend_dfactor = param;
         break;
-    case NV097_CLEAR_SURFACE:
+    case NV097_CLEAR_SURFACE: {
+        uint64_t ns = xbox_HostNowNs();
         if (s_ftrace == 2)
             fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
@@ -4725,7 +4790,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         clear_surface(param);
         if (param & 0x01)                         /* Z */
             zbuf_clear();
+        s_gpu_time.clear += xbox_HostNowNs() - ns;
         break;
+    }
 
     case NV097_SET_BEGIN_END:
         if (param) {
@@ -5237,6 +5304,7 @@ void nv2a_pb_exec_report(void)
         last_ms = now;
     }
     flip_hold_report();
+    gpu_time_report();
     fprintf(stderr, "[GPU] surface 0x%08X pitch %u clip %ux%u+%u+%u"
                     " clears %u | %u unhandled methods (%d distinct)\n",
             s_gpu.color_offset, s_gpu.pitch, s_gpu.clip_w, s_gpu.clip_h,
