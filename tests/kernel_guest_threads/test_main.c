@@ -48,7 +48,6 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 
 extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
-extern void xbox_GuestThreadsDump(void);
 
 #define ORD_PSCREATE 255u
 #define ENDED 70
