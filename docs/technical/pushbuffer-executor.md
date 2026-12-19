@@ -212,6 +212,26 @@ contiguous window); a read outside it returns no vertex and the batch is dropped
 `SET_VERTEX_DATA_ARRAY_FORMAT` size 7
 (`3W`) reads as three components.
 
+## Shared Vertices
+
+An indexed mesh names most vertices more than once: a grid vertex sits in six
+triangles, a strip repeats each one two or three times. Within one batch every
+use of an index gives the same result (the batch is transformed at `END`, with
+one program, one set of constants and matrices, and the same vertex memory), so
+`transform_vertex()` runs the program or the fixed-function transform once per
+index and copies that output for the later uses: the same bytes, without the
+work. The exception is a program that writes `c[]`
+(`_PROGRAM_CXT_WRITE_EN`, `0x1E98`), where each vertex sees what the ones
+before it wrote; such a batch runs every index, as before. The periodic report
+shows the split:
+
+```
+[GPU] vertices: 81 transformed, 303 copied from an earlier use in the same batch
+```
+
+`tests/nv2a_vertex_reuse` draws indexed grids against expanded copies of the
+same triangles and requires identical pixels.
+
 ## Interpolation
 
 The CPU rasteriser interpolates texture coordinates, colours (diffuse and

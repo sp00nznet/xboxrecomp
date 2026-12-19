@@ -3561,7 +3561,75 @@ static int batch_uses_program(void)
     return (s_gpu.xf_mode & 3) == 2 && !no_vsh;
 }
 
+/* A vertex used more than once in a batch is transformed once.
+ *
+ * Indexed meshes name most vertices several times (a grid vertex sits in six
+ * triangles; a strip of an indexed mesh repeats each one two or three times),
+ * and the transform of one index is the same every time within a batch: the
+ * batch is transformed at END, after its last index arrived, so every vertex
+ * sees the same program, constants, matrices and current values; its inputs
+ * come from the same vertex memory; and the interpreter starts each vertex
+ * from the same registers. So the first output of an index is copied for the
+ * later ones -- the same bytes, without running the program again.
+ *
+ * The one exception is a program that writes c[] (_PROGRAM_CXT_WRITE_EN):
+ * there each vertex sees what the ones before it wrote, so every index is run
+ * every time, as before.
+ *
+ * Direct-mapped by the low bits of the index; an entry belongs to one batch
+ * (stamp) and points at that batch's output in s_xf, which lives until the
+ * next batch. */
+#define XF_REUSE_SLOTS 1024u
+static struct {
+    uint32_t index, stamp;
+    const Nv2aVshOutput *out;
+} s_xf_reuse[XF_REUSE_SLOTS];
+static uint32_t s_xf_stamp;
+
+/* A new batch: forget the last one's outputs. */
+static void xf_reuse_begin(void)
+{
+    if (++s_xf_stamp == 0) {                   /* wrapped: no stale stamp may match */
+        memset(s_xf_reuse, 0, sizeof s_xf_reuse);
+        s_xf_stamp = 1;
+    }
+}
+
+/* Vertices handed to transform_vertex since start-up, and how many of them
+ * were copies of an earlier one in their batch: the [GPU] report, and tests. */
+static uint64_t s_xf_asked, s_xf_reused;
+
+void nv2a_vertex_reuse_counts(uint64_t *asked, uint64_t *reused)
+{
+    *asked = s_xf_asked;
+    *reused = s_xf_reused;
+}
+
+static int transform_vertex_run(uint32_t index, Nv2aVshOutput *out);
+
 static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+{
+    uint32_t slot = index & (XF_REUSE_SLOTS - 1u);
+    int reuse = !(batch_uses_program() && nv2a_vsh_cxt_write());
+
+    s_xf_asked++;
+    if (reuse && s_xf_reuse[slot].stamp == s_xf_stamp
+        && s_xf_reuse[slot].index == index) {
+        *out = *s_xf_reuse[slot].out;
+        s_xf_reused++;
+        return 1;
+    }
+    if (!transform_vertex_run(index, out))
+        return 0;
+    if (reuse) {
+        s_xf_reuse[slot].index = index;
+        s_xf_reuse[slot].stamp = s_xf_stamp;
+        s_xf_reuse[slot].out = out;
+    }
+    return 1;
+}
+
+static int transform_vertex_run(uint32_t index, Nv2aVshOutput *out)
 {
     float in[NV2A_VSH_INPUTS][4];
     uint32_t a;
@@ -3764,6 +3832,7 @@ static void raster_batch(void)
     if (s_gpu.idx_count < 3)
         return;
     if (batch_uses_program() || batch_is_ffp()) {
+        xf_reuse_begin();
         raster_batch_program();
         return;
     }
@@ -5270,6 +5339,11 @@ void nv2a_pb_exec_report(void)
     if (s_gpu.batches_ffp)
         fprintf(stderr, "[GPU] fixed-function transform: %u batches\n",
                 s_gpu.batches_ffp);
+    if (s_xf_asked)
+        fprintf(stderr, "[GPU] vertices: %llu transformed, %llu copied from an"
+                        " earlier use in the same batch\n",
+                (unsigned long long)(s_xf_asked - s_xf_reused),
+                (unsigned long long)s_xf_reused);
     fprintf(stderr, "[GPU]   of the rest: %u degenerate/NaN, %u off-surface,"
                     " %u drawn; pixels %llu written, %llu depth-failed;"
                     " x %.0f..%.0f y %.0f..%.0f z %g..%g\n",
