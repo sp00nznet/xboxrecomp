@@ -348,7 +348,7 @@ static void test_padmap(void)
     xbox_InputMap_PadMap(&m, &r, &p);
     CHECK(p.wButtons == 0 && p.bAnalogButtons[0] == 0 && p.sThumbLX == 0);
 
-    /* Identity: the bottom face button is A, the shoulders are Black and White. */
+    /* Identity: the bottom face button is A, the left shoulder White. */
     r.src[INPUT_SRC_SOUTH] = 32767;
     r.src[INPUT_SRC_LEFT_SHOULDER] = 32767;
     r.src[INPUT_SRC_START] = 32767;
@@ -357,7 +357,7 @@ static void test_padmap(void)
     r.src[INPUT_SRC_LEFT_TRIGGER] = 128 << 7;
     xbox_InputMap_PadMap(&m, &r, &p);
     CHECK(p.bAnalogButtons[XBOX_BUTTON_A] == 255 && p.bAnalogButtons[XBOX_BUTTON_B] == 0);
-    CHECK(p.bAnalogButtons[XBOX_BUTTON_BLACK] == 255 && p.bAnalogButtons[XBOX_BUTTON_WHITE] == 0);
+    CHECK(p.bAnalogButtons[XBOX_BUTTON_WHITE] == 255 && p.bAnalogButtons[XBOX_BUTTON_BLACK] == 0);
     CHECK(p.wButtons == (XBOX_GAMEPAD_START | XBOX_GAMEPAD_DPAD_LEFT));
     CHECK(p.bAnalogButtons[XBOX_BUTTON_RTRIGGER] == 255);
     CHECK(CLOSE_TO(p.bAnalogButtons[XBOX_BUTTON_LTRIGGER], 128, 8));   /* analog, with the threshold applied */

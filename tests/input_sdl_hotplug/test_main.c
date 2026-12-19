@@ -115,7 +115,7 @@ void SDL_GameControllerUpdate(void)
 Uint8 SDL_GameControllerGetButton(SDL_GameController *controller, int button)
 {
     (void)controller;
-    return button == SDL_CONTROLLER_BUTTON_A;
+    return button == SDL_CONTROLLER_BUTTON_A || button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER;
 }
 
 Sint16 SDL_GameControllerGetAxis(SDL_GameController *controller, int axis)
@@ -206,6 +206,9 @@ int main(void)
     CHECK(s_open_count == 1);
     CHECK(s_update_count == 2);
     CHECK(state.Gamepad.bAnalogButtons[XBOX_BUTTON_A] == 255);
+    /* White is the left of the two on the Xbox pad: the left bumper. */
+    CHECK(state.Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] == 255);
+    CHECK(state.Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] == 0);
     CHECK(xbox_InputIsConnected(0));
 
     s_controller.attached = 0;
