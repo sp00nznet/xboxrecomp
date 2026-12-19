@@ -469,9 +469,8 @@ static RECOMP_TLS int g_io_apc_count = 0;
 
 void xbox_SetDeferredIoApc(int on) { g_defer_io_apc = on; }
 
-/* The same, from the switch file: RECOMP_IO_APC_DEFER=1 defers I/O completion
- * APCs to the issuing thread's next alertable wait without a code change, so
- * env_probe can find the titles that need it. */
+/* The same as a switch: RECOMP_IO_APC_DEFER=1 defers I/O completion APCs to
+ * the issuing thread's next alertable wait without a code change. */
 static int io_apc_deferred(void)
 {
     const char *v;
