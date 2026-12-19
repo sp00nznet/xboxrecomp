@@ -82,8 +82,11 @@ static void test_fill_core(void)
     check(xbox_D3dCaughtUpFill(&sem, 0x20, 0x20, 0xB, 0x20, 0x20, 0xB) == 0
           && sem == 0xB, "fill leaves an already caught-up word alone");
     sem = 0xC;
-    check(xbox_D3dCaughtUpFill(&sem, 0x20, 0x20, 0xB, 0x20, 0x20, 0xB) == 0
-          && sem == 0xC, "fill never moves the word backwards");
+    check(xbox_D3dCaughtUpFill(&sem, 0x20, 0x20, 0xB, 0x20, 0x20, 0xB) == 1
+          && sem == 0xB, "fill sets back a word left ahead (device reset)");
+    sem = 0xC;
+    check(xbox_D3dCaughtUpFill(&sem, 0x20, 0x10, 0xB, 0x20, 0x10, 0xB) == 0
+          && sem == 0xC, "a word ahead is left alone while GET trails PUT");
     sem = 0xFFFFFFFEu;
     check(xbox_D3dCaughtUpFill(&sem, 0x20, 0x20, 0x1, 0x20, 0x20, 0x1) == 1
           && sem == 0x1, "fill follows the write sequence across a wrap");
