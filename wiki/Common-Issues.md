@@ -154,8 +154,7 @@ RECOMP_FB_WINDOW=1 RECOMP_WATCHDOG_SECS=10 ./my_game.exe 2> stderr.txt
 | `Present` never returns (D3D8 3925) | Flip uses a software interrupt | `RECOMP_PGRAPH_TRAP=1` (Windows) |
 | Waits at boot for network | Fake cable "plugged in", no network card | `RECOMP_ETH_LINK=0` |
 | Stall far from the cause | Code hit an unresolved stub | `RECOMP_STUB_LOG=1` shows each stub the first time it runs |
-| A pad script (`RECOMP_PAD_SCRIPT`) presses nothing: the game sits on its "Press START" screen | Test input goes through the toolkit's USB pad model, which is off by default | Add `RECOMP_USB=1`. `env_probe` tries it for you when the script's first press comes late in the run |
-| `env_probe` keeps a late set of switches, yet the game still stops at the same screen | Its long runs were judged by how long the window lived, and a window lives on with a frozen frame | Fixed in the toolkit: a long run now needs a lit frame and no fewer files opened or threads started. Run `env_probe` again |
+| A pad script (`RECOMP_PAD_SCRIPT`) presses nothing: the game sits on its "Press START" screen | Test input goes through the toolkit's USB pad model, which is off by default | Add `RECOMP_USB=1` |
 
 > A shim that just makes a wait return usually **moves** the stall. Find the probe that failed.
 
@@ -170,7 +169,6 @@ RECOMP_FB_WINDOW=1 RECOMP_WATCHDOG_SECS=10 ./my_game.exe 2> stderr.txt
 | Crash after 30+ minutes | Stack leak from failed ICALLs | Fix the failing ICALLs. Use `RECOMP_ICALL_SAFE` for stdcall call sites. Watch `g_esp` |
 | Stack overflow | Recursive indirect calls burn the **native** stack | Raise native stack size in linker, or stub one function in the loop |
 | File names / strings turn to garbage | Game writes into `.rdata` | Read those strings from the original XBE copy. See [.rdata](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/technical/memory-layout.md#rdata-string-corruption) |
-| A Steam Controller (or another pad XInput can't see) does nothing, or works only with the Xbox pad unplugged | XInput owns port 0 whenever it sees a pad (Steam's virtual pad counts), and a controller is looked for only at start | `RECOMP_HID=auto` ([PR #439](https://github.com/sp00nznet/xboxrecomp/pull/439), not merged yet): finds known controllers, also one switched on mid-game, and the pad you used last drives the game. See [[Environment Variables]] |
 | Wrong results after a divide by zero | A crash handler swallowed it before the game's own `__except` | Never catch divide-by-zero in the crash handler. See [division by zero](https://github.com/sp00nznet/xboxrecomp/blob/main/docs/pipeline/06-debugging.md#division-by-zero) |
 
 ---
