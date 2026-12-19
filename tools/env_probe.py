@@ -567,10 +567,13 @@ def main(argv=None):
             print("without %-20s %s   %s" % (item, _fmt(m), verdict))
 
     print()
-    if not kept:
-        print("No switch got the game further. recomp.env unchanged.")
-        return 0
-    print("Helped: %s" % ", ".join(kept))
+    if kept:
+        print("Helped: %s" % ", ".join(kept))
+    else:
+        print("No new switch got the game further in %gs runs." % args.secs)
+    # The final run comes also when nothing new was kept: a later first_boot
+    # round has the earlier picks on in recomp.env already, and its picture
+    # still says how far the title gets with them.
     if args.final_secs > args.secs:
         # The picks are judged in --secs runs, but a title often shows its menu
         # only after its intro (one reached it at 45 s with 30 s runs, so the
@@ -603,6 +606,9 @@ def main(argv=None):
         pic = os.path.join(args.logs, "best_frame.bmp")
         shutil.copyfile(best["shot"], pic)
         print("Last frame of the best run: %s (is it the title screen?)" % pic)
+    if not kept:
+        print("No switch got the game further. recomp.env unchanged.")
+        return 0
     if args.lock:
         lock(args.env, kept, notes)
         print("Locked into %s." % args.env)

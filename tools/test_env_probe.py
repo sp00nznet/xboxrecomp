@@ -461,3 +461,25 @@ def test_a_late_pick_replaces_an_earlier_value_of_its_switch(tmp_path, monkeypat
     assert "Kept: RECOMP_PB_EXEC=1, RECOMP_VBLANK=paced\n" in out
     text = env.read_text()
     assert "\nRECOMP_VBLANK=paced\n" in text and "RECOMP_VBLANK=1" not in text
+
+
+def test_the_final_run_comes_also_when_nothing_new_helps(tmp_path, monkeypatch):
+    # a later first_boot round: the picks are on in recomp.env already, so
+    # nothing new is kept, and the long run still shows how far they get
+    game = tmp_path / "fake_game.py"
+    game.write_text(FAKE_GAME)
+    env = tmp_path / "recomp.env"
+    env.write_text("RECOMP_PB_EXEC=1\n")
+    for k in ("RECOMP_PB_EXEC", "RECOMP_ETH_LINK"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.chdir(tmp_path)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert env_probe.main([
+            "--secs", "1", "--final-secs", "2", "--env", str(env),
+            "--logs", str(tmp_path / "logs"), "--only", "RECOMP_ETH_LINK=0",
+            "--lock", sys.executable, str(game)]) == 0
+    assert "final run, 2s:" in out.getvalue()
+    assert (tmp_path / "logs" / "final.log").exists()
+    assert out.getvalue().rstrip().endswith("No switch got the game further. recomp.env unchanged.")
+    assert env.read_text() == "RECOMP_PB_EXEC=1\n"
