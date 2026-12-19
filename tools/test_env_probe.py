@@ -271,9 +271,9 @@ def test_switches_the_exe_does_not_read_are_skipped(tmp_path):
     exe = tmp_path / "game.exe"
     exe.write_bytes(b"MZ\0RECOMP_PB_EXEC\0RECOMP_VBLANK\0")
     tries = ["RECOMP_PB_EXEC=1", "RECOMP_SKIP_MOVIES=1",
-             "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1", "RECOMP_PB_EXEC=1+RECOMP_PVIDEO=1"]
+             "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1", "RECOMP_PB_EXEC=1+RECOMP_HEAP_RECLAIM=1"]
     assert env_probe.not_in_exe(str(exe), tries) == [
-        "RECOMP_SKIP_MOVIES=1", "RECOMP_PB_EXEC=1+RECOMP_PVIDEO=1"]
+        "RECOMP_SKIP_MOVIES=1", "RECOMP_PB_EXEC=1+RECOMP_HEAP_RECLAIM=1"]
     # a launcher or script with no switch names at all is not judged
     launcher = tmp_path / "run.py"
     launcher.write_text("print('hi')\n")
@@ -321,7 +321,7 @@ def test_late_flips_count_the_last_three_reports():
 
 
 def test_late_stall_switches_are_candidates():
-    for c in ("RECOMP_VBLANK=paced", "RECOMP_GUEST_CPUS=one", "RECOMP_PVIDEO=1",
+    for c in ("RECOMP_VBLANK=paced", "RECOMP_GUEST_CPUS=one",
               "RECOMP_D3D_CAUGHT_UP_FILL=1", "RECOMP_GUEST_LOCK=1+RECOMP_GUEST_CPUS=one"):
         assert c in env_probe.CANDIDATES
     # the late pass only retries what the probe may try at all: a switch on
@@ -330,7 +330,7 @@ def test_late_stall_switches_are_candidates():
 
 
 LATE_ONLY = ("RECOMP_PB_EXEC=1,RECOMP_D3D_CAUGHT_UP_FILL=1,RECOMP_GUEST_LOCK=1,"
-             "RECOMP_GUEST_CPUS=one,RECOMP_PVIDEO=1,RECOMP_VBLANK=paced")
+             "RECOMP_GUEST_CPUS=one,RECOMP_VBLANK=paced")
 
 
 def late_title(runs, needs, crash_with=(), more_files=(), freeze_at=95, fast=1):
@@ -375,24 +375,22 @@ def test_a_late_stall_is_tried_in_long_runs(tmp_path, monkeypatch):
     runs = []
     text = _probe(tmp_path, monkeypatch, late_title(
         runs, [("RECOMP_D3D_CAUGHT_UP_FILL", "1"), ("RECOMP_GUEST_LOCK", "1")],
-        more_files=[("RECOMP_PVIDEO", "1")]))
+        more_files=[("RECOMP_VBLANK", "paced")]))
     # 30 s runs end before the freeze: only PB_EXEC shows there. The final
-    # run (150 s) froze, all five together got past it, and leaving each out
+    # run (150 s) froze, all four together got past it, and leaving each out
     # once keeps the two the title needs together, plus the one it gets
     # clearly further with once past.
     assert "\nRECOMP_PB_EXEC=1\n" in text
     assert "\nRECOMP_D3D_CAUGHT_UP_FILL=1\n" in text
     assert "\nRECOMP_GUEST_LOCK=1\n" in text
-    assert "\nRECOMP_PVIDEO=1\n" in text
-    for gone in ("RECOMP_GUEST_CPUS", "RECOMP_VBLANK"):
-        assert gone not in text
+    assert "\nRECOMP_VBLANK=paced\n" in text
+    assert "RECOMP_GUEST_CPUS" not in text
     assert text.count("# env_probe") == 4
     assert [r for r in runs if r.startswith(("final", "late"))] == [
         "final.log", "late_together.log",
         "late_without_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
         "late_without_RECOMP_GUEST_LOCK_1.log",
         "late_without_RECOMP_GUEST_CPUS_one.log",
-        "late_without_RECOMP_PVIDEO_1.log",
         "late_without_RECOMP_VBLANK_paced.log"]
 
 
@@ -407,7 +405,6 @@ def test_a_broken_all_together_run_tries_all_but_one(tmp_path, monkeypatch):
     assert "\nRECOMP_D3D_CAUGHT_UP_FILL=1\n" in text
     assert "\nRECOMP_GUEST_LOCK=1\n" in text
     assert "RECOMP_GUEST_CPUS" not in text and "RECOMP_VBLANK" not in text
-    assert "RECOMP_PVIDEO" not in text
     assert [r for r in runs if r.startswith("late")] == [
         "late_together.log",
         "late_all_but_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
@@ -415,7 +412,6 @@ def test_a_broken_all_together_run_tries_all_but_one(tmp_path, monkeypatch):
         "late_all_but_RECOMP_GUEST_CPUS_one.log",
         "late_without_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
         "late_without_RECOMP_GUEST_LOCK_1.log",
-        "late_without_RECOMP_PVIDEO_1.log",
         "late_without_RECOMP_VBLANK_paced.log"]
 
 
@@ -447,7 +443,7 @@ def test_a_late_stall_that_flipped_fast_before_it_froze(tmp_path, monkeypatch):
 
 
 def test_the_late_pass_runs_when_nothing_new_was_kept(tmp_path, monkeypatch, capsys):
-    # a later first_boot round: PB_EXEC is on in recomp.env already, so the
+    # a later run: PB_EXEC is on in recomp.env already, so the
     # short runs keep nothing new, and the late pass still gets its turn
     runs = []
     title = late_title(runs, [("RECOMP_D3D_CAUGHT_UP_FILL", "1")])
@@ -474,9 +470,9 @@ def test_no_late_pass_while_the_frames_go_on(tmp_path, monkeypatch):
     assert "final.log" in runs and not [r for r in runs if r.startswith("late")]
     # nor with --final-secs 0, which turns the long runs off
     runs.clear()
-    text = _probe(tmp_path, monkeypatch, late_title(runs, [("RECOMP_PVIDEO", "1")]),
+    text = _probe(tmp_path, monkeypatch, late_title(runs, [("RECOMP_GUEST_LOCK", "1")]),
                   "--final-secs", "0")
-    assert "RECOMP_PVIDEO" not in text
+    assert "RECOMP_GUEST_LOCK" not in text
     assert not [r for r in runs if r.startswith(("final", "late"))]
 
 
@@ -545,7 +541,7 @@ def test_a_late_pick_replaces_an_earlier_value_of_its_switch(tmp_path, monkeypat
 
 
 def test_the_final_run_comes_also_when_nothing_new_helps(tmp_path, monkeypatch):
-    # a later first_boot round: the picks are on in recomp.env already, so
+    # a later run: the picks are on in recomp.env already, so
     # nothing new is kept, and the long run still shows how far they get
     game = tmp_path / "fake_game.py"
     game.write_text(FAKE_GAME)
@@ -564,3 +560,10 @@ def test_the_final_run_comes_also_when_nothing_new_helps(tmp_path, monkeypatch):
     assert (tmp_path / "logs" / "final.log").exists()
     assert out.getvalue().rstrip().endswith("No switch got the game further. recomp.env unchanged.")
     assert env.read_text() == "RECOMP_PB_EXEC=1\n"
+
+
+def test_a_recomp_env_saved_with_a_bom_is_read(tmp_path):
+    # Notepad's "UTF-8 with BOM": the first switch must still count as on
+    env = tmp_path / "recomp.env"
+    env.write_bytes(b"\xef\xbb\xbfRECOMP_PB_EXEC=1\n# RECOMP_VBLANK=1\n")
+    assert env_probe.active_switches(str(env)) == {"RECOMP_PB_EXEC": "1"}

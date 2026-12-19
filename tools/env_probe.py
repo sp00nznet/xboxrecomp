@@ -54,7 +54,7 @@ the rest), then one at a time. A switch is kept there when frames still come
 over the run's last 30 s (not more frames in all: a title can flip fast before
 it freezes), it does not crash, and nothing else got clearly worse. The final
 run and this pass come also when no new switch was kept, as on a later
-tools.first_boot round with the earlier picks on in recomp.env.
+run with the earlier picks already on in recomp.env.
 
 The candidates are
 the documented switches that each fix a class of titles; nothing here names a
@@ -77,10 +77,14 @@ import subprocess
 import sys
 import time
 
-try:
-    from tools.logtext import read_log
-except ImportError:   # run as `py -3 tools/env_probe.py`
-    from logtext import read_log
+
+def read_log(path):
+    """Text of a run's log or of recomp.env. The probe writes each log itself
+    from the exe's output, and the runtime reads recomp.env as plain UTF-8,
+    so UTF-8 (a leading BOM skipped) is all either needs."""
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        return fh.read()
+
 
 # Documented boot fixers (docs/runtime/environment-variables.md), GPU first:
 # PGRAPH_TRAP and VBLANK usually only matter once the pushbuffer executes.
@@ -114,7 +118,6 @@ CANDIDATES = [
     "RECOMP_APU_SSL_ADVANCE=1",
     "RECOMP_ASYNC_IO=1",
     "RECOMP_IO_APC_DEFER=1",
-    "RECOMP_PVIDEO=1",
     "RECOMP_SKIP_MOVIES=1",
     # Bundles, tried as one candidate: GPU switches that each show nothing
     # alone on some titles (no frames until the pushbuffer runs AND vblank or
@@ -140,16 +143,14 @@ CANDIDATES = [
 # Switches that clear a stall a title hits only after drawing for a while,
 # so a --secs run ends before it and shows no gain: D3D's GPU-read word left
 # behind once the executor has caught up, two loader threads racing on a
-# many-core host, a movie waiting for the video overlay to take its frame, a
-# movie or its sound out of step with the vblank. Tried again, in runs as
-# long as the final one, when that run's frames stop (late_pass). Seen on a
-# title whose frames stopped about 95 s in, as its front-end movie opened:
-# the caught-up fill cleared it.
+# many-core host, a movie or its sound out of step with the vblank. Tried
+# again, in runs as long as the final one, when that run's frames stop
+# (late_pass). Seen on a title whose frames stopped about 95 s in, as its
+# front-end movie opened: the caught-up fill cleared it.
 LATE = [
     "RECOMP_D3D_CAUGHT_UP_FILL=1",
     "RECOMP_GUEST_LOCK=1",
     "RECOMP_GUEST_CPUS=one",
-    "RECOMP_PVIDEO=1",
     "RECOMP_VBLANK=paced",
 ]
 
@@ -599,8 +600,8 @@ def main(argv=None):
         print("Helped: %s" % ", ".join(kept))
     else:
         print("No new switch got the game further in %gs runs." % args.secs)
-    # The final run comes also when nothing new was kept: a later first_boot
-    # round has the earlier picks on in recomp.env already, and its picture
+    # The final run comes also when nothing new was kept: a later run has
+    # the earlier picks on in recomp.env already, and its picture
     # still says how far the title gets with them.
     if args.final_secs > args.secs:
         # The picks are judged in --secs runs, but a title often shows its menu
