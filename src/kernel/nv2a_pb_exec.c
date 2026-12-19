@@ -4384,6 +4384,52 @@ uint32_t nv2a_pb_exec_flip_count(void)
     return *(volatile uint32_t *)&s_gpu.flips;
 }
 
+/* Frame times for the periodic [GPU] report: host time between the flips
+ * the executor reaches, the longest since the last report, and how many
+ * went past 50, 100 and 250 ms. A frame rate that looks fine as an average
+ * can hide single frames that stall for a quarter of a second; this line
+ * shows them. Written by the executor thread, read and reset by the report;
+ * a torn read is a diagnostic one report off, nothing more. */
+static const uint64_t k_frame_over_ns[3] = {
+    50000000ull, 100000000ull, 250000000ull
+};
+static struct {
+    uint64_t last_ns, longest_ns;
+    uint32_t over[3];
+} s_frame_time;
+
+static void frame_time_flip(uint64_t now_ns)
+{
+    if (s_frame_time.last_ns && now_ns > s_frame_time.last_ns) {
+        uint64_t d = now_ns - s_frame_time.last_ns;
+        int i;
+        if (d > s_frame_time.longest_ns)
+            s_frame_time.longest_ns = d;
+        for (i = 0; i < 3; i++)
+            s_frame_time.over[i] += d > k_frame_over_ns[i];
+    }
+    s_frame_time.last_ns = now_ns;
+}
+
+/* The longest frame since the last call and the frames over 50, 100 and
+ * 250 ms, then reset. The frame still open counts towards the longest, so a
+ * stall shows in the report it happens in rather than after it ends. */
+void nv2a_pb_exec_frame_times(uint64_t *longest_ns, uint32_t over[3])
+{
+    uint64_t now = xbox_HostNowNs(), longest = s_frame_time.longest_ns;
+    int i;
+
+    if (s_frame_time.last_ns && now > s_frame_time.last_ns
+        && now - s_frame_time.last_ns > longest)
+        longest = now - s_frame_time.last_ns;
+    *longest_ns = longest;
+    for (i = 0; i < 3; i++) {
+        over[i] = s_frame_time.over[i];
+        s_frame_time.over[i] = 0;
+    }
+    s_frame_time.longest_ns = 0;
+}
+
 /* RECOMP_FLIP_PACING: unset or 0 off (flips complete at once and frame
  * counters are bumped on every flip, as before), edge (D3D's rule: a late
  * frame waits for the next vblank), anything else on. Opt-in: it holds the
@@ -4829,6 +4875,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                          ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                          : s_gpu.flip_write + 1;
         s_gpu.flips++;
+        frame_time_flip(xbox_HostNowNs());
         frame_trace_flip();
         return;
 
@@ -5229,10 +5276,14 @@ void nv2a_pb_exec_report(void)
         static uint32_t last_flips;
         static unsigned long last_ms;
         unsigned long now = (unsigned long)(clock() * 1000.0 / CLOCKS_PER_SEC);
+        uint64_t longest;
+        uint32_t over[3];
+        nv2a_pb_exec_frame_times(&longest, over);
         if (last_ms && now > last_ms)
-            fprintf(stderr, "[GPU] %.2f fps (%u flips)%c",
+            fprintf(stderr, "[GPU] %.2f fps (%u flips); longest frame %.0f ms,"
+                    " over 50/100/250 ms: %u/%u/%u%c",
                     (s_gpu.flips - last_flips) * 1000.0 / (now - last_ms),
-                    s_gpu.flips, 10);
+                    s_gpu.flips, longest / 1e6, over[0], over[1], over[2], 10);
         last_flips = s_gpu.flips;
         last_ms = now;
     }
