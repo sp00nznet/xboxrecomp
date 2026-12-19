@@ -291,7 +291,7 @@ def test_frames_that_stop_are_a_freeze():
     assert not stalled(2, 2)                 # one or two frames are not drawing
     assert not stalled()
     froze = {"alive": 150, "flips": 5700, "files": 10, "threads": 2, "crashed": False,
-             "lit": 0, "stalled": True, "late_flips": 0}
+             "lit": 90, "stalled": True, "late_flips": 0}
     going = dict(froze, stalled=False, late_flips=1800)
     assert env_probe.unfroze(dict(going, flips=9000), froze, {})
     # fewer frames in all than the run that froze, which flipped fast before
@@ -308,6 +308,24 @@ def test_frames_that_stop_are_a_freeze():
     assert not env_probe.unfroze(dict(going, files=5), froze, {})
     assert not env_probe.unfroze(dict(going, stalled=True), froze, {})
     assert not env_probe.unfroze(going, dict(froze, stalled=False), {})
+    # a black last frame is not past anything, however fast it flips
+    assert not env_probe.unfroze(dict(going, lit=1, flips=357724), froze, {})
+    assert env_probe.unfroze(dict(going, lit=6), froze, {})
+    # the run that froze can end on its own early: living longer does not
+    # outrank opening clearly fewer files (seen: 330 s and 14 files, black,
+    # against a frozen run of 103 s and 49 files)
+    real_froze = dict(froze, alive=103, files=49, threads=3, lit=99, flips=28004)
+    assert not env_probe.unfroze(dict(going, alive=330, files=14, threads=2, lit=1,
+                                      flips=357724), real_froze, {})
+    assert not env_probe.unfroze(dict(going, alive=330, files=14, threads=3, lit=90),
+                                 real_froze, {})
+    assert not env_probe.unfroze(dict(going, alive=330, files=49, threads=2, lit=90),
+                                 real_froze, {})
+    assert env_probe.unfroze(dict(going, alive=330, files=49, threads=3, lit=98,
+                                  flips=46052), real_froze, {})
+    # a darker picture alone is not worse: a later screen can be darker
+    assert env_probe.unfroze(dict(going, alive=330, files=49, threads=3, lit=40),
+                             real_froze, {})
 
 
 def test_late_flips_count_the_last_three_reports():
@@ -333,31 +351,41 @@ LATE_ONLY = ("RECOMP_PB_EXEC=1,RECOMP_D3D_CAUGHT_UP_FILL=1,RECOMP_GUEST_LOCK=1,"
              "RECOMP_GUEST_CPUS=one,RECOMP_VBLANK=paced")
 
 
-def late_title(runs, needs, crash_with=(), more_files=(), freeze_at=95, fast=1):
+def late_title(runs, needs, crash_with=(), more_files=(), freeze_at=95, fast=1,
+               black_with=(), froze_exits=False):
     """A stand-in for run_once: a title that draws 60 frames a second once
     RECOMP_PB_EXEC is on, with a [GPU] report every 10 s, and whose frames
     stop `freeze_at` s in unless every KEY=VALUE in `needs` is on. Past that
     point each KEY=VALUE of `more_files` that is on opens 10 more files.
     Every KEY=VALUE in `crash_with` on at once crashes it. `fast` times the
     frames come while it is heading for the freeze (a loading screen that
-    flips fast before it stops)."""
+    flips fast before it stops). Its last frame is lit when it draws, black
+    when every KEY=VALUE in `black_with` is on: then it flips 20 times as
+    fast, never freezes and opens as many files as one that freezes (a broken
+    load on a black screen). With `froze_exits`, a run that freezes ends on
+    its own 8 s later, so it lives less long than one that does not."""
     def run_once(cmd, extra, secs, log_path, cwd=None):
         runs.append(os.path.basename(log_path))
         crashed = bool(crash_with) and all(extra.get(k) == v for k, v in crash_with)
+        black = bool(black_with) and all(extra.get(k) == v for k, v in black_with)
         text = ""
         if extra.get("RECOMP_PB_EXEC"):
-            fixed = all(extra.get(k) == v for k, v in needs)
+            fixed = black or all(extra.get(k) == v for k, v in needs)
             end = secs if fixed else min(secs, freeze_at)
-            rate = 60 if fixed else 60 * fast
+            rate = 1200 if black else 60 if fixed else 60 * fast
             text = "".join("[GPU] 60.00 fps (%d flips)\n" % (rate * min(t, end))
                            for t in range(10, int(secs) + 1, 10))
             files = 10
-            if fixed and secs > freeze_at:
+            if fixed and not black and secs > freeze_at:
                 files += 10 + 10 * sum(extra.get(k) == v for k, v in more_files)
             text += "".join("  [FILE] D:\\g\\f%d.bin (disp 1 opts 0x0 from 0x1) -> 0x00000000\n"
                             % i for i in range(files))
-        m = env_probe.measure(text, secs, crashed)
-        m.update(shot=None, lit=0)
+        alive = secs
+        if froze_exits and extra.get("RECOMP_PB_EXEC") and not fixed and secs > freeze_at:
+            alive = freeze_at + 8
+        m = env_probe.measure(text, alive, crashed)
+        m.update(shot=None, lit=90 if extra.get("RECOMP_PB_EXEC") and not black else 0,
+                 log=os.path.basename(log_path))
         return m
     return run_once
 
@@ -365,6 +393,8 @@ def late_title(runs, needs, crash_with=(), more_files=(), freeze_at=95, fast=1):
 def _probe(tmp_path, monkeypatch, fake, *more):
     env = tmp_path / "recomp.env"
     env.write_text("# switches\n")
+    for k in ("RECOMP_PAD_SCRIPT", "RECOMP_PAD_LIVE"):
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(env_probe, "run_once", fake)
     assert env_probe.main(["--secs", "30", "--env", str(env), "--logs", str(tmp_path / "logs"),
                            "--only", LATE_ONLY, "--lock", *more, "game.exe"]) == 0
@@ -413,6 +443,124 @@ def test_a_broken_all_together_run_tries_all_but_one(tmp_path, monkeypatch):
         "late_without_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
         "late_without_RECOMP_GUEST_LOCK_1.log",
         "late_without_RECOMP_VBLANK_paced.log"]
+
+
+def test_a_black_screen_that_flips_on_is_not_past_the_stall(tmp_path, monkeypatch):
+    runs = []
+    text = _probe(tmp_path, monkeypatch, late_title(
+        runs, [("RECOMP_D3D_CAUGHT_UP_FILL", "1")], black_with=[("RECOMP_GUEST_LOCK", "1")],
+        froze_exits=True))
+    # The frozen final run ends on its own at 103 s. All together (with the
+    # switch that breaks the load) flip a black screen to the end of the run,
+    # with as many files: that is not past the stall, however long it lived
+    # and however fast it flipped. All but that one is, and the pruning keeps
+    # only the fill.
+    assert "\nRECOMP_D3D_CAUGHT_UP_FILL=1\n" in text
+    for gone in ("RECOMP_GUEST_LOCK", "RECOMP_GUEST_CPUS", "RECOMP_VBLANK"):
+        assert gone not in text
+    assert [r for r in runs if r.startswith("late")] == [
+        "late_together.log",
+        "late_all_but_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
+        "late_all_but_RECOMP_GUEST_LOCK_1.log",
+        "late_without_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
+        "late_without_RECOMP_GUEST_CPUS_one.log",
+        "late_without_RECOMP_VBLANK_paced.log"]
+
+
+def input_title(runs, race_needs, press_at=130):
+    """A stand-in for run_once: a title that draws once RECOMP_PB_EXEC is on
+    and never freezes, sitting at its title screen (12 files) until the test
+    input's first press `press_at` s in. The press reaches it only with
+    RECOMP_USB=1; then it loads a race (40 files), which crashes unless every
+    KEY=VALUE of `race_needs` is on."""
+    def run_once(cmd, extra, secs, log_path, cwd=None):
+        runs.append(os.path.basename(log_path))
+        text, crashed = "", False
+        if extra.get("RECOMP_PB_EXEC"):
+            text = "".join("[GPU] 60.00 fps (%d flips)\n" % (60 * t)
+                           for t in range(10, int(secs) + 1, 10))
+            files = 12
+            if secs > press_at and extra.get("RECOMP_USB") == "1":
+                files = 40
+                crashed = not all(extra.get(k) == v for k, v in race_needs)
+            text += "".join("  [FILE] D:\\g\\f%d.bin (disp 1 opts 0x0 from 0x1) -> 0x00000000\n"
+                            % i for i in range(files))
+        m = env_probe.measure(text, secs, crashed)
+        m.update(shot=None, lit=90 if extra.get("RECOMP_PB_EXEC") else 0,
+                 log=os.path.basename(log_path))
+        return m
+    return run_once
+
+
+def test_late_test_input_finds_the_switches_that_need_it(tmp_path, monkeypatch, capsys):
+    runs = []
+    fake = input_title(runs, [("RECOMP_GUEST_LOCK", "1"), ("RECOMP_GUEST_CPUS", "one")])
+    env = tmp_path / "recomp.env"
+    env.write_text("# switches\n")
+    monkeypatch.setenv("RECOMP_PAD_SCRIPT", "130000:start,134000:a")
+    monkeypatch.delenv("RECOMP_PAD_LIVE", raising=False)
+    monkeypatch.setattr(env_probe, "run_once", fake)
+    assert env_probe.main(["--secs", "30", "--env", str(env), "--logs", str(tmp_path / "logs"),
+                           "--only", LATE_ONLY + ",RECOMP_USB=1", "--lock", "game.exe"]) == 0
+    out = capsys.readouterr().out
+    text = env.read_text()
+    # 30 s runs end long before the first press: USB shows nothing there,
+    # and the final run does not freeze. The long pass runs anyway, finds
+    # that the press reaches the title with USB and that its race needs the
+    # lock pair, and drops the rest.
+    assert "RECOMP_PAD_SCRIPT: the first press comes at 130s or later" in out
+    assert "No new switch got the game further" not in out
+    for on in ("RECOMP_PB_EXEC=1", "RECOMP_USB=1", "RECOMP_GUEST_LOCK=1",
+               "RECOMP_GUEST_CPUS=one"):
+        assert "\n%s\n" % on in text
+    for gone in ("RECOMP_D3D_CAUGHT_UP_FILL", "RECOMP_VBLANK"):
+        assert gone not in text
+    assert "further with late test input" in text
+    assert "The kept set's own run: late_without_RECOMP_VBLANK_paced.log" in out
+    late = [r for r in runs if r.startswith("late")]
+    assert late[0] == "late_together.log" and len(late) == 6
+    # without the test input the same title gets no long pass
+    runs.clear()
+    monkeypatch.delenv("RECOMP_PAD_SCRIPT")
+    env.write_text("# switches\n")
+    assert env_probe.main(["--secs", "30", "--env", str(env), "--logs", str(tmp_path / "logs"),
+                           "--only", LATE_ONLY + ",RECOMP_USB=1", "--lock", "game.exe"]) == 0
+    assert not [r for r in runs if r.startswith("late")]
+    assert "RECOMP_USB" not in env.read_text()
+
+
+def test_late_input_reads_when_the_first_press_comes(tmp_path):
+    li = env_probe.late_input
+    assert li({}, 30) is None
+    assert li({"RECOMP_PAD_SCRIPT": "40000:start,44000:a,46000:down,47000:a:400"}, 30) == \
+        ("RECOMP_PAD_SCRIPT", 40.0)
+    # out of order, with holds: the earliest time counts
+    assert li({"RECOMP_PAD_SCRIPT": "90000:a:400, 20000:start+a"}, 30) == ("RECOMP_PAD_SCRIPT", 20.0)
+    # in the first half of a run: the short runs see it
+    assert li({"RECOMP_PAD_SCRIPT": "10000:start"}, 30) is None
+    script = tmp_path / "menu.txt"
+    script.write_text("130000:start\n134000:a\n")
+    assert li({"RECOMP_PAD_SCRIPT": "@" + str(script)}, 30) == ("RECOMP_PAD_SCRIPT", 130.0)
+    # a script that cannot be read, or live input: any time
+    assert li({"RECOMP_PAD_SCRIPT": "@" + str(tmp_path / "missing.txt")}, 30) == \
+        ("RECOMP_PAD_SCRIPT", None)
+    assert li({"RECOMP_PAD_LIVE": "pad.txt"}, 30) == ("RECOMP_PAD_LIVE", None)
+    assert li({"RECOMP_PAD_SCRIPT": "nonsense"}, 30) is None
+    assert set(env_probe.INPUT) <= set(env_probe.CANDIDATES)
+
+
+def test_got_further_wants_clearly_more_files_and_a_picture():
+    base = {"alive": 150, "flips": 9000, "files": 12, "threads": 3, "crashed": False,
+            "lit": 90, "stalled": False, "late_flips": 1800}
+    race = dict(base, files=40)
+    gf = env_probe.got_further
+    assert gf(race, base, {})
+    assert not gf(dict(race, files=13), base, {})          # one more file: noise
+    assert not gf(dict(race, crashed=True), base, {})
+    assert not gf(dict(race, stalled=True), base, {})
+    assert not gf(dict(race, lit=2), base, {})
+    assert not gf(dict(race, threads=1), base, {})
+    assert gf(dict(race, alive=100), dict(base, alive=150), {})   # living less is not behind
 
 
 def test_a_late_stall_falls_back_to_one_switch_at_a_time(tmp_path, monkeypatch):

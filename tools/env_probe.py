@@ -52,9 +52,20 @@ together is found and one that does nothing is dropped; when all together do
 not help, each left out of the whole set once (one of them may be what breaks
 the rest), then one at a time. A switch is kept there when frames still come
 over the run's last 30 s (not more frames in all: a title can flip fast before
-it freezes), it does not crash, and nothing else got clearly worse. The final
+it freezes), its last frame is not black, it does not crash, and it opened no
+clearly fewer files and started no clearly fewer threads (how long the frozen
+run lived is not compared: one that froze can end on its own early). The final
 run and this pass come also when no new switch was kept, as on a later
 run with the earlier picks already on in recomp.env.
+
+Test input (RECOMP_PAD_SCRIPT, RECOMP_PAD_LIVE) is inherited by every run. A
+press that comes late in a --secs run, or after it, never shows there, nor does
+a switch that only matters once the title has input: its pad is a USB device,
+so without RECOMP_USB a scripted press never reaches it. So with test input
+whose first press comes after the first half of a --secs run, the same long
+pass runs also when the final run did not freeze, over the LATE switches and
+INPUT; a run counts there when it opens clearly more files than the final run
+(it got to a later part of the title), with the same checks as above.
 
 The candidates are
 the documented switches that each fix a class of titles; nothing here names a
@@ -152,6 +163,13 @@ LATE = [
     "RECOMP_GUEST_LOCK=1",
     "RECOMP_GUEST_CPUS=one",
     "RECOMP_VBLANK=paced",
+]
+
+# Switches that matter only once a title gets input. Its pad is a USB device
+# behind the USB model, so without RECOMP_USB a press from test input never
+# reaches it. Tried in the long pass when test input comes late (late_input).
+INPUT = [
+    "RECOMP_USB=1",
 ]
 
 # Files come before flips: a loading or black screen can flip thousands of
@@ -303,18 +321,81 @@ def further(new, best, noise):
     return False
 
 
+def behind(new, old, noise, keys=("files", "threads")):
+    """The metrics of `keys` on which `new` fell clearly short of `old`: by
+    more than run-to-run noise, MIN_GAIN of the larger value and MIN_ABS."""
+    out = []
+    for key in keys:
+        n, o = new.get(key, 0), old.get(key, 0)
+        if o - n > max(noise.get(key, 0), MIN_GAIN * max(n, o), MIN_ABS.get(key, 0)):
+            out.append(key)
+    return out
+
+
+def long_run_ok(new, base, noise):
+    """The checks every long-pass run must pass against `base`: no crash
+    where `base` had none, a last frame that is not black, and no clearly
+    fewer files or threads. A title that draws a black screen fast, as one did
+    with a switch that broke its loading (14 files against 49, 357,724 flips),
+    is not past anything. How long a run lived is not compared: a frozen run
+    can end on its own early (one at 103 s of 330), and that ranked a broken
+    run above it."""
+    if new.get("crashed") and not base.get("crashed"):
+        return False
+    if new.get("lit", 0) <= MIN_ABS["lit"]:
+        return False
+    return not behind(new, base, noise)
+
+
 def unfroze(new, froze, noise):
     """True when `new` still drew frames late in the run where `froze`
-    stopped drawing, and did no clearly worse on anything else (further()
-    ranks a crash below). The flip total is not the test: a title often
-    flips fast on a loading screen before it freezes, so the run that froze
-    can have more flips than one that draws on to the end at the game's own
-    rate (one had 36,074 frozen against 29,929 un-frozen)."""
+    stopped drawing, and passes long_run_ok against it. The flip total is not
+    the test: a title often flips fast on a loading screen before it freezes,
+    so the run that froze can have more flips than one that draws on to the
+    end at the game's own rate (one had 36,074 frozen against 29,929
+    un-frozen)."""
     if not froze.get("stalled", False) or new.get("stalled", False):
         return False
     if new.get("late_flips", 0) <= MIN_ABS["flips"]:
         return False
-    return not further(froze, dict(new, flips=froze["flips"]), noise)
+    return long_run_ok(new, froze, noise)
+
+
+def got_further(new, base, noise):
+    """True when `new`, in a run as long as `base`, opened clearly more files
+    (reached a later part of the title: past its title screen, into a race or
+    level), did not freeze, and passes long_run_ok against `base`."""
+    if new.get("stalled", False):
+        return False
+    return long_run_ok(new, base, noise) and bool(behind(base, new, noise, ("files",)))
+
+
+_PAD_AT = re.compile(r"(?:^|[,\s])(\d+)\s*:")
+
+
+def late_input(env, secs):
+    """The test input the runs inherit, when its first press comes after the
+    first half of a `secs` run (or when it can come at any time): its name and
+    the second of its first press (None: any time). None when there is none,
+    or it comes early enough for the --secs runs to see it.
+    RECOMP_PAD_SCRIPT times count from the title's first pad read, so the
+    press comes at least that late; RECOMP_PAD_LIVE presses come whenever its
+    file is written."""
+    if env.get("RECOMP_PAD_LIVE"):
+        return "RECOMP_PAD_LIVE", None
+    spec = env.get("RECOMP_PAD_SCRIPT", "")
+    if not spec:
+        return None
+    if spec.startswith("@"):
+        try:
+            spec = read_log(spec[1:])
+        except OSError:
+            return "RECOMP_PAD_SCRIPT", None   # the runtime cannot read it either
+    times = [int(t) for t in _PAD_AT.findall(spec)]
+    if not times:
+        return None
+    first = min(times) / 1000.0
+    return ("RECOMP_PAD_SCRIPT", first) if first >= secs / 2 else None
 
 
 def crashed_further(new, best, noise):
@@ -360,6 +441,7 @@ def run_once(cmd, extra_env, secs, log_path, cwd=None):
         os.remove(f)          # one picture per run is plenty
     m["shot"] = frames[-1] if frames else None
     m["lit"] = bmp_lit(m["shot"])
+    m["log"] = os.path.basename(log_path)
     return m
 
 
@@ -400,33 +482,48 @@ def _fmt(m):
     return s + (" (exit: %s)" % m["exit"] if m["exit"] else "")
 
 
-def late_pass(cmd, kept, final, noise, tries, secs, logs):
+def late_pass(cmd, kept, final, noise, tries, secs, logs, test_input=None):
     """The LATE switches not on yet, tried on top of `kept` in `secs`-long
-    runs, when the final run (`final`) froze. Returns (picks, the run with
-    exactly kept + picks, or None)."""
-    late = [c for c in LATE if c in tries and switches(kept + [c]) != switches(kept)]
-    if not late or not final.get("stalled") or final["crashed"]:
+    runs, when the final run (`final`) froze; with `test_input` (late_input()),
+    also when it did not, and the INPUT switches too. Returns (picks, the run
+    with exactly kept + picks, or None)."""
+    pool = LATE + (INPUT if test_input else [])
+    late = [c for c in pool if c in tries and switches(kept + [c]) != switches(kept)]
+    if not late or final["crashed"]:
         return [], None
-    print("\nThe final run's frames stopped. The switches for a stall that comes"
-          " late, %gs each, on top of the picks:" % secs)
+    if final.get("stalled"):
+        helped = unfroze
+        print("\nThe final run's frames stopped. The switches for a stall that comes"
+              " late, %gs each, on top of the picks:" % secs)
+    elif test_input:
+        helped = got_further
+        name, at = test_input
+        print("\n%s presses %s, late for the short runs. The switches that"
+              " matter once a title has input or has drawn a while, %gs each,"
+              " on top of the picks (kept when a run opens clearly more files):"
+              % (name, "from %gs" % at if at is not None else "at any time", secs))
+    else:
+        return [], None
+    verdict_ok = "frames go on" if helped is unfroze else "got further"
 
     def run(items, name):
         return run_once(cmd, switches(kept + items), secs,
                         os.path.join(logs, "late_%s.log" % re.sub(r"\W", "_", name)))
 
     together = run(late, "together")
-    ok = unfroze(together, final, noise)
+    ok = helped(together, final, noise)
     print("%-28s %s   %s" % ("all %d together" % len(late), _fmt(together),
-                             "frames go on" if ok else "no help"))
+                             verdict_ok if ok else "no help"))
     def prune(picks, base):
-        # Each left out once: the ones the frames go on without are dropped.
+        # Each left out once: the ones the title does as well without are
+        # dropped. `match` is the run of exactly the picks left.
         match = base
         for item in list(picks) if len(picks) > 1 else []:
             rest = [c for c in picks if c != item]
             m = run(rest, "without_" + item)
-            if unfroze(m, final, noise) and not further(base, m, noise):
+            if helped(m, final, noise) and not behind(m, match, noise):
                 picks, match = rest, m
-                verdict = "DROP (frames go on without it)"
+                verdict = "DROP (%s without it)" % verdict_ok
             else:
                 verdict = "needed"
             print("without %-20s %s   %s" % (item, _fmt(m), verdict))
@@ -441,15 +538,15 @@ def late_pass(cmd, kept, final, noise, tries, secs, logs):
     for item in late if len(late) > 2 else []:
         rest = [c for c in late if c != item]
         m = run(rest, "all_but_" + item)
-        ok = unfroze(m, final, noise)
-        print("all but %-20s %s   %s" % (item, _fmt(m), "frames go on" if ok else "no help"))
+        ok = helped(m, final, noise)
+        print("all but %-20s %s   %s" % (item, _fmt(m), verdict_ok if ok else "no help"))
         if ok:
             return prune(rest, m)
     # Not even that: one at a time.
     for item in late:
         m = run([item], item)
-        ok = unfroze(m, final, noise)
-        print("%-28s %s   %s" % (item, _fmt(m), "KEEP (frames go on)" if ok else "no help"))
+        ok = helped(m, final, noise)
+        print("%-28s %s   %s" % (item, _fmt(m), "KEEP (%s)" % verdict_ok if ok else "no help"))
         if ok:
             return [item], m
     return [], None
@@ -501,6 +598,13 @@ def main(argv=None):
             tries = [c for c in tries if c not in missing]
     os.makedirs(args.logs, exist_ok=True)
     print("recomp.env: %s (%d switch(es) already on)" % (args.env, len(on)))
+    test_input = late_input(os.environ, args.secs) if args.final_secs > args.secs else None
+    if test_input:
+        name, at = test_input
+        print("%s: the first press comes %s, late for %gs runs; switches that need"
+              " input are tried again in the %gs runs at the end"
+              % (name, "at %gs or later" % at if at is not None else "at any time",
+                 args.secs, args.final_secs))
     print("%d candidate(s), %gs each, plus 2 plain runs and a check of the picks:"
           " about %d min" % (len(tries), args.secs, (len(tries) + 5) * args.secs // 60 + 1))
 
@@ -614,18 +718,22 @@ def main(argv=None):
         print("final run, %gs: %s" % (args.final_secs, _fmt(m)))
         if m.get("shot"):
             best = m
-        picks, late = late_pass(args.cmd, kept, m, noise, tries, args.final_secs, args.logs)
+        picks, late = late_pass(args.cmd, kept, m, noise, tries, args.final_secs,
+                                args.logs, test_input)
         if picks:
             gains = ", ".join("%s %+d" % (k, late[k] - m[k]) for k in METRICS
                               if late[k] != m[k])
+            why = ("frames go on past a late stall" if m.get("stalled")
+                   else "further with late test input")
             for item in picks:
-                notes[item] = "frames go on past a late stall (%s)" % gains
+                notes[item] = "%s (%s)" % (why, gains)
             # A late pick can set a switch already kept to another value
             # (RECOMP_VBLANK=paced after =1): the later one replaces it.
             kept, gone = supersede(kept + picks)
             print("Helped past the stall: %s%s" % (
                 ", ".join(picks), " (replaces %s)" % ", ".join(gone) if gone else ""))
             print("Kept: %s" % ", ".join(kept))
+            print("The kept set's own run: %s, %s" % (late.get("log", "?"), _fmt(late)))
             if late.get("shot"):
                 best = late
         elif m.get("stalled"):
