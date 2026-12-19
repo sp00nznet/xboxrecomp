@@ -10,9 +10,12 @@
  *   - A let go, then held for the hold time: the next read is end of file
  *   - another file is not touched by the held A
  *   - the movie opened again plays again
+ * Last, with no hook: A from RECOMP_PAD_SCRIPT, which goes only into the USB
+ * pad report the title reads, ends the movie too.
  */
 #include "kernel.h"
 #include "movie_skip.h"
+#include "usb_gamepad.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS */
 
 #include <stdio.h>
@@ -184,8 +187,10 @@ static void path_cases(void)
 
 #ifdef _WIN32
     _putenv("RECOMP_SKIP_MOVIES=hold:150");
+    _putenv("RECOMP_PAD_SCRIPT=400:a:600,1600:a:3000");
 #else
     setenv("RECOMP_SKIP_MOVIES", "hold:150", 1);
+    setenv("RECOMP_PAD_SCRIPT", "400:a:600,1600:a:3000", 1);
 #endif
     mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT,
                        PAGE_READWRITE);
@@ -289,6 +294,50 @@ static void path_cases(void)
         close_file(again);
     }
     close_file(data);
+
+    /* No hook: A comes from the pad script, through the USB report. The
+     * script's clock starts at the first report: A down 400-1000 ms and
+     * again from 1600 ms. */
+    {
+        uint8_t report[20];
+        unsigned long t0;
+
+        xbox_MovieSetPadHook(NULL);
+        movie = open_file("train.xmv");
+        t0 = (unsigned long)GetTickCount();
+        usb_gamepad_report(0, report, sizeof report);
+        st = read4(movie, &got);
+        check(st == 0 && got == 4 && !report[4],
+              "no hook, script A not down yet: the movie plays", NULL);
+        Sleep(500);
+        usb_gamepad_report(0, report, sizeof report);
+        read4(movie, &got);
+        Sleep(250);
+        usb_gamepad_report(0, report, sizeof report);
+        st = read4(movie, &got);
+        snprintf(detail, sizeof detail, "status 0x%08X got %u, A 0x%02X at %lu ms",
+                 st, got, report[4], (unsigned long)GetTickCount() - t0);
+        check(report[4] == 0xFF && st == 0xC0000011u && got == 0,
+              "script A held past the hold: the read is end of file", detail);
+        close_file(movie);
+
+        /* The last report goes stale when the title stops reading the pad:
+         * the A it carried stops counting. */
+        movie = open_file("train.xmv");
+        Sleep(400);
+        usb_gamepad_report(0, report, sizeof report);       /* ~1150 ms: up */
+        read4(movie, &got);
+        Sleep(600);
+        usb_gamepad_report(0, report, sizeof report);       /* ~1750 ms: down */
+        read4(movie, &got);
+        Sleep(700);                                         /* no reports */
+        st = read4(movie, &got);
+        snprintf(detail, sizeof detail, "status 0x%08X got %u, A 0x%02X",
+                 st, got, report[4]);
+        check(report[4] == 0xFF && st == 0 && got == 4,
+              "A in a report 700 ms old does not count: the movie plays", detail);
+        close_file(movie);
+    }
 
 done:
     drop(dir, "train.xmv");

@@ -803,6 +803,28 @@ static void pad_movie_apply(int pad, uint8_t *out)
     }
 }
 
+/* The last report built for each pad, and when (0: never). */
+static uint8_t s_last_report[USB_GAMEPAD_MAX][20];
+static volatile unsigned long s_last_report_ms[USB_GAMEPAD_MAX];
+
+static int report_built(int pad, const uint8_t *out)
+{
+    unsigned long now = (unsigned long)GetTickCount();
+    memcpy(s_last_report[pad & 3], out, 20);
+    s_last_report_ms[pad & 3] = now ? now : 1;
+    return 20;
+}
+
+int usb_gamepad_last_report(int pad, uint8_t *out, unsigned long max_age_ms)
+{
+    unsigned long at = s_last_report_ms[pad & 3];
+
+    if (!at || (unsigned long)GetTickCount() - at > max_age_ms)
+        return 0;
+    memcpy(out, s_last_report[pad & 3], 20);
+    return 1;
+}
+
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
@@ -859,7 +881,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
         out[2] = synth;
         pad_script_apply(pad, out);
         pad_movie_apply(pad, out);
-        return 20;
+        return report_built(pad, out);
     }
 
     g = &state.Gamepad;
@@ -877,5 +899,5 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
     pad_script_apply(pad, out);
     pad_movie_apply(pad, out);
-    return 20;
+    return report_built(pad, out);
 }

@@ -33,6 +33,7 @@
 #include "recomp_icall_feedback.h"
 #include "movie_skip.h"
 #include "xinput_xbox.h"
+#include "usb_gamepad.h"
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -4356,12 +4357,19 @@ static void bridge_movie_forget(uint32_t token)
             g_movies[i].token = 0;
 }
 
+/* A on the first pad, as the title sees it. Under RECOMP_USB the title reads
+ * the pad's USB report, which RECOMP_PAD_SCRIPT presses go into; the host pad
+ * alone would miss those. */
 static int bridge_movie_a_down(void)
 {
     XBOX_INPUT_STATE pad;
+    uint8_t report[20];
 
     if (g_movie_pad_hook)
         return g_movie_pad_hook();
+    if (usb_gamepad_last_report(0, report, 500)
+            && report[4 + XBOX_BUTTON_A] > 30)
+        return 1;
     memset(&pad, 0, sizeof pad);
     return xbox_InputGetState(0, &pad) == 0
         && pad.Gamepad.bAnalogButtons[XBOX_BUTTON_A] > 30;

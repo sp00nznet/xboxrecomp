@@ -36,6 +36,13 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max);
 /* Fill in pad `pad`'s 20-byte input report. Returns the byte count written. */
 int usb_gamepad_report(int pad, uint8_t *out, int max);
 
+/* Copy into `out` (20 bytes) the report last built for pad `pad`, the input
+ * the title last read from it, pad-script presses included. Returns 0, and
+ * leaves `out` alone, when none was built in the last `max_age_ms`: USB off,
+ * or a title that has stopped reading the pad. Safe from any thread; a report
+ * built at the same moment may arrive half old, half new. */
+int usb_gamepad_last_report(int pad, uint8_t *out, unsigned long max_age_ms);
+
 /* The address the host assigned pad `pad` with SET_ADDRESS, 0 until it does,
  * and whether it has been configured. */
 uint8_t usb_gamepad_address(int pad);
