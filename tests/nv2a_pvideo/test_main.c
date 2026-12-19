@@ -130,6 +130,18 @@ static void scanout_refuses(void)
     CHECK(!pvideo_scanout(s_regs, yuy2, sizeof(yuy2), s_dst, W, H, 0),
           "drew a format other than YUY2");
     CHECK(px(1, 1) == 0x12345678u, "a refused bank drew anyway");
+    /* LIMIT is the last valid byte, so a span ending exactly at LIMIT is
+     * allowed and one byte past it is refused. */
+    setup_bank0(yuy2);
+    REG(NV_PVIDEO_OFFSET) = 0;
+    REG(NV_PVIDEO_LIMIT) = (uint32_t)sizeof(yuy2) - 1u;
+    CHECK(pvideo_scanout(s_regs, yuy2, sizeof(yuy2), s_dst, W, H, 0),
+          "refused a bank ending exactly at LIMIT");
+    setup_bank0(yuy2);
+    REG(NV_PVIDEO_OFFSET) = 0;
+    REG(NV_PVIDEO_LIMIT) = (uint32_t)sizeof(yuy2) - 2u;
+    CHECK(!pvideo_scanout(s_regs, yuy2, sizeof(yuy2), s_dst, W, H, 0),
+          "drew a bank past LIMIT");
 }
 
 static void stop_clears_pending_banks(NV2AState *d)

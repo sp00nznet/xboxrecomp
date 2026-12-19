@@ -73,15 +73,70 @@ static size_t        s_pvideo_bytes;
 static unsigned      s_pvideo_bank;
 static uint32_t      s_pvideo_regs[0x1000 / 4];
 
+/* Optional trace for the overlay handshake: RECOMP_PVIDEO_LOG=1 prints
+ * pending-bank decisions, so a bank refused before scanout shows why the
+ * title keeps polling BUFFER. Keep a few successes and all early refusals:
+ * the first movies succeed, and the failing one starts much later. */
+static int pvideo_trace_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PVIDEO_LOG");
+        on = e && *e == '1';
+    }
+    return on;
+}
+
+static void pvideo_log(const uint32_t *regs, unsigned bank, const char *why)
+{
+    static int shown_ok, shown_fail;
+
+    if (!pvideo_trace_on()) return;
+    if (why[0] == 'p') {            /* "presented" */
+        if (shown_ok++ >= 2) return;
+    } else {
+        if (shown_fail++ >= 24) return;
+    }
+    fprintf(stderr, "[PVIDEO] bank %u %s: BUFFER=%08X STOP=%08X BASE=%08X OFF=%08X LIMIT=%08X SIZE_IN=%08X SIZE_OUT=%08X POINT_IN=%08X POINT_OUT=%08X STEP=%08X/%08X FMT=%08X KEY=%08X\n",
+            bank, why, regs[NV_PVIDEO_BUFFER / 4], regs[NV_PVIDEO_STOP / 4],
+            regs[(NV_PVIDEO_BASE + bank * 4) / 4],
+            regs[(NV_PVIDEO_OFFSET + bank * 4) / 4],
+            regs[(NV_PVIDEO_LIMIT + bank * 4) / 4],
+            regs[(NV_PVIDEO_SIZE_IN + bank * 4) / 4],
+            regs[(NV_PVIDEO_SIZE_OUT + bank * 4) / 4],
+            regs[(NV_PVIDEO_POINT_IN + bank * 4) / 4],
+            regs[(NV_PVIDEO_POINT_OUT + bank * 4) / 4],
+            regs[(NV_PVIDEO_DS_DX + bank * 4) / 4],
+            regs[(NV_PVIDEO_DT_DY + bank * 4) / 4],
+            regs[(NV_PVIDEO_FORMAT + bank * 4) / 4],
+            regs[NV_PVIDEO_COLOR_KEY / 4]);
+}
+
 /* Draw the video overlay over s_rgb: a newly submitted bank if there is one
- * (copied, drawn, then handed back to the title), else the last frame. */
+ * (copied, drawn, then handed back to the title), else the last frame. A
+ * pending bank is handed back even when this frame cannot be drawn, because
+ * the title polls BUFFER before it reuses the memory. */
 static void fb_overlay(void)
 {
     uint32_t regs[0x1000 / 4];
     unsigned bank;
     bool presented = false;
 
-    if (!s_rgb || !nv2a_hook_pvideo_snapshot(regs)) return;
+    if (!s_rgb) return;
+    if (!nv2a_hook_pvideo_snapshot(regs)) {
+        static int said;
+        if (pvideo_trace_on() && !said++)
+            fprintf(stderr, "[PVIDEO] no register snapshot\n");
+        return;
+    }
+    if (pvideo_trace_on()) {
+        static int calls, shown;
+        if (calls++ % 120 == 0 && shown++ < 24)
+            fprintf(stderr, "[PVIDEO] overlay call %d: BUFFER=%08X STOP=%08X FMT0=%08X FMT1=%08X\n",
+                    calls, regs[NV_PVIDEO_BUFFER / 4], regs[NV_PVIDEO_STOP / 4],
+                    regs[NV_PVIDEO_FORMAT / 4], regs[(NV_PVIDEO_FORMAT + 4) / 4]);
+    }
     if ((regs[NV_PVIDEO_STOP / 4] & 1u) ||
         (s_pvideo_source &&
          regs[(NV_PVIDEO_SIZE_IN + s_pvideo_bank * 4) / 4] == UINT32_MAX)) {
@@ -100,22 +155,36 @@ static void fb_overlay(void)
         uint8_t *snapshot;
 
         if (!(regs[NV_PVIDEO_BUFFER / 4] & (1u << (bank * 4u)))) continue;
-        if (!bytes || physical + bytes > 0x04000000u) continue;
+        if (!bytes || physical + bytes > 0x04000000u) {
+            pvideo_log(regs, bank, "out of range");
+            nv2a_hook_pvideo_consume(bank);
+            continue;
+        }
         va = (uintptr_t)(0x80000000u + (uint32_t)physical) +
              (uintptr_t)xbox_GetMemoryOffset();
         if (!VirtualQuery((const void *)va, &mapping, sizeof(mapping)) ||
             mapping.State != MEM_COMMIT ||
             (mapping.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
-            bytes > mapping.RegionSize - (size_t)(va - (uintptr_t)mapping.BaseAddress))
+            bytes > mapping.RegionSize - (size_t)(va - (uintptr_t)mapping.BaseAddress)) {
+            pvideo_log(regs, bank, "not mapped");
+            nv2a_hook_pvideo_consume(bank);
             continue;
+        }
         snapshot = (uint8_t *)malloc((size_t)bytes);
-        if (!snapshot) continue;
+        if (!snapshot) {
+            pvideo_log(regs, bank, "no memory");
+            nv2a_hook_pvideo_consume(bank);
+            continue;
+        }
         memcpy(snapshot, (const void *)va, (size_t)bytes);
         if (!pvideo_scanout(regs, snapshot, (size_t)bytes, s_rgb,
                             s_fb_width, s_fb_height, bank)) {
+            pvideo_log(regs, bank, "scanout refused");
             free(snapshot);
+            nv2a_hook_pvideo_consume(bank);
             continue;
         }
+        pvideo_log(regs, bank, "presented");
         free(s_pvideo_source);
         s_pvideo_source = snapshot;
         s_pvideo_bytes = (size_t)bytes;
