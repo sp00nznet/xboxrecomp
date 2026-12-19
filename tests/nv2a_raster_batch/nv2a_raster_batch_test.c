@@ -65,6 +65,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL;
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_raster_pool_size(void);
 extern int nv2a_raster_last_workers(void);
+extern uint64_t nv2a_raster_pixels_written(void);
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static void mf(uint32_t method, float f) { m(method, f2u(f)); }
@@ -224,11 +225,46 @@ static int verify(int nq, int *drawn)
     return bad;
 }
 
+/* Pixels the rasteriser writes for quads [from, to): each quad is two
+ * triangles, and a pixel centre on their shared diagonal is inside both, so
+ * this is not the sum of the areas. The same inside rule as xf_rows; with
+ * integer corners and centres at .5 every edge value is exact in float. */
+static uint64_t inside_count(const float a[2], const float b[2], const float c[2],
+                             int x0, int y0, int x1, int y1)
+{
+    uint64_t n = 0;
+    int x, y;
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++) {
+            float px = (float)x + 0.5f, py = (float)y + 0.5f;
+            float w0 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+            float w1 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0]);
+            float w2 = (a[0] - c[0]) * (py - c[1]) - (a[1] - c[1]) * (px - c[0]);
+            if ((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0))
+                n++;
+        }
+    return n;
+}
+
+static uint64_t expected_written(int from, int to)
+{
+    uint64_t n = 0;
+    int i;
+    for (i = from; i < to; i++) {
+        float p0[2] = { (float)qx0[i], (float)qy0[i] }, p1[2] = { (float)qx1[i], (float)qy0[i] };
+        float p2[2] = { (float)qx1[i], (float)qy1[i] }, p3[2] = { (float)qx0[i], (float)qy1[i] };
+        n += inside_count(p0, p1, p2, qx0[i], qy0[i], qx1[i], qy1[i]);
+        n += inside_count(p0, p2, p3, qx0[i], qy0[i], qx1[i], qy1[i]);
+    }
+    return n;
+}
+
 int main(void)
 {
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     uint32_t n = 0, start;
     int i, x, y, bad = 0, drawn = 0, pool = 0, workers = 0;
+    uint64_t written0, written, want;
 
 #ifdef _WIN32
     _putenv("RECOMP_RASTER_THREADS=4");
@@ -262,7 +298,9 @@ int main(void)
     /* ── one batch ──────────────────────────────────────────────────── */
     s_stage = "the first batch";
     clear_surface();
+    written0 = nv2a_raster_pixels_written();
     draw_quads(0, QUADS);
+    written = nv2a_raster_pixels_written() - written0;
     pool = nv2a_raster_pool_size();
     workers = nv2a_raster_last_workers();
     bad = verify(QUADS, &drawn);
@@ -286,6 +324,17 @@ int main(void)
         return 1;
     }
 
+    /* Every pixel the workers wrote is counted, once. They count on their own
+     * and the batch adds the counts up; one shared counter bumped by every
+     * worker could lose increments. */
+    want = expected_written(0, QUADS);
+    printf("pixels written: %llu counted, %llu expected\n",
+           (unsigned long long)written, (unsigned long long)want);
+    if (written != want) {
+        printf("FAIL -- the [GPU] pixel count lost or added pixels\n");
+        return 1;
+    }
+
     /* ── the pool, used again ───────────────────────────────────────────
      *
      * Workers wait on a generation counter rather than a plain signal,
@@ -296,15 +345,22 @@ int main(void)
      * still be splitting rows by the last of them. */
     s_stage = "three batches over the same pool";
     clear_surface();
+    written0 = nv2a_raster_pixels_written();
     draw_quads(0, QUADS / 3);
     draw_quads(QUADS / 3, 2 * QUADS / 3);
     draw_quads(2 * QUADS / 3, QUADS);
+    written = nv2a_raster_pixels_written() - written0;
     workers = nv2a_raster_last_workers();
     bad = verify(QUADS, &drawn);
     printf("three batches: %d covered pixels, %d wrong, %d worker(s) on the "
            "last\n", drawn, bad, workers);
     if (bad) {
         printf("FAIL -- the pool draws a different picture when reused\n");
+        return 1;
+    }
+    if (written != want) {
+        printf("FAIL -- three batches counted %llu pixels, %llu expected\n",
+               (unsigned long long)written, (unsigned long long)want);
         return 1;
     }
     if (pool > 1 && workers < 2) {
@@ -324,7 +380,9 @@ int main(void)
     s_stage = "a batch below the multithreading threshold";
     emit_quads(0, 2);
     clear_surface();
+    written0 = nv2a_raster_pixels_written();
     draw_quads(0, 2);                        /* 2 x 40x40 = 3200 px < 8192 */
+    written = nv2a_raster_pixels_written() - written0;
     workers = nv2a_raster_last_workers();
     bad = verify(2, &drawn);
     printf("small batch: %d covered pixels, %d wrong, %d worker(s)\n",
@@ -336,6 +394,12 @@ int main(void)
     if (workers != 1) {
         printf("FAIL -- a batch of %d pixels woke %d workers; under "
                "NV_RASTER_MT_MIN_PIXELS the caller draws it\n", drawn, workers);
+        return 1;
+    }
+    if (written != expected_written(0, 2)) {
+        printf("FAIL -- the small batch counted %llu pixels, %llu expected\n",
+               (unsigned long long)written,
+               (unsigned long long)expected_written(0, 2));
         return 1;
     }
 
