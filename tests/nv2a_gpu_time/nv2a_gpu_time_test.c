@@ -21,6 +21,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 #include "nv2a_backend.h"
 
 #define W 256
@@ -68,6 +73,15 @@ extern int nv2a_raster_pool_size(void);
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static void mf(uint32_t method, float f) { m(method, f2u(f)); }
+static void pause_10ms(void)
+{
+#if defined(_WIN32)
+    Sleep(10);
+#else
+    struct timespec ts = { 0, 10000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
 
 enum { DRAW, VERTEX, PX_EXEC, PX_POOL, CLEAR };
 static uint64_t ns[5];
@@ -188,7 +202,7 @@ int main(void)
         FILE *f;
         char line[512];
         double wall = -1, fl = -1, me = -1, re = -1, wa = -1, cl;
-        int found = 0;
+        int found = 0, tries;
 
         if (!freopen("gpu_time_line.txt", "w", stderr)) {
             printf("FAIL: cannot redirect stderr\n");
@@ -205,20 +219,33 @@ int main(void)
         s_clock += 5000000000ull;
         nv2a_pb_exec_report();
         fflush(stderr);
-        f = fopen("gpu_time_line.txt", "r");
-        while (f && fgets(line, sizeof line, f)) {
-            const char *p = strstr(line, "[GPU] time ");
-            const char *q = p ? strstr(p, "(flips ") : NULL;
-            if (!p)
-                continue;
-            found++;
-            sscanf(p, "[GPU] time %lf ms", &wall);
-            if (q && sscanf(q, "(flips %lf, methods %lf, last report %lf,"
-                               " waiting for the title %lf)", &fl, &me, &re, &wa) == 4)
-                printf("line: %s", line);
+        /* The report may reach stderr a moment after the call returns (a
+         * build can write it from another thread), so read until the whole
+         * line is there, for up to 5 s. */
+        for (tries = 0; tries < 500; tries++) {
+            int whole = 0;
+            found = 0;
+            f = fopen("gpu_time_line.txt", "r");
+            while (f && fgets(line, sizeof line, f)) {
+                const char *p = strstr(line, "[GPU] time ");
+                const char *q = p ? strstr(p, "(flips ") : NULL;
+                if (!p)
+                    continue;
+                found++;
+                sscanf(p, "[GPU] time %lf ms", &wall);
+                if (q && strchr(q, '\n') &&
+                    sscanf(q, "(flips %lf, methods %lf, last report %lf,"
+                              " waiting for the title %lf)", &fl, &me, &re, &wa) == 4) {
+                    printf("line: %s", line);
+                    whole = 1;
+                }
+            }
+            if (f)
+                fclose(f);
+            if (whole)
+                break;
+            pause_10ms();
         }
-        if (f)
-            fclose(f);
         printf("clear %.1f ms, wall %.1f ms\n", cl, wall);
         CHECK(found == 1, "%d [GPU] time lines, wanted 1", found);
         CHECK(cl >= 99, "the clear took %.1f ms, wanted 100 or more", cl);
