@@ -203,6 +203,10 @@ def test_main_copies_template_and_emits(tmp_path):
     assert doc["game"]["slug"] == "my-xbox-game"
     assert doc["game"]["name"] == "My Xbox Game"
     assert doc["build"]["exe"] == "my_xbox_game_recomp"
+    # the CMake target, so the built exe, matches game.toml's build.exe
+    cmake = (dest / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "project(my_xbox_game_recomp C)" in cmake
+    assert "your_game_recomp" not in cmake
     assert doc["toolkit"]["tag"] == "v0.18.0"
     # Defaults lock the schema revision we matched.
     assert doc["cli"]["tag"] == new_game.CLI_TAG
@@ -326,3 +330,93 @@ def _init_git(repo):
     _git(repo, "add", "README")
     _git(repo, "commit", "-m", "init")
     _git(repo, "tag", "v1.2.3")
+
+
+def _fake_fork(tmp_path, monkeypatch):
+    fork = tmp_path / "fork"
+    subprocess.run(["git", "init", "-q", str(fork)], check=True)
+    (fork / "CMakeLists.txt").write_text("# sdk\n")
+    git = ["git", "-C", str(fork), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(git + ["add", "-A"], check=True)
+    subprocess.run(git + ["commit", "-qm", "init"], check=True)
+    # local-path submodules need file protocol allowed (git >= 2.38.1)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "always")
+    return fork
+
+
+def test_fork_links_submodule(tmp_path, monkeypatch):
+    fork = _fake_fork(tmp_path, monkeypatch)
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--fork", str(fork)]) == 0
+    assert (dest / "xboxrecomp" / "CMakeLists.txt").exists()
+    assert "xboxrecomp" in (dest / ".gitmodules").read_text()
+    assert not (dest / "game.toml").exists()
+
+
+def test_unreachable_fork_leaves_no_copy(tmp_path):
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--fork", str(tmp_path / "no-such-fork")]) == 1
+    assert not dest.exists()
+
+
+def test_fork_with_toml_points_toolkit_at_fork(tmp_path, monkeypatch):
+    fork = _fake_fork(tmp_path, monkeypatch)
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--fork", str(fork), "--toml",
+                          "--toolkit-tag", "v1.0.0"]) == 0
+    data = load_toml((dest / "game.toml").read_text())
+    assert data["toolkit"]["url"] == str(fork)
+
+
+def _fake_xbe(path, entry=0x00012345, title_id=0x12345678, name="Test: Game"):
+    import struct
+    from tools.xbe_parser.xbe_parser import ENTRY_RETAIL_XOR
+    data = bytearray(0x1000)
+    data[0:4] = b"XBEH"
+    base = 0x10000
+    struct.pack_into("<IIII", data, 0x104, base, 0x1000, 0x200000, 0x1000)
+    struct.pack_into("<I", data, 0x118, base + 0x200)
+    struct.pack_into("<I", data, 0x128, entry ^ ENTRY_RETAIL_XOR)
+    struct.pack_into("<I", data, 0x208, title_id)
+    data[0x20C:0x20C + 2 * len(name)] = name.encode("utf-16-le")
+    path.write_bytes(bytes(data))
+    return path
+
+
+def test_xbe_fills_main_c_and_toml(tmp_path):
+    import hashlib
+    xbe = _fake_xbe(tmp_path / "default.xbe")
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--xbe", str(xbe), "--toml",
+                          "--toolkit-tag", "v1.0.0"]) == 0
+    main_c = (dest / "src" / "main.c").read_text()
+    assert "#define YOUR_GAME_ENTRY_POINT   0x00012345" in main_c
+    assert '"game\\\\default.xbe"' in main_c
+    assert "Title ID:    0x12345678" in main_c
+    assert "=== Test: Game - Static Recompilation ===" in main_c
+    assert "Your Game Title" not in main_c
+    data = load_toml((dest / "game.toml").read_text())
+    assert data["xbe"]["title_id"] == 0x12345678
+    assert data["xbe"]["sha256"] == [hashlib.sha256(xbe.read_bytes()).hexdigest()]
+    assert data["game"]["name"] == "Test: Game"
+
+
+def test_xbe_never_clobbers_edited_main_c(tmp_path):
+    xbe = _fake_xbe(tmp_path / "default.xbe")
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--xbe", str(xbe)]) == 0
+    main_c = dest / "src" / "main.c"
+    main_c.write_text(main_c.read_text().replace("0x00012345", "0x00000001"))
+    before = main_c.read_text()
+    assert new_game.main([str(dest), "--xbe", str(xbe)]) == 0
+    assert main_c.read_text() == before
+
+
+def test_bad_xbe_leaves_no_copy(tmp_path):
+    bad = tmp_path / "default.xbe"
+    bad.write_bytes(b"nope")
+    dest = tmp_path / "my-game"
+    assert new_game.main([str(dest), "--xbe", str(bad)]) == 1
+    assert not dest.exists()
