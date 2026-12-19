@@ -49,8 +49,12 @@ last two [GPU] reports show the same flip count), the switches made for such
 a stall (LATE) are tried on top of the picks in runs as long as the final
 one: all together first, then each left out once, so a pair that only helps
 together is found and one that does nothing is dropped; when all together do
-not help, one at a time. A switch is kept there when the frames go on to the
-end of the run, it does not crash, and nothing else got clearly worse.
+not help, each left out of the whole set once (one of them may be what breaks
+the rest), then one at a time. A switch is kept there when frames still come
+over the run's last 30 s (not more frames in all: a title can flip fast before
+it freezes), it does not crash, and nothing else got clearly worse. The final
+run and this pass come also when no new switch was kept, as on a later
+tools.first_boot round with the earlier picks on in recomp.env.
 
 The candidates are
 the documented switches that each fix a class of titles; nothing here names a
@@ -268,6 +272,9 @@ def measure(log_text, alive, crashed):
         # frames were drawn, then none between the last two [GPU] reports
         # (10 s apart): the title froze, though the process lives on
         "stalled": len(flips) >= 2 and flips[-1] == flips[-2] > MIN_ABS["flips"],
+        # frames drawn over the last three reports (30 s): still drawing at
+        # the end of the run, whatever the total
+        "late_flips": flips[-1] - flips[max(len(flips) - 4, 0)] if flips else 0,
     }
 
 
@@ -296,10 +303,17 @@ def further(new, best, noise):
 
 
 def unfroze(new, froze, noise):
-    """True when `new` drew to its end where `froze` stopped drawing, and did
-    no clearly worse on anything else (further() ranks a crash below)."""
-    return (froze.get("stalled", False) and not new.get("stalled", False)
-            and new["flips"] > MIN_ABS["flips"] and not further(froze, new, noise))
+    """True when `new` still drew frames late in the run where `froze`
+    stopped drawing, and did no clearly worse on anything else (further()
+    ranks a crash below). The flip total is not the test: a title often
+    flips fast on a loading screen before it freezes, so the run that froze
+    can have more flips than one that draws on to the end at the game's own
+    rate (one had 36,074 frozen against 29,929 un-frozen)."""
+    if not froze.get("stalled", False) or new.get("stalled", False):
+        return False
+    if new.get("late_flips", 0) <= MIN_ABS["flips"]:
+        return False
+    return not further(froze, dict(new, flips=froze["flips"]), noise)
 
 
 def crashed_further(new, best, noise):
@@ -403,20 +417,34 @@ def late_pass(cmd, kept, final, noise, tries, secs, logs):
     ok = unfroze(together, final, noise)
     print("%-28s %s   %s" % ("all %d together" % len(late), _fmt(together),
                              "frames go on" if ok else "no help"))
-    if ok:
+    def prune(picks, base):
         # Each left out once: the ones the frames go on without are dropped.
-        picks, match = list(late), together
-        for item in late if len(late) > 1 else []:
+        match = base
+        for item in list(picks) if len(picks) > 1 else []:
             rest = [c for c in picks if c != item]
             m = run(rest, "without_" + item)
-            if unfroze(m, final, noise) and not further(together, m, noise):
+            if unfroze(m, final, noise) and not further(base, m, noise):
                 picks, match = rest, m
                 verdict = "DROP (frames go on without it)"
             else:
                 verdict = "needed"
             print("without %-20s %s   %s" % (item, _fmt(m), verdict))
         return picks, match
-    # Together they did not help (or crashed): one at a time.
+
+    if ok:
+        return prune(list(late), together)
+    # Together they did not help (or crashed): one of them may be what
+    # breaks the rest, so each left out of the whole set once, then (with
+    # the first set whose frames go on) the rest pruned as above. A pair that
+    # only helps together is still found when a third switch breaks it.
+    for item in late if len(late) > 2 else []:
+        rest = [c for c in late if c != item]
+        m = run(rest, "all_but_" + item)
+        ok = unfroze(m, final, noise)
+        print("all but %-20s %s   %s" % (item, _fmt(m), "frames go on" if ok else "no help"))
+        if ok:
+            return prune(rest, m)
+    # Not even that: one at a time.
     for item in late:
         m = run([item], item)
         ok = unfroze(m, final, noise)
