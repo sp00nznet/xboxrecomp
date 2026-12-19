@@ -103,5 +103,5 @@ Get `<va>` with `py -3 -m tools.d3d_wait game\default.xbe`. `env_probe` finds th
 
 | Variable | What it does |
 |---|---|
-| `RECOMP_HID=<profiles>` ([PR #439](https://github.com/sp00nznet/xboxrecomp/pull/439), not merged yet) | Windows. Reads controllers XInput cannot see. A list of profiles, each off until you name it: `generic` (or `1`) for plain USB gamepads, `triton` for the Steam Controller 2026 (codename Triton) without Steam Input, `all` for every profile. Example: `RECOMP_HID=generic,triton` |
+| `RECOMP_HID=<profiles>` ([PR #439](https://github.com/sp00nznet/xboxrecomp/pull/439), not merged yet) | Windows. Reads controllers XInput cannot see. A list of profiles, each off until you name it: `generic` (or `1`) for plain USB gamepads, `triton` for the Steam Controller 2026 (codename Triton) without Steam Input, `all` for every profile, `auto` for more than one pad: it finds known controllers, also one switched on mid-game, and the pad you used last drives the game (add `generic` for plain USB gamepads). Example: `RECOMP_HID=generic,triton`, or `RECOMP_HID=auto` |
 | `RECOMP_KEYBOARD=1` | Keyboard acts as controller 1 |
