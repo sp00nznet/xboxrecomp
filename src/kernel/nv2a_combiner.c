@@ -9,41 +9,25 @@
  */
 #include "nv2a_combiner.h"
 
-#include <string.h>
-
-/* The rasteriser evaluates pixels on several threads. */
-#if defined(_MSC_VER)
-#define NV_RC_TLS __declspec(thread)
-#else
-#define NV_RC_TLS __thread
-#endif
-
 enum { R_ZERO = 0, R_C0 = 1, R_C1 = 2, R_FOG = 3, R_V0 = 4, R_V1 = 5,
        R_T0 = 8, R_R0 = 12, R_R1 = 13, R_SUM = 14, R_EF = 15 };
 
+/* b / 255.0f for every byte b, folded by the compiler: each texel a bilinear
+ * tap reads and each constant a stage loads unpacks four of these, and a
+ * division apiece was a visible share of a textured pixel. The table holds
+ * exactly what the division gives (tests/nv2a_combiner checks all 256). */
+#define NV_U1(i)  ((float)(i) / 255.0f)
+#define NV_U4(i)  NV_U1(i), NV_U1((i) + 1), NV_U1((i) + 2), NV_U1((i) + 3)
+#define NV_U16(i) NV_U4(i), NV_U4((i) + 4), NV_U4((i) + 8), NV_U4((i) + 12)
+#define NV_U64(i) NV_U16(i), NV_U16((i) + 16), NV_U16((i) + 32), NV_U16((i) + 48)
+static const float s_unorm8[256] = { NV_U64(0), NV_U64(64), NV_U64(128), NV_U64(192) };
+
 void nv2a_rc_unpack(uint32_t c, float o[4])
 {
-    o[0] = (float)((c >> 16) & 0xFF) / 255.0f;
-    o[1] = (float)((c >>  8) & 0xFF) / 255.0f;
-    o[2] = (float)( c        & 0xFF) / 255.0f;
-    o[3] = (float)( c >> 24        ) / 255.0f;
-}
-
-/* D3DCOLOR to floats, memoised: a program's constants are the same for
- * every pixel of a batch, and unpacking them per pixel was a measurable
- * share of the executor. */
-static const float *unpack_cached(uint32_t c)
-{
-    static NV_RC_TLS uint32_t key[16];
-    static NV_RC_TLS float val[16][4];
-    static NV_RC_TLS int valid[16];
-    unsigned slot = (c ^ (c >> 8) ^ (c >> 16) ^ (c >> 24)) & 15u;
-    if (!valid[slot] || key[slot] != c) {
-        nv2a_rc_unpack(c, val[slot]);
-        key[slot] = c;
-        valid[slot] = 1;
-    }
-    return val[slot];
+    o[0] = s_unorm8[(c >> 16) & 0xFF];
+    o[1] = s_unorm8[(c >>  8) & 0xFF];
+    o[2] = s_unorm8[ c        & 0xFF];
+    o[3] = s_unorm8[ c >> 24        ];
 }
 
 static float clampf(float x, float lo, float hi)
@@ -80,12 +64,45 @@ static float map_out(float x, uint32_t mapping)
     }
 }
 
+/* map_in on three channels, with the mapping picked once rather than per
+ * channel. Each case is map_in's own expression for that mapping. */
 static void read_rgb(float R[16][4], uint32_t byte, float v[3])
 {
     const float *r = R[byte & 0xF];
+    float x[3];
     int i;
-    for (i = 0; i < 3; i++)
-        v[i] = map_in((byte & 0x10) ? r[3] : r[i], byte);
+
+    if (byte & 0x10) {
+        x[0] = x[1] = x[2] = r[3];
+    } else {
+        x[0] = r[0]; x[1] = r[1]; x[2] = r[2];
+    }
+    switch ((byte >> 5) & 7) {
+    case 0:                                          /* unsigned identity */
+        for (i = 0; i < 3; i++) v[i] = x[i] < 0.0f ? 0.0f : x[i];
+        break;
+    case 1:                                          /* unsigned invert   */
+        for (i = 0; i < 3; i++) v[i] = 1.0f - clampf(x[i], 0.0f, 1.0f);
+        break;
+    case 2:                                          /* expand normal     */
+        for (i = 0; i < 3; i++) v[i] = 2.0f * (x[i] < 0.0f ? 0.0f : x[i]) - 1.0f;
+        break;
+    case 3:                                          /* expand negate     */
+        for (i = 0; i < 3; i++) v[i] = -2.0f * (x[i] < 0.0f ? 0.0f : x[i]) + 1.0f;
+        break;
+    case 4:                                          /* half-bias normal  */
+        for (i = 0; i < 3; i++) v[i] = (x[i] < 0.0f ? 0.0f : x[i]) - 0.5f;
+        break;
+    case 5:                                          /* half-bias negate  */
+        for (i = 0; i < 3; i++) v[i] = -(x[i] < 0.0f ? 0.0f : x[i]) + 0.5f;
+        break;
+    case 6:                                          /* signed identity   */
+        for (i = 0; i < 3; i++) v[i] = x[i];
+        break;
+    default:                                         /* signed negate     */
+        for (i = 0; i < 3; i++) v[i] = -x[i];
+        break;
+    }
 }
 
 static float read_alpha(float R[16][4], uint32_t byte)
@@ -131,8 +148,8 @@ static void eval_generic(const Nv2aCombiner *rc, const float v0[4],
         int mux_cd;
 
         /* One c0/c1 for every stage, or one per stage (COMBINERCOUNT). */
-        memcpy(R[R_C0], unpack_cached(rc->factor0[(flags & 0x010) ? s : 0]), 16);
-        memcpy(R[R_C1], unpack_cached(rc->factor1[(flags & 0x100) ? s : 0]), 16);
+        nv2a_rc_unpack(rc->factor0[(flags & 0x010) ? s : 0], R[R_C0]);
+        nv2a_rc_unpack(rc->factor1[(flags & 0x100) ? s : 0], R[R_C1]);
         mux_cd = (flags & 1) ? R[R_R0][3] >= 0.5f
                              : ((int)(R[R_R0][3] * 255.0f) & 1);
 
@@ -143,15 +160,25 @@ static void eval_generic(const Nv2aCombiner *rc, const float v0[4],
         aA = read_alpha(R, aicw >> 24); aB = read_alpha(R, aicw >> 16);
         aC = read_alpha(R, aicw >> 8);  aD = read_alpha(R, aicw);
 
-        for (i = 0; i < 3; i++) {
-            float dab = A[0] * B[0] + A[1] * B[1] + A[2] * B[2];
-            float dcd = C[0] * D[0] + C[1] * D[1] + C[2] * D[2];
-            float pab = (fl & 2) ? dab : A[i] * B[i];
-            float pcd = (fl & 1) ? dcd : C[i] * D[i];
-            float sum = (fl & 4) ? (mux_cd ? pcd : pab) : pab + pcd;
-            ab[i] = clampf(map_out(pab, fl & 0x38), -1.0f, 1.0f);
-            cd[i] = clampf(map_out(pcd, fl & 0x38), -1.0f, 1.0f);
-            ms[i] = clampf(map_out(sum, fl & 0x38), -1.0f, 1.0f);
+        {
+            /* The dot products once per stage, not once per channel, and
+             * only the results a destination takes: one that nothing writes
+             * changes no register. */
+            float dab = (fl & 2) ? A[0] * B[0] + A[1] * B[1] + A[2] * B[2] : 0.0f;
+            float dcd = (fl & 1) ? C[0] * D[0] + C[1] * D[1] + C[2] * D[2] : 0.0f;
+            int w_ab = (ocw >> 4) & 0xF, w_cd = ocw & 0xF, w_ms = (ocw >> 8) & 0xF;
+            for (i = 0; i < 3; i++) {
+                float pab = (fl & 2) ? dab : A[i] * B[i];
+                float pcd = (fl & 1) ? dcd : C[i] * D[i];
+                if (w_ab)
+                    ab[i] = clampf(map_out(pab, fl & 0x38), -1.0f, 1.0f);
+                if (w_cd)
+                    cd[i] = clampf(map_out(pcd, fl & 0x38), -1.0f, 1.0f);
+                if (w_ms) {
+                    float sum = (fl & 4) ? (mux_cd ? pcd : pab) : pab + pcd;
+                    ms[i] = clampf(map_out(sum, fl & 0x38), -1.0f, 1.0f);
+                }
+            }
         }
         {
             float pab = aA * aB, pcd = aC * aD;
@@ -187,8 +214,8 @@ static void eval_generic(const Nv2aCombiner *rc, const float v0[4],
         uint32_t f0 = rc->final0, f1 = rc->final1, fflags = f1 & 0xFF;
         float A[3], B[3], C[3], D[3], E[3], F[3];
 
-        memcpy(R[R_C0], unpack_cached(rc->final_c0), 16);
-        memcpy(R[R_C1], unpack_cached(rc->final_c1), 16);
+        nv2a_rc_unpack(rc->final_c0, R[R_C0]);
+        nv2a_rc_unpack(rc->final_c1, R[R_C1]);
         /* V1R0 sum: optional complements (0x40 v1, 0x20 r0), clamp (0x80). */
         for (i = 0; i < 3; i++) {
             float a = (fflags & 0x40) ? 1.0f - R[R_V1][i] : R[R_V1][i];
