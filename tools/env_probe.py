@@ -165,6 +165,20 @@ def switches(items):
     """{KEY: VALUE} for a list of candidates; later ones win."""
     return dict(kv for item in items for kv in pairs(item))
 
+
+def supersede(kept):
+    """(kept, replaced): `kept` without the picks whose every switch a later
+    pick sets to another value, and those picks. After RECOMP_VBLANK=1, a
+    later RECOMP_VBLANK=paced is the one that counts, so only it is kept,
+    listed and checked. A later pick with the same value (a bundle that
+    includes it) replaces nothing. switches() of the kept list is unchanged."""
+    out, gone = [], []
+    for i, item in enumerate(kept):
+        later = switches(kept[i + 1:])
+        overridden = all(k in later and later[k] != v for k, v in pairs(item))
+        (gone if overridden else out).append(item)
+    return out, gone
+
 _FILE_OK = re.compile(r"\[FILE\] (.+?) \(disp \d+ opts .*?-> 0x00000000\s*$", re.M)
 _THREAD = re.compile(r"PsCreateSystemThreadEx #(\d+)")
 _FLIPS = re.compile(r"\[GPU\] [\d.]+ fps \((\d+) flips\)")
@@ -379,7 +393,7 @@ def main(argv=None):
               % (best["exit"] or "no [EXIT] line; see the log",
                  os.path.join(args.logs, "plain1.log")))
     print("(each switch is tried on top of the ones kept above it)")
-    kept, notes, branches = [], {}, []
+    kept, notes, branches, replaced = [], {}, [], []
     todo, run_no = list(tries), 0
     for pass_no in range(1, max(args.passes, 1) + 1):
         last_keep = -1
@@ -397,7 +411,8 @@ def main(argv=None):
                 gains = ", ".join("%s %+d" % (k, m[k] - best[k]) for k in METRICS
                                   if m[k] != best[k])
                 notes[item] = gains
-                kept.append(item)
+                kept, gone = supersede(kept + [item])
+                replaced += gone
                 best = m
                 last_keep = idx
                 verdict = "KEEP (%s)" % gains
@@ -413,7 +428,7 @@ def main(argv=None):
         # A switch that did nothing before a later KEEP may help on top of it:
         # the GPU switches show nothing while the title still fails its media
         # check, so the ones tried before the last KEEP get one more go.
-        todo = [c for c in todo[:max(last_keep, 0)] if c not in kept]
+        todo = [c for c in todo[:max(last_keep, 0)] if c not in kept + replaced]
         if not todo:
             break
 
@@ -435,7 +450,8 @@ def main(argv=None):
                                   if m[k] != best[k])
                 notes[base] = "with %s: %s" % (item, gains)
                 notes[item] = "with %s: %s" % (base, gains)
-                kept += [base, item]
+                kept, gone = supersede(kept + [base, item])
+                replaced += gone
                 best = m
                 print("  + %-24s %s   KEEP both (%s)" % (item, _fmt(m), gains))
                 break
