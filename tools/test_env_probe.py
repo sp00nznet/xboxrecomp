@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 
 from tools import env_probe
@@ -34,7 +35,7 @@ def test_measure_reads_every_signal():
         "  [KERNEL] PsCreateSystemThreadEx #4: routine=0x1\n"
         "[GPU] 1.00 fps (7 flips)\n[GPU] 2.00 fps (9 flips)\n", 12.7, False)
     assert m == {"alive": 12, "flips": 9, "files": 1, "threads": 4, "crashed": False,
-                 "exit": ""}
+                 "exit": "", "stalled": False}
     m = env_probe.measure("[EXIT] HalReturnToFirmware routine=2\n", 0.1, False)
     assert m["exit"] == "HalReturnToFirmware routine=2" and m["alive"] == 0
     m = env_probe.measure("  [KERNEL] *** KeBugCheck: code=0x00000000 ***\n", 30, False)
@@ -276,3 +277,121 @@ def test_switches_the_exe_does_not_read_are_skipped(tmp_path):
     launcher.write_text("print('hi')\n")
     assert env_probe.not_in_exe(str(launcher), tries) == []
     assert env_probe.not_in_exe(str(tmp_path / "missing.exe"), tries) == []
+
+
+def test_frames_that_stop_are_a_freeze():
+    def stalled(*flips):
+        return env_probe.measure("".join("[GPU] 1.00 fps (%d flips)\n" % n for n in flips),
+                                 150, False)["stalled"]
+    assert stalled(600, 1200, 1200)          # none between the last two reports
+    assert not stalled(600, 1200)            # still drawing at the end
+    assert not stalled(1200)                 # one report says nothing yet
+    assert not stalled(2, 2)                 # one or two frames are not drawing
+    assert not stalled()
+    froze = {"alive": 150, "flips": 5700, "files": 10, "threads": 2, "crashed": False,
+             "lit": 0, "stalled": True}
+    assert env_probe.unfroze(dict(froze, flips=9000, stalled=False), froze, {})
+    # a run that never drew, crashed or did clearly worse did not get past it
+    assert not env_probe.unfroze(dict(froze, flips=0, stalled=False), froze, {})
+    assert not env_probe.unfroze(dict(froze, flips=0, files=40, stalled=False), froze, {})
+    assert not env_probe.unfroze(dict(froze, stalled=False, crashed=True), froze, {})
+    assert not env_probe.unfroze(dict(froze, stalled=False, files=5), froze, {})
+    assert not env_probe.unfroze(dict(froze, flips=9000), froze, {})
+
+
+def test_late_stall_switches_are_candidates():
+    for c in ("RECOMP_VBLANK=paced", "RECOMP_GUEST_CPUS=one", "RECOMP_PVIDEO=1",
+              "RECOMP_D3D_CAUGHT_UP_FILL=1", "RECOMP_GUEST_LOCK=1+RECOMP_GUEST_CPUS=one"):
+        assert c in env_probe.CANDIDATES
+    # the late pass only retries what the probe may try at all: a switch on
+    # in recomp.env, or one the exe does not read, is skipped there too
+    assert set(env_probe.LATE) <= set(env_probe.CANDIDATES)
+
+
+LATE_ONLY = ("RECOMP_PB_EXEC=1,RECOMP_D3D_CAUGHT_UP_FILL=1,RECOMP_GUEST_LOCK=1,"
+             "RECOMP_GUEST_CPUS=one,RECOMP_PVIDEO=1,RECOMP_VBLANK=paced")
+
+
+def late_title(runs, needs, crash_with=(), more_files=(), freeze_at=95):
+    """A stand-in for run_once: a title that draws 60 frames a second once
+    RECOMP_PB_EXEC is on, with a [GPU] report every 10 s, and whose frames
+    stop `freeze_at` s in unless every KEY=VALUE in `needs` is on. Past that
+    point each KEY=VALUE of `more_files` that is on opens 10 more files.
+    Every KEY=VALUE in `crash_with` on at once crashes it."""
+    def run_once(cmd, extra, secs, log_path, cwd=None):
+        runs.append(os.path.basename(log_path))
+        crashed = bool(crash_with) and all(extra.get(k) == v for k, v in crash_with)
+        text = ""
+        if extra.get("RECOMP_PB_EXEC"):
+            fixed = all(extra.get(k) == v for k, v in needs)
+            end = secs if fixed else min(secs, freeze_at)
+            text = "".join("[GPU] 60.00 fps (%d flips)\n" % (60 * min(t, end))
+                           for t in range(10, int(secs) + 1, 10))
+            files = 10
+            if fixed and secs > freeze_at:
+                files += 10 + 10 * sum(extra.get(k) == v for k, v in more_files)
+            text += "".join("  [FILE] D:\\g\\f%d.bin (disp 1 opts 0x0 from 0x1) -> 0x00000000\n"
+                            % i for i in range(files))
+        m = env_probe.measure(text, secs, crashed)
+        m.update(shot=None, lit=0)
+        return m
+    return run_once
+
+
+def _probe(tmp_path, monkeypatch, fake, *more):
+    env = tmp_path / "recomp.env"
+    env.write_text("# switches\n")
+    monkeypatch.setattr(env_probe, "run_once", fake)
+    assert env_probe.main(["--secs", "30", "--env", str(env), "--logs", str(tmp_path / "logs"),
+                           "--only", LATE_ONLY, "--lock", *more, "game.exe"]) == 0
+    return env.read_text()
+
+
+def test_a_late_stall_is_tried_in_long_runs(tmp_path, monkeypatch):
+    runs = []
+    text = _probe(tmp_path, monkeypatch, late_title(
+        runs, [("RECOMP_D3D_CAUGHT_UP_FILL", "1"), ("RECOMP_GUEST_LOCK", "1")],
+        more_files=[("RECOMP_PVIDEO", "1")]))
+    # 30 s runs end before the freeze: only PB_EXEC shows there. The final
+    # run (150 s) froze, all five together got past it, and leaving each out
+    # once keeps the two the title needs together, plus the one it gets
+    # clearly further with once past.
+    assert "\nRECOMP_PB_EXEC=1\n" in text
+    assert "\nRECOMP_D3D_CAUGHT_UP_FILL=1\n" in text
+    assert "\nRECOMP_GUEST_LOCK=1\n" in text
+    assert "\nRECOMP_PVIDEO=1\n" in text
+    for gone in ("RECOMP_GUEST_CPUS", "RECOMP_VBLANK"):
+        assert gone not in text
+    assert text.count("# env_probe") == 4
+    assert [r for r in runs if r.startswith(("final", "late"))] == [
+        "final.log", "late_together.log",
+        "late_without_RECOMP_D3D_CAUGHT_UP_FILL_1.log",
+        "late_without_RECOMP_GUEST_LOCK_1.log",
+        "late_without_RECOMP_GUEST_CPUS_one.log",
+        "late_without_RECOMP_PVIDEO_1.log",
+        "late_without_RECOMP_VBLANK_paced.log"]
+
+
+def test_a_late_stall_falls_back_to_one_switch_at_a_time(tmp_path, monkeypatch):
+    runs = []
+    text = _probe(tmp_path, monkeypatch, late_title(
+        runs, [("RECOMP_D3D_CAUGHT_UP_FILL", "1")],
+        crash_with=[("RECOMP_GUEST_CPUS", "one"), ("RECOMP_VBLANK", "paced")]))
+    # all together crash; one at a time, the first that gets past is kept
+    assert "\nRECOMP_D3D_CAUGHT_UP_FILL=1\n" in text
+    assert "RECOMP_GUEST_LOCK" not in text and "RECOMP_GUEST_CPUS" not in text
+    assert [r for r in runs if r.startswith("late")] == [
+        "late_together.log", "late_RECOMP_D3D_CAUGHT_UP_FILL_1.log"]
+
+
+def test_no_late_pass_while_the_frames_go_on(tmp_path, monkeypatch):
+    runs = []
+    text = _probe(tmp_path, monkeypatch, late_title(runs, []))
+    assert "\nRECOMP_PB_EXEC=1\n" in text and text.count("# env_probe") == 1
+    assert "final.log" in runs and not [r for r in runs if r.startswith("late")]
+    # nor with --final-secs 0, which turns the long runs off
+    runs.clear()
+    text = _probe(tmp_path, monkeypatch, late_title(runs, [("RECOMP_PVIDEO", "1")]),
+                  "--final-secs", "0")
+    assert "RECOMP_PVIDEO" not in text
+    assert not [r for r in runs if r.startswith(("final", "late"))]

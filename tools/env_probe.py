@@ -38,9 +38,21 @@ Run it from the folder you run the game from (the one holding game/):
 
 Every run's log is kept in env_probe/ for a closer look, with its last
 frame (RECOMP_FB_DUMP, when RECOMP_PB_EXEC draws). best_frame.bmp comes
-from one last run with every pick, --final-secs long (90), since many titles
+from one last run with every pick, --final-secs long (150), since many titles
 show their menu only after an intro and a frame count cannot tell a title
-screen from a splash. The candidates are
+screen from a splash.
+
+Some stalls come only after a title has drawn for a while: its frames stop
+at a movie or a menu that a --secs run never reaches, so the switch that
+clears the stall shows no gain above. When the final run's frames stop (its
+last two [GPU] reports show the same flip count), the switches made for such
+a stall (LATE) are tried on top of the picks in runs as long as the final
+one: all together first, then each left out once, so a pair that only helps
+together is found and one that does nothing is dropped; when all together do
+not help, one at a time. A switch is kept there when the frames go on to the
+end of the run, it does not crash, and nothing else got clearly worse.
+
+The candidates are
 the documented switches that each fix a class of titles; nothing here names a
 game. A switch already on in recomp.env is not tried again, nor one the exe
 does not read (built from a runtime older than the switch). When
@@ -71,7 +83,13 @@ except ImportError:   # run as `py -3 tools/env_probe.py`
 CANDIDATES = [
     "RECOMP_PB_EXEC=1",
     "RECOMP_VBLANK=1",
+    # The 60 Hz schedule rather than the ~50 Hz tick: a movie or its sound
+    # can need the console's rate.
+    "RECOMP_VBLANK=paced",
     "RECOMP_PGRAPH_TRAP=1",
+    # With RECOMP_PB_EXEC and RECOMP_D3D_DEVICE (tried first, below): D3D's
+    # GPU-read word is filled once the executor has run everything submitted.
+    "RECOMP_D3D_CAUGHT_UP_FILL=1",
     "RECOMP_AC97_READY=1",
     "RECOMP_ETH_LINK=0",
     "RECOMP_DVD_STRUCTURE=1",
@@ -79,6 +97,8 @@ CANDIDATES = [
     "RECOMP_TITLE_KEVENTS=1",
     "RECOMP_DISPATCH_GATE=1",
     "RECOMP_GUEST_LOCK=1",
+    # The console had one CPU: threads that race on a many-core host.
+    "RECOMP_GUEST_CPUS=one",
     "RECOMP_CS_MODE=single",
     "RECOMP_CS_MODE=guest",
     "RECOMP_HEAP_RECLAIM=1",
@@ -90,12 +110,16 @@ CANDIDATES = [
     "RECOMP_APU_SSL_ADVANCE=1",
     "RECOMP_ASYNC_IO=1",
     "RECOMP_IO_APC_DEFER=1",
+    "RECOMP_PVIDEO=1",
     "RECOMP_SKIP_MOVIES=1",
     # Bundles, tried as one candidate: GPU switches that each show nothing
     # alone on some titles (no frames until the pushbuffer runs AND vblank or
     # the one-CPU gate delivers its interrupt), so one at a time never keeps them.
     "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1",
     "RECOMP_PB_EXEC=1+RECOMP_DISPATCH_GATE=1",
+    # One guest thread at a time AND on one core, as on the console: either
+    # alone still lets the threads interleave as the console never did.
+    "RECOMP_GUEST_LOCK=1+RECOMP_GUEST_CPUS=one",
     "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1+RECOMP_PGRAPH_TRAP=1+RECOMP_DISPATCH_GATE=1",
     # D3D waits on an event its GPU interrupt sets: at startup (vblank), and
     # when the GPU is far behind (a "signal me" software method it patches into
@@ -107,6 +131,22 @@ CANDIDATES = [
     "RECOMP_PB_WALK=dma+RECOMP_TITLE_KEVENTS=1+RECOMP_PGRAPH_TRAP=1+RECOMP_VBLANK=1",
     "RECOMP_PB_WALK=dma+RECOMP_TITLE_KEVENTS=1+RECOMP_PGRAPH_TRAP=1+RECOMP_VBLANK=1"
     "+RECOMP_IO_APC_DEFER=1",
+]
+
+# Switches that clear a stall a title hits only after drawing for a while,
+# so a --secs run ends before it and shows no gain: D3D's GPU-read word left
+# behind once the executor has caught up, two loader threads racing on a
+# many-core host, a movie waiting for the video overlay to take its frame, a
+# movie or its sound out of step with the vblank. Tried again, in runs as
+# long as the final one, when that run's frames stop (late_pass). Seen on a
+# title whose frames stopped about 95 s in, as its front-end movie opened:
+# the caught-up fill cleared it.
+LATE = [
+    "RECOMP_D3D_CAUGHT_UP_FILL=1",
+    "RECOMP_GUEST_LOCK=1",
+    "RECOMP_GUEST_CPUS=one",
+    "RECOMP_PVIDEO=1",
+    "RECOMP_VBLANK=paced",
 ]
 
 # Files come before flips: a loading or black screen can flip thousands of
@@ -201,15 +241,19 @@ def bmp_lit(path, step=8):
 
 def measure(log_text, alive, crashed):
     """Progress numbers for one run's log."""
+    flips = [int(n) for n in _FLIPS.findall(log_text)]
     return {
         "alive": int(alive),
-        "flips": max((int(n) for n in _FLIPS.findall(log_text)), default=0),
+        "flips": max(flips, default=0),
         "files": len(set(_FILE_OK.findall(log_text))),
         "threads": max((int(n) for n in _THREAD.findall(log_text)), default=0),
         # a bug check is the title giving up, even when the process lives on
         "crashed": crashed or "[CRASH]" in log_text or "KeBugCheck" in log_text,
         # the title's own exit, reboot or bug check ([EXIT] HalReturnToFirmware ...)
         "exit": "".join((_EXIT.findall(log_text) or [("", "")])[-1]),
+        # frames were drawn, then none between the last two [GPU] reports
+        # (10 s apart): the title froze, though the process lives on
+        "stalled": len(flips) >= 2 and flips[-1] == flips[-2] > MIN_ABS["flips"],
     }
 
 
@@ -235,6 +279,13 @@ def further(new, best, noise):
         if abs(gain) > floor:
             return gain > 0
     return False
+
+
+def unfroze(new, froze, noise):
+    """True when `new` drew to its end where `froze` stopped drawing, and did
+    no clearly worse on anything else (further() ranks a crash below)."""
+    return (froze.get("stalled", False) and not new.get("stalled", False)
+            and new["flips"] > MIN_ABS["flips"] and not further(froze, new, noise))
 
 
 def crashed_further(new, best, noise):
@@ -316,7 +367,49 @@ def lock(env_path, kept, notes):
 def _fmt(m):
     s = " ".join("%s %d" % (k, m[k]) for k in METRICS)
     s += " CRASH" if m["crashed"] else ""
+    s += " FROZE" if m.get("stalled") else ""
     return s + (" (exit: %s)" % m["exit"] if m["exit"] else "")
+
+
+def late_pass(cmd, kept, final, noise, tries, secs, logs):
+    """The LATE switches not on yet, tried on top of `kept` in `secs`-long
+    runs, when the final run (`final`) froze. Returns (picks, the run with
+    exactly kept + picks, or None)."""
+    late = [c for c in LATE if c in tries and switches(kept + [c]) != switches(kept)]
+    if not late or not final.get("stalled") or final["crashed"]:
+        return [], None
+    print("\nThe final run's frames stopped. The switches for a stall that comes"
+          " late, %gs each, on top of the picks:" % secs)
+
+    def run(items, name):
+        return run_once(cmd, switches(kept + items), secs,
+                        os.path.join(logs, "late_%s.log" % re.sub(r"\W", "_", name)))
+
+    together = run(late, "together")
+    ok = unfroze(together, final, noise)
+    print("%-28s %s   %s" % ("all %d together" % len(late), _fmt(together),
+                             "frames go on" if ok else "no help"))
+    if ok:
+        # Each left out once: the ones the frames go on without are dropped.
+        picks, match = list(late), together
+        for item in late if len(late) > 1 else []:
+            rest = [c for c in picks if c != item]
+            m = run(rest, "without_" + item)
+            if unfroze(m, final, noise) and not further(together, m, noise):
+                picks, match = rest, m
+                verdict = "DROP (frames go on without it)"
+            else:
+                verdict = "needed"
+            print("without %-20s %s   %s" % (item, _fmt(m), verdict))
+        return picks, match
+    # Together they did not help (or crashed): one at a time.
+    for item in late:
+        m = run([item], item)
+        ok = unfroze(m, final, noise)
+        print("%-28s %s   %s" % (item, _fmt(m), "KEEP (frames go on)" if ok else "no help"))
+        if ok:
+            return [item], m
+    return [], None
 
 
 def main(argv=None):
@@ -338,9 +431,11 @@ def main(argv=None):
     ap.add_argument("--branches", type=int, default=1,
                     help="candidates that crash after getting further, each"
                          " tried with the others on top (1; 0 = off)")
-    ap.add_argument("--final-secs", type=float, default=90,
+    ap.add_argument("--final-secs", type=float, default=150,
                     help="one last run with every kept switch, this long, for the"
-                         " picture: many titles reach their menu after --secs (90; 0 = off)")
+                         " picture: many titles reach their menu after --secs; when"
+                         " its frames stop, the LATE switches get runs this long"
+                         " (150; 0 = off)")
     ap.add_argument("--xbe", default=os.path.join("game", "default.xbe"),
                     help="the title's XBE, read for its D3D device pointer"
                          " (game/default.xbe)")
@@ -464,12 +559,26 @@ def main(argv=None):
         # The picks are judged in --secs runs, but a title often shows its menu
         # only after its intro (one reached it at 45 s with 30 s runs, so the
         # saved frame was a blank loading screen). One longer run with them all
-        # gives the picture that says how far the title really gets.
+        # gives the picture that says how far the title really gets. 150 s,
+        # not 90: one title froze about 95 s in, which a 90 s run never saw.
         m = run_once(args.cmd, switches(kept), args.final_secs,
                      os.path.join(args.logs, "final.log"))
         print("final run, %gs: %s" % (args.final_secs, _fmt(m)))
         if m.get("shot"):
             best = m
+        picks, late = late_pass(args.cmd, kept, m, noise, tries, args.final_secs, args.logs)
+        if picks:
+            gains = ", ".join("%s %+d" % (k, late[k] - m[k]) for k in METRICS
+                              if late[k] != m[k])
+            for item in picks:
+                notes[item] = "frames go on past a late stall (%s)" % gains
+            kept += picks
+            print("Helped past the stall: %s" % ", ".join(picks))
+            if late.get("shot"):
+                best = late
+        elif m.get("stalled"):
+            print("The final run's frames stopped and no switch here got past it:"
+                  " look at the end of %s." % os.path.join(args.logs, "final.log"))
     if best.get("shot"):
         pic = os.path.join(args.logs, "best_frame.bmp")
         shutil.copyfile(best["shot"], pic)
