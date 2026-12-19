@@ -7,7 +7,9 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | File | LOC | Purpose |
 |------|-----|---------|
 | `xinput_xbox.h` | 189 | Public header — types, button constants, function prototypes |
-| `xinput_device.c` | 23 | Implementation (maps Xbox calls to Windows XInput) |
+| `xinput_device.c` | | Maps Xbox calls to Windows XInput, with the port-0 `RECOMP_HID` fallback when XInput has no pad, or the last-used pad with `RECOMP_HID=auto` |
+| `raw_input_gamepad.c` | | Windows reader for the `RECOMP_HID` profiles: Raw Input for `generic`, VID/PID-matched HID interfaces for vendor profiles |
+| `hid_profiles.c` | | `RECOMP_HID` parser, the controller profile table, vendor report decoders, and the `auto` port-0 choice (every host, so tests run anywhere) |
 | `keyboard.c` | | The key table and the one key map, every host |
 | `keyboard_sdl.c` | | The SDL window's key and focus events into that table (POSIX) |
 | `input_map.c` | | Named bindings over that table, pad remapping, deadzones, merging (`xbox_input_map`) |
@@ -204,6 +206,82 @@ As binding text (`xbox_InputMap_BindingsFormat`), the same map is
 `right_thumb = ctrl`, `a = Z` ... `white = Q`, `left_trigger = 1`,
 `left_stick_up = W, Numpad8` and so on: a port that lets the player rebind
 starts from that.
+
+## Controller profiles (`RECOMP_HID`, Windows)
+
+XInput only sees XInput pads. `RECOMP_HID` adds readers for other
+controllers on port 0. It is a comma-separated list of profiles, off by
+default. XInput still owns the port whenever it returns a pad; a profile
+only fills in when XInput reports no device.
+
+| Profile | Reads |
+|---|---|
+| `generic` (or `1`) | Generic Desktop joysticks, gamepads and multi-axis controllers through Raw Input and the HID parser |
+| `triton` | Steam Controller 2026 vendor reports (codename Triton, `VID 0x28DE`, PIDs `0x1302` wired, `0x1303` BLE, `0x1304` puck), when Steam Input is not giving a virtual Xbox pad |
+| `all` | Every profile above |
+| `auto` | Every vendor profile (not `generic`), and port 0 goes to the pad used last (below) |
+
+Each profile is opt-in. `RECOMP_HID=1` is the generic profile alone and
+does not open vendor devices; `RECOMP_HID=triton` does not start the
+Raw Input listener. Name both to get both: `RECOMP_HID=generic,triton`.
+
+**`RECOMP_HID=auto`** is for a player with more than one pad. It opens
+every vendor profile's controller by its USB IDs, and looks again every
+2 s, so a controller plugged in or switched on mid-game is found
+(`[HID] auto: triton controller found`). When a vendor controller's
+reads end (unplugged or switched off) its state is cleared, so no button
+stays held. Port 0 then reads whichever pad was used last, XInput's or
+the found controller (`hid_auto_pick` in `hid_profiles.c`):
+
+- A pad counts as used when a button is down, an analog button or trigger
+  is past 30, or a stick is past XInput's deadzone (8689), so a resting or
+  drifting pad never takes the port.
+- While neither is used, the pad that owns the port keeps it.
+- At start, or when the owner goes away, the found controller wins over
+  XInput.
+- When both are used in the same poll the found controller wins: with
+  Steam running, Steam's virtual Xbox pad mirrors the controller, and this
+  keeps the port from flickering between the two.
+- Each switch is logged (`[HID] auto: port 0 now reads the triton
+  controller`), and the packet number keeps counting up across a switch so
+  the game sees every press.
+
+Add `generic` too (`RECOMP_HID=auto,generic`) to read Raw Input joysticks.
+
+**Adding a controller** is one row in `hid_vendor_profiles[]`
+(`hid_profiles.c`): its `RECOMP_HID` name, a new `HID_PROFILE_*` bit, the USB
+VID and PIDs, the report size, and a decoder that fills an
+`XBOX_INPUT_STATE`. `raw_input_gamepad.c` opens every HID interface whose
+path holds that VID and one of the PIDs, and runs its reports through the
+decoder. Add the decoder's cases to `tests/hid_profiles`.
+
+### Steam Controller 2026 report
+
+The vendor collection (page `0xFF00`) sends report `0x42` (54 bytes), and
+sometimes `0x45`/`0x47` with the same prefix. Some reads return several
+54-byte reports back to back; each one is decoded. Layout (little-endian):
+
+| Offset | Size | Meaning |
+|---:|---:|---|
+| `0` | 1 | Report ID (`0x42`, `0x45` or `0x47`) |
+| `1` | 1 | Sequence |
+| `2` | 4 | Digital buttons |
+| `6` | 2 | Left trigger, `0..32767` |
+| `8` | 2 | Right trigger, `0..32767` |
+| `10` | 2 | Left stick X, signed, Y positive up |
+| `12` | 2 | Left stick Y |
+| `14` | 2 | Right stick X |
+| `16` | 2 | Right stick Y |
+
+Mapped bits: A/B/X/Y `0x1`/`0x2`/`0x4`/`0x8`, left bumper `0x80000` (Black),
+right bumper `0x200` (White), View `0x4000` (Back), Menu `0x40` (Start), R3
+`0x20`, L3 `0x8000`, D-pad down/right/left/up `0x400`/`0x800`/`0x1000`/`0x2000`.
+Triggers scale to 0..255. Paddles, touchpads, grip and the Steam/QAM buttons
+are not mapped.
+
+The reader logs `[HID] vendor path`, `[HID] vendor opened`, the first raw
+reports, and a `[HID] vendor state (triton)` line whenever a button or
+trigger changes.
 
 ## Bindings, remapping and deadzones
 
