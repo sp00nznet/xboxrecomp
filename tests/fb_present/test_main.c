@@ -12,6 +12,7 @@
 #define xbox_GetMemoryOffset present_test_memory_offset
 #include "../../src/video/fb_present.c"
 #undef xbox_GetMemoryOffset
+#include "../../src/nv2a/nv2a_state.h"
 
 #define FRAME_VA 0x1000u
 #define FRAME_PIXELS (640u * 480u)
@@ -25,10 +26,11 @@ static uint32_t *output;
 static HANDLE started, finished;
 static int copy_result;
 static volatile LONG stress_done;
+static ptrdiff_t guest_base;
 
 ptrdiff_t present_test_memory_offset(void)
 {
-    return (ptrdiff_t)guest;
+    return guest_base;
 }
 
 recomp_func_t recomp_lookup(uint32_t xbox_va)
@@ -205,6 +207,40 @@ static int test_concurrent_frames(void)
     return ok;
 }
 
+/* A refused overlay frame must still hand its pending bank back, or the
+ * title's movie player spins on BUFFER before reusing that memory. */
+static int test_pvideo_refusal_hands_back_bank(void)
+{
+    static uint8_t vram[0x10000], ramin[0x10000];
+    NV2AState *d = nv2a_init_standalone(vram, sizeof(vram), ramin, sizeof(ramin));
+    const uint32_t pvideo = 0x8000u;
+    ptrdiff_t saved_base = guest_base;
+    uint32_t *saved_rgb = s_rgb;
+    uint64_t buffer;
+
+    if (!d)
+        return 0;
+    s_rgb = (uint32_t *)calloc(FRAME_PIXELS, sizeof(uint32_t));
+    if (!s_rgb) {
+        s_rgb = saved_rgb;
+        return 0;
+    }
+    guest_base = (ptrdiff_t)guest - (ptrdiff_t)0x80000000u;
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_BUFFER, NV_PVIDEO_BUFFER_0_USE, 4);
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_BASE, FRAME_VA, 4);
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_OFFSET, 0, 4);
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_LIMIT, 0xFFFFFFFFu, 4);
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_SIZE_IN, (2u << 16) | 4u, 4);
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_SIZE_OUT, (2u << 16) | 4u, 4);
+    nv2a_mmio_write(d, pvideo + NV_PVIDEO_FORMAT, 8u, 4); /* not YUY2 */
+    fb_overlay();
+    buffer = nv2a_mmio_read(d, pvideo + NV_PVIDEO_BUFFER, 4);
+    free(s_rgb);
+    s_rgb = saved_rgb;
+    guest_base = saved_base;
+    return buffer == 0;
+}
+
 int main(void)
 {
     int ok;
@@ -218,8 +254,11 @@ int main(void)
         fprintf(stderr, "Cannot initialize the presentation fixture\n");
         return 2;
     }
+    guest_base = (ptrdiff_t)guest;
     InterlockedExchange(&s_fb_running, 1);
     ok = test_formats_and_gates();
+    if (ok && !(ok = test_pvideo_refusal_hands_back_bank()))
+        fprintf(stderr, "Refused PVIDEO bank was not handed back\n");
     if (!ok)
         fprintf(stderr, "Presentation format or gate regression\n");
     if (ok && !(ok = test_lock_excludes_writer()))
