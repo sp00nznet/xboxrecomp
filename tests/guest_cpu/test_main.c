@@ -20,7 +20,10 @@
  *    any kernel call hands over, as NtYieldExecution does;
  *  - a bridge-run callback on a guest thread takes the CPU the call let go
  *    of; a host thread's does not;
- *  - the counters: holds, waits, yields, the longest hold and where it ended.
+ *  - the counters: holds, waits, yields, the longest hold and where it ended;
+ *  - free time: 60 ms held counts (almost) none, 60 ms let go for a kernel
+ *    call counts (at least) 60 ms, a reset starts the window again, and
+ *    with the lock off there is no window.
  * A watchdog fails the test instead of hanging it.
  */
 #include "kernel.h"
@@ -682,6 +685,46 @@ static void dispatch_call(void)
     set_lock("0");
 }
 
+/* ── Free time ────────────────────────────────────────────────────── */
+
+static void free_time(void)
+{
+    XboxGuestCpuStats st;
+    long held_free, window;
+
+    set_lock(NULL);
+    xbox_GuestCpuStatsGet(&st, 1);
+    check(st.free_us == 0 && st.window_us == 0, "free: lock off, no window");
+
+    set_lock("1");
+    xbox_GuestCpuJoin();                    /* holds the CPU */
+    xbox_GuestCpuStatsGet(&st, 1);          /* the window starts */
+    Sleep(60);                              /* guest code, 60 ms */
+    xbox_GuestCpuStatsGet(&st, 0);
+    held_free = st.free_us;
+    window = st.window_us;
+    printf("    held 60 ms: free %ld us of %ld us\n", held_free, window);
+    check(window >= 55000 && held_free < 10000,
+          "free: 60 ms holding the CPU is almost no free time");
+
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 233);   /* NtWaitForSingleObject */
+    Sleep(60);                              /* blocked, nobody else runs */
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.free_us - held_free >= 55000,
+          "free: a free spell still open counts up to now");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuStatsGet(&st, 0);
+    printf("    let go 60 ms: free %ld us of %ld us\n", st.free_us, st.window_us);
+    check(st.free_us - held_free >= 55000 && st.free_us <= st.window_us,
+          "free: 60 ms let go for a blocking call is 60 ms free");
+
+    xbox_GuestCpuStatsGet(&st, 1);          /* a reset starts a new window */
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.free_us < 5000 && st.window_us < 5000,
+          "free: a reset starts the window again");
+    xbox_GuestCpuPart();
+}
+
 int main(void)
 {
     HANDLE wd;
@@ -704,6 +747,7 @@ int main(void)
     short_call();
     back_edge();
     wake();
+    free_time();
     dispatch_call();
     callback();
 
