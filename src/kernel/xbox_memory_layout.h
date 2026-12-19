@@ -249,6 +249,23 @@ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
  * resolve into the contiguous window). For the pushbuffer executor. */
 uint32_t xbox_Nv2aFenceWordVa(void);
 
+/* The GPU semaphore D3D reads progress from, through RECOMP_D3D_DEVICE's
+ * device pointer (+0x30, or the offset it names); 0 when unset, not built yet, or in caught-up mode.
+ * For the pushbuffer executor's semaphore releases. */
+uint32_t xbox_D3dSemaphoreVa(void);
+
+/* Whether RECOMP_D3D_CAUGHT_UP_FILL is active for the executor-owned word
+ * (set to anything but empty or a leading '0'). */
+int xbox_D3dCaughtUpFillEnabled(void);
+
+/* Fill *sem with write_seq only when the executor has consumed everything
+ * submitted (GET == PUT), the register pair and write sequence stay unchanged
+ * across the confirmation reads, and sem trails write_seq. Returns 1 if it
+ * wrote the word. For the pushbuffer executor's caught-up fill and its test. */
+int xbox_D3dCaughtUpFill(volatile uint32_t *sem, uint32_t put, uint32_t get,
+                         uint32_t write_seq, uint32_t put_after,
+                         uint32_t get_after, uint32_t write_seq_after);
+
 void xbox_MemoryLayoutShutdown(void);
 
 /**

@@ -38,8 +38,13 @@ uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 static uint32_t s_fence_va;                           /* the mirrored fence word, if any */
+static uint32_t s_d3d_sem_va;
+static int s_d3d_fill;
+static int s_dma_walk = 1;
 uint32_t xbox_Nv2aFenceWordVa(void) { return s_fence_va; }
-int nv2a_pb_dma_walk(void) { return 1; }             /* RECOMP_PB_WALK=dma: 0x0310 is latched */
+uint32_t xbox_D3dSemaphoreVa(void) { return s_d3d_sem_va; }
+int xbox_D3dCaughtUpFillEnabled(void) { return s_d3d_fill; }
+int nv2a_pb_dma_walk(void) { return s_dma_walk; }    /* RECOMP_PB_WALK=dma: 0x0310 is latched */
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
 void xbox_FramebufferWindowPresent(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
@@ -413,6 +418,28 @@ int main(void)
     s_fence_va = 0;                                   /* no mirror: the marker as it is */
     nv2a_pb_exec_method(5, 0x0310, 0x11111111u);
     CHECK(s_pgraph_400b10 == 0x11111111u);
+
+    /* RECOMP_D3D_CAUGHT_UP_FILL=1 extends the latch to every walker and to
+     * the D3D semaphore, while off keeps the old PB_WALK=dma-only path. */
+    s_dma_walk = 0;
+    nv2a_pb_exec_method(5, 0x0310, 0x22222222u);
+    CHECK(s_pgraph_400b10 == 0x11111111u);
+    s_d3d_fill = 1;
+    s_d3d_sem_va = 0x6000;
+    put32(0x6000, 0x1234566Fu);                       /* low 5 bits 0x0F */
+    nv2a_pb_exec_method(5, 0x0310, 0x22222222u | 0x7Cu);
+    CHECK(((s_pgraph_400b10 >> 2) & 0x1Fu) == 0x0Fu);
+    CHECK((s_pgraph_400b10 & ~0x7Cu) == (0x22222222u & ~0x7Cu));
+    /* With a semaphore target set, the fill path keeps the latch aligned with
+     * the word the executor releases into. */
+    nv2a_pb_set_semaphore_target(0x5000);
+    put32(0x5000, 0x12345669u);                       /* low 5 bits 0x09 */
+    nv2a_pb_exec_method(5, 0x0310, 0x33333333u | 0x7Cu);
+    CHECK(((s_pgraph_400b10 >> 2) & 0x1Fu) == 0x09u);
+    CHECK((s_pgraph_400b10 & ~0x7Cu) == (0x33333333u & ~0x7Cu));
+    s_d3d_fill = 0;
+    s_d3d_sem_va = 0;
+    s_dma_walk = 1;
     nv2a_pb_set_semaphore_target(0x5000);
 
     /* The same vertices through the fixed function and through a program as
