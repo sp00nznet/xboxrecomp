@@ -531,6 +531,13 @@ static WaveOutState g_waveout = { 0 };
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 {
     (void)errp;
+#if defined(_WIN32)
+    /* The frame thread waits in 1 ms steps (qemu_cond_timedwait) so the
+     * 32-sample frames keep their 0.67 ms spacing. Without a 1 ms system
+     * timer those waits round to the 15.6 ms tick and the device runs dry.
+     * Do not depend on another subsystem asking for it first. */
+    timeBeginPeriod(1);
+#endif
     d->monitor.stream = NULL;
     d->monitor.queued_bytes_low = 1024;
     d->monitor.queued_bytes_high = 3072;
@@ -1313,6 +1320,16 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+#if defined(_WIN32)
+    /* The Windows counterpart of the QoS below: at normal priority the
+     * frame thread loses its 0.67 ms deadline while the CPU rasteriser and
+     * the title's own threads run, the device queue runs dry, and the
+     * silence lands in streamed music as clicks. HIGHEST, not TIME_CRITICAL:
+     * it sleeps most of every frame and must not starve the guest. */
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+        fprintf(stderr, "[APU] frame thread: HIGHEST priority refused;"
+                        " pace waits may run late\n");
+#endif
 #if defined(__APPLE__)
     /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms
      * pace wait came back after up to 73 ms while the game loaded its title
