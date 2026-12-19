@@ -70,7 +70,7 @@ Every manual step you repeat is a candidate for an SDK tool. Open an issue or PR
 
 ## 17 games, side by side
 
-We ran the same automated steps on 17 retail games: 10 reached a title screen or menu. The switch recipes, timings and open puzzles are on [[What 17 Games Taught Us]].
+To test the toolkit, we ran the same automated steps on 17 retail games, one game per run: 10 reached a title screen or menu. The switch recipes, timings and open puzzles are on [[What 17 Games Taught Us]].
 
 ## A real run, stage by stage
 

@@ -8,7 +8,7 @@ Games are named only as examples. Every fix below is generic: it can hit any gam
 
 ## The short version
 
-1. **Let the tools do the first boot.** `py -3 -m tools.first_boot` lifts, builds, tries switches and adds missed functions, in a loop. Most of our games needed no hand code at all.
+1. **Let the tools do the first boot.** `py -3 -m tools.first_boot` lifts, builds, tries switches and adds missed functions for your one game, and repeats until nothing improves. Most of our games needed no hand code at all.
 2. **Most games need the same 3 switches.** `RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` + `RECOMP_AC97_READY=1`. `env_probe` finds the address and tries them for you.
 3. **Give it time.** Builds take 10–25 min. Some games show their menu after 45 s, one after 150 s. A black window at 30 s is not a failure yet.
 4. **Look at the picture, not the log.** `env_probe` saves `best_frame.bmp`. It tells you in one second whether you hit the title screen.
@@ -25,7 +25,7 @@ Two games (Wreckless, Van Helsing) were proven again from a clean SDK checkout a
 
 ## How we ran each game
 
-The same steps, unattended, for every game. You can copy this.
+One game per run: the toolkit works on one game at a time. Run these steps once for your game; you can copy this. (To test the toolkit we ran them on all 17 with a script of our own. That script is a test tool, not part of the toolkit.)
 
 | Step | What happens | Tool |
 |---|---|---|
@@ -35,7 +35,7 @@ The same steps, unattended, for every game. You can copy this.
 | 4 | Try the runtime switches, keep what helps, write them to `recomp.env` | `tools.env_probe --lock` |
 | 5 | Add functions the game called but disasm missed, then go back to step 2 | `tools.seed_from_log` |
 
-`tools.first_boot` runs steps 2–5 in a loop for you. On one game it ran unattended for 55 min and picked the right switches. See [[Tools]].
+`tools.first_boot` runs steps 2–5 for one game and repeats them until nothing improves. On one game it ran unattended for 55 min and picked the right switches. See [[Tools]].
 
 ## Recipes: symptom → switches
 
