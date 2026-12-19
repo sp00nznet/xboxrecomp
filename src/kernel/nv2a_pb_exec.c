@@ -1120,6 +1120,18 @@ static uint32_t wrap_coord(uint32_t c, uint32_t size, uint32_t mode)
     int32_t sc = (int32_t)c, n = (int32_t)size;
     if (!size)
         return 0;
+    /* A power-of-two size (every swizzled and DXT texture) wraps and
+     * mirrors with a mask: for two's complement, sc & (n - 1) is the same
+     * non-negative remainder as ((sc % n) + n) % n, without the divisions.
+     * Four bilinear taps take eight of these per texel. */
+    if ((size & (size - 1)) == 0 && (mode == 1 || mode == 2)) {
+        if (mode == 1)
+            return c & (size - 1);
+        {
+            uint32_t m = c & (2 * size - 1);
+            return m < size ? m : 2 * size - 1 - m;
+        }
+    }
     if (mode == 1)                         /* wrap */
         return (uint32_t)(((sc % n) + n) % n);
     if (mode == 2) {                       /* mirror */
@@ -1159,6 +1171,37 @@ static uint32_t linear_twin(uint32_t fmt)
 
 static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word);
 
+/* The sixteen decoded texels of DXT block (bx, by) of the image at `img`.
+ *
+ * Decoded blocks, direct-mapped by address. Every texel of a DXT texture
+ * decodes its whole 4x4 block, and bilinear reads four neighbours that nearly
+ * always share one -- this was a tenth of the executor's time. Keyed on the
+ * block's bytes as well as its address, so a texture rewritten in place (a
+ * render target reused, a streamed mip) never returns stale texels. The table
+ * is per thread, so the pointer stays good until this thread's next call.
+ */
+static const uint32_t *dxt_block(const uint8_t *img, uint32_t fmt, uint32_t bx,
+                                 uint32_t by, uint32_t width)
+{
+    static NV_TLS struct { uintptr_t key; uint32_t fmt; uint64_t raw[2];
+                    uint32_t px[16]; } cache[4096];
+    uint32_t bb = d3d8_format_dxt_block_bytes(fmt), bw = (width + 3) >> 2;
+    const uint8_t *blk = img + ((size_t)by * bw + bx) * bb;
+    uintptr_t key = (uintptr_t)blk;
+    size_t slot = ((key / bb) ^ (key >> 16)) & 4095;
+    uint64_t raw[2] = {0, 0};
+    memcpy(raw, blk, bb);
+    if (cache[slot].key != key || cache[slot].fmt != fmt
+        || cache[slot].raw[0] != raw[0] || cache[slot].raw[1] != raw[1]) {
+        d3d8_dxt_decode_block(blk, fmt, cache[slot].px);
+        cache[slot].key = key;
+        cache[slot].fmt = fmt;
+        cache[slot].raw[0] = raw[0];
+        cache[slot].raw[1] = raw[1];
+    }
+    return cache[slot].px;
+}
+
 /* Sample texel (u, v) of stage texture `t`; `face` offsets a cube map. */
 static int sample_tex(const Texture *t, uint32_t face_offset,
                       uint32_t u, uint32_t v, uint32_t *argb)
@@ -1191,35 +1234,7 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
         return 1;
     }
     if (d3d8_format_dxt_block_bytes(fmt)) {
-        /* Decoded blocks, direct-mapped by address. Every texel of a DXT
-         * texture decodes its whole 4x4 block, and bilinear reads four
-         * neighbours that nearly always share one -- this was a tenth of
-         * the executor's time. Keyed on the block's bytes as well as its
-         * address, so a texture rewritten in place (a render target reused,
-         * a streamed mip) never returns stale texels.
-         * ponytail: single-threaded executor, so a plain static table. */
-        static NV_TLS struct { uintptr_t key; uint32_t fmt; uint64_t raw[2];
-                        uint32_t px[16]; } cache[4096];
-        uint32_t bb = d3d8_format_dxt_block_bytes(fmt);
-        uint32_t bx = u >> 2, by = v >> 2, bw = (t->width + 3) >> 2;
-        const uint8_t *blk = mem + base + ((size_t)by * bw + bx) * bb;
-        uintptr_t key = (uintptr_t)blk;
-        size_t slot = ((key / bb) ^ (key >> 16)) & 4095;
-        uint64_t raw[2] = {0, 0};
-        memcpy(raw, blk, bb);
-        if (cache[slot].key != key || cache[slot].fmt != fmt
-            || cache[slot].raw[0] != raw[0] || cache[slot].raw[1] != raw[1]) {
-            uint32_t i;
-            for (i = 0; i < 16; i++)
-                d3d8_dxt_decode_texel(mem + base, fmt, bx * 4 + (i & 3),
-                                      by * 4 + (i >> 2), t->width,
-                                      &cache[slot].px[i]);
-            cache[slot].key = key;
-            cache[slot].fmt = fmt;
-            cache[slot].raw[0] = raw[0];
-            cache[slot].raw[1] = raw[1];
-        }
-        *argb = cache[slot].px[(v & 3) * 4 + (u & 3)];
+        *argb = dxt_block(mem + base, fmt, u >> 2, v >> 2, t->width)[(v & 3) * 4 + (u & 3)];
         return 1;
     }
     if (d3d8_format_is_swizzled(fmt)) {
@@ -2555,12 +2570,34 @@ static void rc_tent(const Texture *t, uint32_t face, float u, float v,
 
     wu = fu - (float)iu;
     wv = fv - (float)iv;
-    for (k = 0; k < 4; k++) {
-        if (sample_tex(t, face, (uint32_t)(iu + (k & 1)),
-                       (uint32_t)(iv + (k >> 1)), &texel))
-            nv2a_rc_unpack(texel, c[k]);
-        else
-            c[k][0] = c[k][1] = c[k][2] = c[k][3] = 1.0f;
+    if (t->valid && !t->border_color && d3d8_format_dxt_block_bytes(t->color)) {
+        /* DXT without a border colour: the four taps are the texels
+         * sample_tex would read (wrapped, then looked up in their blocks),
+         * and a tap in the same block as the one before it reuses that
+         * lookup -- three of every four taps, most of the time. */
+        const uint8_t *img = (const uint8_t *)xbox_GetMemoryOffset() + t->offset + face;
+        uint32_t u0 = wrap_coord((uint32_t)iu, t->width, t->addr_u);
+        uint32_t u1 = wrap_coord((uint32_t)(iu + 1), t->width, t->addr_u);
+        uint32_t v0 = wrap_coord((uint32_t)iv, t->height, t->addr_v);
+        uint32_t v1 = wrap_coord((uint32_t)(iv + 1), t->height, t->addr_v);
+        const uint32_t *px = NULL;
+        uint32_t lbx = 0, lby = 0;
+        for (k = 0; k < 4; k++) {
+            uint32_t tu = (k & 1) ? u1 : u0, tv = (k >> 1) ? v1 : v0;
+            if (!px || tu >> 2 != lbx || tv >> 2 != lby) {
+                lbx = tu >> 2; lby = tv >> 2;
+                px = dxt_block(img, t->color, lbx, lby, t->width);
+            }
+            nv2a_rc_unpack(px[(tv & 3) * 4 + (tu & 3)], c[k]);
+        }
+    } else {
+        for (k = 0; k < 4; k++) {
+            if (sample_tex(t, face, (uint32_t)(iu + (k & 1)),
+                           (uint32_t)(iv + (k >> 1)), &texel))
+                nv2a_rc_unpack(texel, c[k]);
+            else
+                c[k][0] = c[k][1] = c[k][2] = c[k][3] = 1.0f;
+        }
     }
     for (j = 0; j < 4; j++)
         out[j] = (c[0][j] * (1.0f - wu) + c[1][j] * wu) * (1.0f - wv)
