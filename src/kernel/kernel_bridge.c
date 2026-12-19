@@ -31,6 +31,8 @@
 #include "xbox_memory_layout.h"
 #include "platform/host_time.h"
 #include "recomp_icall_feedback.h"
+#include "movie_skip.h"
+#include "xinput_xbox.h"
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -979,6 +981,7 @@ static void bridge_PsCreateSystemThreadEx(void)
 /* Asynchronous-handle bookkeeping, defined with the file bridges below. */
 static void bridge_note_async_handle(uint32_t token);
 static void bridge_forget_async_handle(uint32_t token);
+static void bridge_movie_forget(uint32_t token);
 static int  bridge_handle_is_async(uint32_t token);
 
 /* Handle-table helpers; defined further below. Xbox memory slots are 32-bit
@@ -997,6 +1000,7 @@ static void bridge_NtClose(void)
     }
 
     bridge_forget_async_handle(raw_handle);
+    bridge_movie_forget(raw_handle);
     thobj_detach_token(raw_handle);
 
     /* Close real handles but skip fake/synthetic ones */
@@ -4245,29 +4249,39 @@ static int bridge_is_cdrom_device(const char *path)
 
 /* Open a file by delegating to the ported xbox_NtCreateFile kernel HLE.
  * bridge_create_file_impl, below, wraps this with the per-attempt log. */
-/* RECOMP_SKIP_MOVIES=1: an intro movie's file is "not found".
+/* RECOMP_SKIP_MOVIES (movie_skip.h): a movie's file is "not found", or,
+ * with =hold, it plays and holding A ends it.
  *
  * A title's movie player can stall a first boot on a black screen (its
  * decoder or presentation path not yet working here), and most titles skip a
  * movie whose file is missing and go on to the next one, then the title
  * screen. A bring-up switch, off unless set: the movies are the title's own
- * output. The value may instead list the extensions, e.g. ".xmv,.bik". */
+ * output. The value may instead list the extensions, e.g. ".xmv,.bik".
+ *
+ * =hold is for playing: a movie the title gives no way past (a tutorial
+ * before a race) ends when the player holds A. Its reads then return end of
+ * file, which is how the player sees any movie end. */
 static RECOMP_TLS int g_movie_skipped;   /* this open was a skipped movie */
+static int         g_movie_mode = -1;
+static const char *g_movie_exts;
+static unsigned    g_movie_hold_ms;
 
-static int bridge_skip_movie(const XBOX_ANSI_STRING *name)
+static void bridge_movie_init(void)
 {
-    static const char *list;
-    static int init;
+    if (g_movie_mode < 0)
+        g_movie_mode = movie_skip_mode(getenv("RECOMP_SKIP_MOVIES"),
+                                       &g_movie_exts, &g_movie_hold_ms);
+}
+
+/* Nonzero when the path's extension is in the RECOMP_SKIP_MOVIES list. */
+static int bridge_is_movie(const XBOX_ANSI_STRING *name)
+{
     char ext[8];
     const char *dot = NULL, *p;
     unsigned i, n;
 
-    if (!init) {
-        const char *e = getenv("RECOMP_SKIP_MOVIES");
-        list = (e && *e && *e != '0') ? (*e == '.' ? e : ".xmv,.bik,.sfd,.wmv") : NULL;
-        init = 1;
-    }
-    if (!list || !name->Buffer)
+    bridge_movie_init();
+    if (g_movie_mode == MOVIE_SKIP_OFF || !name->Buffer)
         return 0;
     for (i = 0; i < name->Length; i++)
         if (name->Buffer[i] == '.') dot = name->Buffer + i;
@@ -4280,13 +4294,100 @@ static int bridge_skip_movie(const XBOX_ANSI_STRING *name)
     for (i = 0; i < n; i++)
         ext[i] = (char)tolower((unsigned char)dot[i]);
     ext[n] = 0;
-    for (p = list; (p = strstr(p, ext)) != NULL; p += n)
-        if (p[n] == 0 || p[n] == ',') {
-            fprintf(stderr, "  [FILE] RECOMP_SKIP_MOVIES: %.*s reported missing\n",
-                    (int)name->Length, name->Buffer);
-            g_movie_skipped = 1;
+    for (p = g_movie_exts; (p = strstr(p, ext)) != NULL; p += n)
+        if (p[n] == 0 || p[n] == ',')
             return 1;
+    return 0;
+}
+
+static int bridge_skip_movie(const XBOX_ANSI_STRING *name)
+{
+    if (!bridge_is_movie(name) || g_movie_mode != MOVIE_SKIP_MISSING)
+        return 0;
+    fprintf(stderr, "  [FILE] RECOMP_SKIP_MOVIES: %.*s reported missing\n",
+            (int)name->Length, name->Buffer);
+    g_movie_skipped = 1;
+    return 1;
+}
+
+/* The movie files open under =hold, by guest handle. A title plays one movie
+ * at a time, sometimes from two handles (sound and pictures). */
+#define BRIDGE_MOVIES_MAX 8
+static struct {
+    uint32_t  token;
+    MovieHold hold;
+    char      name[64];
+} g_movies[BRIDGE_MOVIES_MAX];
+static int (*g_movie_pad_hook)(void);
+
+void xbox_MovieSetPadHook(int (*a_down)(void))
+{
+    g_movie_pad_hook = a_down;
+}
+
+static void bridge_movie_note(uint32_t token, const XBOX_ANSI_STRING *name)
+{
+    int i, slot = -1;
+    unsigned n = name->Length;
+    const char *base = name->Buffer;
+
+    for (i = 0; i < (int)n; i++)
+        if (name->Buffer[i] == '\\')
+            base = name->Buffer + i + 1;
+    n = (unsigned)(name->Buffer + n - base);
+    for (i = 0; i < BRIDGE_MOVIES_MAX; i++)
+        if (g_movies[i].token == token || (!g_movies[i].token && slot < 0))
+            slot = i;
+    if (slot < 0 || !token)
+        return;
+    g_movies[slot].token = token;
+    movie_hold_start(&g_movies[slot].hold);
+    snprintf(g_movies[slot].name, sizeof g_movies[slot].name, "%.*s",
+             (int)n, base);
+    fprintf(stderr, "  [FILE] RECOMP_SKIP_MOVIES=hold: %s plays; hold A for "
+            "%u ms to end it\n", g_movies[slot].name, g_movie_hold_ms);
+}
+
+static void bridge_movie_forget(uint32_t token)
+{
+    int i;
+    for (i = 0; token && i < BRIDGE_MOVIES_MAX; i++)
+        if (g_movies[i].token == token)
+            g_movies[i].token = 0;
+}
+
+static int bridge_movie_a_down(void)
+{
+    XBOX_INPUT_STATE pad;
+
+    if (g_movie_pad_hook)
+        return g_movie_pad_hook();
+    memset(&pad, 0, sizeof pad);
+    return xbox_InputGetState(0, &pad) == 0
+        && pad.Gamepad.bAnalogButtons[XBOX_BUTTON_A] > 30;
+}
+
+/* Nonzero when a read on this handle is to find the movie's end: A has been
+ * held long enough. The pad is looked at on each read of the movie, which a
+ * streaming player makes several times a second. */
+static int bridge_movie_ended(uint32_t token)
+{
+    int i;
+
+    if (g_movie_mode != MOVIE_SKIP_HOLD || !token)
+        return 0;
+    for (i = 0; i < BRIDGE_MOVIES_MAX; i++) {
+        if (g_movies[i].token != token)
+            continue;
+        if (!g_movies[i].hold.fired
+                && movie_hold_step(&g_movies[i].hold, bridge_movie_a_down(),
+                                   kernel_clock_ms(), g_movie_hold_ms)) {
+            fprintf(stderr, "  [FILE] RECOMP_SKIP_MOVIES=hold: A held %u ms, "
+                    "%s ends here\n", g_movie_hold_ms, g_movies[i].name);
+            fflush(stderr);
         }
+        return g_movies[i].hold.fired;
+    }
     return 0;
 }
 
@@ -4330,6 +4431,8 @@ static NTSTATUS bridge_create_file_open(
     if (NT_SUCCESS(st)) {
         bridge_write_handle(handle_va, h);
         bridge_write_iostatus(iostatus_va, ios.Status, (uint32_t)ios.Information);
+        if (handle_va && g_movie_mode == MOVIE_SKIP_HOLD && bridge_is_movie(&name))
+            bridge_movie_note(BRIDGE_MEM32(handle_va), &name);
     } else {
         bridge_write_iostatus(iostatus_va, st, 0);
     }
@@ -4894,11 +4997,18 @@ static void bridge_NtReadFile(void)
                        bridge_handle_is_async(STACK_ARG(0));
         XBOX_FILE_POSITION_INFORMATION pos;
         XBOX_IO_STATUS_BLOCK pios;
-        if (keep_pos && xbox_NtQueryInformationFile(handle, &pios, &pos,
-                sizeof pos, XboxFilePositionInformation) != STATUS_SUCCESS)
+        if (bridge_movie_ended(STACK_ARG(0))) {
+            /* RECOMP_SKIP_MOVIES=hold: the player held A. */
+            ios.Status = STATUS_END_OF_FILE;    /* Information stays 0 */
+            g_eax = (uint32_t)STATUS_END_OF_FILE;
             keep_pos = 0;
-        g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
-                    XBOX_TO_NATIVE(buffer_va), length, poff);
+        } else {
+            if (keep_pos && xbox_NtQueryInformationFile(handle, &pios, &pos,
+                    sizeof pos, XboxFilePositionInformation) != STATUS_SUCCESS)
+                keep_pos = 0;
+            g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
+                        XBOX_TO_NATIVE(buffer_va), length, poff);
+        }
         if (keep_pos)
             xbox_NtSetInformationFile(handle, &pios, &pos, sizeof pos,
                                       XboxFilePositionInformation);
