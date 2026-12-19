@@ -588,8 +588,12 @@ def main(argv=None):
                               if late[k] != m[k])
             for item in picks:
                 notes[item] = "frames go on past a late stall (%s)" % gains
-            kept += picks
-            print("Helped past the stall: %s" % ", ".join(picks))
+            # A late pick can set a switch already kept to another value
+            # (RECOMP_VBLANK=paced after =1): the later one replaces it.
+            kept, gone = supersede(kept + picks)
+            print("Helped past the stall: %s%s" % (
+                ", ".join(picks), " (replaces %s)" % ", ".join(gone) if gone else ""))
+            print("Kept: %s" % ", ".join(kept))
             if late.get("shot"):
                 best = late
         elif m.get("stalled"):

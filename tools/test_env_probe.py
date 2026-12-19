@@ -435,3 +435,29 @@ def test_the_probe_keeps_one_value_per_switch(tmp_path, monkeypatch):
     assert not list((tmp_path / "logs").glob("check_without_*.log"))
     text = env.read_text()
     assert "\nRECOMP_VBLANK=paced\n" in text and text.count("# env_probe") == 1
+
+
+def test_a_late_pick_replaces_an_earlier_value_of_its_switch(tmp_path, monkeypatch, capsys):
+    runs = []
+    title = late_title(runs, [("RECOMP_VBLANK", "paced")])
+
+    def fake(cmd, extra, secs, log_path, cwd=None):
+        # the plain vblank gets it clearly further in the short runs, but
+        # only the paced one gets past the late stall
+        m = title(cmd, extra, secs, log_path, cwd)
+        if extra.get("RECOMP_VBLANK") in ("1", "paced"):
+            m["files"] += 10
+        return m
+
+    env = tmp_path / "recomp.env"
+    env.write_text("# switches\n")
+    monkeypatch.setattr(env_probe, "run_once", fake)
+    assert env_probe.main(["--secs", "30", "--env", str(env), "--logs", str(tmp_path / "logs"),
+                           "--only", "RECOMP_PB_EXEC=1,RECOMP_VBLANK=1,RECOMP_VBLANK=paced",
+                           "--lock", "game.exe"]) == 0
+    out = capsys.readouterr().out
+    assert "Helped: RECOMP_PB_EXEC=1, RECOMP_VBLANK=1\n" in out
+    assert "Helped past the stall: RECOMP_VBLANK=paced (replaces RECOMP_VBLANK=1)\n" in out
+    assert "Kept: RECOMP_PB_EXEC=1, RECOMP_VBLANK=paced\n" in out
+    text = env.read_text()
+    assert "\nRECOMP_VBLANK=paced\n" in text and "RECOMP_VBLANK=1" not in text
