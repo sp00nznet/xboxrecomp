@@ -1,0 +1,6 @@
+# The website and the wiki pages it shows. GitHub asks these people to review
+# every pull request that touches them (owners need write access to the repo).
+/site/                              @sp00nznet @BearddOddity
+/wiki/                              @sp00nznet @BearddOddity
+/.github/workflows/guide-site.yml   @sp00nznet @BearddOddity
+/.github/ISSUE_TEMPLATE/add-game.yml @sp00nznet @BearddOddity
