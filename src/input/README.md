@@ -7,9 +7,9 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | File | LOC | Purpose |
 |------|-----|---------|
 | `xinput_xbox.h` | 189 | Public header — types, button constants, function prototypes |
-| `xinput_device.c` | | Maps Xbox calls to Windows XInput, with the port-0 `RECOMP_HID` fallback when XInput has no pad |
+| `xinput_device.c` | | Maps Xbox calls to Windows XInput, with the port-0 `RECOMP_HID` fallback when XInput has no pad, or the last-used pad with `RECOMP_HID=auto` |
 | `raw_input_gamepad.c` | | Windows reader for the `RECOMP_HID` profiles: Raw Input for `generic`, VID/PID-matched HID interfaces for vendor profiles |
-| `hid_profiles.c` | | `RECOMP_HID` parser, the controller profile table, and vendor report decoders (every host, so tests run anywhere) |
+| `hid_profiles.c` | | `RECOMP_HID` parser, the controller profile table, vendor report decoders, and the `auto` port-0 choice (every host, so tests run anywhere) |
 | `keyboard.c` | | The key table and the one key map, every host |
 | `keyboard_sdl.c` | | The SDL window's key and focus events into that table (POSIX) |
 | `input_map.c` | | Named bindings over that table, pad remapping, deadzones, merging (`xbox_input_map`) |
@@ -219,10 +219,34 @@ only fills in when XInput reports no device.
 | `generic` (or `1`) | Generic Desktop joysticks, gamepads and multi-axis controllers through Raw Input and the HID parser |
 | `triton` | Steam Controller 2026 vendor reports (codename Triton, `VID 0x28DE`, PIDs `0x1302` wired, `0x1303` BLE, `0x1304` puck), when Steam Input is not giving a virtual Xbox pad |
 | `all` | Every profile above |
+| `auto` | Every vendor profile (not `generic`), and port 0 goes to the pad used last (below) |
 
 Each profile is opt-in. `RECOMP_HID=1` is the generic profile alone and
 does not open vendor devices; `RECOMP_HID=triton` does not start the
 Raw Input listener. Name both to get both: `RECOMP_HID=generic,triton`.
+
+**`RECOMP_HID=auto`** is for a player with more than one pad. It opens
+every vendor profile's controller by its USB IDs, and looks again every
+2 s, so a controller plugged in or switched on mid-game is found
+(`[HID] auto: triton controller found`). When a vendor controller's
+reads end (unplugged or switched off) its state is cleared, so no button
+stays held. Port 0 then reads whichever pad was used last, XInput's or
+the found controller (`hid_auto_pick` in `hid_profiles.c`):
+
+- A pad counts as used when a button is down, an analog button or trigger
+  is past 30, or a stick is past XInput's deadzone (8689), so a resting or
+  drifting pad never takes the port.
+- While neither is used, the pad that owns the port keeps it.
+- At start, or when the owner goes away, the found controller wins over
+  XInput.
+- When both are used in the same poll the found controller wins: with
+  Steam running, Steam's virtual Xbox pad mirrors the controller, and this
+  keeps the port from flickering between the two.
+- Each switch is logged (`[HID] auto: port 0 now reads the triton
+  controller`), and the packet number keeps counting up across a switch so
+  the game sees every press.
+
+Add `generic` too (`RECOMP_HID=auto,generic`) to read Raw Input joysticks.
 
 **Adding a controller** is one row in `hid_vendor_profiles[]`
 (`hid_profiles.c`): its `RECOMP_HID` name, a new `HID_PROFILE_*` bit, the USB

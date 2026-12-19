@@ -123,6 +123,11 @@ unsigned hid_profiles_parse(const char *env)
             for (i = 0; i < hid_vendor_profile_count; i++)
                 mask |= hid_vendor_profiles[i].bit;
             known = 1;
+        } else if (token_is(t, n, "auto")) {
+            mask |= HID_PROFILE_AUTO;
+            for (i = 0; i < hid_vendor_profile_count; i++)
+                mask |= hid_vendor_profiles[i].bit;
+            known = 1;
         }
         for (i = 0; !known && i < hid_vendor_profile_count; i++) {
             if (token_is(t, n, hid_vendor_profiles[i].name)) {
@@ -132,7 +137,7 @@ unsigned hid_profiles_parse(const char *env)
         }
         if (!known) {
             fprintf(stderr, "  [HID] RECOMP_HID: unknown profile '%.*s'"
-                    " ignored (known: generic, all", (int)n, t);
+                    " ignored (known: generic, all, auto", (int)n, t);
             for (i = 0; i < hid_vendor_profile_count; i++)
                 fprintf(stderr, ", %s", hid_vendor_profiles[i].name);
             fprintf(stderr, ")\n");
@@ -140,4 +145,65 @@ unsigned hid_profiles_parse(const char *env)
         }
     }
     return mask;
+}
+
+/* ---- RECOMP_HID=auto: which pad port 0 reads ---------------------------- */
+
+static int stick_active(SHORT v)
+{
+    return v > HID_ACTIVE_STICK || v < -HID_ACTIVE_STICK;
+}
+
+int hid_state_active(const XBOX_INPUT_STATE *s)
+{
+    const XBOX_GAMEPAD *g;
+    int i;
+
+    if (!s)
+        return 0;
+    g = &s->Gamepad;
+    if (g->wButtons)
+        return 1;
+    for (i = 0; i < 8; i++)
+        if (g->bAnalogButtons[i] > HID_ACTIVE_ANALOG)
+            return 1;
+    return stick_active(g->sThumbLX) || stick_active(g->sThumbLY)
+        || stick_active(g->sThumbRX) || stick_active(g->sThumbRY);
+}
+
+int hid_auto_owner(int owner, int xinput_connected, int xinput_active,
+                   int reader_connected, int reader_active)
+{
+    if (reader_connected && reader_active)
+        return HID_SOURCE_READER;
+    if (xinput_connected && xinput_active)
+        return HID_SOURCE_XINPUT;
+    /* Neither in use: XInput keeps a port it owns; otherwise the reader
+     * (which also keeps a port it owns) comes first. */
+    if (owner == HID_SOURCE_XINPUT && xinput_connected)
+        return owner;
+    if (reader_connected)
+        return HID_SOURCE_READER;
+    return xinput_connected ? HID_SOURCE_XINPUT : HID_SOURCE_NONE;
+}
+
+int hid_auto_pick(HidAuto *a, const XBOX_INPUT_STATE *xinput,
+                  const XBOX_INPUT_STATE *reader, XBOX_INPUT_STATE *out)
+{
+    const XBOX_INPUT_STATE *src;
+    int owner = hid_auto_owner(a->owner,
+                               xinput != NULL, hid_state_active(xinput),
+                               reader != NULL, hid_state_active(reader));
+
+    src = owner == HID_SOURCE_READER ? reader
+        : owner == HID_SOURCE_XINPUT ? xinput : NULL;
+    if (owner != a->owner && src)
+        a->offset = a->last + 1 - src->dwPacketNumber;
+    a->owner = owner;
+    if (!src)
+        return owner;
+    *out = *src;
+    out->dwPacketNumber = src->dwPacketNumber + a->offset;
+    a->last = out->dwPacketNumber;
+    return owner;
 }

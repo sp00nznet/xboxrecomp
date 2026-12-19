@@ -20,6 +20,7 @@ static int g_fail, g_checks;
 
 #define G HID_PROFILE_GENERIC
 #define S HID_PROFILE_TRITON
+#define A HID_PROFILE_AUTO
 
 static void parse_cases(void)
 {
@@ -29,6 +30,9 @@ static void parse_cases(void)
         { "triton", S }, { "Triton", S },
         { "1,triton", G | S }, { " triton , generic ", G | S },
         { "all", G | S },
+        /* auto: every vendor profile and the port-0 choice, never generic */
+        { "auto", A | S }, { "AUTO", A | S }, { "auto,generic", A | S | G },
+        { "auto,triton", A | S }, { "triton,auto", A | S }, { "all,auto", A | S | G },
         { "bogus", 0 }, { "bogus,triton", S }, { ",,", 0 },
     };
     size_t i;
@@ -122,11 +126,151 @@ static void triton_decode(void)
     CHECK(hid_decode_triton(r, 17, &st) == 0, "short report accepted");
 }
 
+/* What counts as a pad in use: a resting or drifting pad must never take
+ * port 0 from the one being played. */
+static void active_cases(void)
+{
+    XBOX_INPUT_STATE st;
+    int i;
+
+    memset(&st, 0, sizeof st);
+    CHECK(!hid_state_active(&st), "a pad at rest is in use");
+    CHECK(!hid_state_active(NULL), "no pad is in use");
+    st.dwPacketNumber = 99;
+    CHECK(!hid_state_active(&st), "a new packet alone is use");
+    st.Gamepad.sThumbLX = HID_ACTIVE_STICK;
+    st.Gamepad.sThumbRY = -HID_ACTIVE_STICK;
+    st.Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = HID_ACTIVE_ANALOG;
+    CHECK(!hid_state_active(&st), "drift up to the deadzone is use");
+    st.Gamepad.sThumbLX = HID_ACTIVE_STICK + 1;
+    CHECK(hid_state_active(&st), "left stick past the deadzone is not use");
+    st.Gamepad.sThumbLX = 0;
+    st.Gamepad.sThumbRY = -HID_ACTIVE_STICK - 1;
+    CHECK(hid_state_active(&st), "right stick down past the deadzone is not use");
+    st.Gamepad.sThumbRY = 0;
+    st.Gamepad.sThumbLY = -32768;
+    CHECK(hid_state_active(&st), "left stick fully down is not use");
+    st.Gamepad.sThumbLY = 0;
+    st.Gamepad.sThumbRX = 20000;
+    CHECK(hid_state_active(&st), "right stick right is not use");
+    st.Gamepad.sThumbRX = 0;
+    for (i = 0; i < 8; i++) {
+        memset(&st.Gamepad.bAnalogButtons, 0, sizeof st.Gamepad.bAnalogButtons);
+        st.Gamepad.bAnalogButtons[i] = HID_ACTIVE_ANALOG + 1;
+        CHECK(hid_state_active(&st), "analog button %d pressed is not use", i);
+    }
+    memset(&st.Gamepad.bAnalogButtons, 0, sizeof st.Gamepad.bAnalogButtons);
+    st.Gamepad.wButtons = XBOX_GAMEPAD_START;
+    CHECK(hid_state_active(&st), "Start is not use");
+}
+
+/* Port 0 under RECOMP_HID=auto. R = the reader (the controller auto found),
+ * X = XInput's pad 0, N = nobody. Arguments after the owner: XInput
+ * connected, in use; reader connected, in use. */
+static void owner_cases(void)
+{
+    enum { N = HID_SOURCE_NONE, X = HID_SOURCE_XINPUT, R = HID_SOURCE_READER };
+    static const struct { int owner, xc, xa, rc, ra, want; const char *why; } c[] = {
+        { N, 0, 0, 0, 0, N, "nothing connected" },
+        { N, 1, 0, 0, 0, X, "only an XInput pad" },
+        { N, 0, 0, 1, 0, R, "only the controller auto found" },
+        { N, 1, 0, 1, 0, R, "both idle at start: the controller auto found" },
+        { R, 1, 1, 1, 0, X, "the Xbox pad is used: it takes port 0" },
+        { X, 1, 0, 1, 0, X, "both idle: the last used keeps it" },
+        { X, 1, 0, 1, 1, R, "the Steam Controller is used: it takes port 0" },
+        { R, 1, 0, 1, 0, R, "both idle: the last used keeps it" },
+        { X, 1, 1, 1, 1, R, "both in use at once (Steam's mirror pad): the reader" },
+        { R, 1, 1, 1, 1, R, "both in use, reader owns: no flicker" },
+        { R, 1, 0, 0, 0, X, "the controller is switched off: XInput" },
+        { R, 1, 1, 0, 1, X, "a stale state from a gone reader never wins" },
+        { X, 0, 0, 1, 0, R, "the XInput pad is unplugged: the reader" },
+        { X, 0, 1, 1, 0, R, "a stale XInput state never wins" },
+        { X, 0, 0, 0, 0, N, "everything gone" },
+    };
+    size_t i;
+    for (i = 0; i < sizeof c / sizeof c[0]; i++) {
+        int got = hid_auto_owner(c[i].owner, c[i].xc, c[i].xa, c[i].rc, c[i].ra);
+        CHECK(got == c[i].want, "%s: port 0 to %d, want %d", c[i].why, got, c[i].want);
+    }
+}
+
+static XBOX_INPUT_STATE pad(DWORD packet, WORD buttons)
+{
+    XBOX_INPUT_STATE s;
+    memset(&s, 0, sizeof s);
+    s.dwPacketNumber = packet;
+    s.Gamepad.wButtons = buttons;
+    return s;
+}
+
+/* A run of port-0 polls under RECOMP_HID=auto: the right pad's state comes
+ * out, and the packet number never stands still or goes back across a
+ * switch, even when the two sources' own numbers collide. */
+static void pick_cases(void)
+{
+    HidAuto a = HID_AUTO_INIT;
+    XBOX_INPUT_STATE x, r, out;
+    DWORD last;
+    int got;
+
+    memset(&out, 0xAB, sizeof out);
+    got = hid_auto_pick(&a, NULL, NULL, &out);
+    CHECK(got == HID_SOURCE_NONE && out.dwPacketNumber == 0xABABABABu,
+          "nothing connected: no owner, out untouched");
+
+    x = pad(7, 0);
+    got = hid_auto_pick(&a, &x, NULL, &out);
+    CHECK(got == HID_SOURCE_XINPUT, "XInput pad alone owns port 0");
+    last = out.dwPacketNumber;
+
+    /* The controller is switched on and pressed; its count happens to be
+     * XInput's. */
+    r = pad(7, XBOX_GAMEPAD_START);
+    got = hid_auto_pick(&a, &x, &r, &out);
+    CHECK(got == HID_SOURCE_READER, "the pressed controller takes port 0");
+    CHECK(out.Gamepad.wButtons == XBOX_GAMEPAD_START, "its press comes through");
+    CHECK(out.dwPacketNumber == last + 1, "switch: packet %lu, want %lu",
+          (unsigned long)out.dwPacketNumber, (unsigned long)(last + 1));
+    last = out.dwPacketNumber;
+
+    got = hid_auto_pick(&a, &x, &r, &out);
+    CHECK(got == HID_SOURCE_READER && out.dwPacketNumber == last,
+          "no change: same packet");
+    r = pad(8, 0);
+    got = hid_auto_pick(&a, &x, &r, &out);
+    CHECK(got == HID_SOURCE_READER && out.dwPacketNumber == last + 1
+          && out.Gamepad.wButtons == 0, "release: next packet, button up");
+    last = out.dwPacketNumber;
+
+    /* Back to the Xbox pad, whose own count is far behind. */
+    x = pad(2, XBOX_GAMEPAD_DPAD_UP);
+    got = hid_auto_pick(&a, &x, &r, &out);
+    CHECK(got == HID_SOURCE_XINPUT, "the pressed Xbox pad takes port 0 back");
+    CHECK(out.dwPacketNumber == last + 1 && out.Gamepad.wButtons == XBOX_GAMEPAD_DPAD_UP,
+          "switch back: packet %lu, want %lu",
+          (unsigned long)out.dwPacketNumber, (unsigned long)(last + 1));
+    last = out.dwPacketNumber;
+
+    /* Owner unplugged: the other one carries on, still moving forward. */
+    got = hid_auto_pick(&a, NULL, &r, &out);
+    CHECK(got == HID_SOURCE_READER && out.dwPacketNumber == last + 1,
+          "unplugged: the reader, packet moves on");
+    got = hid_auto_pick(&a, NULL, NULL, &out);
+    CHECK(got == HID_SOURCE_NONE && a.owner == HID_SOURCE_NONE, "all gone");
+    last = out.dwPacketNumber;
+    got = hid_auto_pick(&a, &x, NULL, &out);
+    CHECK(got == HID_SOURCE_XINPUT && out.dwPacketNumber == last + 1,
+          "plugged back in: packet moves on");
+}
+
 int main(void)
 {
     parse_cases();
     table();
     triton_decode();
+    active_cases();
+    owner_cases();
+    pick_cases();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;
 }

@@ -32,6 +32,14 @@ int raw_input_gamepad_poll(XBOX_INPUT_STATE *pState);
 /* Nonzero when RECOMP_HID names at least one known profile. */
 int raw_input_gamepad_enabled(void);
 
+/* Nonzero with RECOMP_HID=auto: port 0 goes to the pad used last
+ * (hid_auto_owner in hid_profiles.h). */
+int raw_input_gamepad_auto(void);
+
+/* The profile whose reader sent the last state ("generic" for Raw Input),
+ * for log lines. */
+const char *raw_input_gamepad_source(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,10 @@
  * their profile in hid_profiles.c (RECOMP_HID=triton, ...): the device
  * is opened by USB VID/PID and its reports go through the profile's
  * decoder. Each profile is opt-in; see hid_profiles.h.
+ *
+ * RECOMP_HID=auto opens every vendor profile's controller, also one plugged
+ * in or switched on later (a rescan every VENDOR_RESCAN_MS), and lets
+ * xinput_device.c give port 0 to whichever pad was used last.
  */
 
 #ifndef _WIN32_WINNT
@@ -49,6 +53,7 @@ static volatile LONG s_started;
 static volatile LONG s_connected;
 static XBOX_INPUT_STATE s_state;
 static volatile LONG s_packet;
+static const char *volatile s_source = "generic";   /* who published last */
 
 static BOOL CALLBACK lock_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -78,7 +83,8 @@ static unsigned hid_profile_mask(void)
             for (i = 0; i < hid_vendor_profile_count; i++)
                 if (mask & hid_vendor_profiles[i].bit)
                     fprintf(stderr, " %s", hid_vendor_profiles[i].name);
-            fprintf(stderr, "\n");
+            fprintf(stderr, "%s\n", (mask & HID_PROFILE_AUTO)
+                    ? " (auto: found when plugged in, last-used pad on port 0)" : "");
             fflush(stderr);
         }
         InterlockedExchange(&parsed, 1);
@@ -89,6 +95,16 @@ static unsigned hid_profile_mask(void)
 int raw_input_gamepad_enabled(void)
 {
     return hid_profile_mask() != 0;
+}
+
+int raw_input_gamepad_auto(void)
+{
+    return (hid_profile_mask() & HID_PROFILE_AUTO) != 0;
+}
+
+const char *raw_input_gamepad_source(void)
+{
+    return s_source;
 }
 
 /* ---- HID parsing ------------------------------------------------------- */
@@ -403,6 +419,7 @@ static void decode_report(const BYTE *report, DWORD report_len)
 
     decode_buttons(report, report_len, &next);
 
+    s_source = "generic";
     publish_state(&next);
 }
 
@@ -580,6 +597,46 @@ typedef struct {
     char path[512];
 } VendorReader;
 
+/* Vendor interfaces seen, so a rescan (RECOMP_HID=auto) opens each one once
+ * and logs a failure to open it once. A reader whose device went away takes
+ * its path out, so the device is opened again when it comes back. */
+#define VENDOR_PATHS_MAX 16
+#define VENDOR_RESCAN_MS 2000
+enum { PATH_FREE, PATH_OPEN, PATH_FAILED };
+static struct { int state; char path[512]; } s_paths[VENDOR_PATHS_MAX];
+static volatile LONG s_readers;
+
+static int path_state(const char *path)
+{
+    int i, st = PATH_FREE;
+    EnterCriticalSection(&s_lock);
+    for (i = 0; i < VENDOR_PATHS_MAX; i++)
+        if (s_paths[i].state != PATH_FREE && strcmp(s_paths[i].path, path) == 0)
+            st = s_paths[i].state;
+    LeaveCriticalSection(&s_lock);
+    return st;
+}
+
+static void path_set(const char *path, int state)
+{
+    int i, slot = -1;
+    EnterCriticalSection(&s_lock);
+    for (i = 0; i < VENDOR_PATHS_MAX; i++) {
+        if (s_paths[i].state != PATH_FREE && strcmp(s_paths[i].path, path) == 0) {
+            slot = i;
+            break;
+        }
+        if (s_paths[i].state == PATH_FREE && slot < 0)
+            slot = i;
+    }
+    if (slot >= 0) {
+        s_paths[slot].state = state;
+        if (state != PATH_FREE)
+            snprintf(s_paths[slot].path, sizeof s_paths[slot].path, "%s", path);
+    }
+    LeaveCriticalSection(&s_lock);
+}
+
 static void path_to_utf8(const WCHAR *w, char *out, size_t cap)
 {
     if (!out || cap == 0)
@@ -690,6 +747,7 @@ static DWORD WINAPI vendor_reader_thread(LPVOID arg)
             memset(&next, 0, sizeof next);
             if (r->prof->decode(buf + off, (unsigned)(got - off), &next)) {
                 log_vendor_state(r, &next);
+                s_source = r->prof->name;
                 publish_state(&next);
             }
         }
@@ -702,6 +760,19 @@ static DWORD WINAPI vendor_reader_thread(LPVOID arg)
         count++;
     }
     CloseHandle(r->h);
+    /* The device went away (unplugged or switched off). Forget its path so
+     * it is opened again when it comes back, and once no vendor reader and
+     * no Raw Input device is left, stop reporting a pad: the last state
+     * would otherwise hold its buttons down for good. */
+    path_set(r->path, PATH_FREE);
+    if (InterlockedDecrement(&s_readers) == 0 && !s_have_dev) {
+        EnterCriticalSection(&s_lock);
+        memset(&s_state, 0, sizeof s_state);
+        InterlockedExchange(&s_connected, 0);
+        LeaveCriticalSection(&s_lock);
+        fprintf(stderr, "  [HID] vendor controller gone: no HID pad on port 0\n");
+        fflush(stderr);
+    }
     free(r);
     return 0;
 }
@@ -729,6 +800,7 @@ static void open_vendor_collections(unsigned mask)
         SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail;
         const HidVendorProfile *prof = NULL;
         char path[512];
+        int seen = PATH_FREE;
         HANDLE h;
         VendorReader *r;
         HANDLE th;
@@ -758,24 +830,31 @@ static void open_vendor_collections(unsigned mask)
                     && path_matches(path, &hid_vendor_profiles[k]))
                 prof = &hid_vendor_profiles[k];
         }
-        if (!prof) {
+        if (!prof || (seen = path_state(path)) == PATH_OPEN) {
             free(detail);
             continue;
         }
-        fprintf(stderr, "  [HID] vendor path (%s): %s\n", prof->name, path);
-        fflush(stderr);
+        if (seen == PATH_FREE) {
+            fprintf(stderr, "  [HID] vendor path (%s): %s\n", prof->name, path);
+            fflush(stderr);
+        }
 
         h = CreateFileW(detail->DevicePath, GENERIC_READ,
                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                         OPEN_EXISTING, 0, NULL);
         free(detail);
         if (h == INVALID_HANDLE_VALUE) {
-            fprintf(stderr, "  [HID] vendor open failed: %s (err=%lu)\n",
-                    path, (unsigned long)GetLastError());
-            fflush(stderr);
+            if (seen == PATH_FREE) {
+                fprintf(stderr, "  [HID] vendor open failed: %s (err=%lu)\n",
+                        path, (unsigned long)GetLastError());
+                fflush(stderr);
+            }
+            path_set(path, PATH_FAILED);
             continue;
         }
         fprintf(stderr, "  [HID] vendor opened: %s\n", path);
+        if (mask & HID_PROFILE_AUTO)
+            fprintf(stderr, "  [HID] auto: %s controller found\n", prof->name);
         fflush(stderr);
         r = (VendorReader *)calloc(1, sizeof *r);
         if (!r) {
@@ -785,11 +864,15 @@ static void open_vendor_collections(unsigned mask)
         r->h = h;
         r->prof = prof;
         snprintf(r->path, sizeof r->path, "%s", path);
+        path_set(path, PATH_OPEN);
+        InterlockedIncrement(&s_readers);
         th = CreateThread(NULL, 0, vendor_reader_thread, r, 0, NULL);
         if (!th) {
             fprintf(stderr, "  [HID] vendor reader thread failed (%lu)\n",
                     (unsigned long)GetLastError());
             fflush(stderr);
+            path_set(path, PATH_FREE);
+            InterlockedDecrement(&s_readers);
             CloseHandle(h);
             free(r);
             continue;
@@ -797,6 +880,18 @@ static void open_vendor_collections(unsigned mask)
         CloseHandle(th);
     }
     SetupDiDestroyDeviceInfoList(devs);
+}
+
+/* RECOMP_HID=auto: look for vendor controllers again every
+ * VENDOR_RESCAN_MS, so one plugged in or switched on mid-game is read. */
+static DWORD WINAPI vendor_rescan_thread(LPVOID unused)
+{
+    (void)unused;
+    for (;;) {
+        Sleep(VENDOR_RESCAN_MS);
+        open_vendor_collections(hid_profile_mask());
+    }
+    return 0;
 }
 
 static DWORD WINAPI hid_thread(LPVOID unused)
@@ -811,6 +906,11 @@ static DWORD WINAPI hid_thread(LPVOID unused)
     /* Vendor readers run on their own threads; the window below is only
      * for the generic Raw Input profile. */
     open_vendor_collections(hid_profile_mask());
+    if (hid_profile_mask() & HID_PROFILE_AUTO) {
+        HANDLE th = CreateThread(NULL, 0, vendor_rescan_thread, NULL, 0, NULL);
+        if (th)
+            CloseHandle(th);
+    }
     if (!(hid_profile_mask() & HID_PROFILE_GENERIC))
         return 0;
     memset(&wc, 0, sizeof wc);

@@ -15,6 +15,8 @@
 #include "mkb_input.h"
 #ifdef _WIN32
 #include "raw_input_gamepad.h"
+#include "hid_profiles.h"
+#include <stdio.h>
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +77,78 @@ void xbox_InputInit(void)
     }
 }
 
+/* XInput's pad state in the Xbox layout. */
+static void xinput_to_xbox(const XINPUT_STATE *xi, XBOX_INPUT_STATE *pState)
+{
+    memset(pState, 0, sizeof *pState);
+    pState->dwPacketNumber = xi->dwPacketNumber;
+    pState->Gamepad.wButtons = xi->Gamepad.wButtons & 0x00FF;
+
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] =
+        (xi->Gamepad.wButtons & XINPUT_GAMEPAD_A) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] =
+        (xi->Gamepad.wButtons & XINPUT_GAMEPAD_B) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] =
+        (xi->Gamepad.wButtons & XINPUT_GAMEPAD_X) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
+        (xi->Gamepad.wButtons & XINPUT_GAMEPAD_Y) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
+        (xi->Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
+        (xi->Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = xi->Gamepad.bLeftTrigger;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = xi->Gamepad.bRightTrigger;
+
+    pState->Gamepad.sThumbLX = xi->Gamepad.sThumbLX;
+    pState->Gamepad.sThumbLY = xi->Gamepad.sThumbLY;
+    pState->Gamepad.sThumbRX = xi->Gamepad.sThumbRX;
+    pState->Gamepad.sThumbRY = xi->Gamepad.sThumbRY;
+}
+
+/* RECOMP_HID=auto: port 0 reads whichever pad was used last, XInput's or
+ * the one the HID reader found (hid_auto_pick in hid_profiles.c). */
+static HidAuto g_auto = HID_AUTO_INIT;
+
+static DWORD auto_port0(DWORD xresult, const XINPUT_STATE *xi,
+                        XBOX_INPUT_STATE *pState)
+{
+    XBOX_INPUT_STATE xs, rs;
+    int xc = (xresult == ERROR_SUCCESS);
+    int rc, was = g_auto.owner, owner;
+
+    if (xc)
+        xinput_to_xbox(xi, &xs);
+    rc = raw_input_gamepad_poll(&rs);
+    owner = hid_auto_pick(&g_auto, xc ? &xs : NULL, rc ? &rs : NULL, pState);
+    if (owner != was) {
+        if (owner == HID_SOURCE_READER)
+            printf("[HID] auto: port 0 now reads the %s controller\n",
+                   raw_input_gamepad_source());
+        else if (owner == HID_SOURCE_XINPUT)
+            printf("[HID] auto: port 0 now reads the XInput pad\n");
+        else
+            printf("[HID] auto: no pad on port 0\n");
+        fflush(stdout);
+    }
+
+    if (owner == HID_SOURCE_NONE) {
+        g_controller_connected[0] = FALSE;
+        /* Keyboard and mouse stand in for an absent pad. */
+        memset(pState, 0, sizeof *pState);
+        int kb = xbox_InputKeyboardPoll(pState);
+        if (mkb_merge(0, pState))
+            g_controller_connected[0] = TRUE;
+        if (kb || mkb_enabled())
+            return ERROR_SUCCESS;
+        return xresult;
+    }
+
+    g_controller_connected[0] = TRUE;
+    keyboard_merge(pState);
+    mkb_merge(0, pState);
+    return ERROR_SUCCESS;
+}
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     XINPUT_STATE xi_state;
@@ -88,6 +162,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     raw_input_gamepad_init();
 
     result = XInputGetState(dwPort, &xi_state);
+    if (dwPort == 0 && raw_input_gamepad_auto())
+        return auto_port0(result, &xi_state, pState);
     if (result != ERROR_SUCCESS) {
         g_controller_connected[dwPort] = FALSE;
         if (dwPort == 0) {
@@ -113,30 +189,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     g_controller_connected[dwPort] = TRUE;
     g_last_packet[dwPort] = xi_state.dwPacketNumber;
-
-    memset(pState, 0, sizeof(XBOX_INPUT_STATE));
-    pState->dwPacketNumber = xi_state.dwPacketNumber;
-    pState->Gamepad.wButtons = xi_state.Gamepad.wButtons & 0x00FF;
-
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_A) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_B) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_X) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_Y) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
-        (xi_state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = xi_state.Gamepad.bLeftTrigger;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = xi_state.Gamepad.bRightTrigger;
-
-    pState->Gamepad.sThumbLX = xi_state.Gamepad.sThumbLX;
-    pState->Gamepad.sThumbLY = xi_state.Gamepad.sThumbLY;
-    pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
-    pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
+    xinput_to_xbox(&xi_state, pState);
 
     if (dwPort == 0)
         keyboard_merge(pState);
