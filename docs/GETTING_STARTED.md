@@ -108,6 +108,11 @@ The `--json` file is **required by Step 3** — the disassembler reads the secti
 layout from it. Name it `<anything>_analysis.json` and keep it next to the XBE;
 Step 3 finds it automatically.
 
+To keep a folder you don't want written to (a master copy of the game) untouched,
+write the file anywhere else and name it in Step 3:
+`py -3 -m tools.xbe_parser <xbe> --json my_analysis.json`, then
+`py -3 -m tools.disasm <xbe> --analysis-json my_analysis.json -v`.
+
 This outputs:
 - **Entry point** — where execution starts (e.g., `0x001D2807`)
 - **Section layout** — VA, size, and raw offset for .text, .rdata, .data, and XDK lib sections
