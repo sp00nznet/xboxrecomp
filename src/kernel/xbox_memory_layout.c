@@ -1383,9 +1383,11 @@ int xbox_D3dCaughtUpFill(volatile uint32_t *sem, uint32_t put, uint32_t get,
     if (!sem || get != put || get_after != put_after || put_after != put
             || get_after != get || write_seq_after != write_seq)
         return 0;
-    /* Only forward: a word at or past the write sequence (serial order, so
-     * a wrap still counts as ahead) is left alone. */
-    if ((int32_t)(write_seq - *sem) <= 0)
+    /* Either direction: with nothing unread, the word's true value is the
+     * write sequence. A word behind it is a missing release; a word left
+     * ahead of it (a device reset) makes D3D's signed space check spin
+     * just the same. */
+    if (*sem == write_seq)
         return 0;
     *sem = write_seq;
     return 1;
