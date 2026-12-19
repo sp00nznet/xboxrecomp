@@ -2729,10 +2729,7 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
     fflush(stderr);
     /* Every live spawned guest thread: a hang on another thread's stack is
      * not visible in the main thread's dump above. */
-    {
-        extern void xbox_GuestThreadsDump(void);
-        xbox_GuestThreadsDump();
-    }
+    xbox_GuestThreadsDump();
     /* Counts only, without the report's lock: the thread being reported
      * on may be wedged anywhere, inside that lock included. */
     {
