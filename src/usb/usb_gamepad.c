@@ -831,22 +831,50 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
      * "is the chain wired". */
     {
         static int diag = -1;
+        static int have_last;
+        static DWORD last_btn, last_ana;
         if (diag < 0)
             diag = getenv("RECOMP_INPUT_DIAG") != NULL;
         if (diag) {
             extern int xbox_FramebufferKeyDown(int vk);
-            static unsigned long last;
+            static unsigned long last_print;
             unsigned long now = (unsigned long)GetTickCount();
-            if (now - last > 1000) {
-                XBOX_INPUT_STATE probe;
-                DWORD rc = xbox_InputGetState(0, &probe);
-                last = now;
+            XBOX_INPUT_STATE probe;
+            DWORD rc = xbox_InputGetState(0, &probe);
+            DWORD btn = rc == 0 ? probe.Gamepad.wButtons : 0;
+            DWORD ana = 0;
+            int j;
+            if (rc == 0) {
+                for (j = 0; j < 8; j++)
+                    ana |= ((DWORD)probe.Gamepad.bAnalogButtons[j])
+                           << (8 * j);
+            }
+            if (!have_last || btn != last_btn || ana != last_ana
+                    || now - last_print > 1000) {
+                last_print = now;
+                have_last = 1;
+                last_btn = btn;
+                last_ana = ana;
                 fprintf(stderr, "  [INPUT] kbd_env=%d window_has_RETURN=%d "
-                        "InputGetState=%lu buttons=0x%04X\n",
+                        "InputGetState=%lu buttons=0x%04X analog=0x%08lX "
+                        "a=%u b=%u x=%u y=%u black=%u white=%u lt=%u rt=%u"
+                        " lx=%d ly=%d rx=%d ry=%d\n",
                         getenv("RECOMP_KEYBOARD") ? 1 : 0,
                         xbox_FramebufferKeyDown(0x0D),
                         (unsigned long)rc,
-                        rc == 0 ? probe.Gamepad.wButtons : 0);
+                        (unsigned)btn, (unsigned long)ana,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[0] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[1] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[2] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[3] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[4] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[5] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[6] : 0u,
+                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[7] : 0u,
+                        rc == 0 ? (int)probe.Gamepad.sThumbLX : 0,
+                        rc == 0 ? (int)probe.Gamepad.sThumbLY : 0,
+                        rc == 0 ? (int)probe.Gamepad.sThumbRX : 0,
+                        rc == 0 ? (int)probe.Gamepad.sThumbRY : 0);
                 fflush(stderr);
             }
         }
