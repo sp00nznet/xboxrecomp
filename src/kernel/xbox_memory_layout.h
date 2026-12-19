@@ -291,6 +291,11 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault);
  * does nothing unless that variable is set. */
 void xbox_WatchdogStart(void);
 
+/* Print a [THREAD] line for every live spawned guest thread (its ctx1/ctx2,
+ * stack top, esp and kernel caller) and the code addresses on its stack.
+ * The watchdog calls it; kernel_bridge.c keeps the table. */
+void xbox_GuestThreadsDump(void);
+
 /* Print the globals named by RECOMP_PEEK, tagged with `label`. No-op when
  * RECOMP_PEEK is unset. Called at a hang and at an early exit. */
 void xbox_PeekSample(const char *label);
