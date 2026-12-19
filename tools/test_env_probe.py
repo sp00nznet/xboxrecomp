@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import sys
 
@@ -395,3 +397,41 @@ def test_no_late_pass_while_the_frames_go_on(tmp_path, monkeypatch):
                   "--final-secs", "0")
     assert "RECOMP_PVIDEO" not in text
     assert not [r for r in runs if r.startswith(("final", "late"))]
+
+
+def test_a_later_value_of_the_same_switch_replaces_the_earlier_pick():
+    kept, gone = env_probe.supersede(["RECOMP_VBLANK=1", "RECOMP_PB_EXEC=1",
+                                      "RECOMP_VBLANK=paced"])
+    assert kept == ["RECOMP_PB_EXEC=1", "RECOMP_VBLANK=paced"]
+    assert gone == ["RECOMP_VBLANK=1"]
+    # the same value again (a bundle that includes it) replaces nothing
+    kept, gone = env_probe.supersede(["RECOMP_PB_EXEC=1",
+                                      "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1"])
+    assert kept == ["RECOMP_PB_EXEC=1", "RECOMP_PB_EXEC=1+RECOMP_VBLANK=1"] and not gone
+    # a bundle stays while any of its switches still counts
+    kept, gone = env_probe.supersede(["RECOMP_PB_EXEC=1+RECOMP_VBLANK=1",
+                                      "RECOMP_VBLANK=paced"])
+    assert kept == ["RECOMP_PB_EXEC=1+RECOMP_VBLANK=1", "RECOMP_VBLANK=paced"] and not gone
+
+
+def test_the_probe_keeps_one_value_per_switch(tmp_path, monkeypatch):
+    game = tmp_path / "vblank.py"
+    game.write_text("import os\n"
+                    "flips = {'1': 300, 'paced': 600}.get(os.environ.get('RECOMP_VBLANK'), 100)\n"
+                    "print('[GPU] 30.00 fps (%d flips)' % flips)\n")
+    env = tmp_path / "recomp.env"
+    env.write_text("#RECOMP_VBLANK=1\n")
+    monkeypatch.delenv("RECOMP_VBLANK", raising=False)
+    monkeypatch.chdir(tmp_path)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert env_probe.main([
+            "--secs", "20", "--final-secs", "0", "--env", str(env),
+            "--logs", str(tmp_path / "logs"),
+            "--only", "RECOMP_VBLANK=1,RECOMP_VBLANK=paced",
+            "--lock", sys.executable, str(game)]) == 0
+    assert "Helped: RECOMP_VBLANK=paced\n" in out.getvalue()
+    # one pick: nothing to leave out, so no check runs
+    assert not list((tmp_path / "logs").glob("check_without_*.log"))
+    text = env.read_text()
+    assert "\nRECOMP_VBLANK=paced\n" in text and text.count("# env_probe") == 1
