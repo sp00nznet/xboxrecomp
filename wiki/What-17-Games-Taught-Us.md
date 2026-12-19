@@ -9,7 +9,7 @@ Games are named only as examples. Every fix below is generic: it can hit any gam
 ## The short version
 
 1. **Let the tools do the first boot.** They build, try switches and add missed functions for your one game; repeat until nothing improves (see [How we ran each game](#how-we-ran-each-game)). Most of our games needed no hand code at all.
-2. **Most games need the same 3 switches.** `RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` ([PR #430](https://github.com/sp00nznet/xboxrecomp/pull/430), not merged yet) + `RECOMP_AC97_READY=1`. `env_probe` ([PR #426](https://github.com/sp00nznet/xboxrecomp/pull/426), not merged yet) finds the address and tries them for you.
+2. **Most games need the same 3 switches.** `RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` ([PR #442](https://github.com/sp00nznet/xboxrecomp/pull/442), not merged yet) + `RECOMP_AC97_READY=1`. `env_probe` ([PR #441](https://github.com/sp00nznet/xboxrecomp/pull/441), not merged yet) finds the address and tries them for you.
 3. **Give it time.** Builds take 10–25 min. Some games show their menu after 45 s, one after 150 s. A black window at 30 s is not a failure yet.
 4. **Look at the picture, not the log.** `env_probe` saves `best_frame.bmp`. It tells you in one second whether you hit the title screen.
 5. **A switch that "does nothing" alone may be half of a pair.** Some fixes only work together. `env_probe` tries those as one bundle.

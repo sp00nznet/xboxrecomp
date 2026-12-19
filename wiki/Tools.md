@@ -20,9 +20,9 @@ Run each from the xboxrecomp folder.
 
 | Tool | Does |
 |---|---|
-| `env_probe` ([PR #426](https://github.com/sp00nznet/xboxrecomp/pull/426), not merged yet) | Tries the runtime switches (30 s each), keeps what gets the game further, writes them into `recomp.env` with `--lock`. Ends with one 150 s run with every pick and saves its last frame as `best_frame.bmp` (`--final-secs 300` for slow loaders). See [[Environment Variables]] |
+| `env_probe` ([PR #441](https://github.com/sp00nznet/xboxrecomp/pull/441), not merged yet) | Tries the runtime switches (30 s each), keeps what gets the game further, writes them into `recomp.env` with `--lock`. Ends with one 150 s run with every pick and saves its last frame as `best_frame.bmp` (`--final-secs 300` for slow loaders). See [[Environment Variables]] |
 | `build_watch` ([PR #429](https://github.com/sp00nznet/xboxrecomp/pull/429), not merged yet) | Builds your project. A file still compiling after 10 min, or a compiler using over 6 GB of memory, is rebuilt at `/Od` (fast, small) automatically |
-| `d3d_wait` ([PR #430](https://github.com/sp00nznet/xboxrecomp/pull/430), not merged yet) | Finds the D3D device pointer for `RECOMP_D3D_DEVICE` (fixes a black window with 0 frames) |
+| `d3d_wait` ([PR #442](https://github.com/sp00nznet/xboxrecomp/pull/442), not merged yet) | Finds the D3D device pointer for `RECOMP_D3D_DEVICE` (fixes a black window with 0 frames) |
 
 What these did on 17 real games: [[What 17 Games Taught Us]].
 

@@ -22,7 +22,7 @@ You don't have to guess. Two tools do it for you.
 
 | Step | What to do |
 |---|---|
-| 1 | Keep the game's switches in **`recomp.env`** ([PR #426](https://github.com/sp00nznet/xboxrecomp/pull/426), not merged yet) in your game project folder: one `KEY=VALUE` per line. The exe reads it at start (a copy beside the `.exe` wins). `tools.new_game` makes one with every switch commented out |
+| 1 | Keep the game's switches in **`recomp.env`** ([PR #441](https://github.com/sp00nznet/xboxrecomp/pull/441), not merged yet) in your game project folder: one `KEY=VALUE` per line. The exe reads it at start (a copy beside the `.exe` wins). `tools.new_game` makes one with every switch commented out |
 | 2 | From the project folder, run `py -3 -m tools.env_probe build\Release\my_game.exe --lock`. It tries the switches one by one (30 s each), keeps what gets the game further, and writes them into `recomp.env` |
 | 3 | Rebuild or re-run: the same switches apply every time, no shell setup |
 | 4 | Look at `best_frame.bmp` in the probe's log folder: the last frame of the best run. Is it the title screen? |
@@ -33,7 +33,7 @@ Long intro (minutes of movies)? Give each run more time: add `--secs 300`. Menu 
 
 **Black window, no frames?** This set took two retail games from a black window to their intro (2,000+ frames in 25 s):
 
-`RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` ([PR #430](https://github.com/sp00nznet/xboxrecomp/pull/430), not merged yet) + `RECOMP_AC97_READY=1`
+`RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` ([PR #442](https://github.com/sp00nznet/xboxrecomp/pull/442), not merged yet) + `RECOMP_AC97_READY=1`
 
 Get `<va>` with `py -3 -m tools.d3d_wait game\default.xbe`. `env_probe` finds the address and tries it for you.
 
