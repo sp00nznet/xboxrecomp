@@ -55,6 +55,8 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowSetAA(uint32_t sy);
 extern uint32_t xbox_Nv2aFenceWordVa(void);
+extern uint32_t xbox_D3dSemaphoreVa(void);
+extern int xbox_D3dCaughtUpFillEnabled(void);
 extern int nv2a_pb_dma_walk(void);   /* nv2a_pb_scan.c: RECOMP_PB_WALK=dma */
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
@@ -4610,7 +4612,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
         if (!r)
             return;
-        if (!s_sem_va) {
+        if (!s_sem_va && !xbox_D3dCaughtUpFillEnabled()) {
             uint32_t va = xbox_Nv2aFenceWordVa();
 
             if (va) {
@@ -4618,6 +4620,37 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                ((uint8_t *)xbox_GetMemoryOffset() + va);
                 param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
             }
+        } else if (xbox_D3dCaughtUpFillEnabled()) {
+            uint32_t sem_va = s_sem_va ? s_sem_va : xbox_D3dSemaphoreVa();
+
+            if (!sem_va)
+                sem_va = xbox_Nv2aFenceWordVa();
+            if (sem_va) {
+                uint32_t sem = *(volatile uint32_t *)
+                               ((uint8_t *)xbox_GetMemoryOffset() + sem_va);
+                param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
+            }
+        }
+        *r = param;
+        return;
+    }
+    /* RECOMP_D3D_CAUGHT_UP_FILL=1: update the latch under every walker, so a
+     * segment scan cannot leave 0x400B10 at zero and trap D3D's wait when the
+     * semaphore's low five bits are non-zero. The opt-in switch keeps this off
+     * the default path used by games that did not ask for it. */
+    if (xbox_D3dCaughtUpFillEnabled() && method == 0x0310 && subch == 5) {
+        volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
+        uint32_t sem_va;
+
+        if (!r)
+            return;
+        sem_va = s_sem_va ? s_sem_va : xbox_D3dSemaphoreVa();
+        if (!sem_va)
+            sem_va = xbox_Nv2aFenceWordVa();
+        if (sem_va) {
+            uint32_t sem = *(volatile uint32_t *)
+                           ((uint8_t *)xbox_GetMemoryOffset() + sem_va);
+            param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
         }
         *r = param;
         return;

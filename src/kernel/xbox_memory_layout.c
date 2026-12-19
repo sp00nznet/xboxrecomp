@@ -1316,9 +1316,13 @@ uint32_t xbox_Nv2aFenceWordVa(void)
  * spins at its first fence or ring-space check with no frames.
  *
  * With RECOMP_PB_EXEC the executor writes its semaphore releases (0x1D70)
- * into that word, so the wait sees real progress. Without it, or with
- * RECOMP_D3D_CAUGHT_UP=1, a fence mirror copies +0x2C into it every tick:
- * the GPU always reads as caught up. See d3d8ltcg-device-context.md.
+ * into that word, so the wait sees real progress. With the opt-in
+ * RECOMP_D3D_CAUGHT_UP_FILL=1 it also fills the word up to +0x2C when the
+ * executor has consumed everything submitted (GET == PUT), but only when the
+ * register pair and write sequence stay unchanged across the confirmation
+ * reads. Without RECOMP_PB_EXEC, or with RECOMP_D3D_CAUGHT_UP=1, a fence mirror
+ * copies +0x2C into it every tick: the GPU always reads as caught up. See
+ * d3d8ltcg-device-context.md.
  *
  * A title with its own D3D keeps the same pair at other offsets:
  * RECOMP_D3D_DEVICE=0x<va>:0x<put>:0x<get> names them (the write sequence at
@@ -1326,6 +1330,7 @@ uint32_t xbox_Nv2aFenceWordVa(void)
  */
 static uint32_t g_d3d_device_va;    /* set only when the executor feeds it */
 static uint32_t g_d3d_put_off = 0x2C, g_d3d_get_off = 0x30;
+static int g_d3d_fill_enabled;      /* RECOMP_D3D_CAUGHT_UP_FILL=1 */
 
 static void d3d_device_init(void)
 {
@@ -1336,6 +1341,7 @@ static void d3d_device_init(void)
     g_d3d_device_va = 0;
     g_d3d_put_off = 0x2C;
     g_d3d_get_off = 0x30;
+    g_d3d_fill_enabled = 0;
     if (!va)
         return;
     if (end && *end == ':') {
@@ -1345,8 +1351,17 @@ static void d3d_device_init(void)
     }
     if (getenv("RECOMP_PB_EXEC") && !getenv("RECOMP_D3D_CAUGHT_UP")) {
         g_d3d_device_va = va;
+        /* Set to anything but empty or a leading '0', as RECOMP_HEADLESS is
+         * read: =0 turns the fill off rather than on. */
+        {
+            const char *fill = getenv("RECOMP_D3D_CAUGHT_UP_FILL");
+            g_d3d_fill_enabled = fill && *fill && *fill != '0';
+        }
         fprintf(stderr, "  D3D device pointer at 0x%08X: the pushbuffer"
-                        " executor writes its GPU semaphore\n", va);
+                        " executor writes its GPU semaphore%s\n", va,
+                g_d3d_fill_enabled
+                    ? " and fills it when GET == PUT"
+                    : "");
     } else {
         /* The address is a guess (tools.d3d_wait), so this mirror writes
          * only a word where a GPU semaphore can be. A project's own
@@ -1354,6 +1369,26 @@ static void d3d_device_init(void)
         if (xbox_Nv2aMirrorFence(va, g_d3d_put_off, g_d3d_get_off) == 0)
             g_fence_mirrors[g_fence_mirror_count - 1].gpu_only = 1;
     }
+}
+
+int xbox_D3dCaughtUpFillEnabled(void)
+{
+    return g_d3d_fill_enabled;
+}
+
+int xbox_D3dCaughtUpFill(volatile uint32_t *sem, uint32_t put, uint32_t get,
+                         uint32_t write_seq, uint32_t put_after,
+                         uint32_t get_after, uint32_t write_seq_after)
+{
+    if (!sem || get != put || get_after != put_after || put_after != put
+            || get_after != get || write_seq_after != write_seq)
+        return 0;
+    /* Only forward: a word at or past the write sequence (serial order, so
+     * a wrap still counts as ahead) is left alone. */
+    if ((int32_t)(write_seq - *sem) <= 0)
+        return 0;
+    *sem = write_seq;
+    return 1;
 }
 
 uint32_t xbox_D3dSemaphoreVa(void)
@@ -1375,6 +1410,85 @@ uint32_t xbox_D3dSemaphoreVa(void)
         fprintf(stderr, "  [D3D] GPU semaphore at 0x%08X\n", sem);
     }
     return sem;
+}
+
+/* Once the executor has consumed every submitted command (GET == PUT), a
+ * difference between D3D's GPU-read word and its write sequence can be stale
+ * bookkeeping rather than queued work. Fill it only with an opt-in switch and
+ * only after re-reading the register pair and write sequence, so a submission
+ * in flight cannot be marked done before the executor has walked it. */
+static void d3d_caught_up_tick(volatile uint32_t *regs, int flip_held)
+{
+    static int said;
+    static DWORD last_seen_ms;
+    static int wait_said;
+    static uint32_t last_put, last_get;
+    uint32_t dev, sem_va, put, get, put_after, get_after;
+    uint32_t write_seq, write_seq_after, old;
+    volatile uint32_t *sem;
+
+    if (!g_d3d_fill_enabled || !g_d3d_device_va || !regs)
+        return;
+    put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+    get = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+    if (get != put) {
+        DWORD now_ms = GetTickCount();
+        if (put != last_put || get != last_get) {
+            last_put = put;
+            last_get = get;
+            last_seen_ms = now_ms;
+        } else if (wait_said < 10 && now_ms - last_seen_ms > 1000) {
+            wait_said++;
+            fprintf(stderr, "  [D3D] not caught up: PUT=0x%08X GET=0x%08X"
+                    " flip=%d\n", put, get, flip_held);
+            fflush(stderr);
+            last_seen_ms = now_ms;
+        }
+        return;
+    }
+    last_put = put;
+    last_get = get;
+    last_seen_ms = GetTickCount();
+    if (!fence_readable(g_d3d_device_va, 4))
+        return;
+    dev = *(volatile uint32_t *)((uintptr_t)g_d3d_device_va + g_memory_offset);
+    if (!fence_readable(dev + g_d3d_put_off, 4)
+            || !fence_readable(dev + g_d3d_get_off, 4))
+        return;
+    sem_va = *(volatile uint32_t *)((uintptr_t)(dev + g_d3d_get_off)
+                                    + g_memory_offset);
+    if (!gpu_word_ok(sem_va))
+        return;
+    write_seq = *(volatile uint32_t *)((uintptr_t)(dev + g_d3d_put_off)
+                                       + g_memory_offset);
+    /* Re-read both sides before writing: D3D can bump the sequence before it
+     * moves PUT, and a fill that races those stores would mark queued work
+     * done. If anything moved, leave the word to the executor's releases. */
+    put_after = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+    get_after = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+    write_seq_after = *(volatile uint32_t *)((uintptr_t)(dev + g_d3d_put_off)
+                                             + g_memory_offset);
+    sem = (volatile uint32_t *)((uintptr_t)sem_va + g_memory_offset);
+    old = *sem;
+    if (xbox_D3dCaughtUpFill(sem, put, get, write_seq, put_after, get_after,
+                             write_seq_after)) {
+        if (said < 5) {
+            said++;
+            fprintf(stderr, "  [D3D] caught up: semaphore 0x%08X -> 0x%08X\n",
+                    old, write_seq);
+            fflush(stderr);
+        }
+    }
+    /* D3D's kickoff also compares PGRAPH 0x400B10's fence bits with the
+     * semaphore. A filled semaphore is ahead of the last kick's marker, so
+     * carry its fence bits into the latch too or the next kick waits forever
+     * on a latch that matches no later semaphore value. */
+    {
+        volatile uint32_t *latch = xbox_Nv2aRegPtr(0x400B10);
+        uint32_t sem_now = *sem;
+        if (latch && ((*latch ^ (sem_now << 2)) & 0x7Cu))
+            *latch = (*latch & ~0x7Cu) | ((sem_now & 0x1Fu) << 2);
+    }
 }
 
 static void fence_mirrors_tick(void)
@@ -1980,6 +2094,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 }
             }
         }
+        d3d_caught_up_tick(regs, flip_held);
         if (s_nv2a_trace) {
             static uint32_t last_start = 0xFFFFFFFFu;
             uint32_t start = *(volatile uint32_t *)((char *)regs + 0x600800);
@@ -4012,6 +4127,9 @@ void xbox_ProtectMirrorsForDebug(void)
 
 void xbox_MemoryLayoutShutdown(void)
 {
+    /* A later init starts with a clean registry: stale mirrors would keep
+     * copying a field from a previous run into a new mapping. */
+    g_fence_mirror_count = 0;
     if (g_kernel_memory) {
         VirtualFree(g_kernel_memory, 0, MEM_RELEASE);
         g_kernel_memory = NULL;
