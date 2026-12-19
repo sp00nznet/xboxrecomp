@@ -52,7 +52,8 @@ void xbox_Nv2aFrameCounterFlip(void) {}
 int nv2a_pb_scan_in_call(void) { return 0; }
 uint32_t xbox_VblankCount(void) { return 0; }
 /* Read on the executor thread only (this one): the workers never time. */
-uint64_t xbox_HostNowNs(void) { return s_clock += 1000; }
+static uint64_t s_step = 1000;
+uint64_t xbox_HostNowNs(void) { return s_clock += s_step; }
 uint32_t xbox_Nv2aFrameCountersOwned(void) { return 0; }
 int xbox_Nv2aPgraphRaise(uint32_t addr, uint32_t data) { (void)addr; (void)data; return 0; }
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
@@ -60,6 +61,9 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL;
 
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern void nv2a_gpu_time(uint64_t ns[5], uint32_t runs[2]);
+extern void nv2a_gpu_time_walk(uint64_t ns[3]);
+extern void nv2a_pb_exec_walk_time(uint64_t walk_ns, uint64_t report_ns);
+extern void nv2a_pb_exec_report(void);
 extern int nv2a_raster_pool_size(void);
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -153,6 +157,79 @@ int main(void)
           "a small batch was not one run on the executor");
     CHECK(runs[1] == before_runs[1] && ns[PX_POOL] == before[PX_POOL],
           "a small batch counted as pooled");
+
+    /* A flip: its own time, not a draw's or a clear's. */
+    {
+        uint64_t w0[3], w1[3];
+        memcpy(before, ns, sizeof before);
+        nv2a_gpu_time_walk(w0);
+        m(0x0130, 0);                        /* FLIP_STALL */
+        show("flip");
+        nv2a_gpu_time_walk(w1);
+        CHECK(w1[0] > w0[0], "a flip took no flip time");
+        CHECK(ns[DRAW] == before[DRAW] && ns[CLEAR] == before[CLEAR],
+              "a flip counted as a draw or a clear");
+
+        /* The driving thread's walks and reports add up as given. */
+        nv2a_pb_exec_walk_time(50000, 0);
+        nv2a_pb_exec_walk_time(0, 3000);
+        nv2a_gpu_time_walk(w0);
+        CHECK(w0[0] == w1[0] && w0[1] == w1[1] + 50000 && w0[2] == w1[2] + 3000,
+              "walk/report times: flip %llu walk %llu report %llu",
+              (unsigned long long)w0[0], (unsigned long long)w0[1],
+              (unsigned long long)w0[2]);
+    }
+
+    /* The line: walks of 2000 ms, a last report of 500 ms and a clear of
+     * about 100 ms (the clock steps 100 ms a read while it runs) leave the
+     * walks less the clear, about 1900 ms, as methods, and the wall time
+     * (5 s and the clear's reads) less walks and report as waiting. */
+    {
+        FILE *f;
+        char line[512];
+        double wall = -1, fl = -1, me = -1, re = -1, wa = -1, cl;
+        int found = 0;
+
+        if (!freopen("gpu_time_line.txt", "w", stderr)) {
+            printf("FAIL: cannot redirect stderr\n");
+            return 1;
+        }
+        nv2a_pb_exec_report();               /* starts a period */
+        nv2a_pb_exec_walk_time(2000000000ull, 0);
+        nv2a_pb_exec_walk_time(0, 500000000ull);
+        s_step = 100000000ull;
+        m(0x1D94, 0xF1u);                    /* CLEAR_SURFACE */
+        s_step = 1000;
+        nv2a_gpu_time(ns, runs);
+        cl = ns[CLEAR] / 1e6;
+        s_clock += 5000000000ull;
+        nv2a_pb_exec_report();
+        fflush(stderr);
+        f = fopen("gpu_time_line.txt", "r");
+        while (f && fgets(line, sizeof line, f)) {
+            const char *p = strstr(line, "[GPU] time ");
+            const char *q = p ? strstr(p, "(flips ") : NULL;
+            if (!p)
+                continue;
+            found++;
+            sscanf(p, "[GPU] time %lf ms", &wall);
+            if (q && sscanf(q, "(flips %lf, methods %lf, last report %lf,"
+                               " waiting for the title %lf)", &fl, &me, &re, &wa) == 4)
+                printf("line: %s", line);
+        }
+        if (f)
+            fclose(f);
+        printf("clear %.1f ms, wall %.1f ms\n", cl, wall);
+        CHECK(found == 1, "%d [GPU] time lines, wanted 1", found);
+        CHECK(cl >= 99, "the clear took %.1f ms, wanted 100 or more", cl);
+        CHECK(wall >= 5000 + cl, "wall %.1f ms, wanted 5 s and the clear", wall);
+        CHECK(fl >= 0 && fl < 1, "flips %.1f ms, wanted under 1", fl);
+        CHECK(me > 2000 - cl - 2 && me < 2000 - cl + 2,
+              "methods %.1f ms, wanted %.1f", me, 2000 - cl);
+        CHECK(re == 500, "last report %.1f ms, wanted 500", re);
+        CHECK(wa > wall - 2500 - 2 && wa < wall - 2500 + 2,
+              "waiting %.1f ms, wanted %.1f", wa, wall - 2500);
+    }
 
     printf("%s\n", s_fail ? "FAIL" : "PASS");
     return s_fail ? 1 : 0;

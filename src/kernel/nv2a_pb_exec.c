@@ -369,11 +369,15 @@ static struct {
 
 /* Where the executor's time went since the last periodic report, in host
  * nanoseconds: draws, and inside them the vertex transform and the pixel runs
- * (on the executor alone, or shared with the raster workers); clears. What is
- * left of the wall time is walking the pushbuffer, waiting for the title and
- * flipping. A clock read per batch stage, never per pixel. */
+ * (on the executor alone, or shared with the raster workers); clears; flips
+ * (from FLIP_STALL through the window's copy and a back end's flip). The
+ * thread that drives the executor adds how long its walks took and how long
+ * the last report took (nv2a_pb_exec_walk_time): the walks less draws,
+ * clears and flips are the methods themselves, and the wall time outside
+ * walks and reports is waiting for the title to submit. A clock read per
+ * batch stage, never per pixel. */
 static struct {
-    uint64_t draw, vertex, px_serial, px_pooled, clear, since;
+    uint64_t draw, vertex, px_serial, px_pooled, clear, flip, walk, report, since;
     uint32_t serial_runs, pooled_runs;
 } s_gpu_time;
 
@@ -4496,13 +4500,25 @@ static void gpu_time_report(void)
         uint64_t busy = s_gpu_time.draw + s_gpu_time.clear;
         uint64_t rest = s_gpu_time.draw > s_gpu_time.vertex + px
                       ? s_gpu_time.draw - s_gpu_time.vertex - px : 0;
+        uint64_t in_walk = busy + s_gpu_time.flip;
+        uint64_t out = s_gpu_time.walk + s_gpu_time.report;
         fprintf(stderr, "[GPU] time %.0f ms: draws %.0f (vertices %.0f, pixels"
                         " %.0f on the executor in %u runs + %.0f pooled in %u,"
-                        " rest %.0f), clears %.0f, other %.0f\n",
+                        " rest %.0f), clears %.0f, other %.0f",
                 wall / 1e6, s_gpu_time.draw / 1e6, s_gpu_time.vertex / 1e6,
                 s_gpu_time.px_serial / 1e6, s_gpu_time.serial_runs,
                 s_gpu_time.px_pooled / 1e6, s_gpu_time.pooled_runs, rest / 1e6,
                 s_gpu_time.clear / 1e6, wall > busy ? (wall - busy) / 1e6 : 0.0);
+        /* Without a driving thread's walk times (a test calling the
+         * executor directly) the split is unknown, and the line ends here. */
+        if (s_gpu_time.walk)
+            fprintf(stderr, " (flips %.0f, methods %.0f, last report %.0f,"
+                            " waiting for the title %.0f)",
+                    s_gpu_time.flip / 1e6,
+                    s_gpu_time.walk > in_walk ? (s_gpu_time.walk - in_walk) / 1e6 : 0.0,
+                    s_gpu_time.report / 1e6,
+                    wall > out ? (wall - out) / 1e6 : 0.0);
+        fputc('\n', stderr);
     }
     memset(&s_gpu_time, 0, sizeof s_gpu_time);
     s_gpu_time.since = now;
@@ -4516,6 +4532,22 @@ void nv2a_gpu_time(uint64_t ns[5], uint32_t runs[2])
     ns[2] = s_gpu_time.px_serial; ns[3] = s_gpu_time.px_pooled;
     ns[4] = s_gpu_time.clear;
     runs[0] = s_gpu_time.serial_runs; runs[1] = s_gpu_time.pooled_runs;
+}
+
+/* The rest of the split, for tests: flips, walks, the last report. */
+void nv2a_gpu_time_walk(uint64_t ns[3])
+{
+    ns[0] = s_gpu_time.flip; ns[1] = s_gpu_time.walk; ns[2] = s_gpu_time.report;
+}
+
+/* From the thread that drives the executor: one walk of the pushbuffer took
+ * walk_ns, and a report report_ns (0 when it made none). A report resets the
+ * totals, so its own time goes into the next one, as "last report". Called
+ * on the executor's own thread, like everything that adds to s_gpu_time. */
+void nv2a_pb_exec_walk_time(uint64_t walk_ns, uint64_t report_ns)
+{
+    s_gpu_time.walk += walk_ns;
+    s_gpu_time.report += report_ns;
 }
 
 static int s_exec_inited;
@@ -4971,6 +5003,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.drawn_stale = 1;
         if (s_backend && s_backend->flip)
             s_backend->flip();
+        s_gpu_time.flip += xbox_HostNowNs() - stall_ns;
 
         if (exec_verbose()) {
             static unsigned n;

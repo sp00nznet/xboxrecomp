@@ -1815,6 +1815,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     extern void nv2a_pb_resync(uint32_t);
                     extern int  nv2a_pb_dma_walk(void);
                     extern void nv2a_pb_scan_segment(uint32_t, uint32_t);
+                    extern void nv2a_pb_exec_walk_time(uint64_t, uint64_t);
+                    /* The walk's time and the report's, for the [GPU] time
+                     * line: what is left is waiting for the title. */
+                    uint64_t walk_ns = xbox_HostNowNs();
 
                     if (nv2a_pb_dma_walk()) {
                         uint32_t get_now = *(volatile uint32_t *)
@@ -1864,9 +1868,13 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         report_ms = e ? atol(e) : 10000;
                         if (report_ms < 100) report_ms = 100;
                     }
+                    walk_ns = xbox_HostNowNs() - walk_ns;
+                    nv2a_pb_exec_walk_time(walk_ns, 0);
                     if (s_nv2a_trace && now_ms - last_report > (uint64_t)report_ms) {
+                        uint64_t report_ns = xbox_HostNowNs();
                         last_report = now_ms;
                         nv2a_pb_scan_report();
+                        nv2a_pb_exec_walk_time(0, xbox_HostNowNs() - report_ns);
                     }
                 }
                 /* Consumed, now that it has actually been executed. */
