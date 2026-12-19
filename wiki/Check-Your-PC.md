@@ -4,6 +4,8 @@
 
 **TL;DR:** One command checks everything xboxrecomp needs. Fix every **FAIL** line, then run it again.
 
+`tools.setup_check` comes with [PR #428](https://github.com/sp00nznet/xboxrecomp/pull/428) (not merged yet).
+
 ```
 py -3 -m tools.setup_check
 ```

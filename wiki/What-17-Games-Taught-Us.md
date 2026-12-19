@@ -8,8 +8,8 @@ Games are named only as examples. Every fix below is generic: it can hit any gam
 
 ## The short version
 
-1. **Let the tools do the first boot.** `py -3 -m tools.first_boot` lifts, builds, tries switches and adds missed functions for your one game, and repeats until nothing improves. Most of our games needed no hand code at all.
-2. **Most games need the same 3 switches.** `RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` + `RECOMP_AC97_READY=1`. `env_probe` finds the address and tries them for you.
+1. **Let the tools do the first boot.** They build, try switches and add missed functions for your one game; repeat until nothing improves (see [How we ran each game](#how-we-ran-each-game)). Most of our games needed no hand code at all.
+2. **Most games need the same 3 switches.** `RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` ([PR #430](https://github.com/sp00nznet/xboxrecomp/pull/430), not merged yet) + `RECOMP_AC97_READY=1`. `env_probe` ([PR #426](https://github.com/sp00nznet/xboxrecomp/pull/426), not merged yet) finds the address and tries them for you.
 3. **Give it time.** Builds take 10–25 min. Some games show their menu after 45 s, one after 150 s. A black window at 30 s is not a failure yet.
 4. **Look at the picture, not the log.** `env_probe` saves `best_frame.bmp`. It tells you in one second whether you hit the title screen.
 5. **A switch that "does nothing" alone may be half of a pair.** Some fixes only work together. `env_probe` tries those as one bundle.
@@ -31,11 +31,10 @@ One game per run: the toolkit works on one game at a time. Run these steps once 
 |---|---|---|
 | 1 | Make a game project from the template | `tools.new_game` (see [[Game Repo Workflow]]) |
 | 2 | Lift the XBE to C | pipeline steps 1–5 (see [[Getting Started]]) |
-| 3 | Build. A file that stalls the compiler is rebuilt at `/Od` by itself | `tools.build_watch` |
+| 3 | Build. A file that stalls the compiler is rebuilt at `/Od` by itself | `tools.build_watch` ([PR #429](https://github.com/sp00nznet/xboxrecomp/pull/429), not merged yet) |
 | 4 | Try the runtime switches, keep what helps, write them to `recomp.env` | `tools.env_probe --lock` |
 | 5 | Add functions the game called but disasm missed, then go back to step 2 | `tools.seed_from_log` |
 
-`tools.first_boot` runs steps 2–5 for one game and repeats them until nothing improves. On one game it ran unattended for 55 min and picked the right switches. See [[Tools]].
 
 ## Recipes: symptom → switches
 
@@ -45,14 +44,14 @@ These combos came up again and again. Put them in your game's `recomp.env`. Each
 |---|---|---|
 | Black window, 0 frames | `RECOMP_PB_EXEC=1` + `RECOMP_D3D_DEVICE=<va>` + `RECOMP_AC97_READY=1` | [D3D wait](Common-Issues#5-hangs-and-black-screens) |
 | Crash in `DSOUND` right after the black window is fixed | add `RECOMP_AC97_READY=1` | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
-| Game reboots at 0 s (`HalReturnToFirmware`) | `RECOMP_DVD_STRUCTURE=1` | [Environment Variables](Environment-Variables#getting-past-boot) |
+| Game reboots at 0 s (`HalReturnToFirmware`) | `RECOMP_DVD_STRUCTURE=1` ([PR #427](https://github.com/sp00nznet/xboxrecomp/pull/427), not merged yet) | [Environment Variables](Environment-Variables#getting-past-boot) |
 | "Problem with the disc" screen | `RECOMP_ASYNC_IO=1` | [Environment Variables](Environment-Variables#getting-past-boot) |
-| Black screen during an intro movie | `RECOMP_SKIP_MOVIES=1` (leave off if the menu itself is a movie) | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
-| LOADING screen that never ends | all five together: `RECOMP_PB_WALK=dma`, `RECOMP_TITLE_KEVENTS=1`, `RECOMP_PGRAPH_TRAP=1`, `RECOMP_VBLANK=1`, `RECOMP_IO_APC_DEFER=1` | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
+| Black screen during an intro movie | `RECOMP_SKIP_MOVIES=1` ([PR #432](https://github.com/sp00nznet/xboxrecomp/pull/432), not merged yet) (leave off if the menu itself is a movie) | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
+| LOADING screen that never ends | all five together: `RECOMP_PB_WALK=dma`, `RECOMP_TITLE_KEVENTS=1`, `RECOMP_PGRAPH_TRAP=1`, `RECOMP_VBLANK=1`, `RECOMP_IO_APC_DEFER=1` ([PR #431](https://github.com/sp00nznet/xboxrecomp/pull/431), not merged yet) | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
 | Loading stops right after a file read | `RECOMP_IO_APC_DEFER=1` | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
 | Title screen stays black, game still drawing | `RECOMP_HEAP_RECLAIM=1` | [Hangs table](Common-Issues#5-hangs-and-black-screens) |
 | Game has its own D3D; `d3d_wait` finds nothing | `RECOMP_D3D_DEVICE=<va>:<put>:<get>` | [Environment Variables](Environment-Variables#graphics) |
-| Every file open fails, log shows `[FILE] ?` | update your SDK (fixed for `RECOMP_EXT_VMA` titles) | [Common Issues](Common-Issues#4-first-run-boot) |
+| Every file open fails, log shows `[FILE] ?` | update your SDK (fixed for `RECOMP_EXT_VMA` titles in [PR #435](https://github.com/sp00nznet/xboxrecomp/pull/435), not merged yet) | [Common Issues](Common-Issues#4-first-run-boot) |
 
 How often each came up, in the 10 games that reached a title screen:
 
@@ -100,7 +99,7 @@ The movie player waits for frames the toolkit can't show yet. `RECOMP_SKIP_MOVIE
 - Van Helsing's menu shows at ~45 s.
 - True Crime sat on a copyright splash at ~2 fps, then showed Press START at ~150 s.
 
-`env_probe` now does one final 90 s run with every pick to make `best_frame.bmp`. For a game that loads for minutes, add `--final-secs 300`. For a long intro, give each test run more time with `--secs 300`.
+`env_probe` now does one final 150 s run with every pick to make `best_frame.bmp`. For a game that loads for minutes, add `--final-secs 300`. For a long intro, give each test run more time with `--secs 300`.
 
 ### 7. Score more than frames
 
@@ -112,7 +111,7 @@ Games probe for optional files in several folders. One game had about 290 misses
 
 ### 9. Find the wait that never returns
 
-`RECOMP_WAIT_LOG=1` with `RECOMP_WATCHDOG_SECS=10` lists every thread **still** blocked, with its handle. That turned "it's frozen" into "it waits on this event" in minutes. See [[Debugging]].
+`RECOMP_WAIT_LOG=1` with `RECOMP_WATCHDOG_SECS=10` lists every thread **still** blocked, with its handle ([PR #433](https://github.com/sp00nznet/xboxrecomp/pull/433), not merged yet). That turned "it's frozen" into "it waits on this event" in minutes. See [[Debugging]].
 
 ### 10. Write the fix once, for every game
 

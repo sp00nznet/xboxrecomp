@@ -85,7 +85,7 @@ Planning to send fixes back? Clone **your fork** instead. See [[Game Repo Workfl
 py -3 -m tools.setup_check
 ```
 
-It prints PASS, WARN or FAIL for every tool above, with a fix under each problem. See [[Check Your PC]].
+It prints PASS, WARN or FAIL for every tool above, with a fix under each problem. See [[Check Your PC]]. (`tools.setup_check` comes with [PR #428](https://github.com/sp00nznet/xboxrecomp/pull/428) (not merged yet).)
 
 **By hand:** run each line. Each should print a version, not an error:
 

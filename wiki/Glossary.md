@@ -34,8 +34,8 @@
 | **Watchdog** | Runtime helper that reports where the game is stuck when nothing happens for N seconds (`RECOMP_WATCHDOG_SECS`) |
 | **Chunk** | One generated C file (`recomp_NNNN.c`). The lifter splits the game into many |
 | **/Od** | MSVC flag: no optimisation. Compiles a huge file in minutes instead of hours |
-| **Security sector** | Part of the disc the Xbox reads to check the disc is real. `RECOMP_DVD_STRUCTURE` answers it |
-| **D3D device pointer** | The game's global that holds D3D's device. `tools.d3d_wait` finds it for `RECOMP_D3D_DEVICE` |
+| **Security sector** | Part of the disc the Xbox reads to check the disc is real. `RECOMP_DVD_STRUCTURE` ([PR #427](https://github.com/sp00nznet/xboxrecomp/pull/427), not merged yet) answers it |
+| **D3D device pointer** | The game's global that holds D3D's device. `tools.d3d_wait` ([PR #430](https://github.com/sp00nznet/xboxrecomp/pull/430), not merged yet) finds it for `RECOMP_D3D_DEVICE` |
 | **GPU wait (fence)** | D3D waiting for the GPU to finish its work. With no real GPU it waits forever, unless the runtime answers |
 | **RenderWare** | Popular engine on Xbox (Burnout, GTA, THPS) |
 | **LTCG** | Link-Time Code Generation. Makes odd calling conventions |
@@ -50,5 +50,5 @@
 | **Submodule** | A Git repo inside another. Your game repo holds xboxrecomp this way |
 | **Opt-in** | Nothing goes upstream unless you choose it, file by file |
 | **Env var / E.V. / switch** | A `RECOMP_*` environment variable that turns on something a game needs. Off unless set. List: [[Environment Variables]] |
-| **recomp.env** | A game's switch file: one `KEY=VALUE` per line, read when the exe starts |
+| **recomp.env** ([PR #426](https://github.com/sp00nznet/xboxrecomp/pull/426), not merged yet) | A game's switch file: one `KEY=VALUE` per line, read when the exe starts |
 | **env_probe** | Tool that tries switches one by one and keeps the ones that get the game further (`tools.env_probe`) |

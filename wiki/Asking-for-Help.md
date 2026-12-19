@@ -27,7 +27,7 @@ Copy, fill in, paste:
 **Game:** (name + region, e.g. "Marvel Nemesis, NTSC-U")
 **xboxrecomp version:** (git log --oneline -1 inside xboxrecomp)
 **OS:** (Windows 11 / Ubuntu 24.04 / macOS 15)
-**Setup check:** (attach setup_check.log from: py -3 -m tools.setup_check)
+**Setup check:** (attach setup_check.log from: py -3 -m tools.setup_check, once PR #428 is merged)
 **Stage:** (setup / parse / disasm / func_id / abi / recomp / build / first run / later)
 
 **What I ran:**
