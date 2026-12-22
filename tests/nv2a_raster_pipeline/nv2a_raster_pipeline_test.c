@@ -1,5 +1,6 @@
-/* The software rasteriser drawing behind the executor: a batch is drawn by the
- * workers while the executor goes on to later ones.
+/* The software rasteriser drawing behind the executor (RECOMP_RASTER_PIPELINE):
+ * a batch is drawn by the workers while the executor goes on to later ones.
+ * Without the switch each batch is waited for: tests/nv2a_raster_batch.
  *
  * What that may not change is the picture. So:
  *
@@ -65,6 +66,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL;
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern void nv2a_pb_exec_sync(void);
 extern int nv2a_raster_pool_size(void);
+extern int nv2a_raster_last_workers(void);
 static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, param); }
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
@@ -393,6 +395,24 @@ static void check_depth_slots(void)
     }
 }
 
+/* Is the pipeline on? Then the workers draw even a batch so small that the
+ * executor would draw it itself, which every other test here relies on. */
+static void check_on(void)
+{
+    int workers;
+
+    reset_state();
+    quad(8, 8, 40, 40, 0.0f, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu);
+    draw();
+    nv2a_pb_exec_sync();
+    workers = nv2a_raster_last_workers();
+    printf("a small batch: %d worker(s)\n", workers);
+    if (workers < 2) {
+        printf("FAIL -- RECOMP_RASTER_PIPELINE=1 did not turn the pipeline on\n");
+        s_fail = 1;
+    }
+}
+
 int main(void)
 {
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -400,8 +420,10 @@ int main(void)
 
 #ifdef _WIN32
     _putenv("RECOMP_RASTER_THREADS=4");
+    _putenv("RECOMP_RASTER_PIPELINE=1");
 #else
     setenv("RECOMP_RASTER_THREADS", "4", 1);
+    setenv("RECOMP_RASTER_PIPELINE", "1", 1);
 #endif
 
     s_seed = 99;
@@ -423,6 +445,7 @@ int main(void)
                nv2a_raster_pool_size());
         return 1;
     }
+    check_on();
     check_streams();
     check_feedback();
     check_depth_slots();

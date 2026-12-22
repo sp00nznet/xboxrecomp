@@ -3050,11 +3050,16 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  * drawn one batch at a time.
  *
  * A level is the opposite: hundreds of small batches a frame. Drawing each
- * batch before decoding the next kept the executor -- the thread the title
- * waits on -- drawing, signalling and waiting, while the workers slept most
+ * batch before decoding the next keeps the executor -- the thread the title
+ * waits on -- drawing, signalling and waiting, while the workers sleep most
  * of the frame. So a batch is a job: its triangles, plus a copy of the
- * per-pixel state (RasterState) as the batch left it. The executor publishes
- * the job and goes on decoding; the workers draw jobs in order. Worker k owns
+ * per-pixel state (RasterState) as the batch left it.
+ *
+ * Off, the default, a job is drawn before the next batch is decoded: by the
+ * workers, or by the executor when it is too small to be worth waking them.
+ *
+ * RECOMP_RASTER_PIPELINE=1 lets jobs overlap: the executor publishes a job
+ * and goes on decoding, and the workers draw jobs in order. Worker k owns
  * the rows y % n == k of every job, so it can start job j+1 while another
  * worker is still on job j, and each pixel still sees its triangles in the
  * order the title drew them.
@@ -3072,6 +3077,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  * ponytail: s_gpu.pixels/pixel_max in put_pixel are unsynchronised stats and
  * may undercount; nothing depends on them. */
 #define NV_RASTER_MAX_THREADS 16
+#define NV_RASTER_MT_MIN_PIXELS 8192
 #define NV_PIPE_JOBS 8          /* a power of two: the job counters wrap */
 #ifndef NV_PIPE_FIRST_JOB       /* tests/nv2a_raster_pipeline starts near the wrap */
 #define NV_PIPE_FIRST_JOB 0u
@@ -3176,6 +3182,7 @@ static void pipe_pause(void)
 
 static struct {
     int n;                                      /* workers; 0 = the executor draws */
+    int overlap;                                /* RECOMP_RASTER_PIPELINE */
     RasterJob job[NV_PIPE_JOBS];
     PipeCount head;                             /* jobs published */
     uint32_t drained;                           /* head at the last drain */
@@ -3183,6 +3190,7 @@ static struct {
     XfCount cnt[NV_RASTER_MAX_THREADS];         /* worker k's counts, since the drain */
 } s_pipe;
 static int s_xfq_n;                             /* triangles in the job being filled */
+static long s_xfq_px;                           /* and the pixels their boxes cover */
 
 /* Workers that drew something between the last two drains, and how many there
  * are. Diagnostics, and the only way a test can tell workers that drew from
@@ -3286,6 +3294,8 @@ static void pipe_start(void)
     if (init)
         return;
     init = 1;
+    e = getenv("RECOMP_RASTER_PIPELINE");
+    s_pipe.overlap = e && atoi(e) != 0;
     e = getenv("RECOMP_RASTER_THREADS");
     n = e ? atoi(e) : host_cpus() - 4;
     if (n > NV_RASTER_MAX_THREADS)
@@ -3385,13 +3395,15 @@ static void xf_queue_flush(void)
 {
     uint32_t head = pipe_load(&s_pipe.head);
     RasterJob *J = &s_pipe.job[head % NV_PIPE_JOBS];
+    long px = s_xfq_px;
 
     if (!s_xfq_n)
         return;
     J->n = s_xfq_n;
     s_xfq_n = 0;
-    if (s_pipe.n) {
-        int alone = job_samples_target(J);
+    s_xfq_px = 0;
+    if (s_pipe.n && (s_pipe.overlap || px >= NV_RASTER_MT_MIN_PIXELS)) {
+        int alone = !s_pipe.overlap || job_samples_target(J);
 
         if (alone)
             pipe_drain();
@@ -3399,10 +3411,11 @@ static void xf_queue_flush(void)
         pipe_store(&s_pipe.head, head + 1);
         if (alone)
             pipe_drain();
-    } else {                                    /* no workers: draw it now */
+    } else {                                    /* the executor draws it */
         XfCount cnt = {0, 0, 0};
         xf_rows_owned(J->q, J->n, 0, 1, &cnt);
         xf_count(&cnt);
+        s_raster_last_workers = 1;
     }
 }
 
@@ -3437,6 +3450,7 @@ static void xf_queue_push(const XfTri *T)
     q->v[0] = *T->va; q->v[1] = *T->vb; q->v[2] = *T->vc;
     q->t.va = &q->v[0]; q->t.vb = &q->v[1]; q->t.vc = &q->v[2];
     q->t.a = q->v[0].pos; q->t.b = q->v[1].pos; q->t.c = q->v[2].pos;
+    s_xfq_px += (long)(T->maxx - T->minx) * (T->maxy - T->miny);
     if (s_xfq_n == XF_QUEUE_MAX)
         xf_queue_flush();
 }
