@@ -148,9 +148,42 @@ colour = scene_ambient + Σ atten_i · (ambient_i + diffuse_i · max(0, N·L_i))
 in eye space, alpha from `SET_MATERIAL_ALPHA`. The registers are read from a
 mirror of the last value written to every 3D-class method (`s_reg`), because
 lights and material colours are the kind of state the executor does not model
-one field at a time. Normals go through the model-view matrix itself rather than
-the inverse transpose (exact for rotations and uniform scale); there is no
-specular, no spot cone, no back-face colour and no skinning.
+one field at a time. There is no skinning.
+
+- **Normals** go through the inverse model-view matrix (`0x0580`; the
+  model-view matrix itself for a title that never sent one) and are made unit
+  vectors only with `SET_NORMALIZATION_ENABLE` (`0x03A4`). A title that scales a
+  mesh and leaves that off gets the brighter or darker light it gets on the
+  console.
+- **Colour sources:** `SET_COLOR_MATERIAL` (`0x0298`) has two bits each for
+  emission, ambient, diffuse and specular, and the same again from bit 8 for the
+  back: 0 the light's colour as it is, 1 multiplied by the vertex's diffuse
+  colour, 2 by its specular one. With emission and ambient both from the vertex
+  the scene's ambient register is not used.
+- **Highlights** need `SET_SPECULAR_ENABLE` (`0x03B8`), without which the
+  specular colour is (0, 0, 0, 1). Each lit light adds its specular colour times
+  `(x + L) / (M x + N)`, where x is N·H and L, M, N are `SET_SPECULAR_PARAMS`
+  (`0x09E0`): a rational fit to the power the title asked for, held to 0..10000.
+  H is the light's own half vector (`0x1028`) or, with bit 16 of
+  `SET_LIGHT_CONTROL` (`0x0294`), taken to `SET_EYE_POSITION` (`0x0A50`). Bit 0
+  keeps the sum in the specular colour; without it the sum joins the diffuse
+  colour and the specular one is the vertex's own. Bit 17 keeps the vertex's
+  specular alpha, which is otherwise 1.
+- **Spot lights** scale all three terms by their cone: `s = D · L + w` with
+  `SET_LIGHT_SPOT_DIRECTION` (`0x104C`, four floats) is outside at 0 and below,
+  inside at 1 and above, and goes through the same curve with
+  `SET_LIGHT_SPOT_FALLOFF` (`0x1040`) in between.
+- **Two-sided lighting** (`SET_TWO_SIDE_LIGHT_EN`, `0x17C4`) lights each vertex a
+  second time with the normal turned round, the back light colours (`0x0C00`,
+  `0x40` a light), scene ambient (`0x17A0`), alpha (`0x17AC`), emission
+  (`0x17B0`) and specular curve (`0x1E28`). Unlit, a two-sided back is black. A
+  vertex program gives its own in `oB0` and `oB1`. `raster_xf_emit()` picks a pair
+  for each triangle from its projected area and `SET_FRONT_FACE`, before any
+  clipping, so a back end sees only the pair that shows.
+
+`tests/nv2a_ffp_lighting` checks each term on the vertex and the two sides on
+drawn pixels.
+Where the text above says there is no specular, this section is newer.
 
 ### Normals facing away
 
@@ -161,8 +194,8 @@ triangle. The model-view matrix mirrors (determinant −1) and culling is off, s
 with `max(0, N·L)` those surfaces got only the ambient term.
 
 What makes such a mesh look right on hardware is not established:
-*X-Men Legends* writes `0x17C4` (two-sided lighting) as 0, and xemu uses front
-colours only. So by default `lit_color` lights the normal as stored.
+the title writes `0x17C4` (two-sided lighting) as 0, so the front colours are
+used. By default the executor lights the normal as stored.
 `RECOMP_FFP_FLIP_NORMALS` flips an eye-space normal that points away from the
 eye instead — two-sided lighting with the back material equal to the front, per
 vertex and not per face. It is a compatibility option, not hardware behaviour:

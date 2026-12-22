@@ -1917,15 +1917,13 @@ static int batch_is_ffp(void)
  * XDK D3D pre-multiplies material into the light colours and folds
  * emission + material ambient * global ambient into SCENE_AMBIENT_COLOR, so
  * the hardware sum is simply
- *   colour = scene_ambient + sum_i atten_i * (ambient_i + diffuse_i * max(0, N.L_i))
+ *   colour = scene_ambient + sum_i atten_i * (ambient_i + diffuse_i * max(0, N.L_i)
+ *                                             + specular_i * curve(N.H_i))
  * with alpha from SET_MATERIAL_ALPHA. With emission or ambient taken from the
  * vertex, D3D puts what its colour is multiplied by into SET_MATERIAL_EMISSION
  * instead: 1, or the global ambient. Everything is in eye space.
  *
- * ponytail: normals go through the model-view matrix itself rather than the
- * inverse transpose (exact for rotations and uniform scale), no specular, no
- * spot cones, no back-face colours, no skinning. Add them when a mesh looks
- * wrong rather than dark. */
+ * ponytail: no skinning. */
 #define NV_LIGHTS 8
 
 /* RECOMP_STRIP_ALT_WINDING, off by default: emit every odd triangle of a
@@ -1945,7 +1943,7 @@ static int strip_alt_winding(void)
 }
 
 /* RECOMP_FFP_FLIP_NORMALS: a compatibility option, off by default. See
- * lit_color(). */
+ * ffp_eye(). */
 static int ffp_flip_normals(void)
 {
     static int on = -1;
@@ -1955,28 +1953,180 @@ static int ffp_flip_normals(void)
     return on;
 }
 
-static int lit_color(uint32_t index, float out[4])
+static float dot3(const float *a, const float *b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static void normalize3(float v[3])
+{
+    float len = sqrtf(dot3(v, v));
+
+    if (len > 1e-8f) { v[0] /= len; v[1] /= len; v[2] /= len; }
+}
+
+static void reg_vec3(uint32_t method, float v[3])
+{
+    v[0] = reg_f(method); v[1] = reg_f(method + 4); v[2] = reg_f(method + 8);
+}
+
+/* The unit's stand-in for a power: (x + L) / (M x + N), which the driver fits
+ * to the exponent it wants. `at` is the method of L; M and N follow it. */
+static float ffp_curve(uint32_t at, float x, float top)
+{
+    float l = reg_f(at), d = reg_f(at + 4) * x + reg_f(at + 8);
+
+    if (!(x > -l) || d < 0.0f)
+        return 0.0f;
+    if (x + l > top * d)                             /* d may be 0 */
+        return top;
+    return (x + l) / d;
+}
+
+/* SET_LIGHT_CONTROL (0x0294) */
+#define LIGHT_CONTROL_SEPARATE_SPECULAR   0x00000001u
+#define LIGHT_CONTROL_LOCAL_EYE           0x00010000u
+#define LIGHT_CONTROL_ALPHA_FROM_SPECULAR 0x00020000u
+
+/* Where one side's state sits. A light's ambient, diffuse and specular colours
+ * are 12 bytes each from `light`, one light every `stride`. */
+typedef struct {
+    uint32_t light, stride, scene, emission, alpha, power, source_shift;
+    float    sign;                                   /* of the normal */
+} FfpSide;
+static const FfpSide ffp_front = { 0x1000, 0x80, 0x0A10, 0x03A8, 0x03B4, 0x09E0, 0,  1.0f };
+static const FfpSide ffp_back  = { 0x0C00, 0x40, 0x17A0, 0x17B0, 0x17AC, 0x1E28, 8, -1.0f };
+
+/* Light one side of a vertex at `e` with the normal `nor`, both in eye space:
+ * `diffuse` is the sum with its alpha, `specular` the highlights alone. vc[1]
+ * and vc[2] are the vertex's own diffuse and specular colours, which
+ * SET_COLOR_MATERIAL may multiply into any term. */
+static void ffp_light_side(const FfpSide *side, const float e[3], const float nor[3],
+                           const float vc[3][4], float diffuse[4], float specular[3])
+{
+    uint32_t mask = s_reg[0x03BC / 4], control = s_reg[0x0294 / 4];
+    uint32_t src = s_reg[0x0298 / 4] >> side->source_shift;
+    const float *emission, *ambient, *dif_by, *spc_by;
+    float n[3], to_eye[3] = { 0 }, by[3];
+    uint32_t from[4];
+    int i, k;
+
+    for (i = 0; i < 4; i++) {               /* emission, ambient, diffuse, specular */
+        from[i] = (src >> (2 * i)) & 3u;
+        if (from[i] == 3)
+            from[i] = 0;
+    }
+    emission = vc[from[0]]; ambient = vc[from[1]];
+    dif_by = vc[from[2]]; spc_by = vc[from[3]];
+    for (k = 0; k < 3; k++)
+        n[k] = side->sign * nor[k];
+    if (control & LIGHT_CONTROL_LOCAL_EYE) {
+        float w = reg_f(0x0A5C);                     /* SET_EYE_POSITION */
+
+        reg_vec3(0x0A50, to_eye);
+        for (k = 0; k < 3; k++)
+            to_eye[k] = to_eye[k] / (w != 0.0f ? w : 1.0f) - e[k];
+        normalize3(to_eye);
+    }
+
+    /* The driver folds emission and ambient into the scene's ambient, unless
+     * the vertex supplies one: then the emission register holds what that
+     * colour is multiplied by. With both from the vertex nothing is left for
+     * the scene's register, and the emission colour comes in as it is. */
+    reg_vec3(side->scene, diffuse);
+    reg_vec3(side->emission, by);
+    for (k = 0; k < 3; k++) {
+        if (from[0] && from[1])
+            diffuse[k] = emission[k] + ambient[k] * by[k];
+        else if (from[0] || from[1])
+            diffuse[k] += (from[0] ? emission[k] : ambient[k]) * by[k];
+        specular[k] = 0.0f;
+    }
+    diffuse[3] = from[2] ? dif_by[3] : reg_f(side->alpha);
+
+    for (i = 0; i < NV_LIGHTS; i++) {
+        uint32_t kind = (mask >> (2 * i)) & 3, b = 0x1000 + (uint32_t)i * 0x80;
+        uint32_t colour = side->light + (uint32_t)i * side->stride;
+        float l[3], half[3], amb[3], dif[3], spc[3], att = 1.0f, ndl, ndh, pf = 0.0f;
+
+        if (!kind)
+            continue;
+        if (kind == 1) {                                    /* infinite */
+            reg_vec3(b + 0x34, l);
+            reg_vec3(b + 0x28, half);
+            normalize3(l);
+            if (control & LIGHT_CONTROL_LOCAL_EYE) {
+                for (k = 0; k < 3; k++)
+                    half[k] = l[k] + to_eye[k];
+                normalize3(half);
+            }
+        } else {                                            /* local, spot */
+            float d;
+
+            reg_vec3(b + 0x5C, l);
+            for (k = 0; k < 3; k++)
+                l[k] -= e[k];
+            d = sqrtf(dot3(l, l));
+            if (d > reg_f(b + 0x24) && reg_f(b + 0x24) > 0.0f)
+                continue;                                   /* out of range */
+            normalize3(l);
+            att = reg_f(b + 0x68) + reg_f(b + 0x6C) * d + reg_f(b + 0x70) * d * d;
+            att = att > 1e-8f ? 1.0f / att : 1.0f;
+            for (k = 0; k < 3; k++)
+                half[k] = l[k] + to_eye[k];
+            normalize3(half);
+            if (kind == 3) {                                /* the cone */
+                float dir[3], in;
+
+                reg_vec3(b + 0x4C, dir);
+                in = dot3(dir, l) + reg_f(b + 0x58);
+                att *= in <= 0.0f ? 0.0f : in >= 1.0f ? 1.0f : ffp_curve(b + 0x40, in, 1.0f);
+            }
+        }
+        ndl = dot3(n, l);
+        ndh = dot3(n, half);
+        if (ndl < 0.0f) ndl = 0.0f;
+        if (ndh < 0.0f) ndh = 0.0f;
+        if (ndl > 0.0f && s_reg[0x03B8 / 4])                /* SET_SPECULAR_ENABLE */
+            pf = ffp_curve(side->power, ndh, 10000.0f);
+        reg_vec3(colour, amb);
+        reg_vec3(colour + 0x0C, dif);
+        reg_vec3(colour + 0x18, spc);
+        for (k = 0; k < 3; k++) {
+            diffuse[k] += att * (amb[k] * ambient[k] + dif[k] * dif_by[k] * ndl);
+            specular[k] += att * spc[k] * spc_by[k] * pf;
+        }
+    }
+}
+
+/* The vertex in eye space: its position, and its normal, 0 without one. */
+static int ffp_eye(uint32_t index, float e[3], float n[3])
 {
     const float *mv = (const float *)&s_reg[0x0480 / 4];
-    float pos[4], nrm[4], vc[4], e[3], n[3], len;
-    uint32_t mask = s_reg[0x03BC / 4], colmat = s_reg[0x0298 / 4], from;
-    int i, have_vc;
+    const float *inv = (const float *)&s_reg[0x0580 / 4];
+    float pos[4], nrm[4], w;
+    int i;
 
-    if (!s_reg[0x0314 / 4] || !s_gpu.attr[2].size)
-        return 0;
-    if (!fetch_attr(&s_gpu.attr[0], index, pos)
+    if (!s_gpu.attr[2].size || !fetch_attr(&s_gpu.attr[0], index, pos)
      || !fetch_attr(&s_gpu.attr[2], index, nrm))
         return 0;
-    have_vc = fetch_attr(color_attr(), index, vc);
-
+    /* The normals' matrix is the inverse model-view, whose rows arrive ready to
+     * use. A title that never sent one gets the model-view matrix itself, which
+     * is the same thing for a rotation. */
+    for (i = 0; i < 12 && inv[i] == 0.0f; i++)
+        ;
+    if (i == 12)
+        inv = mv;
+    w = mv[12] * pos[0] + mv[13] * pos[1] + mv[14] * pos[2] + mv[15] * pos[3];
+    if (fabsf(w) <= 1e-8f)
+        w = 1.0f;
     for (i = 0; i < 3; i++) {
-        e[i] = mv[4 * i] * pos[0] + mv[4 * i + 1] * pos[1]
-             + mv[4 * i + 2] * pos[2] + mv[4 * i + 3];
-        n[i] = mv[4 * i] * nrm[0] + mv[4 * i + 1] * nrm[1]
-             + mv[4 * i + 2] * nrm[2];
+        e[i] = (mv[4 * i] * pos[0] + mv[4 * i + 1] * pos[1]
+              + mv[4 * i + 2] * pos[2] + mv[4 * i + 3] * pos[3]) / w;
+        n[i] = dot3(&inv[4 * i], nrm);
     }
-    len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    if (len > 1e-8f) { n[0] /= len; n[1] /= len; n[2] /= len; }
+    if (s_reg[0x03A4 / 4])                           /* SET_NORMALIZATION_ENABLE */
+        normalize3(n);
     /* Optional (RECOMP_FFP_FLIP_NORMALS): light the side the viewer sees.
      * Some meshes carry normals that face away from the camera (X-Men
      * Legends' streets and sidewalks: authentic file data, drawn with culling
@@ -1991,58 +2141,60 @@ static int lit_color(uint32_t index, float out[4])
      * it cannot change how any other title is lit.
      * ponytail: per vertex, not per face; exact for flat ground, a vertex on
      * a silhouette may pick the other side. */
-    if (ffp_flip_normals() && n[0] * e[0] + n[1] * e[1] + n[2] * e[2] > 0.0f) {
-        n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2];
-    }
-
-    out[0] = reg_f(0x0A10); out[1] = reg_f(0x0A14); out[2] = reg_f(0x0A18);
-    /* COLOR_MATERIAL, emission (bits 0-1) and ambient (2-3): 1 is the vertex's
-     * diffuse colour, 2 its specular one. */
-    from = (colmat >> 2) & 3 ? (colmat >> 2) & 3 : colmat & 3;
-    if (from) {
-        float c[4];
-
-        if (from == 1 ? have_vc : fetch_attr(&s_gpu.attr[4], index, c))
-            for (i = 0; i < 3; i++)
-                out[i] += reg_f(0x03A8u + 4 * (uint32_t)i) * (from == 1 ? vc[i] : c[i]);
-    }
-    for (i = 0; i < NV_LIGHTS; i++) {
-        uint32_t kind = (mask >> (2 * i)) & 3, b = 0x1000 + (uint32_t)i * 0x80;
-        float l[3], att = 1.0f, ndl, amb[3], dif[3];
-        int k;
-
-        if (!kind)
-            continue;
-        if (kind == 1) {                                    /* infinite */
-            l[0] = reg_f(b + 0x34); l[1] = reg_f(b + 0x38); l[2] = reg_f(b + 0x3C);
-        } else {                                            /* local / spot */
-            float d;
-            l[0] = reg_f(b + 0x5C) - e[0];
-            l[1] = reg_f(b + 0x60) - e[1];
-            l[2] = reg_f(b + 0x64) - e[2];
-            d = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
-            if (d > reg_f(b + 0x24) && reg_f(b + 0x24) > 0.0f)
-                continue;                                   /* out of range */
-            if (d > 1e-8f) { l[0] /= d; l[1] /= d; l[2] /= d; }
-            att = reg_f(b + 0x68) + reg_f(b + 0x6C) * d + reg_f(b + 0x70) * d * d;
-            att = att > 1e-8f ? 1.0f / att : 1.0f;
-        }
-        ndl = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
-        if (ndl < 0.0f) ndl = 0.0f;
-        for (k = 0; k < 3; k++) {
-            amb[k] = reg_f(b + 0x00 + 4 * k);
-            dif[k] = reg_f(b + 0x0C + 4 * k);
-            /* COLOR_MATERIAL: 1 in the ambient (bits 2-3) or diffuse (bits
-             * 4-5) field takes that material colour from the vertex. */
-            if (have_vc && ((colmat >> 2) & 3) == 1) amb[k] *= vc[k];
-            if (have_vc && ((colmat >> 4) & 3) == 1) dif[k] *= vc[k];
-            out[k] += att * (amb[k] + dif[k] * ndl);
-        }
-    }
-    out[3] = (have_vc && ((colmat >> 4) & 3) == 1) ? vc[3] : reg_f(0x03B4);
-    for (i = 0; i < 4; i++)
-        out[i] = out[i] < 0.0f ? 0.0f : out[i] > 1.0f ? 1.0f : out[i];
+    if (ffp_flip_normals() && dot3(n, e) > 0.0f)
+        for (i = 0; i < 3; i++)
+            n[i] = -n[i];
     return 1;
+}
+
+/* The colours a fixed-function vertex leaves with: diffuse and specular (which
+ * the note above batch_is_ffp() still calls missing), and those of its back side
+ * with two-sided lighting. */
+static void ffp_colors(uint32_t index, Nv2aVshOutput *out)
+{
+    const uint32_t control = s_reg[0x0294 / 4];
+    const int highlights = s_reg[0x03B8 / 4] != 0;   /* SET_SPECULAR_ENABLE */
+    float vc[3][4] = { { 1, 1, 1, 1 } }, e[3], n[3], spec[3];
+    int lit = s_reg[0x0314 / 4] && ffp_eye(index, e, n), side, k;
+
+    if (!fetch_attr(color_attr(), index, vc[1]))
+        vc[1][0] = vc[1][1] = vc[1][2] = vc[1][3] = 1.0f;
+    if (s_gpu.attr[4].size)
+        fetch_attr(&s_gpu.attr[4], index, vc[2]);
+    else                                             /* no array: its current value */
+        memcpy(vc[2], s_gpu.imm_attr[4], sizeof vc[2]);
+
+    for (side = 0; side < (s_reg[0x17C4 / 4] ? 2 : 1); side++) {
+        float *d0 = side ? out->b0 : out->d0, *d1 = side ? out->b1 : out->d1;
+
+        spec[0] = spec[1] = spec[2] = 0.0f;
+        d1[0] = d1[1] = d1[2] = 0.0f;
+        d1[3] = 1.0f;
+        if (!lit && side) {                          /* black without lighting */
+            memcpy(d0, d1, sizeof out->b0);
+            continue;
+        }
+        if (lit)
+            ffp_light_side(side ? &ffp_back : &ffp_front, e, n,
+                           (const float (*)[4])vc, d0, spec);
+        else
+            memcpy(d0, vc[1], sizeof vc[1]);
+        if (highlights) {
+            const float *from = lit && (control & LIGHT_CONTROL_SEPARATE_SPECULAR) ? spec : vc[2];
+
+            for (k = 0; k < 3; k++) {
+                d1[k] = from[k];
+                if (from != spec)
+                    d0[k] += spec[k];
+            }
+            if (control & LIGHT_CONTROL_ALPHA_FROM_SPECULAR)
+                d1[3] = vc[2][3];
+        }
+        for (k = 0; k < 4; k++) {
+            d0[k] = d0[k] < 0.0f ? 0.0f : d0[k] > 1.0f ? 1.0f : d0[k];
+            d1[k] = d1[k] < 0.0f ? 0.0f : d1[k] > 1.0f ? 1.0f : d1[k];
+        }
+    }
 }
 
 #define TEXGEN_SPHERE      0x2402u
@@ -2120,7 +2272,7 @@ static void texture_matrix(uint32_t st, float tc[4])
 static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
 {
     const float *m = s_gpu.composite, *off = nv2a_vsh_constant(59);
-    float in[4], clip[4], c[4], w;
+    float in[4], clip[4], w;
     uint32_t st;
     int i;
 
@@ -2152,10 +2304,7 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
     out->pos[1] *= s_gpu.aa_sy;
     out->pos[3] = w;
 
-    if (!lit_color(index, c) && !fetch_attr(color_attr(), index, c))
-        c[0] = c[1] = c[2] = c[3] = 1.0f;
-    for (i = 0; i < 4; i++)
-        out->d0[i] = c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i];
+    ffp_colors(index, out);
 
     fetch_attr(texcoord_attr(), index, out->tex[0]);
     for (st = 1; st < 4; st++)
@@ -3546,7 +3695,7 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
         raster_xf_triangle(&p0[0], &p0[i], &p0[i + 1]);
 }
 
-/* About 7 MB, so allocated by the first batch that transforms rather than
+/* About 10 MB, so allocated by the first batch that transforms rather than
  * carried in every build that never turns the executor on. */
 static Nv2aVshOutput *s_xf;
 
@@ -3598,6 +3747,41 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
     out->pos[0] *= s_gpu.aa_sx;
     out->pos[1] *= s_gpu.aa_sy;
     return 1;
+}
+
+/* One of a batch's triangles, by its vertices' places in s_xf. `odd` says its
+ * order is a strip's odd one, wound the other way from the strip itself.
+ *
+ * With SET_TWO_SIDE_LIGHT_EN a triangle that faces away takes its vertices' back
+ * colours, the lighting unit's or a program's oB0 and oB1. Facing is decided as
+ * the hardware does, from the projected positions: y points down, so a positive
+ * area is clockwise. A vertex behind the eye mirrors its projection, which the
+ * product of the w's puts right, so this can come before the clipping. */
+static void raster_xf_emit(uint32_t i0, uint32_t i1, uint32_t i2, int odd)
+{
+    const Nv2aVshOutput *v[3] = { &s_xf[i0], &s_xf[i1], &s_xf[i2] };
+
+    if (s_reg[0x17C4 / 4]) {
+        const float *a = v[0]->pos, *b = v[1]->pos, *c = v[2]->pos;
+        float area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        int flip = odd;
+
+        flip ^= (a[3] < 0.0f) ^ (b[3] < 0.0f) ^ (c[3] < 0.0f);
+        flip ^= s_reg[0x03A0 / 4] == 0x901u;               /* SET_FRONT_FACE: CCW */
+        if (flip ? area > 0.0f : area < 0.0f) {
+            Nv2aVshOutput back[3];
+            int k;
+
+            for (k = 0; k < 3; k++) {
+                back[k] = *v[k];
+                memcpy(back[k].d0, v[k]->b0, sizeof back[k].d0);
+                memcpy(back[k].d1, v[k]->b1, sizeof back[k].d1);
+            }
+            raster_xf_clipped(&back[0], &back[1], &back[2]);
+            return;
+        }
+    }
+    raster_xf_clipped(v[0], v[1], v[2]);
 }
 
 static void xf_set_viewport(void)
@@ -3719,31 +3903,31 @@ static void raster_batch_program(void)
     switch (s_gpu.prim) {
     case NV_PRIM_TRIANGLES:
         for (i = 0; i + 2 < n; i += 3)
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+            raster_xf_emit(i, i + 1, i + 2, 0);
         break;
     case NV_PRIM_TRIANGLE_STRIP:
         for (i = 0; i + 2 < n; i++) {
             if ((i & 1) && strip_alt_winding())
-                raster_xf_clipped(&s_xf[i+1], &s_xf[i], &s_xf[i+2]);
+                raster_xf_emit(i + 1, i, i + 2, 0);
             else
-                raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+                raster_xf_emit(i, i + 1, i + 2, i & 1);
         }
         break;
     case NV_PRIM_TRIANGLE_FAN:
     case NV_PRIM_POLYGON:
         for (i = 1; i + 1 < n; i++)
-            raster_xf_clipped(&s_xf[0], &s_xf[i], &s_xf[i+1]);
+            raster_xf_emit(0, i, i + 1, 0);
         break;
     case NV_PRIM_QUADS:
         for (i = 0; i + 3 < n; i += 4) {
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
-            raster_xf_clipped(&s_xf[i], &s_xf[i+2], &s_xf[i+3]);
+            raster_xf_emit(i, i + 1, i + 2, 0);
+            raster_xf_emit(i, i + 2, i + 3, 0);
         }
         break;
     case NV_PRIM_QUAD_STRIP:
         for (i = 0; i + 3 < n; i += 2) {
-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+3]);
-            raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
+            raster_xf_emit(i, i + 1, i + 3, 0);
+            raster_xf_emit(i, i + 3, i + 2, 0);
         }
         break;
     default:
