@@ -10,7 +10,8 @@
  *     triangle shows through a later one;
  *   - a job drawn with the state of a later batch rather than its own. A
  *     batch here follows with colour writes off, so a batch that read the
- *     live state instead of its copy comes out with holes.
+ *     live state instead of its copy comes out with holes. (Every other piece
+ *     of state: tests/nv2a_raster_pipeline.)
  *
  * So: many overlapping, pixel-aligned solid quads in one batch, with four
  * raster threads. Pixel centres sit at .5, never on a quad edge, so which quad

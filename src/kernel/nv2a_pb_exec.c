@@ -1415,6 +1415,7 @@ static void dump_texture_bmp(uint32_t seq)
 
     if (!prefix || !w || !h || w > 4096 || h > 4096)
         return;
+    pipe_drain();                          /* it may be a surface being drawn */
     row_bytes = w * 3;
     pad = (4 - (row_bytes & 3)) & 3;
     filesz = 54 + (row_bytes + pad) * h;
@@ -2485,6 +2486,7 @@ static float *zbuf_current(int create)
             return s_zbufs[i].z;
     if (!create)
         return NULL;
+    pipe_drain();                       /* workers may be using the one replaced */
     i = s_zbuf_next++ & 3;
     if (!s_zbufs[i].z)
         s_zbufs[i].z = (float *)malloc(sizeof(float) * NV_ZBUF_W * NV_ZBUF_H);
@@ -3061,7 +3063,8 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  * has finished, drains the pipeline first (pipe_drain): surface changes,
  * clears, flips, reports, semaphores, other subchannels, the non-program
  * paths that draw on the executor, and the end of every pushbuffer scan,
- * before DMA_GET says it is consumed (nv2a_pb_exec_sync).
+ * before DMA_GET says it is consumed (nv2a_pb_exec_sync). A batch that samples
+ * the surface it draws into is drawn on its own (job_samples_target).
  *
  * RECOMP_RASTER_THREADS=<n> sets the worker count (1 = none: the executor
  * draws each batch itself); the default leaves a few cores for the title and
@@ -3070,6 +3073,9 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
  * may undercount; nothing depends on them. */
 #define NV_RASTER_MAX_THREADS 16
 #define NV_PIPE_JOBS 8          /* a power of two: the job counters wrap */
+#ifndef NV_PIPE_FIRST_JOB       /* tests/nv2a_raster_pipeline starts near the wrap */
+#define NV_PIPE_FIRST_JOB 0u
+#endif
 /* How long a thread with nothing to do spins before it sleeps; most jobs
  * follow well within that. */
 #define NV_RASTER_SPIN 4000
@@ -3212,7 +3218,7 @@ static void pipe_until(PipeCount *c, uint32_t upto)
 static void raster_work(int k)
 {
     uint32_t j;
-    for (j = 0; ; j++) {
+    for (j = NV_PIPE_FIRST_JOB; ; j++) {
         RasterJob *J = &s_pipe.job[j % NV_PIPE_JOBS];
         XfCount cnt = {0, 0, 0};       /* added up here: cnt[] shares cache lines */
 
@@ -3291,6 +3297,9 @@ static void pipe_start(void)
     pthread_cond_init(&s_pipe.head.moved, NULL);
 #endif
     tex_filter_config(&bilinear, &aniso);       /* reads the environment once */
+    s_pipe.head.v = s_pipe.drained = NV_PIPE_FIRST_JOB;
+    for (k = 0; k < n; k++)
+        s_pipe.tail[k].v = NV_PIPE_FIRST_JOB;
     /* Too few threads to be had: the rows are shared among those that started
      * (none looks at n before the first job), or the executor draws. */
     for (k = 0; k < n && raster_worker_start(k); k++)
@@ -3342,6 +3351,35 @@ static int pipe_method_syncs(uint32_t subch, uint32_t method)
         || (method >= 0x1D6C && method <= 0x1D9C);  /* semaphore, clears */
 }
 
+/* Does the job sample the surface or the depth buffer it draws into? A worker
+ * then reads rows that others write, at whatever job each has got to, so the
+ * job may not overlap any other. Every other texture that was drawn is safe:
+ * the change of surface since then drained the pipeline. */
+static int job_samples_target(const RasterJob *J)
+{
+    uint32_t base = dma_resolve(s_gpu.color_offset);
+    uint32_t zeta = dma_resolve(s_gpu.zeta_offset);
+    uint64_t end = base + (s_gpu.swz_on
+        ? (uint64_t)surface_bpp() << (((s_gpu.format >> 16) & 0xF)
+                                      + ((s_gpu.format >> 24) & 0xF))
+        : (uint64_t)(s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch);
+    int st;
+
+    for (st = 0; st < 4; st++) {
+        const Texture *t = &s_gpu.texs[st];
+        uint64_t t_end;
+
+        if (!t->valid || !(J->q[0].t.use_rc
+                           ? (s_gpu.rc.stage_program >> (st * 5)) & 0x1F
+                           : st == 0))
+            continue;
+        t_end = t->offset + (uint64_t)tex_face_stride(t) * (t->cube ? 6 : 1);
+        if (t->offset == zeta || (t->offset < end && t_end > base))
+            return 1;
+    }
+    return 0;
+}
+
 /* The batch, handed to the workers. */
 static void xf_queue_flush(void)
 {
@@ -3353,8 +3391,14 @@ static void xf_queue_flush(void)
     J->n = s_xfq_n;
     s_xfq_n = 0;
     if (s_pipe.n) {
+        int alone = job_samples_target(J);
+
+        if (alone)
+            pipe_drain();
         J->rs = s_gpu.rs;
         pipe_store(&s_pipe.head, head + 1);
+        if (alone)
+            pipe_drain();
     } else {                                    /* no workers: draw it now */
         XfCount cnt = {0, 0, 0};
         xf_rows_owned(J->q, J->n, 0, 1, &cnt);
@@ -4042,6 +4086,7 @@ static void draw_primitive(void)
         uint64_t p0 = s_gpu.pixels;
         raster_batch();
         if (s_ftrace == 2) {
+            pipe_drain();                  /* so that `px` is this batch's */
             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
                     " eq %X | z test %u func %X mask %u | tris %u px %llu\n",
