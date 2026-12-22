@@ -1290,9 +1290,11 @@ class FunctionDetector:
         # An alias is the whole point: a callable entry that shares the
         # enclosing extent, built after every boundary is fixed, so it cannot
         # clamp anyone. Exactly what the tail-jump pass does for the same shape.
+        # Keyed by address: section names repeat (Bink has four BINKYUY2), and
+        # a name key handed every one of them the last one's end.
         section_end = {}
         for sec in sections:
-            section_end[sec.name] = sec.virtual_addr + sec.virtual_size
+            section_end[sec.virtual_addr] = sec.virtual_addr + sec.virtual_size
 
         # Preserve shared tails into already-proven callback aliases. Only
         # reachable instruction boundaries count as destinations.
@@ -1346,7 +1348,7 @@ class FunctionDetector:
                 i = bisect.bisect_right(starts, target)
                 sec = self.image.get_section_at_va(target)
                 end = section_end.get(
-                    sec.name if sec else "", target + 4)
+                    sec.virtual_addr if sec else None, target + 4)
                 if i < len(starts):
                     end = min(end, starts[i])
                 lower = bounds[j][1] if j >= 0 else sec.virtual_addr
