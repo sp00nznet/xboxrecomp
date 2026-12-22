@@ -295,20 +295,27 @@ class Disassembler:
             sections = list(self.image.get_code_sections())
 
         # Add extra sections (for sections marked non-executable but containing code)
+        #
+        # By address, not by name: names repeat. A name that several sections
+        # share adds all of them -- taking one left the rest unswept, and every
+        # function in them a stub that returns without running.
         if self.extra_sections:
-            existing_names = {s.name for s in sections}
+            existing = {s.virtual_addr for s in sections}
             for name in self.extra_sections:
-                if name in existing_names:
-                    continue
-                sec = self.image.get_section(name)
-                if sec is None:
+                matches = self.image.get_sections(name)
+                if not matches:
                     print(f"  Warning: extra section '{name}' not found in XBE")
-                elif sec.raw_size == 0:
-                    print(f"  Warning: extra section '{name}' has no raw data")
-                else:
+                for sec in matches:
+                    if sec.virtual_addr in existing:
+                        continue
+                    if sec.raw_size == 0:
+                        print(f"  Warning: extra section '{name}' at "
+                              f"0x{sec.virtual_addr:08X} has no raw data")
+                        continue
                     print(f"  Adding extra section '{name}' (VA=0x{sec.virtual_addr:08X}, "
                           f"size={sec.raw_size} bytes, executable={sec.executable})")
                     sections.append(sec)
+                    existing.add(sec.virtual_addr)
 
         return sections
 

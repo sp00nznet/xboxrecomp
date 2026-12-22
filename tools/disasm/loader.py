@@ -85,6 +85,16 @@ class BinaryImage:
         """Get section by name."""
         return self._section_by_name.get(name)
 
+    def get_sections(self, name: str) -> List[SectionInfo]:
+        """Every section with this name, in header order.
+
+        Section names are not unique in an XBE. Bink places its YUY2 blitters
+        in four sections that are all called BINKYUY2 (Forza Motorsport has
+        them at 0x47AEE0, 0x47BBA0, 0x47BC40 and 0x47BD00), and
+        _section_by_name keeps only one of them.
+        """
+        return [s for s in self.sections if s.name == name]
+
     def get_section_at_va(self, va: int) -> Optional[SectionInfo]:
         """Find the section containing a virtual address."""
         for sec in self.sections:
