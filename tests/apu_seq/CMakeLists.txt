@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(apu_seq_test C)
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(apu_seq_test test_main.c)
+target_include_directories(apu_seq_test PRIVATE ../../src ../../src/apu ../../src/nv2a)
+# The whole runtime, as apu_irq: the APU links against the kernel.
+target_link_libraries(apu_seq_test PRIVATE xboxrecomp)
+enable_testing()
+add_test(NAME apu_seq COMMAND apu_seq_test)
