@@ -169,7 +169,7 @@ See [xbox_input](../../src/input/README.md).
 | `RECOMP_KEYBOARD` | off | Keyboard acts as a controller. | `keyboard.c`, `usb_gamepad.c` |
 | `RECOMP_MKB` | off | Keyboard-and-mouse layer; tuned by `RECOMP_MKB_SENS`, `_DZ`, `_ACC`, `_FULL`, `_INVERT_Y`, `_SWAP_STICKS` or an `RECOMP_MKB_INI` file. | `mkb_input.c` |
 | `RECOMP_KEY_TRACE` | off | Prints the first 40 key-downs. | `keyboard_sdl.c`, `fb_present.c` |
-| `RECOMP_INPUT_DIAG` | off | Reports whether the input chain is wired, with pad 0's state: buttons, the eight analog buttons (A, B, X, Y, Black, White, triggers) and both sticks. A line each time that state changes, and once a second. | `usb_gamepad.c` |
+| `RECOMP_INPUT_DIAG` | off | Reports whether the input chain is wired, with pad 0's state: buttons, the eight analog buttons (A, B, X, Y, Black, White, triggers) and both sticks. A line each time a button changes or a stick moves by an eighth of its range, and once a second. | `usb_gamepad.c` |
 | `RECOMP_RUMBLE` | on | `0` turns rumble off. | `ohci.c` |
 | `RECOMP_USB` | off | Enables the USB controller model. | `ohci.c` |
 | `RECOMP_USB_PADS=1..4` | 1 | Number of pads plugged. | `ohci.c` |

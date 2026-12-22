@@ -221,6 +221,71 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
  * A real controller plugged into the PC drives this emulated one. */
 #include "../input/xinput_xbox.h"
 
+/* RECOMP_INPUT_DIAG: the whole chain on one line, when pad 0's state changes
+ * and once a second.
+ *
+ * "Nothing happens when I press a key" has several candidate causes and
+ * guessing between them costs a rebuild each: the variable not read,
+ * XInput claiming a pad so the keyboard fallback never runs, the window
+ * not receiving the key, or the report going out without it. Printing
+ * all four together answers it in one run.
+ *
+ * It takes the state the report is built from rather than reading its own:
+ * a read consumes the mouse movement RECOMP_MKB has gathered. It samples the
+ * held state, so pair it with the window's own RECOMP_KEY_TRACE: that answers
+ * "did the key arrive", this answers "is the chain wired". */
+#define INPUT_DIAG_STICK 4096   /* a stick's change: 1/8 of the way, past jitter */
+
+static int stick_moved(SHORT a, SHORT b)
+{
+    int d = (int)a - (int)b;
+    return d > INPUT_DIAG_STICK || d < -INPUT_DIAG_STICK;
+}
+
+static void input_diag(DWORD rc, const XBOX_GAMEPAD *pad)
+{
+    extern int xbox_FramebufferKeyDown(int vk);
+    static int diag = -1, have_last;
+    static unsigned long last_print;
+    static XBOX_GAMEPAD last;
+    static DWORD last_rc;
+    XBOX_GAMEPAD g;
+    unsigned long now;
+
+    if (diag < 0)
+        diag = getenv("RECOMP_INPUT_DIAG") != NULL;
+    if (!diag)
+        return;
+    memset(&g, 0, sizeof g);
+    if (rc == 0)
+        g = *pad;
+    now = (unsigned long)GetTickCount();
+    if (have_last && rc == last_rc && g.wButtons == last.wButtons
+            && memcmp(g.bAnalogButtons, last.bAnalogButtons,
+                      sizeof g.bAnalogButtons) == 0
+            && !stick_moved(g.sThumbLX, last.sThumbLX)
+            && !stick_moved(g.sThumbLY, last.sThumbLY)
+            && !stick_moved(g.sThumbRX, last.sThumbRX)
+            && !stick_moved(g.sThumbRY, last.sThumbRY)
+            && now - last_print <= 1000)
+        return;
+    have_last = 1;
+    last_print = now;
+    last = g;
+    last_rc = rc;
+    fprintf(stderr, "  [INPUT] kbd_env=%d window_has_RETURN=%d "
+            "InputGetState=%lu buttons=0x%04X a=%u b=%u x=%u y=%u black=%u "
+            "white=%u lt=%u rt=%u lx=%d ly=%d rx=%d ry=%d\n",
+            getenv("RECOMP_KEYBOARD") ? 1 : 0, xbox_FramebufferKeyDown(0x0D),
+            (unsigned long)rc, (unsigned)g.wButtons,
+            g.bAnalogButtons[XBOX_BUTTON_A], g.bAnalogButtons[XBOX_BUTTON_B],
+            g.bAnalogButtons[XBOX_BUTTON_X], g.bAnalogButtons[XBOX_BUTTON_Y],
+            g.bAnalogButtons[XBOX_BUTTON_BLACK], g.bAnalogButtons[XBOX_BUTTON_WHITE],
+            g.bAnalogButtons[XBOX_BUTTON_LTRIGGER], g.bAnalogButtons[XBOX_BUTTON_RTRIGGER],
+            g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY);
+    fflush(stderr);
+}
+
 /*
  * The Xbox report is 20 bytes and fixed:
  *
@@ -808,6 +873,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     XBOX_INPUT_STATE state;
     const XBOX_GAMEPAD *g;
     uint8_t synth = synthetic_buttons();
+    DWORD rc;
     int i;
 
     if (max < 20)
@@ -816,74 +882,15 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     out[0] = 0;
     out[1] = 20;
 
-    /* A disconnected host pad is not an error here: the device is present on
-     * the bus either way, it just reports nothing pressed. */
-    /* RECOMP_INPUT_DIAG: the whole chain on one line, once a second.
-     *
-     * "Nothing happens when I press a key" has several candidate causes and
-     * guessing between them costs a rebuild each: the variable not read,
-     * XInput claiming a pad so the keyboard fallback never runs, the window
-     * not receiving the key, or the report going out without it. Printing
-     * all four together answers it in one run.
-     *
-     * It samples the held state, so pair it with the window's own
-     * RECOMP_KEY_TRACE: that answers "did the key arrive", this answers
-     * "is the chain wired". */
-    {
-        static int diag = -1;
-        static int have_last;
-        static DWORD last_btn, last_ana;
-        if (diag < 0)
-            diag = getenv("RECOMP_INPUT_DIAG") != NULL;
-        if (diag) {
-            extern int xbox_FramebufferKeyDown(int vk);
-            static unsigned long last_print;
-            unsigned long now = (unsigned long)GetTickCount();
-            XBOX_INPUT_STATE probe;
-            DWORD rc = xbox_InputGetState(0, &probe);
-            DWORD btn = rc == 0 ? probe.Gamepad.wButtons : 0;
-            DWORD ana = 0;
-            int j;
-            if (rc == 0) {
-                for (j = 0; j < 8; j++)
-                    ana |= ((DWORD)probe.Gamepad.bAnalogButtons[j])
-                           << (8 * j);
-            }
-            if (!have_last || btn != last_btn || ana != last_ana
-                    || now - last_print > 1000) {
-                last_print = now;
-                have_last = 1;
-                last_btn = btn;
-                last_ana = ana;
-                fprintf(stderr, "  [INPUT] kbd_env=%d window_has_RETURN=%d "
-                        "InputGetState=%lu buttons=0x%04X analog=0x%08lX "
-                        "a=%u b=%u x=%u y=%u black=%u white=%u lt=%u rt=%u"
-                        " lx=%d ly=%d rx=%d ry=%d\n",
-                        getenv("RECOMP_KEYBOARD") ? 1 : 0,
-                        xbox_FramebufferKeyDown(0x0D),
-                        (unsigned long)rc,
-                        (unsigned)btn, (unsigned long)ana,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[0] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[1] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[2] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[3] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[4] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[5] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[6] : 0u,
-                        rc == 0 ? (unsigned)probe.Gamepad.bAnalogButtons[7] : 0u,
-                        rc == 0 ? (int)probe.Gamepad.sThumbLX : 0,
-                        rc == 0 ? (int)probe.Gamepad.sThumbLY : 0,
-                        rc == 0 ? (int)probe.Gamepad.sThumbRX : 0,
-                        rc == 0 ? (int)probe.Gamepad.sThumbRY : 0);
-                fflush(stderr);
-            }
-        }
-    }
-
     /* The synthetic press and the host pad drive pad n from host pad n. */
     if (pad != 0)
         synth = 0;
-    if (xbox_InputGetState((DWORD)pad, &state) != 0) {
+    rc = xbox_InputGetState((DWORD)pad, &state);
+    if (pad == 0)
+        input_diag(rc, &state.Gamepad);
+    /* A disconnected host pad is not an error here: the device is present on
+     * the bus either way, it just reports nothing pressed. */
+    if (rc != 0) {
         out[2] = synth;
         pad_script_apply(pad, out);
         pad_movie_apply(pad, out);
