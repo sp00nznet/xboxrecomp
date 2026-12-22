@@ -5,7 +5,8 @@
  * the previous flip's vblank plus the swap's interval. Driven here with
  * made-up counts and clocks: interval 1 frames that finish 5 ms into a
  * vblank (held to the next edge), interval 2 (held to every second edge),
- * IMMEDIATE (never held), a Swap without its NOP (interval 1), a 20 ms frame
+ * IMMEDIATE (held to one vblank under the plain hold, never under edge), a
+ * Swap without its NOP (interval 1), a 20 ms frame
  * (not held, but held to the next edge under edge), a stopped vblank clock,
  * the 100 ms bound with and without vblanks, ONE_OR_IMMEDIATE under edge,
  * two stalls in one walk, last_flip after a timeout, a count that wraps,
@@ -77,16 +78,20 @@ int main(void)
     printf("flip hold: IMMEDIATE, a missing NOP, other software methods\n");
     fresh(&h, 0, 300);
     xbox_FlipHoldSwap(&h, swap(0, 1));
-    check(!xbox_FlipHoldStall(&h, 300, t, 1), "IMMEDIATE is never held");
-    check(h.iv[0] == 1, "iv0 counted");
+    check(xbox_FlipHoldStall(&h, 300, t, 1) && h.target == 301,
+          "IMMEDIATE with interval 0 is held to 301 under the plain hold");
+    check(!xbox_FlipHoldPoll(&h, 301, t += MS, 1) && h.last_flip == 301,
+          "released at 301");
+    check(h.iv[1] == 2 && h.iv[0] == 0, "counted as interval 1, not 0");
     check(!xbox_FlipHoldSwap(&h, (0x1234u << 5) | 5u), "software method 5 is not a swap");
     check(!xbox_FlipHoldSwap(&h, 0), "NOP 0 is not a swap");
-    check(xbox_FlipHoldStall(&h, 300, t, 1) && h.target == 301 && h.nonop == 1,
+    check(xbox_FlipHoldStall(&h, 301, t, 1) && h.target == 302 && h.nonop == 1,
           "a FLIP_STALL without its NOP is interval 1");
     xbox_FlipHoldCancel(&h, t);
     check(!h.held, "cancel drops the hold");
+    fresh(&h, 0, 310);
     xbox_FlipHoldSwap(&h, swap(0, 0));
-    check(xbox_FlipHoldStall(&h, 301, t, 1) && h.target == 302,
+    check(xbox_FlipHoldStall(&h, 310, t, 1) && h.target == 311,
           "interval 0 without IMMEDIATE reads as ONE");
 
     printf("flip hold: a 20 ms frame, default and edge\n");
