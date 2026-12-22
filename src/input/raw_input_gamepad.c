@@ -540,11 +540,13 @@ static LRESULT CALLBACK hid_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcA(h, m, w, l);
 }
 
+/* Lists what is plugged in. Being listed does not make a pad connected: its
+ * first report does (publish_state), since one that never sent any could not
+ * be told apart when it is unplugged and would hold port 0 for good. */
 static void log_hid_devices(void)
 {
     UINT n = 0, i, size;
     RAWINPUTDEVICELIST *list;
-    int found_gamepad = 0;
 
     if (GetRawInputDeviceList(NULL, &n, sizeof(RAWINPUTDEVICELIST)) == (UINT)-1
             || !n)
@@ -576,17 +578,8 @@ static void log_hid_devices(void)
                 (unsigned long)info.hid.dwVendorId,
                 (unsigned long)info.hid.dwProductId, name);
         fflush(stderr);
-        if (info.hid.usUsagePage == HID_USAGE_PAGE_GENERIC
-                && (info.hid.usUsage == 0x04 || info.hid.usUsage == 0x05
-                    || info.hid.usUsage == 0x08))
-            found_gamepad = 1;
     }
     free(list);
-    if (found_gamepad) {
-        EnterCriticalSection(&s_lock);
-        InterlockedExchange(&s_connected, 1);
-        LeaveCriticalSection(&s_lock);
-    }
 }
 
 /* ---- vendor-report controllers (profiles in hid_profiles.c) ------------ */
