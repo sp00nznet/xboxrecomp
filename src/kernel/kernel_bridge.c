@@ -94,8 +94,13 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
         return 0;
     if (end <= mapped)
         return 1;
-    return va >= XBOX_CONTIG_BASE
-        && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
+    if (va >= XBOX_CONTIG_BASE
+        && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
+        return 1;
+    /* The tiled aperture: physical memory again, where titles keep textures
+     * and read files straight into them. */
+    return va >= XBOX_TILED_BASE
+        && end <= (uint64_t)XBOX_TILED_BASE + xbox_GetTiledApertureSize();
 }
 
 /* STATUS_ACCESS_VIOLATION is what NT answers for a user buffer it cannot

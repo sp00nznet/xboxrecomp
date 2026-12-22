@@ -106,6 +106,7 @@ static void span_release_for(void *addr, size_t size)
 #endif
 }
 static void *g_tiled_view = NULL;
+static size_t g_tiled_size;          /* bytes of it mapped */
 
 /* Contiguous / physical memory window (see MemoryLayoutInit).
  * XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE come from kernel.h - the bridges need
@@ -402,6 +403,11 @@ static void *win_reserve_guest_window(HANDLE mapping, size_t ram_size)
 size_t xbox_GetMappedSize(void)
 {
     return g_memory_size;
+}
+
+size_t xbox_GetTiledApertureSize(void)
+{
+    return g_tiled_view ? g_tiled_size : 0;
 }
 
 static size_t xbox_TiledApertureSize(void)
@@ -3844,6 +3850,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             ? layout_map_view(g_contig_mapping, tiled_size,
                               (LPVOID)tiled_native)
             : NULL;
+        g_tiled_size = tiled_size;
         if (g_tiled_view) {
             /* Prove the alias rather than assert it. Everything the title
              * renders goes through this window and is read back through the

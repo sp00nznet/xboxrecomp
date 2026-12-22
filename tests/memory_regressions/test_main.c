@@ -43,6 +43,10 @@
  *      asked for by physical range. Zeroing them faulted.
  *  10. (default too) NtAllocateVirtualMemory with no base returns a 64 KB-
  *      aligned address, as on the console. It returned page-aligned ones.
+ *  11. (every mode) A buffer in the tiled aperture (0xF0000000) passes the
+ *      bridge's buffer check, and one that runs past its end does not. The
+ *      check knew only RAM and the contiguous window, so a title that reads a
+ *      texture from a file straight into the aperture got an access violation.
  *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
@@ -71,7 +75,7 @@ extern recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
 extern RECOMP_TLS uint32_t g_eax, g_esp;
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 
-enum { S_ALLOC, S_FREE, S_QUERY, S_CALLOC, S_CFREE, S_PROTECT, N_SLOTS };
+enum { S_ALLOC, S_FREE, S_QUERY, S_CALLOC, S_CFREE, S_PROTECT, S_READ, N_SLOTS };
 static const uint32_t ORD[N_SLOTS] = {
     184,   /* NtAllocateVirtualMemory */
     199,   /* NtFreeVirtualMemory */
@@ -79,6 +83,7 @@ static const uint32_t ORD[N_SLOTS] = {
     166,   /* MmAllocateContiguousMemoryEx */
     171,   /* MmFreeContiguousMemory */
     182,   /* MmSetAddressProtect */
+    219,   /* NtReadFile */
 };
 
 static uint32_t scratch;                 /* guest VA of a 64 KB block */
@@ -599,6 +604,30 @@ int main(int argc, char **argv)
             st = nt_alloc_at(&base, &size, 0x3000);
             check(st == 0 && base == hi && *G(hi) == 0,
                   "reserving it again works, and the memory is zero", NULL);
+        }
+    }
+
+    /* 11. A read into the tiled aperture. The handle is not a file, so the
+     * read itself fails, with anything but the buffer check's answer. */
+    {
+        uint32_t tiled = (uint32_t)xbox_GetTiledApertureSize();
+        uint32_t args[8] = { 0x4800FFF0u, 0, 0, 0, OUT_VA + 0x200, 0, 16,
+                             OUT_VA + 0x210 };
+        uint32_t st;
+
+        if (!tiled) {
+            puts("  (the tiled aperture is not mapped on this host: check 11 skipped)");
+        } else {
+            *G(OUT_VA + 0x210) = 0;
+            *G(OUT_VA + 0x214) = 0;
+            args[5] = XBOX_TILED_BASE + 0x10000u;
+            st = call(S_READ, 8, args);
+            snprintf(d, sizeof d, "status 0x%08X", st);
+            check(st != 0xC0000005u, "a read into the tiled aperture passes the buffer check", d);
+            args[5] = XBOX_TILED_BASE + tiled - 8;
+            st = call(S_READ, 8, args);
+            snprintf(d, sizeof d, "status 0x%08X", st);
+            check(st == 0xC0000005u, "one that runs past the aperture is refused", d);
         }
     }
 
