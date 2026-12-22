@@ -86,11 +86,11 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_PB_EXEC` | off | Executes the title's pushbuffer. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
+| `RECOMP_PB_SCAN` | off | Read-only survey of the pushbuffer; ranks what is not implemented. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
+| `RECOMP_PB_WALK=dma` | off | Walks the pushbuffer as the DMA engine does, which delivers D3D's software-method interrupt. | `nv2a_pb_scan.c` |
 | `RECOMP_D3D_DEVICE=<va>` | off | The guest global holding the title's XDK D3D device pointer; `py -3 -m tools.d3d_wait game/default.xbe` finds it. Answers D3D's GPU wait (device+0x2C vs `*(device+0x30)`) that otherwise stalls a title with no frames: with `RECOMP_PB_EXEC` the executor's semaphore releases land in that word; without it the word is kept equal to the write sequence (GPU always caught up). See [D3D device context](../technical/d3d8ltcg-device-context.md). `<va>:<put>:<get>` names other offsets for the write sequence and the pointer to the GPU-read word: `tools.d3d_wait` prints that form for a D3D build that keeps them four bytes later, and a title with its own D3D can be given its offsets read off its spin loop. | `xbox_memory_layout.c`, `nv2a_pb_exec.c` |
 | `RECOMP_D3D_CAUGHT_UP=1` | off | With `RECOMP_D3D_DEVICE` and `RECOMP_PB_EXEC`, keeps the GPU reading as caught up instead of using the executor's releases. | `xbox_memory_layout.c` |
 | `RECOMP_D3D_CAUGHT_UP_FILL=1` | off | With `RECOMP_D3D_DEVICE` and `RECOMP_PB_EXEC`, sets the GPU-read word to the write sequence, in either direction (a word left ahead by a device reset spins too), when the executor has consumed all submitted work (`GET == PUT`), and only when the register pair and write sequence stay unchanged across the confirmation reads. Also keeps the PGRAPH `0x400B10` fence latch aligned with the semaphore under every pushbuffer walker. Off, or set to `0`, keeps the old executor-releases-only behavior. | `xbox_memory_layout.c`, `nv2a_pb_exec.c` |
-| `RECOMP_PB_SCAN` | off | Read-only survey of the pushbuffer; ranks what is not implemented. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
-| `RECOMP_PB_WALK=dma` | off | Walks the pushbuffer as the DMA engine does, which delivers D3D's software-method interrupt. | `nv2a_pb_scan.c` |
 | `RECOMP_NV2A_TRACE` | off | Shows whether `DMA_PUT` moves at all. | `xbox_memory_layout.c` |
 | `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). | `xbox_memory_layout.c` |
 | `RECOMP_PB_EXEC_VERBOSE` | off | Per-batch trace. | `nv2a_pb_exec.c` |

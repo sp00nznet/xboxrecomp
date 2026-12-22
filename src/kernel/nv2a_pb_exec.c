@@ -55,8 +55,6 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowSetAA(uint32_t sy);
 extern uint32_t xbox_Nv2aFenceWordVa(void);
-extern uint32_t xbox_D3dSemaphoreVa(void);
-extern int xbox_D3dCaughtUpFillEnabled(void);
 extern int nv2a_pb_dma_walk(void);   /* nv2a_pb_scan.c: RECOMP_PB_WALK=dma */
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
@@ -384,6 +382,17 @@ static float reg_f(uint32_t method)
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
 static uint32_t s_sem_va;
 void nv2a_pb_set_semaphore_target(uint32_t guest_va) { s_sem_va = guest_va; }
+
+/* The same word as RECOMP_D3D_DEVICE finds it, and whether
+ * RECOMP_D3D_CAUGHT_UP_FILL is on; see nv2a_backend.h. */
+static uint32_t (*s_d3d_sem)(void);
+static int s_d3d_fill;
+void nv2a_pb_set_d3d_semaphore(uint32_t (*va)(void), int fill)
+{
+    s_d3d_sem = va;
+    s_d3d_fill = fill;
+}
+static uint32_t d3d_sem_va(void) { return s_d3d_sem ? s_d3d_sem() : 0; }
 
 /* Unhandled methods, ranked. The interesting output is not that something was
  * skipped but which things dominate, because that is the order to implement
@@ -4520,8 +4529,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
+    if (subch == 0 && method == 0x1D70 && s_sem_va) {
+        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+        *(volatile uint32_t *)(mem + s_sem_va) = param;
+        return;
+    }
     if (subch == 0 && method == 0x1D70) {
-        uint32_t va = s_sem_va ? s_sem_va : xbox_D3dSemaphoreVa();
+        uint32_t va = d3d_sem_va();
         if (va) {
             uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
             *(volatile uint32_t *)(mem + va) = param;
@@ -4612,7 +4626,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
         if (!r)
             return;
-        if (!s_sem_va && !xbox_D3dCaughtUpFillEnabled()) {
+        if (!s_sem_va && !s_d3d_fill) {
             uint32_t va = xbox_Nv2aFenceWordVa();
 
             if (va) {
@@ -4620,8 +4634,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                ((uint8_t *)xbox_GetMemoryOffset() + va);
                 param = (param & ~0x7Cu) | ((sem & 0x1Fu) << 2);
             }
-        } else if (xbox_D3dCaughtUpFillEnabled()) {
-            uint32_t sem_va = s_sem_va ? s_sem_va : xbox_D3dSemaphoreVa();
+        } else if (s_d3d_fill) {
+            uint32_t sem_va = s_sem_va ? s_sem_va : d3d_sem_va();
 
             if (!sem_va)
                 sem_va = xbox_Nv2aFenceWordVa();
@@ -4638,13 +4652,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * segment scan cannot leave 0x400B10 at zero and trap D3D's wait when the
      * semaphore's low five bits are non-zero. The opt-in switch keeps this off
      * the default path used by games that did not ask for it. */
-    if (xbox_D3dCaughtUpFillEnabled() && method == 0x0310 && subch == 5) {
+    if (s_d3d_fill && method == 0x0310 && subch == 5) {
         volatile uint32_t *r = xbox_Nv2aRegPtr(0x400B10);
         uint32_t sem_va;
 
         if (!r)
             return;
-        sem_va = s_sem_va ? s_sem_va : xbox_D3dSemaphoreVa();
+        sem_va = s_sem_va ? s_sem_va : d3d_sem_va();
         if (!sem_va)
             sem_va = xbox_Nv2aFenceWordVa();
         if (sem_va) {

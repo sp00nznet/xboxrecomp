@@ -117,6 +117,14 @@ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
  * Returns 0 if the format is not supported. */
 int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
 
+/* D3D's semaphore, for a title that sets no target with
+ * nv2a_pb_set_semaphore_target below: `va` returns its guest VA, or 0 while
+ * there is none. It is asked each time, since D3D moves the word on a device
+ * reset. With `fill`, method 0x0310's fence bits follow that word under every
+ * walker. RECOMP_D3D_DEVICE sets this up (xbox_memory_layout.c); NULL, 0 turns
+ * it off, as at the start. */
+void nv2a_pb_set_d3d_semaphore(uint32_t (*va)(void), int fill);
+
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
  * of the semaphore the title reads GPU progress from (for XDK D3D, the
  * pointer at device+0x30). The executor writes each release there once it

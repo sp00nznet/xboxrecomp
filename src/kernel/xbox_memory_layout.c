@@ -1332,6 +1332,8 @@ static uint32_t g_d3d_device_va;    /* set only when the executor feeds it */
 static uint32_t g_d3d_put_off = 0x2C, g_d3d_get_off = 0x30;
 static int g_d3d_fill_enabled;      /* RECOMP_D3D_CAUGHT_UP_FILL=1 */
 
+extern void nv2a_pb_set_d3d_semaphore(uint32_t (*va)(void), int fill);
+
 static void d3d_device_init(void)
 {
     const char *e = getenv("RECOMP_D3D_DEVICE");
@@ -1342,6 +1344,7 @@ static void d3d_device_init(void)
     g_d3d_put_off = 0x2C;
     g_d3d_get_off = 0x30;
     g_d3d_fill_enabled = 0;
+    nv2a_pb_set_d3d_semaphore(NULL, 0);
     if (!va)
         return;
     if (end && *end == ':') {
@@ -1357,6 +1360,7 @@ static void d3d_device_init(void)
             const char *fill = getenv("RECOMP_D3D_CAUGHT_UP_FILL");
             g_d3d_fill_enabled = fill && *fill && *fill != '0';
         }
+        nv2a_pb_set_d3d_semaphore(xbox_D3dSemaphoreVa, g_d3d_fill_enabled);
         fprintf(stderr, "  D3D device pointer at 0x%08X: the pushbuffer"
                         " executor writes its GPU semaphore%s\n", va,
                 g_d3d_fill_enabled

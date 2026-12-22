@@ -35,15 +35,13 @@ ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;   /* #189 made the stack placement runtime state */
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
+static int s_dma_walk = 1;
+static uint32_t s_d3d_sem_va;                         /* D3D's semaphore, if any */
+static uint32_t d3d_sem_va(void) { return s_d3d_sem_va; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 static uint32_t s_fence_va;                           /* the mirrored fence word, if any */
-static uint32_t s_d3d_sem_va;
-static int s_d3d_fill;
-static int s_dma_walk = 1;
 uint32_t xbox_Nv2aFenceWordVa(void) { return s_fence_va; }
-uint32_t xbox_D3dSemaphoreVa(void) { return s_d3d_sem_va; }
-int xbox_D3dCaughtUpFillEnabled(void) { return s_d3d_fill; }
 int nv2a_pb_dma_walk(void) { return s_dma_walk; }    /* RECOMP_PB_WALK=dma: 0x0310 is latched */
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
@@ -74,6 +72,7 @@ static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, 
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static void mf(uint32_t method, float f) { m(method, f2u(f)); }
 static void put32(uint32_t at, uint32_t v) { memcpy(s_mem + at, &v, 4); }
+static uint32_t get32(uint32_t at) { uint32_t v; memcpy(&v, s_mem + at, 4); return v; }
 static void putf(uint32_t at, float f) { memcpy(s_mem + at, &f, 4); }
 
 /* A vertex program instruction's source `which` (A, B, C): mux 1 temp, 2 input,
@@ -424,7 +423,7 @@ int main(void)
     s_dma_walk = 0;
     nv2a_pb_exec_method(5, 0x0310, 0x22222222u);
     CHECK(s_pgraph_400b10 == 0x11111111u);
-    s_d3d_fill = 1;
+    nv2a_pb_set_d3d_semaphore(d3d_sem_va, 1);
     s_d3d_sem_va = 0x6000;
     put32(0x6000, 0x1234566Fu);                       /* low 5 bits 0x0F */
     nv2a_pb_exec_method(5, 0x0310, 0x22222222u | 0x7Cu);
@@ -437,7 +436,23 @@ int main(void)
     nv2a_pb_exec_method(5, 0x0310, 0x33333333u | 0x7Cu);
     CHECK(((s_pgraph_400b10 >> 2) & 0x1Fu) == 0x09u);
     CHECK((s_pgraph_400b10 & ~0x7Cu) == (0x33333333u & ~0x7Cu));
-    s_d3d_fill = 0;
+
+    /* Releases: into the target when there is one, else into D3D's word, else
+     * nowhere. */
+    nv2a_pb_set_d3d_semaphore(d3d_sem_va, 0);
+    put32(0x5000, 0);
+    put32(0x6000, 0);
+    nv2a_pb_exec_method(0, 0x1D70, 0x51u);
+    CHECK(get32(0x5000) == 0x51u && get32(0x6000) == 0);
+    nv2a_pb_set_semaphore_target(0);
+    nv2a_pb_exec_method(0, 0x1D70, 0x52u);
+    CHECK(get32(0x5000) == 0x51u && get32(0x6000) == 0x52u);
+    s_d3d_sem_va = 0;                                 /* D3D has not built it yet */
+    nv2a_pb_exec_method(0, 0x1D70, 0x53u);
+    s_d3d_sem_va = 0x6000;
+    nv2a_pb_set_d3d_semaphore(NULL, 0);
+    nv2a_pb_exec_method(0, 0x1D70, 0x54u);
+    CHECK(get32(0x5000) == 0x51u && get32(0x6000) == 0x52u);
     s_d3d_sem_va = 0;
     s_dma_walk = 1;
     nv2a_pb_set_semaphore_target(0x5000);
