@@ -77,6 +77,7 @@ enum {
     HANDLE_VA = 0x30400,
     BUF_VA   = 0x31000,
     TIMEOUT_VA = 0x32000,
+    OFFSET_VA = 0x32100,  /* LARGE_INTEGER ByteOffset */
 };
 
 static void call(int slot, const uint32_t *args, int n)
@@ -110,10 +111,15 @@ static uint32_t open_file(void)
     return g_eax == 0 ? *(uint32_t *)(mem + HANDLE_VA) : 0;
 }
 
+/* From offset 0 each time. A sequential second read would start at the end
+ * of the 4-byte file and fail with STATUS_END_OF_FILE, and a read that fails
+ * before it is queued runs no APC (tests/kernel_read_eof). */
 static void read_with_apc(uint32_t handle)
 {
     uint32_t args[8] = { handle, 0, APC_VA, APC_CONTEXT, IOSB_VA,
-                         BUF_VA, 4, 0 };
+                         BUF_VA, 4, OFFSET_VA };
+
+    memset(mem + OFFSET_VA, 0, 8);
     call(1, args, 8);
 }
 

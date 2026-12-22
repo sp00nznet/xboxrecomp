@@ -4874,6 +4874,24 @@ static void bridge_NtReadFile(void)
                     got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
         fflush(stderr);
     }
+
+    /* A read that fails before it is queued completes nothing: the status
+     * block keeps what the caller put there, the event stays as it was, and
+     * no APC runs. Only the returned status reports the failure, on an
+     * asynchronous handle too.
+     *
+     * XAPI's overlapped ReadFile stores STATUS_PENDING in the OVERLAPPED
+     * before the call, and GetOverlappedResult fails on an error status found
+     * there. Forza Motorsport's streamer reads ahead past the end of a file,
+     * signals the event itself when ReadFile fails with ERROR_HANDLE_EOF, and
+     * collects that request later like any other. With STATUS_END_OF_FILE
+     * written into the block, the collection failed and the title showed its
+     * dirty-disc screen.
+     *
+     * Errors only (severity 3): a warning still completes. */
+    if ((g_eax >> 30) == 3u)
+        return;
+
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
                             iostatus);
