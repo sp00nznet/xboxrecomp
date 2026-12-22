@@ -125,12 +125,22 @@ transformed vertices, which is how the order was found.
 
 Texture coordinates are taken from the attribute streams, through the stage's
 texture matrix where `SET_TEXTURE_MATRIX_ENABLE` says so (laid out as the
-composite matrix). Before that, `SET_TEXGEN_S`, `T` and `R` may replace one by the
-eye-space normal, the view direction reflected about it, or a sphere map's
-coordinate, as OpenGL defines them, always from a local viewer; the normal goes
-through the inverse model-view matrix. There are no linear modes of it, no fog
-coordinate, specular, or point sprite. Reflection is checked against Splinter
-Cell's windows by eye, the other two by the test alone.
+composite matrix). Before that, `SET_TEXGEN_S`, `T`, `R` and `Q` may replace one
+by what OpenGL's modes make of the vertex:
+
+- the eye-space normal, the view direction reflected about it, or a sphere map's
+  coordinate (S, T and R; R has no sphere map). The normal goes through the
+  inverse model-view matrix. The view direction runs from the eye to the vertex,
+  or along z everywhere with `SET_TEXGEN_VIEW_MODEL` (`0x09CC`) at 1. A batch
+  without normals keeps the stream's coordinates;
+- the linear modes, a plane against the position in eye space (`0x2400`) or the
+  vertex's own (`0x2401`). The planes are at `0x0840`, `0x40` a stage and `0x10` a
+  coordinate, four floats each.
+
+Reflection is checked by eye on a game's windows, the others by
+`tests/nv2a_ffp_backend` and `tests/nv2a_ffp_texgen` alone.
+
+There is no fog coordinate, specular, or point sprite.
 
 ### Lighting
 
