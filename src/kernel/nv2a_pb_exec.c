@@ -4085,9 +4085,8 @@ static void draw_primitive(void)
  * The title's own attribute table is saved and put back: these offsets and
  * strides are ours, and it has not stopped using its.
  *
- * ponytail: each attribute is padded to a whole dword. That is exact for the
- * float and D3DCOLOR formats every inline batch actually uses; a packed
- * sub-dword attribute would need the unpadded layout.
+ * Every attribute starts on a dword and takes its own size rounded up to one:
+ * three signed shorts are 8 bytes, a packed normal is 4.
  */
 static void draw_inline_array(void)
 {
@@ -4097,17 +4096,10 @@ static void draw_inline_array(void)
     memcpy(saved, s_gpu.attr, sizeof saved);
 
     for (a = 0; a < NV_VERTEX_ATTRS; a++) {
-        uint32_t bytes;
         if (!s_gpu.attr[a].size)
             continue;
-        switch (s_gpu.attr[a].type) {
-        case 0:  bytes = 4;                        break;  /* D3DCOLOR   */
-        case 2:  bytes = 4 * s_gpu.attr[a].size;   break;  /* float      */
-        case 4:  bytes = s_gpu.attr[a].size;       break;  /* ubyte norm */
-        default: bytes = 4 * s_gpu.attr[a].size;   break;
-        }
         s_gpu.attr[a].offset = off;
-        off += (bytes + 3u) & ~3u;
+        off += (attr_elem_bytes(&s_gpu.attr[a]) + 3u) & ~3u;
     }
     vsize = off;
     if (!vsize)
