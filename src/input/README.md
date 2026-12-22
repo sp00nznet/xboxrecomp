@@ -141,72 +141,6 @@ XBOX_ANALOG_BUTTON_THRESHOLD  30   // Recommended press threshold
 
 The Xbox supports 4 controllers. Each port can have a controller with optional memory units and other accessories. This layer only handles the gamepad; memory unit emulation is not needed for recompiled games.
 
-## Keyboard → Xbox mapping
-
-With `RECOMP_KEYBOARD=1` the keyboard is a pad on port 0, merged on top of a
-controller there: a real pad keeps working and the keys only add. One map in
-`keyboard.c` serves every host: the Win32 framebuffer window records Windows
-virtual-key codes, and the SDL window on macOS and Linux turns SDL keycodes
-into the same codes (`keyboard_sdl.c`). `tests/input_keyboard` checks every
-row against an independent copy of this table.
-
-The map is resolved by the mapping rules below (`input_map.c`), as the
-bindings `xbox_InputKeyboardBindings` builds from it, so a named binding and
-the map read the same table. The pad is the same as before the map used them:
-`tests/input_keyboard_map` compares it, byte for byte, with a frozen copy of
-v0.14.0's resolver.
-
-- Keys are read only while the game's window has the focus. Losing the
-  focus (and on SDL, hiding or minimising the window) releases every key.
-- Letters follow the keyboard layout (the key labelled Z), not the physical
-  position. Auto-repeat is ignored, and on macOS Cmd+key is left to the
-  system (Cmd going down releases the held keys).
-- Face buttons, shoulders and triggers read 255 held, 0 released; stick keys
-  give full deflection, and opposite keys cancel.
-- Every key a binding can name is recorded, not only the map's (Space,
-  F-keys, the keypad, punctuation, Alt), and so are the mouse buttons the
-  window receives. A left or right Shift, Ctrl or Alt is recorded both as
-  its side's code (`VK_LSHIFT` ...) and as the either-side one (`VK_SHIFT`
-  ...), which, as before, goes up when either side does. None of these
-  extra keys is in the map, so the pad does not change.
-- `RECOMP_KEY_TRACE=1` logs the first 40 key-downs as `[KEY] down vk=0x..`.
-- `xbox_FramebufferKeyPresses(vk)` counts a key's presses since the last
-  call (auto-repeat not included) and resets the count: a port's hotkeys,
-  polled once a frame, still see a tap shorter than a frame.
-
-| Key | Guest control |
-|---|---|
-| Up arrow | D-pad up |
-| Down arrow | D-pad down |
-| Left arrow | D-pad left |
-| Right arrow | D-pad right |
-| Enter | START |
-| Backspace | BACK |
-| Shift | Left stick click |
-| Ctrl | Right stick click |
-| Z | A |
-| X | B |
-| C | X |
-| V | Y |
-| Q | White |
-| E | Black |
-| 1 | Left trigger |
-| 3 | Right trigger |
-| W or keypad 8 | Left stick up |
-| S or keypad 2 | Left stick down |
-| A or keypad 4 | Left stick left |
-| D or keypad 6 | Left stick right |
-| I | Right stick up |
-| K | Right stick down |
-| J | Right stick left |
-| L | Right stick right |
-
-As binding text (`xbox_InputMap_BindingsFormat`), the same map is
-`dpad_up = up`, `start = enter`, `back = backspace`, `left_thumb = shift`,
-`right_thumb = ctrl`, `a = Z` ... `white = Q`, `left_trigger = 1`,
-`left_stick_up = W, Numpad8` and so on: a port that lets the player rebind
-starts from that.
-
 ## Controller profiles (`RECOMP_HID`, Windows)
 
 XInput only sees XInput pads. `RECOMP_HID` adds readers for other
@@ -282,6 +216,72 @@ are not mapped.
 The reader logs `[HID] vendor path`, `[HID] vendor opened`, the first raw
 reports, and a `[HID] vendor state (triton)` line whenever a button or
 trigger changes.
+
+## Keyboard → Xbox mapping
+
+With `RECOMP_KEYBOARD=1` the keyboard is a pad on port 0, merged on top of a
+controller there: a real pad keeps working and the keys only add. One map in
+`keyboard.c` serves every host: the Win32 framebuffer window records Windows
+virtual-key codes, and the SDL window on macOS and Linux turns SDL keycodes
+into the same codes (`keyboard_sdl.c`). `tests/input_keyboard` checks every
+row against an independent copy of this table.
+
+The map is resolved by the mapping rules below (`input_map.c`), as the
+bindings `xbox_InputKeyboardBindings` builds from it, so a named binding and
+the map read the same table. The pad is the same as before the map used them:
+`tests/input_keyboard_map` compares it, byte for byte, with a frozen copy of
+v0.14.0's resolver.
+
+- Keys are read only while the game's window has the focus. Losing the
+  focus (and on SDL, hiding or minimising the window) releases every key.
+- Letters follow the keyboard layout (the key labelled Z), not the physical
+  position. Auto-repeat is ignored, and on macOS Cmd+key is left to the
+  system (Cmd going down releases the held keys).
+- Face buttons, shoulders and triggers read 255 held, 0 released; stick keys
+  give full deflection, and opposite keys cancel.
+- Every key a binding can name is recorded, not only the map's (Space,
+  F-keys, the keypad, punctuation, Alt), and so are the mouse buttons the
+  window receives. A left or right Shift, Ctrl or Alt is recorded both as
+  its side's code (`VK_LSHIFT` ...) and as the either-side one (`VK_SHIFT`
+  ...), which, as before, goes up when either side does. None of these
+  extra keys is in the map, so the pad does not change.
+- `RECOMP_KEY_TRACE=1` logs the first 40 key-downs as `[KEY] down vk=0x..`.
+- `xbox_FramebufferKeyPresses(vk)` counts a key's presses since the last
+  call (auto-repeat not included) and resets the count: a port's hotkeys,
+  polled once a frame, still see a tap shorter than a frame.
+
+| Key | Guest control |
+|---|---|
+| Up arrow | D-pad up |
+| Down arrow | D-pad down |
+| Left arrow | D-pad left |
+| Right arrow | D-pad right |
+| Enter | START |
+| Backspace | BACK |
+| Shift | Left stick click |
+| Ctrl | Right stick click |
+| Z | A |
+| X | B |
+| C | X |
+| V | Y |
+| Q | White |
+| E | Black |
+| 1 | Left trigger |
+| 3 | Right trigger |
+| W or keypad 8 | Left stick up |
+| S or keypad 2 | Left stick down |
+| A or keypad 4 | Left stick left |
+| D or keypad 6 | Left stick right |
+| I | Right stick up |
+| K | Right stick down |
+| J | Right stick left |
+| L | Right stick right |
+
+As binding text (`xbox_InputMap_BindingsFormat`), the same map is
+`dpad_up = up`, `start = enter`, `back = backspace`, `left_thumb = shift`,
+`right_thumb = ctrl`, `a = Z` ... `white = Q`, `left_trigger = 1`,
+`left_stick_up = W, Numpad8` and so on: a port that lets the player rebind
+starts from that.
 
 ## Bindings, remapping and deadzones
 
