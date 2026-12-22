@@ -8,7 +8,9 @@
  *     everywhere and the compare LESS (r < depth: lit): black on the left,
  *     where the caster is nearer, white on the right, where the clear is;
  *   - with a linear filter, the pixel on the edge passes half;
- *   - a depth texture the rasteriser did not draw is read from guest memory.
+ *   - a depth texture the rasteriser did not draw is read from guest memory;
+ *   - so are swizzled ones, D24S8 and D16, whose size is in the format word and
+ *     whose coordinates run from 0 to 1.
  *
  * The rasteriser keeps its depth buffers on the host, so before this the
  * stage had no format to read and sampled white: every light lit everything. */
@@ -128,6 +130,49 @@ static void copy_depths(void)
     m(0x028C, 0x20u << 8);                         /* final alpha: 1 again */
 }
 
+/* Texel (x, y) of a swizzled 16x16 texture: y and x bits in turn, x lowest. */
+static uint32_t morton(uint32_t x, uint32_t y)
+{
+    uint32_t i, at = 0;
+    for (i = 0; i < 4; i++)
+        at |= ((x >> i) & 1u) << (2 * i) | ((y >> i) & 1u) << (2 * i + 1);
+    return at;
+}
+
+/* The light pass over a swizzled 16x16 depth texture `fmt` (no pitch, no
+ * IMAGE_RECT); each pixel is lit where 2000 < the depth there. */
+static void swizzled(uint32_t tex_at, uint32_t fmt, const char *what, int near_right)
+{
+    int x, y, bad = 0;
+
+    memset(s_mem + COLOR_AT, 0x80, 4u * W * H);
+    m(0x1B10, 0);                                  /* CONTROL1: no pitch */
+    m(0x1B1C, (3u << 16) | 5u);                    /* IMAGE_RECT: of another texture */
+    m(0x1B00, tex_at);
+    m(0x1B04, (fmt << 8) | (1u << 16) | (4u << 20) | (4u << 24));  /* log2 16 x 16 */
+    m(0x1B14, (1u << 24) | (1u << 16));            /* nearest */
+    m(0x1744, TC_AT);
+    {
+        static const float c[6][2] = { {0, 0}, {W, 0}, {W, H}, {0, 0}, {W, H}, {0, H} };
+        uint32_t i;
+        for (i = 0; i < 6; i++) {
+            float p[3] = { c[i][0], c[i][1], 0 };
+            float t[3] = { c[i][0] / W, c[i][1] / H, 2000.0f };
+            memcpy(s_mem + POS_AT + 12u * i, p, 12);
+            memcpy(s_mem + TC_AT + 12u * i, t, 12);
+        }
+        m(0x17FC, 5); m(0x1810, 5u << 24); m(0x17FC, 0);
+    }
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++) {
+            /* In memory the near texels are a triangle: x and y are told apart. */
+            int lit = near_right ? !(x >= W / 2 && y < x) : x >= W / 2;
+            if (gray(x, y) != (lit ? 255 : 0) && !bad++)
+                printf("FAIL: %s (%d,%d) is %d, want %d\n", what, x, y, gray(x, y), lit ? 255 : 0);
+        }
+    s_fail += bad != 0;
+}
+
 int main(void)
 {
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -209,6 +254,18 @@ int main(void)
     for (x = 0; x < W; x++)                        /* a texel is a word */
         CHECK(gray((int)x, 8) == (x < W / 2 ? 255 : 0), "memory (%u,8) is %d, want %d",
               x, gray((int)x, 8), x < W / 2 ? 255 : 0);
+
+    /* The buffer the rasteriser drew and words in memory, both swizzled. */
+    swizzled(ZETA_AT, 0x2A, "swizzled D24S8, a depth buffer", 0);
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++) {
+            uint32_t d = x >= W / 2 && y < x ? 1000u : 0xFFFFu, word = (d << 8) | 0x55u;
+            uint16_t d16 = (uint16_t)d;
+            memcpy(s_mem + TEX_AT + 4u * morton(x, y), &word, 4);
+            memcpy(s_mem + COPY_AT + 2u * morton(x, y), &d16, 2);
+        }
+    swizzled(TEX_AT, 0x2A, "swizzled D24S8, memory", 1);
+    swizzled(COPY_AT, 0x2C, "swizzled D16, memory", 1);
 
     if (!s_fail)
         printf("nv2a shadow map: ok\n");

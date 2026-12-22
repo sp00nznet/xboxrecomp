@@ -402,10 +402,18 @@ static uint8_t  s_tex_set[(NV_TEX_LAST - NV_TEX_FIRST) / 4 + 1];
 /* Formats whose dimensions come from the format word and whose coordinates
  * arrive normalised, rather than from a pitch and SET_TEXTURE_IMAGE_RECT with
  * coordinates in texels. Swizzled and block-compressed are both in this group,
- * and every place that used to test only for swizzled needs the pair. */
+ * and every place that used to test only for swizzled needs the pair. So are
+ * the swizzled depth textures (D24S8, F24S8, D16, F16), which
+ * d3d8_format_is_swizzled() leaves out: it answers for D3D8's depth surfaces. */
+static int tex_swizzled_depth(uint32_t fmt)
+{
+    return fmt >= 0x2A && fmt <= 0x2D;
+}
+
 static int tex_size_from_format(uint32_t fmt)
 {
-    return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+    return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt)
+        || tex_swizzled_depth(fmt);
 }
 
 static void tex_update_valid(Texture *t)
@@ -2651,7 +2659,7 @@ static float depth_texel(const Texture *t, int32_t u, int32_t v, uint32_t bits)
         float z;
         if (zbuf_read(t->offset, x, y, &z, &zbits))
             return z;
-        if (d3d8_format_is_swizzled(t->color))
+        if (tex_swizzled_depth(t->color))
             memcpy(&word, mem + t->offset
                    + (size_t)swizzle_offset(x, y, t->width, t->height) * bpp, bpp);
         else
