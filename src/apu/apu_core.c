@@ -399,7 +399,7 @@ uint64_t mcpx_apu_read(void *opaque, hwaddr addr, unsigned int size)
          * advanced by the frame thread while the sequencer runs. It used to
          * return the host clock divided by 100, which advances far too fast
          * and in the wrong units for a title comparing it against SSL. */
-        r = d->sample_count;
+        r = (uint32_t)d->sample_count;
         break;
     default:
         if (addr < 0x20000) {
@@ -431,6 +431,7 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
          * the title writes (0, so far, always) becomes the new start. */
         qatomic_set(&d->regs[addr], (uint32_t)val);
         d->sample_count = val;
+        d->ssl_phase = 0;
         break;
     case NV_PAPU_ISTS:
         qatomic_and(&d->regs[NV_PAPU_ISTS], ~(uint32_t)val);
@@ -1310,6 +1311,38 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
     g->full0 = d->pace_full_asks;
 }
 
+/* The SSL tick: the sequencer's periodic sample-limit interrupt, run once
+ * per frame by the frame thread.
+ *
+ * DirectSound (Black, XDK 5849) resets XGSCNT to 0, programs SSL
+ * (0x800 = 2048 samples) and enables ISTS bit 3 in IEN. Its service
+ * routine -- dispatched on that bit, kicking the GP doorbell and
+ * reposting front-end commands -- is what lets the rest of
+ * DirectSound initialisation finish. Without the tick the title
+ * re-runs the sequencer setup forever and never gets past audio.
+ *
+ * The tick keeps its own phase. It used to subtract SSL from the
+ * sample counter itself, so XGSCNT read back 0..2047 for ever. XACT
+ * reads XGSCNT as a free-running clock and counts a value below its
+ * last read as no time passed. With the counter falling back every
+ * 43 ms its clock barely moved, and Forza Motorsport's streamed music
+ * stopped after its first packets. */
+void mcpx_apu_seq_tick(MCPXAPUState *d)
+{
+    uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
+    uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
+    d->sample_count += NUM_SAMPLES_PER_FRAME;
+    d->ssl_phase += NUM_SAMPLES_PER_FRAME;
+    if (ssl
+            && d->ssl_phase >= ssl
+            && (sectl & NV_PAPU_SECTL_XCNTMODE)
+                   != NV_PAPU_SECTL_XCNTMODE_OFF) {
+        d->ssl_phase -= ssl;
+        qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_SSLINTSTS);
+        d->set_irq = true;
+    }
+}
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
@@ -1401,27 +1434,7 @@ static void *mcpx_apu_frame_thread(void *arg)
                 mcpx_apu_pace_rendered(d);
         }
 
-        /* The SSL tick: the sequencer's periodic sample-limit interrupt.
-         *
-         * DirectSound (Black, XDK 5849) resets XGSCNT to 0, programs SSL
-         * (0x800 = 2048 samples) and enables ISTS bit 3 in IEN. Its service
-         * routine -- dispatched on that bit, kicking the GP doorbell and
-         * reposting front-end commands -- is what lets the rest of
-         * DirectSound initialisation finish. Without the tick the title
-         * re-runs the sequencer setup forever and never gets past audio. */
-        {
-            uint32_t sectl = qatomic_read(&d->regs[NV_PAPU_SECTL]);
-            uint32_t ssl = qatomic_read(&d->regs[NV_PAPU_SSL]);
-            d->sample_count += NUM_SAMPLES_PER_FRAME;
-            if (ssl
-                    && d->sample_count >= ssl
-                    && (sectl & NV_PAPU_SECTL_XCNTMODE)
-                           != NV_PAPU_SECTL_XCNTMODE_OFF) {
-                d->sample_count -= ssl;
-                qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_SSLINTSTS);
-                d->set_irq = true;
-            }
-        }
+        mcpx_apu_seq_tick(d);
 
         /* What xemu's frame thread does after each frame: turn a pending
          * notification (set by the voice processor or a trapped method) into

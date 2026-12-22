@@ -492,8 +492,12 @@ struct MCPXAPUState {
     uint32_t regs[0x20000];
 
     /* The sequencer's sample counter (what XGSCNT reads back). Resets when
-     * the title writes XGSCNT; advances 48 kHz while the sequencer runs. */
+     * the title writes XGSCNT; advances 48 kHz while the sequencer runs and
+     * wraps only at 32 bits. */
     uint64_t sample_count;
+    /* Samples since the last SSL tick: the tick's own phase, kept apart so
+     * the periodic interrupt never pulls XGSCNT back. */
+    uint32_t ssl_phase;
 
     int ep_frame_div;
     int sleep_acc_us;
@@ -538,6 +542,9 @@ struct MCPXAPUState {
 /* ============================================================
  * Forward declarations for APU sub-module functions
  * ============================================================ */
+
+/* Sequencer: one frame of the sample counter and the SSL tick (apu_core.c) */
+void mcpx_apu_seq_tick(MCPXAPUState *d);
 
 /* VP functions */
 void mcpx_apu_vp_init(MCPXAPUState *d);
