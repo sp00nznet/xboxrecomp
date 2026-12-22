@@ -3,9 +3,9 @@
  *
  * ReadFileEx hands NtReadFile an APC routine. On hardware it runs in the
  * thread's next alertable wait, which then returns STATUS_USER_APC. The
- * runtime runs it inline by default; xbox_SetDeferredIoApc(1), or
- * RECOMP_IO_APC_DEFER=1 without a code change, gives the hardware
- * behaviour, which Fallout: Brotherhood of Steel's streamer needs.
+ * runtime runs it inline by default; xbox_SetDeferredIoApc(1) gives the
+ * hardware behaviour, which Fallout: Brotherhood of Steel's streamer needs.
+ * RECOMP_IO_APC_DEFER=1 does the same without a code change.
  *
  * Both paths are driven the way a title drives them: through the thunk
  * table, with a buffer standing in for guest memory, as tests/kernel_bridge
