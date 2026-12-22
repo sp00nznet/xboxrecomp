@@ -337,8 +337,8 @@ def build_values(
         "APP": app,
         "TITLE_ID": parse_title_id(title_id),
         "CLI_PIN": pin_lines(cli_tag, cli_commit),
-        "CLI_URL": cli_url,
-        "TOOLKIT_URL": toolkit_url,
+        "CLI_URL": json.dumps(cli_url)[1:-1],
+        "TOOLKIT_URL": json.dumps(toolkit_url)[1:-1],   # may be a Windows path
         "TOOLKIT_PIN": pin_lines(toolkit_tag, toolkit_commit, toolkit_branch),
         "LLVM_MINGW": llvm_mingw,
         "SHA256": "[%s]" % ", ".join('"%s"' % h for h in sha256),
