@@ -2,8 +2,8 @@
  * A read-only open shares everything on the host: a title may reopen a file
  * it is still reading with no sharing at all, which the console allows and
  * Windows refuses (STATUS_SHARING_VIOLATION) unless the runtime widens the
- * reader's share mode. Driven through the thunk table like
- * tests/kernel_skip_movies, against a host folder standing in for the disc.
+ * reader's share mode. Driven through the thunk table, against a host folder
+ * standing in for the disc.
  *
  * Windows is where share modes are checked. The POSIX shims check none, so
  * there the opens succeed either way and the test only proves nothing broke.
