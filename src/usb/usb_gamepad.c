@@ -556,6 +556,28 @@ static void pad_script_apply(int pad, uint8_t *out)
     }
 }
 
+/* The last report built for each pad, and when (0: never). */
+static uint8_t s_last_report[USB_GAMEPAD_MAX][20];
+static volatile unsigned long s_last_report_ms[USB_GAMEPAD_MAX];
+
+static int report_built(int pad, const uint8_t *out)
+{
+    unsigned long now = (unsigned long)GetTickCount();
+    memcpy(s_last_report[pad & 3], out, 20);
+    s_last_report_ms[pad & 3] = now ? now : 1;
+    return 20;
+}
+
+int usb_gamepad_last_report(int pad, uint8_t *out, unsigned long max_age_ms)
+{
+    unsigned long at = s_last_report_ms[pad & 3];
+
+    if (!at || (unsigned long)GetTickCount() - at > max_age_ms)
+        return 0;
+    memcpy(out, s_last_report[pad & 3], 20);
+    return 1;
+}
+
 /* Pad movies (pad_movie.h): recorded input keyed by the title's own frame
  * count, for scenario tests.
  *
@@ -801,28 +823,6 @@ static void pad_movie_apply(int pad, uint8_t *out)
         report_to_movie(out, &in);
         pad_movie_rec_input(&s_rec, frame, pad, &in);
     }
-}
-
-/* The last report built for each pad, and when (0: never). */
-static uint8_t s_last_report[USB_GAMEPAD_MAX][20];
-static volatile unsigned long s_last_report_ms[USB_GAMEPAD_MAX];
-
-static int report_built(int pad, const uint8_t *out)
-{
-    unsigned long now = (unsigned long)GetTickCount();
-    memcpy(s_last_report[pad & 3], out, 20);
-    s_last_report_ms[pad & 3] = now ? now : 1;
-    return 20;
-}
-
-int usb_gamepad_last_report(int pad, uint8_t *out, unsigned long max_age_ms)
-{
-    unsigned long at = s_last_report_ms[pad & 3];
-
-    if (!at || (unsigned long)GetTickCount() - at > max_age_ms)
-        return 0;
-    memcpy(out, s_last_report[pad & 3], 20);
-    return 1;
 }
 
 int usb_gamepad_report(int pad, uint8_t *out, int max)

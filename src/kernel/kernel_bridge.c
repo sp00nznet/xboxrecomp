@@ -4259,9 +4259,9 @@ static int bridge_is_cdrom_device(const char *path)
  * screen. A bring-up switch, off unless set: the movies are the title's own
  * output. The value may instead list the extensions, e.g. ".xmv,.bik".
  *
- * =hold is for playing: a movie the title gives no way past (a tutorial
- * before a race) ends when the player holds A. Its reads then return end of
- * file, which is how the player sees any movie end. */
+ * =hold is for playing: a movie the title gives no way past ends
+ * when the player holds A. Its reads then return end of file, which is how the
+ * player sees any movie end. */
 static RECOMP_TLS int g_movie_skipped;   /* this open was a skipped movie */
 static int         g_movie_mode = -1;
 static const char *g_movie_exts;
