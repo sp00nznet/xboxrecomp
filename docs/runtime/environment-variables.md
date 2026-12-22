@@ -92,6 +92,7 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 | `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). | `xbox_memory_layout.c` |
 | `RECOMP_PB_EXEC_VERBOSE` | off | Per-batch trace. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_UNHANDLED_ALL` | top 10 | Lists every method the executor does not model, not only the top ten. | `nv2a_pb_exec.c` |
+| `RECOMP_DEVICE_RESTART=1` | off | Starts the pushbuffer over when the title makes another graphics device, instead of running the last device's commands again. For a title that hangs after the log says `the title made another graphics device`. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
 | `RECOMP_VBLANK[=paced]` | no vblanks | Raises vblanks: a ~50 Hz tick, or `paced` for the 60 Hz schedule. `0` or empty is off. | `kernel_bridge.c` |
 | `RECOMP_FLIP_PACING[=edge]` | off | Holds each flip to the vblank count. | `nv2a_pb_exec.c` |
 | `RECOMP_PGRAPH_TRAP=1` | off | Traps D3D's software methods (a `NO_OPERATION` with a value) to the title's own graphics interrupt handler, as the GPU does, and holds the pushbuffer until the handler acknowledges (100 ms at most). D3D8 3925 flips this way, so its `Present` never returns without it. Windows only. | `nv2a_pb_exec.c`, `xbox_memory_layout.c`, `kernel_bridge.c` |

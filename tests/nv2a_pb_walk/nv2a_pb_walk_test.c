@@ -72,6 +72,8 @@ void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
 
 void nv2a_pb_resync(uint32_t get_phys);
 void nv2a_pb_scan(uint32_t put_phys);
+int nv2a_pb_ring_restart(uint32_t put_phys);
+int nv2a_pb_device_restart(uint32_t put_phys, uint32_t last_put_phys);
 
 static int s_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
@@ -97,12 +99,19 @@ static void title_sets_get(uint32_t get)
     nv2a_pb_resync(get);
 }
 
-int main(void)
+/* The switch is read once per process, so the off case is a second run, with
+ * an argument. */
+int main(int argc, char **argv)
 {
+    const int restart_on = argc < 2;
+
+    (void)argv;
 #ifdef _WIN32
+    _putenv_s("RECOMP_DEVICE_RESTART", restart_on ? "1" : "0");
     _putenv_s("RECOMP_PB_EXEC", "1");
     _putenv_s("RECOMP_PB_WALK", "dma");
 #else
+    setenv("RECOMP_DEVICE_RESTART", restart_on ? "1" : "0", 1);
     setenv("RECOMP_PB_EXEC", "1", 1);
     setenv("RECOMP_PB_WALK", "dma", 1);
 #endif
@@ -234,6 +243,48 @@ int main(void)
         nv2a_pb_scan(0xC1C);                               /* and a header after it */
         CHECK(s_n == n0 + 5);
         expect(n0 + 4, 0x0700, 71);
+    }
+
+    /* A second device: D3D leaves a JUMP to the new ring at physical 0, kicks
+     * PUT to its first word, and writes over the JUMP once GET is there. With
+     * RECOMP_DEVICE_RESTART=1 the poll thread walks from 0 and arrives without
+     * touching the old ring; without it, what the old ring still holds past
+     * the last PUT runs again. */
+    {
+        int n0;
+
+        put(0, 0);
+        title_sets_get(0x1000);
+        put(0x1000, hdr(1, 0, 0x0720)); put(0x1004, 71);   /* the first ring */
+        put(0x1008, hdr(1, 0, 0x0728)); put(0x100C, 73);   /* its last lap */
+        put(0x1010, 0x2000u | 1u);
+        nv2a_pb_scan(0x1008);
+        n0 = s_n;
+
+        CHECK(!nv2a_pb_ring_restart(0));                   /* no kick yet */
+        CHECK(!nv2a_pb_ring_restart(0x2000));              /* no JUMP yet */
+        CHECK(!nv2a_pb_device_restart(0x2000, 0x1008));
+        put(0, 0x2000u | 1u);
+        CHECK(!nv2a_pb_ring_restart(0x1000));              /* another PUT */
+        CHECK(nv2a_pb_ring_restart(0x2000));
+        CHECK(nv2a_pb_ring_restart(0x80002000u));          /* the same address */
+        CHECK(!nv2a_pb_device_restart(0x2000, 0));         /* the first device */
+        CHECK(nv2a_pb_device_restart(0x2000, 0x1008) == restart_on);
+        if (nv2a_pb_device_restart(0x2000, 0x1008))
+            title_sets_get(0);
+        nv2a_pb_scan(0x2000);
+        CHECK(s_n == n0 + !restart_on);
+        if (!restart_on)
+            expect(n0++, 0x0728, 73);
+        CHECK(s_get_reg == 0x2000);
+
+        put(0, 0xDEADBEEFu);                               /* over the JUMP */
+        CHECK(!nv2a_pb_ring_restart(0x2000));
+        CHECK(!nv2a_pb_device_restart(0x2000, 0x1008));
+        put(0x2000, hdr(1, 0, 0x0724)); put(0x2004, 72);   /* the new ring */
+        nv2a_pb_scan(0x2008);
+        CHECK(s_n == n0 + 1);
+        expect(n0, 0x0724, 72);
     }
 
     /* A CALL inside a CALL is an error on the hardware, and the walk stops at

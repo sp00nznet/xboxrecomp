@@ -623,6 +623,48 @@ static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
     return 0;
 }
 
+/* Whether this PUT is the first one of a new ring.
+ *
+ * XDK D3D starts a pushbuffer the same way every time it makes a device. It
+ * leaves a JUMP to the new ring at physical 0, kicks PUT to the ring's first
+ * word, waits for GET to arrive there, and then writes 0xDEADBEEF over the
+ * JUMP. So while word 0 is a JUMP to PUT, the GPU is to start again from 0;
+ * what lies between the last PUT and this one belongs to the previous device,
+ * and has run already. */
+int nv2a_pb_ring_restart(uint32_t put_phys)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+
+    put_phys &= PB_PHYS_MASK;
+    return put_phys
+        && *(const volatile uint32_t *)(mem + 0x80000000u) == (put_phys | 1u);
+}
+
+/* RECOMP_DEVICE_RESTART=1: whether the poll thread is to start over from 0
+ * for this PUT, because the title has made another device. Off, it carries on
+ * from the last PUT, and says once that the title is one the switch is for. */
+int nv2a_pb_device_restart(uint32_t put_phys, uint32_t last_put_phys)
+{
+    static int on = -1, told;
+
+    if (!pb_walk_enabled() || !last_put_phys || !nv2a_pb_ring_restart(put_phys))
+        return 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_DEVICE_RESTART");
+        on = e && *e && strcmp(e, "0") != 0;
+    }
+    if (on || !told) {
+        told = 1;
+        fprintf(stderr, "  [PB] the title made another graphics device (ring at"
+                        " 0x%08X, last PUT 0x%08X): %s\n",
+                put_phys, last_put_phys,
+                on ? "starting over"
+                   : "if it hangs from here, set RECOMP_DEVICE_RESTART=1");
+        fflush(stderr);
+    }
+    return on;
+}
+
 /* PUT came back below where it was: the ring wrapped. The title left a JUMP
  * to the ring's start where it stopped writing, so walk up to that JUMP and
  * carry on from its target to PUT, as the GPU does. Returns 0, having run

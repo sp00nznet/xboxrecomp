@@ -1790,6 +1790,17 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             static uint32_t get_written = 0xFFFFFFFFu;  /* GET as we last left it */
             DWORD now_ms = GetTickCount();
             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+            extern int nv2a_pb_device_restart(uint32_t, uint32_t);
+            int restart = !flip_held && put != last_put
+                          && nv2a_pb_device_restart(put, last_put);
+            if (restart) {
+                /* RECOMP_DEVICE_RESTART: a title that makes a second device
+                 * starts a second ring. Going on from the first ring's PUT
+                 * would run the first device's commands again, and D3D would
+                 * count their flips against the new device. */
+                last_put = 0;
+                *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET) = 0;
+            }
             if (!flip_held
                     && (put != last_put || (now_ms - last_put_ms) > 2000)) {
                 /* Survey the segment the title just submitted, once. */
@@ -1838,7 +1849,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                          * taken to start at the lowest PUT seen. */
                         static uint32_t put_lo;
                         extern int nv2a_pb_scan_wrap(uint32_t, uint32_t);
-                        if (!put_lo || put < put_lo) put_lo = put;
+                        if (!put_lo || put < put_lo || restart) put_lo = put;
                         if (last_put && put > last_put) {
                             nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
                                                  XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));

@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(device_restart_test C)
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(device_restart_test test_main.c)
+target_include_directories(device_restart_test PRIVATE ../../src/kernel)
+target_link_libraries(device_restart_test PRIVATE xboxrecomp)
+enable_testing()
+
+set(XBE ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/conformance/test.xbe)
+# One process per mode: the switches are read once and cached.
+foreach(walk scan dma)
+    add_test(NAME device_restart_${walk}_on COMMAND device_restart_test ${walk} on ${XBE})
+    add_test(NAME device_restart_${walk}_off COMMAND device_restart_test ${walk} off ${XBE})
+endforeach()
