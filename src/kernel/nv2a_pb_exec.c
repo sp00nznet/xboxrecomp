@@ -1689,6 +1689,100 @@ static uint32_t aniso_taps(const float a[2], const float b[2], const float c[2],
     return aniso_footprint(gx, gy, max_taps, start, step);
 }
 
+/* The host's depth and stencil buffers, see s_zbufs. */
+#define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
+#define NV_ZBUF_H 1024
+
+/* The stencil test and its three operations. They run after the alpha test:
+ * a pixel that is cut away leaves the stencil alone, whatever its depth. */
+#define NV_STENCIL_KEEP 0x1E00u
+typedef struct {
+    uint32_t func, ref, func_mask, write_mask;
+    uint32_t op[3];                  /* by XF_PASSES, XF_ZFAIL, XF_SFAIL */
+} StencilState;
+enum { XF_PASSES, XF_ZFAIL, XF_SFAIL };
+
+static float *zbuf_current(uint8_t **stencil);
+
+/* The bound surface's stencil bytes and the test's registers, or NULL with
+ * SET_STENCIL_TEST_ENABLE off; a Z16 surface has no stencil. */
+static uint8_t *stencil_begin(StencilState *st)
+{
+    uint8_t *s;
+
+    if (!(s_reg[0x032C / 4] & 1) || ((s_gpu.format >> 4) & 0xF) == 1 || !zbuf_current(&s))
+        return NULL;
+    st->func = s_reg[0x0364 / 4];                    /* SET_STENCIL_FUNC */
+    st->ref = s_reg[0x0368 / 4] & 0xFF;              /* SET_STENCIL_FUNC_REF */
+    st->func_mask = s_reg[0x036C / 4] & 0xFF;        /* SET_STENCIL_FUNC_MASK */
+    st->write_mask = s_reg[0x0360 / 4] & 0xFF;       /* SET_STENCIL_MASK */
+    st->op[XF_SFAIL] = s_reg[0x0370 / 4];            /* SET_STENCIL_OP_FAIL */
+    st->op[XF_ZFAIL] = s_reg[0x0374 / 4];            /* SET_STENCIL_OP_ZFAIL */
+    st->op[XF_PASSES] = s_reg[0x0378 / 4];           /* SET_STENCIL_OP_ZPASS */
+    return s;
+}
+
+static int stencil_pass(const StencilState *st, uint8_t stored)
+{
+    uint32_t r = st->ref & st->func_mask, v = stored & st->func_mask;
+
+    switch (st->func) {
+    case 0x200: return 0;                         /* NEVER    */
+    case 0x201: return r <  v;                    /* LESS     */
+    case 0x202: return r == v;                    /* EQUAL    */
+    case 0x203: return r <= v;                    /* LEQUAL   */
+    case 0x204: return r >  v;                    /* GREATER  */
+    case 0x205: return r != v;                    /* NOTEQUAL */
+    case 0x206: return r >= v;                    /* GEQUAL   */
+    default:    return 1;                         /* ALWAYS   */
+    }
+}
+
+static uint8_t stencil_result(const StencilState *st, int fate, uint8_t old)
+{
+    uint32_t v = old;
+
+    switch (st->op[fate]) {
+    case 0:      v = 0; break;                    /* ZERO      */
+    case 0x1E01: v = st->ref; break;              /* REPLACE   */
+    case 0x1E02: v += v < 0xFF; break;            /* INCR      */
+    case 0x1E03: v -= v > 0; break;               /* DECR      */
+    case 0x150A: v = ~v; break;                   /* INVERT    */
+    case 0x8507: v++; break;                      /* INCR_WRAP */
+    case 0x8508: v--; break;                      /* DECR_WRAP */
+    default:     break;                           /* KEEP      */
+    }
+    return (uint8_t)((old & ~st->write_mask) | (v & st->write_mask));
+}
+
+/* Is p to q a top or left edge of a triangle with this signed area? */
+static int xf_top_left(const float *p, const float *q, float area)
+{
+    float dx = q[0] - p[0], dy = q[1] - p[1];
+
+    if (area < 0.0f) {
+        dx = -dx;
+        dy = -dy;
+    }
+    return dy < 0.0f || (dy == 0.0f && dx > 0.0f);
+}
+
+/* The three edges of (a, b, c), in the order of the edge functions w0..w2. A
+ * pixel on an edge two triangles share is drawn by both, which a stencil that
+ * counts must not see: there it belongs to the one whose top or left edge it
+ * is. */
+static void xf_own_edges(const float *a, const float *b, const float *c, float area, int own[3])
+{
+    own[0] = xf_top_left(a, b, area);
+    own[1] = xf_top_left(b, c, area);
+    own[2] = xf_top_left(c, a, area);
+}
+
+static int xf_not_owned(const int own[3], float w0, float w1, float w2)
+{
+    return (w0 == 0 && !own[0]) || (w1 == 0 && !own[1]) || (w2 == 0 && !own[2]);
+}
+
 /* Half-space fill. Barycentric edge functions rather than scanline slopes:
  * the same test decides both windings, so a title that emits clockwise
  * triangles does not silently render nothing. */
@@ -1704,6 +1798,9 @@ static void raster_triangle(const float a[2], const float b[2],
     int bilinear = 0, aniso = 0;
     uint32_t taps = 1;
     float tap_start[2] = {0.0f, 0.0f}, tap_step[2] = {0.0f, 0.0f};
+    StencilState st;
+    uint8_t *sb;
+    int own[3];
 
     if (bpp != 4 && bpp != 2)
         return;
@@ -1733,6 +1830,11 @@ static void raster_triangle(const float a[2], const float b[2],
     if (miny < (int)s_gpu.clip_y) miny = (int)s_gpu.clip_y;
     if (maxx > (int)(s_gpu.clip_x + s_gpu.clip_w)) maxx = (int)(s_gpu.clip_x + s_gpu.clip_w);
     if (maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
+    if ((sb = stencil_begin(&st)) != NULL) {
+        xf_own_edges(a, b, c, area, own);
+        if (maxx > NV_ZBUF_W) maxx = NV_ZBUF_W;
+        if (maxy > NV_ZBUF_H) maxy = NV_ZBUF_H;
+    }
     if (minx >= maxx || miny >= maxy) {
         s_gpu.tris_skipped_offscreen++;
         return;
@@ -1747,6 +1849,17 @@ static void raster_triangle(const float a[2], const float b[2],
             if (!((w0 >= 0 && w1 >= 0 && w2 >= 0)
                || (w0 <= 0 && w1 <= 0 && w2 <= 0)))
                 continue;
+            if (sb) {                      /* this path has no depth or alpha test */
+                uint8_t *sp = &sb[(size_t)y * NV_ZBUF_W + x];
+                int fate;
+
+                if (xf_not_owned(own, w0, w1, w2))
+                    continue;
+                fate = stencil_pass(&st, *sp) ? XF_PASSES : XF_SFAIL;
+                *sp = stencil_result(&st, fate, *sp);
+                if (fate != XF_PASSES)
+                    continue;
+            }
             if (textured) {
                 /* Barycentric, straight from the edge functions already
                  * computed: w1 is the area opposite a, w2 opposite b, w0
@@ -2393,17 +2506,17 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
 
 /* Depth buffers, host-side, one per zeta surface the title uses. The real one
  * lives in guest memory in a tiled format nothing here decodes, and nothing
- * the title does reads it back, so a float buffer per zeta offset is enough. */
-#define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
-#define NV_ZBUF_H 1024
-static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
+ * the title does reads it back, so a float buffer per zeta offset is enough,
+ * and a byte buffer beside it for the stencil. */
+static struct { uint32_t offset, addr, bits; float *z; uint8_t *s; } s_zbufs[4];
 static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
 static int s_zbuf_next;
 
 /* The depth at (x, y) of the depth buffer at `addr` (resolved), and its bits,
  * if the rasteriser has one there: a title reading its depth buffer as a
  * texture reads it here, not in guest memory. */
-static int zbuf_read(uint32_t addr, uint32_t x, uint32_t y, float *z, uint32_t *bits)
+static int zbuf_read(uint32_t addr, uint32_t x, uint32_t y, float *z, uint32_t *bits,
+                     uint8_t *stencil)
 {
     int i;
 
@@ -2413,26 +2526,29 @@ static int zbuf_read(uint32_t addr, uint32_t x, uint32_t y, float *z, uint32_t *
         if (s_zbufs[i].z && s_zbufs[i].addr == addr) {
             *z = s_zbufs[i].z[(size_t)y * NV_ZBUF_W + x];
             *bits = s_zbufs[i].bits;
+            if (stencil)
+                *stencil = s_zbufs[i].s[(size_t)y * NV_ZBUF_W + x];
             return 1;
         }
     return 0;
 }
 
 /* Texel (x, y) of a 32-bit colour texture at `addr` when that is a D24S8
- * depth buffer: the word the hardware keeps, depth in the top 24 bits. The
- * stencil is not kept, so its byte reads 0. */
+ * depth buffer: the word the hardware keeps, depth in the top 24 bits and the
+ * stencil below. */
 static int zbuf_word(uint32_t addr, uint32_t x, uint32_t y, uint32_t *word)
 {
     float z;
     uint32_t bits;
+    uint8_t s;
 
-    if (!zbuf_read(addr, x, y, &z, &bits) || bits != 24)
+    if (!zbuf_read(addr, x, y, &z, &bits, &s) || bits != 24)
         return 0;
     /* Rounded before it is clamped: 16777215 + 0.5 is 16777216 in a float,
      * which shifts out of the word and reads as the nearest depth. */
     z = rintf(z);
     z = z < 0.0f ? 0.0f : (z > 16777215.0f ? 16777215.0f : z);
-    *word = (uint32_t)z << 8;
+    *word = (uint32_t)z << 8 | s;
     return 1;
 }
 
@@ -2444,36 +2560,63 @@ static float zclear_value(void)
                    : (float)(s_gpu.zstencil_clear >> 8);
 }
 
-static float *zbuf_current(int create)
+/* The bound zeta surface's buffers, made on first use; NULL out of memory. */
+static float *zbuf_current(uint8_t **stencil)
 {
     int i;
     size_t k;
 
     for (i = 0; i < 4; i++)
-        if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset)
+        if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset) {
+            *stencil = s_zbufs[i].s;
             return s_zbufs[i].z;
-    if (!create)
-        return NULL;
+        }
     i = s_zbuf_next++ & 3;
-    if (!s_zbufs[i].z)
-        s_zbufs[i].z = (float *)malloc(sizeof(float) * NV_ZBUF_W * NV_ZBUF_H);
-    if (!s_zbufs[i].z)
-        return NULL;
+    if (!s_zbufs[i].z) {
+        float *z = (float *)malloc((sizeof(float) + 1) * NV_ZBUF_W * NV_ZBUF_H);
+        if (!z)
+            return *stencil = NULL, NULL;
+        s_zbufs[i].z = z;
+        s_zbufs[i].s = (uint8_t *)(z + (size_t)NV_ZBUF_W * NV_ZBUF_H);
+    }
+    *stencil = s_zbufs[i].s;
     s_zbufs[i].offset = s_gpu.zeta_offset;
     s_zbufs[i].addr = dma_resolve(s_gpu.zeta_offset);   /* once, not per texel */
     s_zbufs[i].bits = ((s_gpu.format >> 4) & 0xF) == 1 ? 16 : 24;   /* Z16, else Z24S8 */
     for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
         s_zbufs[i].z[k] = 3.4e38f;
+    memset(s_zbufs[i].s, 0, (size_t)NV_ZBUF_W * NV_ZBUF_H);
     return s_zbufs[i].z;
 }
 
 static void zbuf_clear(void)
 {
-    float *z = zbuf_current(1), v = zclear_value();
+    uint8_t *s;
+    float *z = zbuf_current(&s), v = zclear_value();
     size_t k;
     if (z)
         for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
             z[k] = v;
+}
+
+/* The stencil inside the rectangle clear_surface() fills: the clip, or for a
+ * swizzled surface CLEAR_RECT once the title has sent both halves of it. */
+static void stencil_clear(void)
+{
+    uint32_t x0 = s_gpu.clip_x, x1 = s_gpu.clip_x + s_gpu.clip_w;
+    uint32_t y0 = s_gpu.clip_y, y1 = s_gpu.clip_y + s_gpu.clip_h;
+    uint8_t *s;
+
+    if (((s_gpu.format >> 4) & 0xF) == 1 || !zbuf_current(&s))    /* Z16 has none */
+        return;
+    if (((s_gpu.format >> 8) & 0xF) == 2 && (s_gpu.clear_rect_set & 3) == 3) {
+        x0 = s_gpu.clear_rect_h & 0xFFFF; x1 = (s_gpu.clear_rect_h >> 16) + 1;
+        y0 = s_gpu.clear_rect_v & 0xFFFF; y1 = (s_gpu.clear_rect_v >> 16) + 1;
+    }
+    if (x1 > NV_ZBUF_W) x1 = NV_ZBUF_W;
+    if (y1 > NV_ZBUF_H) y1 = NV_ZBUF_H;
+    for (; y0 < y1 && x0 < x1; y0++)
+        memset(s + (size_t)y0 * NV_ZBUF_W + x0, (int)(s_gpu.zstencil_clear & 0xFF), x1 - x0);
 }
 
 static int depth_pass(float z, float stored)
@@ -2649,7 +2792,7 @@ static float depth_texel(const Texture *t, int32_t u, int32_t v, uint32_t bits)
         uint32_t x = wrap_coord((uint32_t)u, t->width, t->addr_u);
         uint32_t y = wrap_coord((uint32_t)v, t->height, t->addr_v), zbits;
         float z;
-        if (zbuf_read(t->offset, x, y, &z, &zbits))
+        if (zbuf_read(t->offset, x, y, &z, &zbits, NULL))
             return z;
         if (d3d8_format_is_swizzled(t->color))
             memcpy(&word, mem + t->offset
@@ -2835,6 +2978,9 @@ typedef struct {
     float zlo, zhi;                  /* the corners' depth range */
     float zmax;                      /* largest depth the zeta format holds */
     float *zb;
+    uint8_t *sb;                     /* stencil; NULL with the test off */
+    StencilState st;
+    int own[3];                      /* w0's, w1's, w2's edge is a top or left one */
     int minx, maxx, miny, maxy, use_rc, textured;
     float zoff;                      /* polygon offset; stays in [0, zmax] */
 } XfTri;
@@ -2893,6 +3039,8 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
             if (!((w0 >= 0 && w1 >= 0 && w2 >= 0)
                || (w0 <= 0 && w1 <= 0 && w2 <= 0)))
                 continue;
+            if (T->sb && xf_not_owned(T->own, w0, w1, w2))
+                continue;
             /* w1 is opposite a, w2 opposite b, w0 opposite c. */
             l0 = w1 * T->inv_area; l1 = w2 * T->inv_area; l2 = w0 * T->inv_area;
             z = l0 * a[2] + l1 * b[2] + l2 * c[2];
@@ -2911,14 +3059,21 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
             }
             {
                 float *zp = T->zb ? &T->zb[(size_t)y * NV_ZBUF_W + x] : NULL;
+                uint8_t *sp = T->sb ? &T->sb[(size_t)y * NV_ZBUF_W + x] : NULL;
                 int shade = (s_gpu.color_mask & 0x01010101u) || s_gpu.alpha_test;
+                int fate = XF_PASSES;
                 /* Depth test, then shade, then alpha test, and only then the
                  * depth write: an alpha-tested texel that is cut away must
-                 * not leave its depth behind (foliage, fences). */
-                if (zp && s_gpu.depth_test && !depth_pass(z, *zp)) {
+                 * not leave its depth behind (foliage, fences). A pixel that
+                 * fails goes on only if it may change the stencil. */
+                if (sp && !stencil_pass(&T->st, *sp)) {
+                    fate = XF_SFAIL;
+                } else if (zp && s_gpu.depth_test && !depth_pass(z, *zp)) {
+                    fate = XF_ZFAIL;
                     cnt->depth_fail++;
-                    continue;
                 }
+                if (fate != XF_PASSES && (!sp || T->st.op[fate] == NV_STENCIL_KEEP))
+                    continue;
                 argb = 0;
                 if (shade) {
                     /* Colours and fog as the texture coordinates: across the
@@ -2996,6 +3151,10 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                             continue;
                     }
                 }
+                if (sp)
+                    *sp = stencil_result(&T->st, fate, *sp);
+                if (fate != XF_PASSES)
+                    continue;
                 if (zp && s_gpu.depth_mask)
                     *zp = z;
                 if (s_gpu.zpass_enable)
@@ -3357,8 +3516,12 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     s_gpu.xf_seeded = 1;
     if (!surface_begin_batch(T.mem))
         return;
-    if (s_gpu.depth_test || s_gpu.depth_mask)
-        T.zb = zbuf_current(1);
+    if ((T.sb = stencil_begin(&T.st)) != NULL)
+        xf_own_edges(a, b, c, area, T.own);
+    if (s_gpu.depth_test || s_gpu.depth_mask) {
+        uint8_t *sb;
+        T.zb = zbuf_current(&sb);
+    }
     if (tex_size_from_format(s_gpu.texs[0].color)) {
         su = (float)s_gpu.texs[0].width;
         sv = (float)s_gpu.texs[0].height;
@@ -4722,6 +4885,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                     s_gpu.clear_color, 10);
+        if (param & 0x02)
+            stencil_clear();
         clear_surface(param);
         if (param & 0x01)                         /* Z */
             zbuf_clear();

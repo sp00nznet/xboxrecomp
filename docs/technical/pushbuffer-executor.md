@@ -184,9 +184,21 @@ had no format to read and sampled white, so every light lit everything.
 A title may also copy its map, reading the depth buffer as a linear 32-bit
 colour texture (`LIN_A8R8G8B8`, `LIN_X8R8G8B8`) and sampling the copy as a
 depth texture later. Read so, a host `D24S8` buffer gives the hardware's word,
-depth in the top 24 bits and 0 for the stencil, which is not kept. Float depths (`F24S8`, `F16`) are not read, and the host buffer holds z, so a
-map drawn into a w-buffer (`SET_CONTROL0`'s `Z_PERSPECTIVE_ENABLE`) holds
-other numbers than the hardware's. `tests/nv2a_shadow_map` checks it.
+depth in the top 24 bits and the stencil below. Float depths (`F24S8`, `F16`)
+are not read, and the host buffer holds z, so a map drawn into a w-buffer
+(`SET_CONTROL0`'s `Z_PERSPECTIVE_ENABLE`) holds other numbers than the hardware's. `tests/nv2a_shadow_map` checks it.
+
+## Stencil on the CPU
+
+The CPU rasteriser keeps a byte of stencil beside each `Z24S8` depth buffer and
+runs the test before the depth test, with the operation for a failed stencil,
+a failed depth or a pass (`SET_STENCIL_OP_FAIL`, `_ZFAIL`, `_ZPASS`) applied
+through `SET_STENCIL_MASK`. The alpha test and a clip-plane stage come first: a
+pixel they cut leaves the stencil alone. While the test is on, a pixel on an edge
+two triangles share is drawn by one of them only (the top-left rule), so that a
+count stays right. `CLEAR_SURFACE` clears the stencil inside the clear's
+rectangle, and the depth of the whole buffer. A `Z16` surface has no stencil.
+`tests/nv2a_stencil` checks all of it.
 
 ## Anti-Aliased Surfaces
 
