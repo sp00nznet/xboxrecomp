@@ -253,6 +253,7 @@ typedef struct {
 
 #define NV_VERTEX_ATTRS 16
 #define NV_MAX_INDICES  65536
+#define NV_FRAME_SURFACES 16   /* surfaces a frame is tracked over (note_drawn) */
 #define NV_MAX_INLINE   65536           /* dwords of INLINE_ARRAY per batch */
 
 /* Texture stage 0, decoded from what the title programmed.
@@ -310,6 +311,12 @@ static struct {
      * biggest surface drawn since the last flip is the one being presented. */
     uint32_t drawn_pitch, drawn_x, drawn_y, drawn_w, drawn_h, drawn_bpp;
     int drawn_stale;      /* set at a flip: the next draw starts a new frame */
+    /* Every surface drawn since the last flip, and the framebuffer the
+     * title's swap named (physical, 0 for none): see present_named(). */
+    struct {
+        uint32_t offset, pitch, x, y, w, h, bpp;
+    } frame_surf[NV_FRAME_SURFACES];
+    uint32_t frame_surfs, swap_phys;
     uint64_t pixels;
     uint32_t pixel_max;   /* brightest value any pixel write carried */
     uint32_t clip_x, clip_w, clip_y, clip_h;       /* real (anti-aliased) pixels */
@@ -623,6 +630,28 @@ static uint32_t surface_bpp(void);
 
 static void note_drawn(void)
 {
+    uint32_t i;
+
+    if (s_gpu.drawn_stale)
+        s_gpu.frame_surfs = 0;
+    for (i = 0; i < s_gpu.frame_surfs; i++)
+        if (s_gpu.frame_surf[i].offset == s_gpu.color_offset)
+            break;
+    if (i < NV_FRAME_SURFACES
+        && (i == s_gpu.frame_surfs
+            || s_gpu.clip_w * s_gpu.clip_h
+               >= s_gpu.frame_surf[i].w * s_gpu.frame_surf[i].h)) {
+        s_gpu.frame_surf[i].offset = s_gpu.color_offset;
+        s_gpu.frame_surf[i].pitch = s_gpu.pitch;
+        s_gpu.frame_surf[i].bpp = surface_bpp();
+        s_gpu.frame_surf[i].x = s_gpu.clip_x;
+        s_gpu.frame_surf[i].y = s_gpu.clip_y;
+        s_gpu.frame_surf[i].w = s_gpu.clip_w;
+        s_gpu.frame_surf[i].h = s_gpu.clip_h;
+        if (i == s_gpu.frame_surfs)
+            s_gpu.frame_surfs++;
+    }
+
     if (!s_gpu.drawn_stale && s_gpu.drawn_offset
         && s_gpu.clip_w * s_gpu.clip_h < s_gpu.drawn_w * s_gpu.drawn_h)
         return;
@@ -632,6 +661,37 @@ static void note_drawn(void)
     s_gpu.drawn_bpp = surface_bpp();
     s_gpu.drawn_x = s_gpu.clip_x; s_gpu.drawn_y = s_gpu.clip_y;
     s_gpu.drawn_w = s_gpu.clip_w; s_gpu.drawn_h = s_gpu.clip_h;
+}
+
+/* At a flip: the frame is the framebuffer the title's swap named, when the
+ * frame drew into it.
+ *
+ * "The biggest surface drawn" (note_drawn) is a guess, and it is wrong for a
+ * title that renders the scene into an anti-aliased or otherwise larger
+ * target and then draws that into its back buffer: the larger one is an
+ * intermediate, without what is added later, and may be cleared again by the
+ * time of the flip -- a black window over a race that was drawn correctly.
+ * A frame that names no framebuffer, or one no batch drew into (a resolve
+ * done by a blit), keeps the guess. */
+static void present_named(void)
+{
+    uint32_t i, phys = s_gpu.swap_phys;
+
+    s_gpu.swap_phys = 0;
+    if (!phys || s_gpu.drawn_stale)
+        return;
+    for (i = 0; i < s_gpu.frame_surfs; i++) {
+        if ((dma_resolve(s_gpu.frame_surf[i].offset) & 0x07FFFFF0u) != phys)
+            continue;
+        s_gpu.drawn_offset = s_gpu.frame_surf[i].offset;
+        s_gpu.drawn_pitch = s_gpu.frame_surf[i].pitch;
+        s_gpu.drawn_bpp = s_gpu.frame_surf[i].bpp;
+        s_gpu.drawn_x = s_gpu.frame_surf[i].x;
+        s_gpu.drawn_y = s_gpu.frame_surf[i].y;
+        s_gpu.drawn_w = s_gpu.frame_surf[i].w;
+        s_gpu.drawn_h = s_gpu.frame_surf[i].h;
+        return;
+    }
 }
 
 static uint32_t surface_bpp(void)
@@ -4799,6 +4859,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * XDK 3925 needs it: its flips are queued by that handler. */
         if (param && xbox_Nv2aPgraphRaise((subch << 16) | method, param))
             xbox_Nv2aPgraphWaitAck(100);
+        if ((param & 0x1Fu) == 1u)      /* the swap: its framebuffer */
+            s_gpu.swap_phys = (param >> 5) & 0x07FFFFF0u;
         if (!nv2a_pb_exec_flip_pacing()) {
             if (!imm_vertex_method(method, param))
                 note_unhandled(method, param);   /* as before the hold */
@@ -4842,6 +4904,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         uint32_t stall_vbl;
         (void)flip_clock(stall_ns, &clock_ok);
         stall_vbl = s_walk_vbl;
+        present_named();
         if (s_ftrace == 2)
             fprintf(stderr, "[FTRACE] FLIP_STALL presenting %08X (color now %08X)%c",
                     s_gpu.drawn_offset, s_gpu.color_offset, 10);
