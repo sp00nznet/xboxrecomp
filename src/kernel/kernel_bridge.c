@@ -1622,7 +1622,14 @@ static void bridge_NtFreeVirtualMemory(void)
     uint32_t size_ptr = STACK_ARG(1);
     uint32_t free_type = STACK_ARG(2);
 
-    if (base_ptr && size_ptr) {
+    /* Both words are read below, before bridge_free_guest_pages() makes the
+     * same check, so a pointer into memory that is not there has to be
+     * answered here: it faulted on the host instead. */
+    if (!bridge_va_mapped(base_ptr, 4) || !bridge_va_mapped(size_ptr, 4)) {
+        g_eax = 0xC0000005u;                    /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    {
         uint32_t vm_base = BRIDGE_MEM32(base_ptr);
         uint32_t vm_size = BRIDGE_MEM32(size_ptr);
         uint32_t vm_status;
@@ -1642,7 +1649,7 @@ static void bridge_NtFreeVirtualMemory(void)
      * VirtualFree, which fails, so none of it ever came back. Under
      * RECOMP_HEAP_RECLAIM a release returns the block to the heap and a
      * decommit zeroes the pages it names, since heap memory stays committed. */
-    if (xbox_HeapReclaimEnabled() && base_ptr && size_ptr) {
+    if (xbox_HeapReclaimEnabled()) {
         uint32_t vm_base = BRIDGE_MEM32(base_ptr);
         uint32_t left = xbox_HeapBlockSize(vm_base);
 
