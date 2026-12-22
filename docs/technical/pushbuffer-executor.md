@@ -45,8 +45,20 @@ ring by writing `DMA_PUT` and `DMA_GET` together) the walker resyncs, and it
 starts at the title's first GET, so device state sent before the first
 kickoff — the depth function, for one — is not lost.
 
+A title can also make a second device, with a ring of its own. D3D starts any
+ring by leaving a `JUMP` to it at physical 0 and kicking `DMA_PUT` to its first
+word. With `RECOMP_DEVICE_RESTART=1` the executor recognises that kick, for this
+walk and for the segment scan, and starts over from 0. Without it the executor
+goes on from the old `DMA_PUT` and can run the first device's commands again. If
+those hold a flip that `RECOMP_PGRAPH_TRAP=1` delivers, D3D counts it against the
+new device, and its next `Present` waits forever. The log says when a title makes
+another device: `[PB] the title made another graphics device`.
+
 `tests/nv2a_pb_walk` checks the walk with a stubbed executor: `CALL` and
-`RETURN`, `JUMP`, non-increasing methods, a resync, and a bad target.
+`RETURN`, `JUMP`, non-increasing methods, a resync, a second ring, and a bad
+target.
+`tests/device_restart` starts second rings against the real poll thread, with the
+switch on and off.
 
 ## Answering the Title While It Runs
 
@@ -268,6 +280,7 @@ when it matters rather than adding callbacks.
 | `RECOMP_PB_SCAN` | read-only survey of the pushbuffer; ranks what is not implemented |
 | `RECOMP_PB_EXEC` | execute it |
 | `RECOMP_PB_WALK=dma` | walk the pushbuffer like the DMA engine (JUMPs, wraps, GET per command, the `0x0310` latch) instead of scanning each submitted segment; see [The DMA Walk Is Opt-In](#the-dma-walk-is-opt-in) |
+| `RECOMP_DEVICE_RESTART=1` | start the pushbuffer over when the title makes another graphics device, instead of going on from the last one's commands |
 | `RECOMP_PB_EXEC_VERBOSE` | per-batch trace |
 | `RECOMP_FFP_TRACE` | composite matrix and sample vertices of the first fixed-function batches |
 | `RECOMP_TEX_BILINEAR` | the CPU rasteriser blends the four nearest texels of every textured pixel instead of taking the nearest one, whatever `SET_TEXTURE_FILTER` asked for. All three sampling paths: pixel-position batches, the perspective path and the register-combiner stages. Off by default: nearest texel. No mip levels, so a minified texture is not blurred by level. A GPU back end has its own filtering and is not affected |
