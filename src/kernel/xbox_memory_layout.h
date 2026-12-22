@@ -260,7 +260,7 @@ int xbox_D3dCaughtUpFillEnabled(void);
 
 /* Fill *sem with write_seq only when the executor has consumed everything
  * submitted (GET == PUT), the register pair and write sequence stay unchanged
- * across the confirmation reads, and sem trails write_seq. Returns 1 if it
+ * across the confirmation reads, and sem differs from write_seq. Returns 1 if it
  * wrote the word. For the pushbuffer executor's caught-up fill and its test. */
 int xbox_D3dCaughtUpFill(volatile uint32_t *sem, uint32_t put, uint32_t get,
                          uint32_t write_seq, uint32_t put_after,

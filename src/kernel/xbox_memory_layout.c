@@ -1317,7 +1317,7 @@ uint32_t xbox_Nv2aFenceWordVa(void)
  *
  * With RECOMP_PB_EXEC the executor writes its semaphore releases (0x1D70)
  * into that word, so the wait sees real progress. With the opt-in
- * RECOMP_D3D_CAUGHT_UP_FILL=1 it also fills the word up to +0x2C when the
+ * RECOMP_D3D_CAUGHT_UP_FILL=1 it also sets the word to +0x2C when the
  * executor has consumed everything submitted (GET == PUT), but only when the
  * register pair and write sequence stay unchanged across the confirmation
  * reads. Without RECOMP_PB_EXEC, or with RECOMP_D3D_CAUGHT_UP=1, a fence mirror
