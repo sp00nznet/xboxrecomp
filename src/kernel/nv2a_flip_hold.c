@@ -44,9 +44,12 @@ int xbox_FlipHoldStall(XboxFlipHold *h, uint32_t count, uint64_t now_ns,
     if (h->have_swap) {
         interval = h->swap_interval;
         immediate = h->swap_immediate;
-        /* IMMEDIATE with no interval flips at once. The encoder never
+        /* IMMEDIATE with no interval flips at once in D3D, and under =edge.
+         * The plain hold (=1) keeps it to one vblank like every other swap: a
+         * title that asks for IMMEDIATE on each frame was never held, and ran
+         * at 100+ fps in its menus on a 60 Hz console clock. The encoder never
          * makes interval 0 without IMMEDIATE; read it as ONE. */
-        if (!interval && !immediate)
+        if (!interval && (!immediate || !h->edge))
             interval = 1;
     } else {
         /* No swap NOP: the triple-buffer Swap, or another XDK. ONE. */

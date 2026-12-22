@@ -26,8 +26,11 @@
  * Not D3D's max(last + interval, now + 1): a title that already takes its
  * interval per frame (one that waits for two vblanks itself) is never held,
  * and a late frame on a slow backend is not pushed to the next vblank.
- * The hold is opt-in: RECOMP_FLIP_PACING=1 turns it on, =edge with D3D's
- * rule for A/B runs; unset, flips complete at once as before.
+ * The hold is opt-in: RECOMP_FLIP_PACING=1 turns it on (every flip waits for
+ * at least one vblank, even an IMMEDIATE swap whose interval is 0: a title
+ * that asks for no vblank is still capped at the console's 60 Hz), =edge
+ * with D3D's rule for A/B runs (IMMEDIATE flips at once, a late frame goes
+ * to the next vblank); unset, flips complete at once as before.
  */
 #ifndef NV2A_FLIP_HOLD_H
 #define NV2A_FLIP_HOLD_H
@@ -69,7 +72,8 @@ int xbox_FlipHoldSwap(XboxFlipHold *h, uint32_t param);
 /* A FLIP_STALL, with the vblank count sampled when the walk that reached it
  * began (a stall reached late in a walk is not taken for a new frame).
  * clock_ok: the count is moving (vblanks on, advanced recently). Returns 1
- * when the flip is now held, 0 when it completes at once. */
+ * when the flip is now held, 0 when it completes at once. An IMMEDIATE swap
+ * (interval 0) is held to one vblank unless edge is set. */
 int xbox_FlipHoldStall(XboxFlipHold *h, uint32_t count, uint64_t now_ns,
                        int clock_ok);
 
