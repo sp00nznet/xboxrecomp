@@ -2,7 +2,8 @@
 
 > [!IMPORTANT]
 > **Your game goes in its OWN repo. Never commit game work to xboxrecomp.**
-> xboxrecomp stays game-agnostic. Generated C, game-only patches, notes: all live in your game repo.
+> xboxrecomp stays game-agnostic. Your overrides, game-only patches and notes live in your game repo.
+> The generated C and the game's files sit in that folder too, but git leaves them out (see its `.gitignore`).
 > SDK fixes go to *your fork* of xboxrecomp, then back upstream as an opt-in pull request.
 
 ```
@@ -12,7 +13,7 @@
   YOU/xboxrecomp  (your fork)
           ^
           |  git submodule at xboxrecomp/
-  YOU/my-game-recomp  (your game repo: template + generated code)
+  YOU/my-game-recomp  (your game repo: template + your own code)
 ```
 
 1. **Fork** xboxrecomp on GitHub (Fork button, top right).
@@ -33,8 +34,12 @@
    ```bash
    cd ../my-game-recomp
    git remote add origin https://github.com/YOU/my-game-recomp.git
-   git add -A && git commit -m "init" && git push -u origin HEAD
+   git add -A
+   git status                    # look before you push: no game files in this list
+   git commit -m "init" && git push -u origin HEAD
    ```
+
+   `game/`, `game_files/`, `*.xbe`, `*.iso` and the generated C (`src/recomp/gen/`) are in the template's `.gitignore`. Keep the game's files in one of those two folders and they stay on your PC.
 
 5. **Fixed something in the SDK?** Do it inside `xboxrecomp/` (the submodule), on a branch:
 

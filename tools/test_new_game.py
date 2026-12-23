@@ -213,6 +213,12 @@ def test_main_copies_template_and_emits(tmp_path):
     assert doc["cli"]["commit"] == new_game.CLI_COMMIT
 
 
+def test_template_keeps_the_game_files_out_of_git():
+    """"git add -A" in a new repo must never pick up the game's own files."""
+    ignored = (Path(new_game.TEMPLATE_DIR) / ".gitignore").read_text(encoding="utf-8")
+    assert {"game/", "game_files/", "*.xbe", "*.iso"} <= set(ignored.splitlines())
+
+
 def test_main_emits_into_existing_copy(tmp_path):
     dest = tmp_path / "already"
     new_game.copy_template(dest)
