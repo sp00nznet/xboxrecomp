@@ -1,11 +1,12 @@
 /* A framebuffer dump outside a flip asks a back end for the surface first.
  *
  * A back end that registered present_sync keeps its surfaces on the host GPU
- * until present_sync reads them back. The flip asks before its dump (see
- * nv2a_present_sync_test.c); the report's dump and the few dumps just after a
- * draw read the same surface at other times and must ask too, or they write
- * whatever guest memory last held there. The fixture's present_sync stands in
- * for the read back: it writes NEW_PIXEL where the guest still has OLD_PIXEL.
+ * until present_sync reads them back. The flip asks before its dump
+ * (tests/nv2a_ffp_backend/nv2a_present_sync_test.c); the report's dump and the
+ * few dumps just after a draw read the same surface at other times and must
+ * ask too, or they write whatever guest memory last held there. The fixture's
+ * present_sync stands in for the read back: it writes NEW_PIXEL where the
+ * guest still has OLD_PIXEL.
  *
  * Run with RECOMP_FB_DUMP=<prefix> and the prefix as the argument; run with
  * no RECOMP_FB_DUMP and "nodump" to check that a report that writes no dump
@@ -50,10 +51,10 @@ int nv2a_pb_scan_in_call(void) { return 0; }
 uint32_t xbox_VblankCount(void) { return 0; }
 uint64_t xbox_HostNowNs(void) { return 0; }
 uint32_t xbox_Nv2aFrameCountersOwned(void) { return 0; }
-/* The D3D semaphore hooks: an executor that tracks the title's GPU
- * semaphore calls them, one that does not leaves them unused. */
+/* Hooks an executor may or may not call; without a call they are unused. */
 uint32_t xbox_D3dSemaphoreVa(void) { return 0; }
 int xbox_D3dCaughtUpFillEnabled(void) { return 0; }
+void xbox_Nv2aProgressNotify(void) {}
 int xbox_Nv2aPgraphRaise(uint32_t addr, uint32_t data) { (void)addr; (void)data; return 0; }
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL; }
