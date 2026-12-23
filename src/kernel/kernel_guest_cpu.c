@@ -88,6 +88,7 @@ static volatile LONG s_owner_tid;
 
 static XBOX_THREAD_LOCAL int t_guest;       /* this host thread runs a guest thread */
 static XBOX_THREAD_LOCAL int t_held;        /* and holds the guest CPU */
+static XBOX_THREAD_LOCAL int t_kept;        /* held over a kernel call at DISPATCH */
 /* The thread's turn: from the acquire that followed a wait or a hand-off
  * to the hand-off that ends it. A soft release the caller barges back from
  * keeps the turn open; one a waiter took the CPU at ends it there, which
@@ -361,8 +362,20 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
          * and KeReleaseSpinLock included, while the caller still holds the
          * one-CPU gate; a hand-off there queues the gate holder behind
          * every waiter, and the waiter's own KfRaiseIrql then blocks on the
-         * gate. The call soft-releases and barges back, as the back edge
-         * refuses to hand over there. */
+         * gate. The back edge refuses to hand over there too.
+         *
+         * Nor is the CPU let go for such a call: the console switches no
+         * threads at DISPATCH_LEVEL. A soft release there let a waiter take
+         * the free CPU in the middle of the holder's raised section (a
+         * thread in DirectSound's own lock calls the kernel many times),
+         * and the gate holder then queued for the CPU behind it while every
+         * interrupt posted to the gate waited too: with Forza's audio
+         * thread running beside the main thread, the APU's waited up to
+         * 30 ms and the voice processor sat trapped for most of each
+         * second. A call that may block still lets go, and so does a bridge
+         * that blocks inside a quick one (xbox_GuestCpuBlocked). */
+        else if (xbox_IrqlThisThreadBlocksDpcs() && !ordinal_may_block(where))
+            t_kept = 1;
         else if (where == 238 /* NtYieldExecution */
             || (s_waiting && !xbox_IrqlThisThreadBlocksDpcs()
                 && (preempt_get()
@@ -378,6 +391,7 @@ int xbox_GuestCpuRelease(int kind, uint32_t where)
 
 void xbox_GuestCpuAcquire(void)
 {
+    t_kept = 0;
     if (!t_held && xbox_GuestCpuOn())
         guest_cpu_acquire(1);
 }
@@ -388,6 +402,13 @@ void xbox_GuestCpuAcquire(void)
  * while, so the waiters learn now instead of at their next poll. */
 void xbox_GuestCpuBlocked(void)
 {
+    if (t_held && t_kept) {
+        /* Kept over a call at DISPATCH that blocks after all: let go now,
+         * as at any call that may block. The thunk takes it back. */
+        t_kept = 0;
+        guest_cpu_soft_release(XBOX_GUEST_CPU_KERNEL, 0, 1);
+        return;
+    }
     if (t_held || !t_guest || !s_waiting || !xbox_GuestCpuOn())
         return;
     EnterCriticalSection(&s_lock);
