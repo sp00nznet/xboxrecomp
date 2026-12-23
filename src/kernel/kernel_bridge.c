@@ -5208,17 +5208,18 @@ static void bridge_IoCreateFile(void)
 #define XBOX_DISK_CYLINDERS          1216u    /* ~10 GB, a retail 8 GB drive */
 
 /* READ DVD STRUCTURE (SCSI 0xAD) answered the way a DVD-ROM drive answers it,
- * instead of with zeros. Off unless RECOMP_DVD_STRUCTURE is set: titles that
+ * instead of with zeros. Off unless RECOMP_DVD_STRUCTURE=1: titles that
  * pass their media check on zeros keep doing so, and a title that rejects
  * zeros (five tries, then HalReturnToFirmware) gets the reply an emulated
- * ATAPI drive gives (QEMU/xemu hw/ide/atapi.c, ide_dvd_read_structure),
- * and the Xbox security-sector read gets a reply XAPI's check accepts.
+ * ATAPI drive gives (QEMU hw/ide/atapi.c, ide_dvd_read_structure), and the
+ * Xbox security-sector read gets a reply XAPI's check accepts.
  * Returns the bytes written to the data buffer. */
 #define DVD_STRUCTURE_SECTORS 3820880u   /* an Xbox game partition, 2048-byte */
 
 static int bridge_dvd_structure_enabled(void)
 {
-    return getenv("RECOMP_DVD_STRUCTURE") != NULL;   /* a handful of calls */
+    const char *e = getenv("RECOMP_DVD_STRUCTURE");  /* a handful of calls */
+    return e && *e == '1';
 }
 
 /* The Xbox security-sector read: READ DVD STRUCTURE format 0, layer 0xFE

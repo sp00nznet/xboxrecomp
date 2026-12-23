@@ -70,7 +70,12 @@ int main(void)
     for (i = 0; i < 64; i++)
         if (d[i]) { puts("FAIL DataBuffer not zeroed"); ok = 0; break; }
 
-    /* RECOMP_DVD_STRUCTURE: a DVD-ROM drive's reply. */
+    setenv("RECOMP_DVD_STRUCTURE", "0", 1);                /* 0 is off too */
+    ok &= read_dvd_structure(0, 0x00, 64);
+    for (i = 0; i < 64; i++)
+        if (d[i]) { puts("FAIL =0 is not off"); ok = 0; break; }
+
+    /* RECOMP_DVD_STRUCTURE=1: a DVD-ROM drive's reply. */
     setenv("RECOMP_DVD_STRUCTURE", "1", 1);
     ok &= read_dvd_structure(0, 0x00, 2052);               /* physical format */
     if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 1 || d[5] != 0x0F || d[6] != 1
