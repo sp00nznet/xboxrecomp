@@ -59,6 +59,9 @@ if(MSVC)
     target_compile_definitions(xbox_kernel PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
     target_compile_options(xbox_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
+    # A pixel must round the same with RECOMP_RASTER_SPANS as without, on arm64
+    # too: no multiply and add in one step.
+    set_source_files_properties(nv2a_pb_exec.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 
 # The trapped-MMIO dispatch (xbox_VehMmioFault, xbox_PosixMmioFault) routes
