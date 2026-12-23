@@ -22,6 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from tools.recomp.disasm import Instruction  # noqa: E402
 from tools.recomp.lifter import (  # noqa: E402
     Lifter,
     _FLAGS_UNDEFINED,
@@ -46,24 +47,10 @@ class _Op:
         self.segment = segment
 
 
-class _Insn:
-    def __init__(self, mnemonic, operands):
-        self.mnemonic = mnemonic
-        self.operands = operands
-        self.address = 0
-        self.op_str = ""
-        self.is_cond_jump = False
-        self.is_jump = False
-        self.is_call = False
-        self.is_ret = False
-        self.is_branch = False
-        self.jump_target = None
-        self.jump_table = None
-
-
 def _lift(mnemonic, ops):
     lifter = Lifter()
-    return "\n".join(lifter.lift_instruction(_Insn(mnemonic, ops)))
+    return "\n".join(lifter.lift_instruction(
+        Instruction(0, 4, mnemonic, "", "", operands=ops)))
 
 
 REFCOUNT = _Op("dword ptr [ecx + 8]", type="mem", mem_base="ecx", mem_disp=8, mem_size=4)
@@ -90,8 +77,10 @@ def test_jne_after_xadd_reads_the_snapshot():
     assert cond == "(_fa == 0)", cond
     cond, _ = _make_condition("js", "xadd", [REFCOUNT, EDX])
     assert cond == "(_fas < 0)", cond
-    cond, _ = _make_condition("jg", "xadd", [REFCOUNT, EDX])
-    assert cond == "(_fas > 0)", cond
+    # The rest are the add's too: the signed ones look at OF, the carry is _cf.
+    for jcc in ("jg", "jo", "jb", "ja"):
+        assert (_make_condition(jcc, "xadd", [REFCOUNT, EDX])
+                == _make_condition(jcc, "add", [REFCOUNT, EDX])), jcc
 
 
 if __name__ == "__main__":

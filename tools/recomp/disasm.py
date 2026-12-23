@@ -42,6 +42,15 @@ class Instruction:
     imm_values: list = field(default_factory=list)
     regs_written: list = field(default_factory=list)
 
+    # A lock prefix. Capstone writes it into the mnemonic ("lock add"); here
+    # the mnemonic is the bare one, so every rule that goes by mnemonic, the
+    # flag rules above all, sees the instruction it knows.
+    locked: bool = False
+
+    def __post_init__(self):
+        if self.mnemonic.startswith("lock "):
+            self.mnemonic, self.locked = self.mnemonic[5:], True
+
     @property
     def is_call(self):
         return self.mnemonic == "call"
