@@ -2256,6 +2256,21 @@ static int s_drawn_dumps;
 
 static void dump_surface_bmp(void);
 
+/* A dump outside a flip: the report's, and the few just after a draw.
+ *
+ * A back end that registered present_sync keeps the surface on the host GPU
+ * until it is read back into guest memory, which the flip asks for before
+ * its own dump. These dumps read the same surface at other times, so they
+ * ask too; without it they wrote whatever guest memory last held there --
+ * black, or a frame long gone. Only when a dump will be written: the read
+ * back waits for the host GPU. */
+static void dump_surface_synced(void)
+{
+    if (s_backend_present_sync && getenv("RECOMP_FB_DUMP"))
+        s_backend_present_sync();
+    dump_surface_bmp();
+}
+
 /* A fixed-function batch without texture coordinates is drawn untextured, as
  * the screen-space path does, whatever stale texture the stage still holds. */
 static int s_xf_no_tex;
@@ -3850,7 +3865,7 @@ static void raster_batch(void)
     if (s_gpu.tris_drawn != before && s_drawn_dumps < FB_DUMP_AFTER_DRAW
         && !s_flip_dumping) {
         s_drawn_dumps++;
-        dump_surface_bmp();
+        dump_surface_synced();
     }
 }
 
@@ -5249,7 +5264,7 @@ void nv2a_pb_exec_report(void)
     /* One picture per report rather than per clear: a title clears hundreds of
      * times a second and nobody wants that many files. */
     if (!s_flip_dumping)
-        dump_surface_bmp();
+        dump_surface_synced();
 
     /* Drawn and skipped separately: "nothing appeared" and "every batch needed
      * a vertex program we do not run" look identical on screen, and only one
