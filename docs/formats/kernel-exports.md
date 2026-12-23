@@ -25,7 +25,7 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 |-----|----------|-------------|
 | 184 | `NTSTATUS NtAllocateVirtualMemory(PVOID* BaseAddress, ULONG_PTR ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect)` | Allocate or reserve virtual memory pages. |
 | 199 | `NTSTATUS NtFreeVirtualMemory(PVOID* BaseAddress, PSIZE_T RegionSize, ULONG FreeType)` | Free virtual memory. |
-| 217 | `NTSTATUS NtQueryVirtualMemory(PVOID BaseAddress, PVOID MemoryInformation, ULONG Length, PULONG ReturnLength)` | Query virtual memory region info. |
+| 217 | `NTSTATUS NtQueryVirtualMemory(PVOID BaseAddress, PMEMORY_BASIC_INFORMATION MemoryInformation)` | Query virtual memory region info. |
 
 **Win32 replacement**: Direct mapping to `VirtualAlloc`, `VirtualFree`, `VirtualQuery`. The API is nearly identical.
 
@@ -63,7 +63,7 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 | 211 | `NTSTATUS NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)` | Query file metadata (size, timestamps, attributes). |
 | 226 | `NTSTATUS NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)` | Set file metadata (position, size, disposition). |
 | 210 | `NTSTATUS NtQueryFullAttributesFile(POBJECT_ATTRIBUTES ObjectAttributes, PFILE_NETWORK_OPEN_INFORMATION FileInformation)` | Query file attributes without opening. |
-| 207 | `NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, PANSI_STRING FileName, BOOLEAN RestartScan)` | Enumerate directory contents. |
+| 207 | `NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass, PANSI_STRING FileName, BOOLEAN RestartScan)` | Enumerate directory contents. |
 | 218 | `NTSTATUS NtQueryVolumeInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FsInformation, ULONG Length, FS_INFORMATION_CLASS FsInformationClass)` | Query volume/filesystem info (free space, etc.). |
 | 198 | `NTSTATUS NtFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock)` | Flush file buffers to disk. |
 | 200 | `NTSTATUS NtFsControlFile(...)` | File system control operations. |
@@ -117,7 +117,7 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 193 | `NTSTATUS NtCreateSemaphore(PHANDLE SemaphoreHandle, POBJECT_ATTRIBUTES ObjectAttributes, LONG InitialCount, LONG MaximumCount)` | Create a semaphore. |
 | 222 | `NTSTATUS NtReleaseSemaphore(HANDLE SemaphoreHandle, LONG ReleaseCount, PLONG PreviousCount)` | Release a semaphore. |
 | 233 | `NTSTATUS NtWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on a single sync object. |
-| 235 | `NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE Handles[], ULONG WaitType, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on multiple sync objects. |
+| 235 | `NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE Handles[], ULONG WaitType, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on multiple sync objects. |
 
 **Win32 replacement**: `CreateEvent`, `SetEvent`, `CreateSemaphore`, `ReleaseSemaphore`, `WaitForSingleObject`, `WaitForMultipleObjects`. Nearly 1:1 mapping.
 
@@ -161,7 +161,7 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 |-----|----------|-------------|
 | 48 | `VOID HalRequestSoftwareInterrupt(KIRQL RequestIrql)` | Request a software interrupt. |
 | 38 | `VOID HalClearSoftwareInterrupt(KIRQL RequestIrql)` | Clear a software interrupt. |
-| 39 | `VOID HalDisableSystemInterrupt(ULONG BusInterruptLevel, KIRQL Irql)` | Disable a hardware interrupt. |
+| 39 | `VOID HalDisableSystemInterrupt(ULONG BusInterruptLevel)` | Disable a hardware interrupt. |
 | 44 | `ULONG HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql)` | Get interrupt vector for a bus IRQ. |
 | 9 | `ULONG HalReadSMCTrayState(PULONG TrayState, PULONG ChangeCount)` | Read DVD tray state from SMC. |
 | 46 | `VOID HalReadWritePCISpace(ULONG BusNumber, ULONG SlotNumber, ULONG RegisterNumber, PVOID Buffer, ULONG Length, BOOLEAN Write)` | Read/write PCI configuration space. |
