@@ -14,6 +14,7 @@
  *    the iterations;
  *  - a yield (NtYieldExecution) with three waiters serves them oldest
  *    first and the yielder last;
+ *  - at DISPATCH a kernel call keeps the CPU, even past the quantum;
  *  - a kernel call that may block lets a waiter run, and the caller takes
  *    the CPU back only when the waiter has let go; one that returns at once
  *    switches nobody, even with a waiter queued; past the quantum (here 0)
@@ -631,22 +632,16 @@ static DWORD WINAPI dispatch_waiter(LPVOID p)
     return 0;
 }
 
-/* The thunk releases at every ordinal, KfLowerIrql and KeReleaseSpinLock
+/* The thunk comes here at every ordinal, KfLowerIrql and KeReleaseSpinLock
  * included, with the caller still holding the DISPATCH gate: the call must
- * soft-release and barge back, flag or quantum notwithstanding, or the gate
- * holder queues behind waiters whose next KfRaiseIrql blocks on the gate.
- *
- * What is checked is the choice, not who ran: while the CPU is let go of, a
- * waiter's own 2 ms look may find it free and take it, when the host
- * scheduler holds this thread up in between (a loaded machine). A soft
- * release counts as a release and leaves the flag up; a hand-off counts
- * none and lowers it. */
+ * keep the CPU, flag or quantum notwithstanding (the console switches no
+ * threads at DISPATCH), or the gate holder queues behind waiters, and so
+ * does every interrupt posted to the gate. */
 static void dispatch_call(void)
 {
     HANDLE t;
     XboxGuestCpuStats st;
     int saved, held;
-    int32_t flag;
 
     set_lock("1");
     set_env("RECOMP_GUEST_QUANTUM", "0");
@@ -662,12 +657,25 @@ static void dispatch_call(void)
     preempt_flag_set(1);
     Sleep(5);                           /* past the 0 ms quantum, flag up */
     held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161 /* KfLowerIrql */);
-    flag = preempt_flag();
-    SetEvent(s_dp_go);                  /* a waiter that got in leaves now */
+    check(held && xbox_GuestCpuHeld() && xbox_GuestCpuOwner() == GetCurrentThreadId(),
+          "dispatch: inside the call the CPU stays held, nobody can take it");
+    Sleep(5);                           /* the waiter's own polls find it held */
+    check(s_dp_ran == 0, "dispatch: the waiter did not run meanwhile");
     xbox_GuestCpuAcquire();
     xbox_GuestCpuStatsGet(&st, 0);
-    check(held && flag == 1 && st.releases == 1 && xbox_GuestCpuHeld(),
-          "dispatch: the call soft-released and barged back, no hand-off");
+    check(held && xbox_GuestCpuHeld() && st.turns == 0 && st.releases == 0,
+          "dispatch: the call kept the CPU, no release and no hand-off");
+    /* A bridge that blocks after all inside such a call lets go. */
+    held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161);
+    xbox_GuestCpuBlocked();
+    check(held && !xbox_GuestCpuHeld() && wait_for(&s_dp_ran, 1, 5000),
+          "dispatch: a call that blocks lets go, and the waiter runs");
+    SetEvent(s_dp_go);
+    xbox_GuestCpuAcquire();
+    join(t);
+    s_dp_ran = 0;
+    t = CreateThread(NULL, 0, dispatch_waiter, NULL, 0, NULL);
+    check(wait_waiting(1, 5000), "dispatch: a second waiter is queued");
     xbox_IrqlLeaveInterrupt(saved);
     preempt_flag_set(0);
     held = xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 161);
