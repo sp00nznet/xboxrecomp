@@ -13,15 +13,17 @@ add_subdirectory(mapping)
 target_link_libraries(xbox_input PUBLIC xbox_input_map)
 
 if(WIN32)
-    # Mouse+keyboard pad (RECOMP_MKB) reads Win32 raw input.
-    target_sources(xbox_input PRIVATE mkb_input.c)
+    # Mouse+keyboard pad (RECOMP_MKB) reads Win32 raw input; so do the
+    # RECOMP_HID controller profiles (raw_input_gamepad.c, hid_profiles.c).
+    target_sources(xbox_input PRIVATE mkb_input.c raw_input_gamepad.c
+        hid_profiles.c)
     # mingw-w64's libxinput.a imports XINPUT1_3.dll, the DirectX June 2010
     # redistributable: stock Windows 10/11 lacks it and the exe dies with
     # 0xC0000135 before main. Proton ships it, so only native Windows shows
     # this. XINPUT1_4.dll is part of Windows since 8. The Windows SDK's
     # xinput.lib already imports 1_4 and the SDK has no xinput1_4.lib, so
     # MSVC keeps the plain name. tests/input_xinput_imports checks the result.
-    target_link_libraries(xbox_input PUBLIC platform
+    target_link_libraries(xbox_input PUBLIC platform hid setupapi
         $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>)
 else()
     find_package(SDL2 REQUIRED)
