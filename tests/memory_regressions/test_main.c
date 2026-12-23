@@ -26,6 +26,10 @@
  *   2c. A block carved from the front of a merged run is found by address in
  *      its second half. The empty slots after the reused one kept addresses
  *      from inside the carved block, so lookups there found the free remainder.
+ *   2d. The free piece an aligned request leaves in front of itself is found
+ *      by address once it is a block again. The empty slots behind the aligned
+ *      block kept addresses below it, so lookups in the front piece answered
+ *      with the aligned block.
  *   3. NtFreeVirtualMemory(MEM_RELEASE) on memory NtAllocateVirtualMemory took
  *      from the heap gives it back. It handed the 32-bit guest slot to the host
  *      VirtualFree as a pointer, which failed, so none of it ever returned.
@@ -374,6 +378,50 @@ int main(int argc, char **argv)
             snprintf(d, sizeof d, "block 0x%08X+0x%X, looked up 0x%08X", big, TAKE, tail);
             check(xbox_PhysRamNamedAt(tail),
                   "the carved block's second half is found by address", d);
+        }
+    }
+
+    /* 2d. An aligned request that takes the end of a merged run leaves a free
+     * piece in front and empty slots behind it with addresses from inside that
+     * piece. Every address of the piece, allocated again, must find it. As in
+     * 2c the holes before the run are filled first; a live block right after
+     * the run keeps the request from leaving a free piece behind it too. */
+    if (reclaim) {
+        enum { RUN = 512, PIECE = 64, PAGE = 4096 };
+        uint32_t run[RUN], end, guard, start, aligned, front;
+        int k = 0, first = 0, tries, missed = 0;
+
+        for (tries = 0; k < RUN && tries < 64 * RUN; tries++) {
+            uint32_t p = xbox_HeapAlloc(PIECE, 16);
+            if (k && p != run[k - 1] + PIECE)
+                k = 0;
+            run[k++] = p;
+        }
+        snprintf(d, sizeof d, "%d in a row after %d", k, tries);
+        check(k == RUN, "a second run of pieces back to back", d);
+        if (k == RUN) {
+            end = run[RUN - 1] + PIECE;
+            guard = xbox_HeapAlloc(PIECE, 16);
+            snprintf(d, sizeof d, "got 0x%08X, expected 0x%08X", guard, end);
+            check(guard == end, "a live block follows the run", d);
+            /* Free from about a quarter into a page: the front piece is then
+             * most of that page, whatever the run's own alignment. */
+            while (run[first] % PAGE < PAGE / 4 || run[first] % PAGE >= PAGE / 2)
+                first++;
+            for (k = first; k < RUN; k++)
+                xbox_HeapFree(run[k]);       /* each merges into run[first] */
+            start = (run[first] + PAGE - 1) & ~(uint32_t)(PAGE - 1);
+            aligned = xbox_HeapAlloc(end - start, PAGE);
+            front = xbox_HeapAlloc(start - run[first], 16);
+            snprintf(d, sizeof d, "got 0x%08X and 0x%08X, expected 0x%08X and 0x%08X",
+                     aligned, front, start, run[first]);
+            check(aligned == start && front == run[first],
+                  "an aligned request takes the run's end, the next its front", d);
+            xbox_PhysNoteRamName(front);
+            for (k = 0; k < (int)(start - front); k += 16)
+                missed += !xbox_PhysRamNamedAt(front + (uint32_t)k);
+            snprintf(d, sizeof d, "%d of %u lookups missed", missed, (start - front) / 16);
+            check(missed == 0, "the front piece is found at every address", d);
         }
     }
 

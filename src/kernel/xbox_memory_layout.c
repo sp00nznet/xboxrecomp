@@ -4702,9 +4702,12 @@ uint32_t xbox_ContiguousInUseBytes(void)
 static volatile uint8_t g_phys_ram_named[CONTIG_PAGES];
 
 /* The heap block holding `va`, live or free, or -1 when none does. Index
- * order is address order (empty slots keep the address they had), so the
- * search finds the last slot starting at or below `va` and steps back over
- * empty ones. Caller holds g_heap_lock (shared is enough). */
+ * order is address order, so the search finds the last slot starting at or
+ * below `va` and steps back over empty ones. An empty slot can hold an
+ * address below the block in front of it (a carve that aligned its start up
+ * past the slot's old address), and the search then lands beyond the block
+ * that holds `va`: blocks that start above `va` are stepped over too. Caller
+ * holds g_heap_lock (shared is enough). */
 static int heap_block_at(uint32_t va)
 {
     int lo = 0, hi = g_heap_block_count - 1, at = -1;
@@ -4718,7 +4721,7 @@ static int heap_block_at(uint32_t va)
         }
     }
     for (; at >= 0; at--) {
-        if (!g_heap_blocks[at].size)
+        if (!g_heap_blocks[at].size || g_heap_blocks[at].addr > va)
             continue;
         return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
     }
