@@ -221,6 +221,26 @@ triangles, but a triangle with clipped near corners far off the surface took
 its colour from the far corner alone: light beams coloured at the window and
 black at their far end came out black. `tests/nv2a_persp_color` checks it.
 
+## Shared Vertices
+
+An indexed mesh names most vertices more than once: a grid vertex sits in six
+triangles, a strip repeats each one two or three times. Within one batch every
+use of an index gives the same result (the batch is transformed at `END`, with
+one program, one set of constants and matrices, and the same vertex memory), so
+`transform_vertex()` runs the program or the fixed-function transform once per
+index and copies that output for the later uses: the same bytes, without the
+work. The exception is a program that writes `c[]`
+(`_PROGRAM_CXT_WRITE_EN`, `0x1E98`), where each vertex sees what the ones
+before it wrote; such a batch runs every index, as before. The periodic report
+shows the split:
+
+```
+[GPU] vertices: 81 transformed, 303 copied from an earlier use in the same batch
+```
+
+`tests/nv2a_vertex_reuse` draws indexed grids against expanded copies of the
+same triangles and requires identical pixels.
+
 ## Render Back Ends
 
 `nv2a_backend.h` is the interface. A game project registers `clear`, `draw` and
