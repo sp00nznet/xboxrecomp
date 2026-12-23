@@ -382,6 +382,20 @@ void xbox_GuestCpuAcquire(void)
         guest_cpu_acquire(1);
 }
 
+/* The creating call is about to start a new guest thread. On the console a
+ * thread created at its creator's priority is made ready, not run: the
+ * creator goes on until it blocks or its quantum ends. Here the creating
+ * kernel call had let the CPU go, so the new host thread could take it at
+ * its join and run first. A title that starts a thread and then sets the
+ * flag the thread checks on entry then lost the thread: it saw the flag
+ * clear and ended. The creator takes the CPU back here, so the new thread
+ * queues behind it. */
+void xbox_GuestCpuReadyThread(void)
+{
+    if (t_guest && !t_held && xbox_GuestCpuOn())
+        guest_cpu_acquire(1);
+}
+
 /* A bridge about to block on the host inside a kernel call that usually
  * does not (a contended critical section: the thread that holds it needs
  * the CPU to leave it): the CPU let go of at the call stays free for a

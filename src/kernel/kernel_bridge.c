@@ -815,6 +815,9 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
     HANDLE th, shadow = NULL;
 
     thobj_ref(obj);
+    /* The new thread runs once its creator lets the CPU go, not before
+     * (RECOMP_GUEST_LOCK; kernel_guest_cpu.c). */
+    xbox_GuestCpuReadyThread();
     th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
     if (!th) {
         thobj_unref(obj);   /* the thread's own: it never ran */
