@@ -11,6 +11,7 @@ bin/
 *.pdb
 *.ilk
 *.exp
+build_watch.log
 
 # CMake
 CMakeCache.txt

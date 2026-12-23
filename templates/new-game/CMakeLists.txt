@@ -48,6 +48,28 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 # is silently left out of the build and shows up as unresolved externals.
 file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 
+# One generated chunk per title tends to hold MSVC's optimiser for hours (or
+# tens of GB) while the rest build in minutes, and its size does not give it
+# away. List such chunks in slow_chunks.txt (one file name per line, #
+# comments) and they are built without optimisation (/Od). Delete a line to
+# try one optimised again after regenerating. tools.build_watch adds them for
+# you.
+if(MSVC)
+    set(_xr_slow_list "${CMAKE_CURRENT_SOURCE_DIR}/slow_chunks.txt")
+    if(EXISTS "${_xr_slow_list}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_xr_slow_list}")
+        file(STRINGS "${_xr_slow_list}" _xr_slow REGEX "^[^#]")
+        foreach(_name ${_xr_slow})
+            string(STRIP "${_name}" _name)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen/${_name}")
+                message(STATUS "${_name}: listed in slow_chunks.txt, built at /Od")
+                set_source_files_properties("src/recomp/gen/${_name}"
+                    PROPERTIES COMPILE_OPTIONS /Od)
+            endif()
+        endforeach()
+    endif()
+endif()
+
 # Core game sources
 set(GAME_SOURCES
     src/main.c
