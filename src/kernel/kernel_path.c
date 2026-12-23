@@ -297,7 +297,8 @@ static void xbox_build_partition_table(unsigned char sector[512])
  * a device is opened, and returns the digit N ('0'-'9'); 0 otherwise. Anything
  * with a path under it -- Partition1\TDATA and the like -- is an ordinary
  * filesystem access and falls through to the rules table, which puts it in a
- * directory.
+ * directory. So is "PartitionN\" for a partition with a filesystem (1-5):
+ * with the separator it names the root directory of that filesystem.
  *
  * Partition0 is the whole disk and carries the partition table. The rest
  * start empty, which is what an unformatted partition looks like, so a title
@@ -317,10 +318,35 @@ static int xbox_partition_device_digit(const char *xbox_path)
         return 0;
 
     rest = xbox_path + len + 1;
-    /* Nothing below it, allowing for a single trailing separator. */
-    if (*rest == '\\' || *rest == '/')
+    /* Nothing below it. A trailing separator still names the device where
+     * there is no filesystem to have a root: Partition0, the whole disk, and
+     * the numbers past the retail layout. */
+    if ((*rest == '\\' || *rest == '/') && (digit < '1' || digit > '5'))
         rest++;
     return *rest == '\0' ? digit : 0;
+}
+
+/* N when a guest path, after the title's drive links, is the root directory
+ * of partition N ("\Device\Harddisk0\PartitionN\", N in 1-5), else 0. */
+int xbox_path_partition_root(const char *xbox_path)
+{
+    static const char *prefix = "\\Device\\Harddisk0\\Partition";
+    char linked[2][512];
+    const char *p = xbox_path;
+    int hop, len;
+
+    if (!p || !p[0])
+        return 0;
+    for (hop = 0; hop < 8; hop++) {
+        if (!resolve_symlink(p, linked[hop & 1], sizeof linked[0]))
+            break;
+        p = linked[hop & 1];
+    }
+    len = match_prefix(p, prefix);
+    if (!len || p[len] < '1' || p[len] > '5'
+            || (p[len + 1] != '\\' && p[len + 1] != '/') || p[len + 2] != '\0')
+        return 0;
+    return p[len] - '0';
 }
 
 /*

@@ -14,6 +14,9 @@
  * partition keeps 16 KB whatever they say, and a closed handle does not leave
  * its cluster size to the next one.
  *
+ * Also: the root directory a title opens on a cache partition is the one its
+ * files are in, not the save directory that holds the partition images.
+ *
  * Cross-platform: Win32 backend on Windows and Proton, POSIX elsewhere.
  */
 #include "kernel.h"
@@ -81,6 +84,47 @@ static unsigned cluster_bytes(const char *device, HANDLE *keep)
     return st == 0 ? (unsigned)(info.BytesPerSector * info.SectorsPerAllocationUnit) : 0;
 }
 
+/* NtCreateFile on `path`, relative to `dir` when that is not NULL. */
+static NTSTATUS open_file(HANDLE *h, HANDLE dir, const char *path, ULONG disposition, ULONG options)
+{
+    XBOX_ANSI_STRING name;
+    XBOX_OBJECT_ATTRIBUTES oa;
+    XBOX_IO_STATUS_BLOCK ios;
+
+    name.Length = (USHORT)strlen(path);
+    name.MaximumLength = (USHORT)(name.Length + 1);
+    name.Buffer = (PCHAR)path;
+    oa.RootDirectory = dir;
+    oa.ObjectName = &name;
+    oa.Attributes = 0x40;
+    *h = NULL;
+    return xbox_NtCreateFile(h, 0x80100000u, &oa, &ios, NULL, 0x80, 3, disposition, options);
+}
+
+/* A title creates a file on its utility drive by path, then opens the drive's
+ * root and works from that handle, as a directory walk does. */
+static void test_root_directory(void)
+{
+    HANDLE dir, h;
+    NTSTATUS st;
+
+    printf("a cache partition's root directory\n");
+    st = open_file(&h, NULL, "\\Device\\Harddisk0\\Partition4\\probe.bin", XBOX_FILE_CREATE, 0x60);
+    check(st == 0, "create Partition4\\probe.bin", (unsigned)st);
+    if (h) xbox_NtClose(h);
+    st = open_file(&dir, NULL, "\\Device\\Harddisk0\\Partition4\\", XBOX_FILE_OPEN, 0x21);
+    check(st == 0, "open Partition4\\ as a directory", (unsigned)st);
+    if (!dir)
+        return;
+    st = open_file(&h, dir, "probe.bin", XBOX_FILE_OPEN, 0x60);
+    check(st == 0, "the root holds probe.bin", (unsigned)st);
+    if (h) xbox_NtClose(h);
+    st = open_file(&h, dir, "Partition4.img", XBOX_FILE_OPEN, 0x60);
+    check(st != 0, "the root does not hold the partition images", (unsigned)st);
+    if (h) xbox_NtClose(h);
+    xbox_NtClose(dir);
+}
+
 int main(int argc, char **argv)
 {
     char root[512];
@@ -135,6 +179,8 @@ int main(int argc, char **argv)
     if (held) xbox_NtClose(held);
     got = cluster_bytes("\\Device\\Harddisk0\\Partition1\\", NULL);
     check(got == 0x4000, "Partition1 after a cache handle closed: 16 KB", got);
+
+    test_root_directory();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures,
            failures == 1 ? "" : "s");
