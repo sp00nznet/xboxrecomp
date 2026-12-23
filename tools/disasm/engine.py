@@ -20,6 +20,7 @@ from capstone import x86_const
 
 from . import config
 from .loader import BinaryImage, SectionInfo
+from ..recomp.disasm import Disassembler, iter_disasm
 
 
 @dataclass
@@ -527,7 +528,7 @@ class DisasmEngine:
 
         added = 0
         overlaps = set()
-        for cs_insn in self._cs.disasm(data[offset:], addr):
+        for cs_insn in iter_disasm(self._cs, data, addr, offset):
             if cs_insn.address >= file_end:
                 break
             if cs_insn.address != addr and cs_insn.address in self.instructions:
@@ -668,7 +669,7 @@ class DisasmEngine:
             limit = resume + len(data)
             start = resume
             resume = None
-            for decoded in self._cs.disasm(data, start):
+            for decoded in iter_disasm(self._cs, data, start):
                 count += 1
                 mnemonic = decoded.mnemonic.lower()
                 if mnemonic == "int3":
@@ -733,8 +734,6 @@ class DisasmEngine:
         A switch arm outside the gap counts as an exit when it is in
         tail_targets, whether or not escapes is given.
         """
-        from ..recomp.disasm import Disassembler
-
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return False
@@ -749,7 +748,7 @@ class DisasmEngine:
             # writer defines only its own flags: inc and dec leave CF.
             pending = {"AF", "CF", "OF", "PF", "SF", "ZF"}
             flag = lambda kind, name: getattr(x86_const, f"X86_EFLAGS_{kind}_{name}")
-            for insn in self._cs.disasm(raw[addr - lower:], addr):
+            for insn in iter_disasm(self._cs, raw, addr, addr - lower):
                 if (X86_REG_EFLAGS in insn.regs_read
                         and (not insn.eflags or any(
                             insn.eflags & flag("TEST", f) for f in pending))):
@@ -1154,8 +1153,8 @@ class DisasmEngine:
                 offset = addr - section.virtual_addr
                 if offset < 0 or offset >= len(data):
                     return False
-                decoded = next(self._cs.disasm(data[offset:], addr, count=1),
-                               None)
+                decoded = next(iter_disasm(self._cs, data, addr, offset,
+                                           batch=1), None)
                 if decoded is None:
                     return False  # undecodable: not code
                 mnemonic = decoded.mnemonic.lower()
