@@ -183,6 +183,8 @@ The recompiler output (`tools/recomp`) generates these automatically. The xboxre
 - **CMake 3.20+**
 - An original Xbox game disc image (you must own the game)
 
+Check them all at once: `py -3 -m tools.setup_check` prints PASS/WARN/FAIL for each, with a fix for every problem.
+
 `py -3` below is the Windows Python Launcher — on Linux and macOS use
 `python3`, and on a Microsoft Store install that has no `py`, use `python`.
 
