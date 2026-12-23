@@ -293,3 +293,19 @@ enough. Burnout 3 did, at its Crash Nav menu, with the main thread in
 
 Turn the walk on for a project that delivers the GPU's software-method
 interrupt, or to bring up a title the segment scan draws wrongly.
+
+## Frame Times in the Report
+
+The periodic `[GPU]` report (`RECOMP_PB_REPORT_MS`) gives frames per second
+as an average, which hides single long frames: a title at 30 fps that stops
+for a quarter of a second every few seconds still reads close to 30. So the
+same line also gives the longest host time between two flips since the last
+report, and how many frames went past 50, 100 and 250 ms:
+
+```
+[GPU] 29.80 fps (12034 flips); longest frame 262 ms, over 50/100/250 ms: 3/1/1
+```
+
+A frame still open when the report prints counts towards the longest, so a
+stall shows in the report it happens in. Every number on the line is host
+time. `tests/nv2a_frame_time` checks them against a test clock.
