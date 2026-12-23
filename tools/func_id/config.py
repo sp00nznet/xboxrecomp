@@ -4,34 +4,25 @@ Configuration constants for the function identification tool.
 Defines section address ranges, CRT byte-level signatures, and
 confidence thresholds for each identification method.
 
-The address layout below is a reference fallback. Call configure_from_xbe()
-with the XBE being analyzed to derive the real section ranges; otherwise any
-address past the reference table is misclassified.
+The section address ranges are empty until configure_from_xbe() reads them from
+the XBE being analyzed. They are never another title's: with somebody else's
+ranges the tool still answers, and the answers are wrong.
 """
 
 from typing import List, Optional, Tuple
 
 # ============================================================
-# Section Address Ranges (reference fallback - see configure_from_xbe())
+# Section Address Ranges (empty until configure_from_xbe())
 # ============================================================
 
-# .text section: game code + CRT + RenderWare engine
-TEXT_VA_START = 0x00011000
-TEXT_VA_SIZE = 2863616
-TEXT_VA_END = TEXT_VA_START + TEXT_VA_SIZE  # 0x002BD000
-TEXT_RAW_ADDR = 0x00001000
+# .text section: game code, CRT and middleware
+TEXT_VA_START = TEXT_VA_SIZE = TEXT_VA_END = TEXT_RAW_ADDR = 0
 
 # .rdata section: read-only data (strings, vtables, constants)
-RDATA_VA_START = 0x0036B7C0
-RDATA_VA_SIZE = 289684
-RDATA_VA_END = RDATA_VA_START + RDATA_VA_SIZE  # 0x003B2394
-RDATA_RAW_ADDR = 0x0035C000
+RDATA_VA_START = RDATA_VA_SIZE = RDATA_VA_END = RDATA_RAW_ADDR = 0
 
 # .data section
-DATA_VA_START = 0x003B2360
-DATA_VA_SIZE = 3904988
-DATA_VA_END = DATA_VA_START + DATA_VA_SIZE
-DATA_RAW_ADDR = 0x003A3000
+DATA_VA_START = DATA_VA_SIZE = DATA_VA_END = DATA_RAW_ADDR = 0
 
 # XBE base address (all Xbox XBEs link at 0x00010000)
 XBE_BASE_ADDRESS = 0x00010000
@@ -40,23 +31,7 @@ XBE_BASE_ADDRESS = 0x00010000
 # VA-to-file-offset helpers
 # ============================================================
 
-SECTIONS = [
-    # (name, va_start, va_size, raw_addr)
-    (".text",   0x00011000, 2863616, 0x00001000),
-    ("XMV",     0x002CC200, 163124,  0x002BD000),
-    ("DSOUND",  0x002F3F40, 52668,   0x002E5000),
-    ("WMADEC",  0x00300D00, 105828,  0x002F2000),
-    ("XONLINE", 0x0031AA80, 124764,  0x0030C000),
-    ("XNET",    0x003391E0, 78056,   0x0032B000),
-    ("D3D",     0x0034C2E0, 83828,   0x0033F000),
-    ("XGRPH",   0x00360A60, 8300,    0x00350000),
-    ("XPP",     0x00362AE0, 36052,   0x00353000),
-    (".rdata",  0x0036B7C0, 289684,  0x0035C000),
-    (".data",   0x003B2360, 3904988, 0x003A3000),
-    ("DOLBY",   0x0076B940, 29056,   0x0040C000),
-    ("XON_RD",  0x00772AC0, 5416,    0x00414000),
-    (".data1",  0x00774000, 224,     0x00416000),
-]
+SECTIONS = []  # (name, va_start, va_size, raw_addr)
 
 
 def va_to_file_offset(va):
@@ -70,11 +45,6 @@ def va_to_file_offset(va):
 # ============================================================
 # XDK Library Section Ranges (statically linked Xbox SDK libs)
 # ============================================================
-# Maps section name -> (va_start, va_end, game_category)
-# Functions calling into these sections get classified accordingly.
-# Populated per-title by configure_from_xbe(); the values below are the
-# reference fallback only.
-
 # Section NAME -> category. The VAs must come from the XBE being analysed, not
 # from here: these sections sit at completely different addresses in every
 # title. This table used to carry Burnout 3's VAs, which meant every other
@@ -88,6 +58,7 @@ XDK_SECTION_CATEGORIES = {
     "XGRPH":   "game_render",
     "DSOUND":  "game_audio",
     "WMADEC":  "game_audio",
+    "WMADECXM": "game_audio",
     "DOLBY":   "game_audio",
     "XACTENG": "game_audio",
     "XMV":     "game_video",
@@ -97,27 +68,11 @@ XDK_SECTION_CATEGORIES = {
     "XPP":     "game_input",
 }
 
-# Category assigned to a statically linked Xbox SDK section by its name.
-# Name-based and title-agnostic; titles that ship a section not listed here
-# simply get no XDK classification from it.
-XDK_CATEGORY_BY_NAME = {
-    "D3D":      "game_render",
-    "DSOUND":   "game_audio",
-    "WMADEC":   "game_audio",
-    "WMADECXM": "game_audio",
-    "XMV":      "game_video",
-    "XONLINE":  "game_network",
-    "XNET":     "game_network",
-    "XGRPH":    "game_render",
-    "XPP":      "game_input",
-    "DOLBY":    "game_audio",
-}
-
 _configured_from: Optional[str] = None
 
 
 def configured_from() -> Optional[str]:
-    """Path of the XBE this layout was derived from, or None if fallback."""
+    """Path of the XBE this layout was derived from, or None before that."""
     return _configured_from
 
 
@@ -126,7 +81,7 @@ def _install(sections: List[Tuple[str, int, int, int]], origin: str) -> None:
     global SECTIONS, TEXT_VA_START, TEXT_VA_SIZE, TEXT_VA_END, TEXT_RAW_ADDR
     global RDATA_VA_START, RDATA_VA_SIZE, RDATA_VA_END, RDATA_RAW_ADDR
     global DATA_VA_START, DATA_VA_SIZE, DATA_VA_END, DATA_RAW_ADDR
-    global XDK_SECTIONS, _configured_from
+    global _configured_from
 
     SECTIONS = sorted(sections, key=lambda s: s[1])
     _configured_from = origin
@@ -136,8 +91,7 @@ def _install(sections: List[Tuple[str, int, int, int]], origin: str) -> None:
     text = by_name.get(".text")
     rdata = by_name.get(".rdata")
     data = by_name.get(".data")
-    # Some titles ship no .rdata; fall back to .data so the read-only range
-    # is never left pointing at another game's layout.
+    # Some titles ship no .rdata; .data then stands in for the read-only range.
     rdata = rdata or data
     data = data or rdata
 
@@ -154,20 +108,9 @@ def _install(sections: List[Tuple[str, int, int, int]], origin: str) -> None:
         DATA_VA_START, DATA_VA_SIZE, DATA_RAW_ADDR = va, size, raw
         DATA_VA_END = va + size
 
-    XDK_SECTIONS = {
-        name: (va, va + size, XDK_CATEGORY_BY_NAME[name])
-        for name, va, size, _raw in SECTIONS
-        if name in XDK_CATEGORY_BY_NAME
-    }
-
 
 def configure_from_xbe(xbe_path: str) -> None:
-    """Derive the address layout from the XBE being analyzed.
-
-    Without this the tool uses the reference fallback above, which only matches
-    the one title it was captured from -- every function past that table's end
-    lands outside the .text/.rdata/.data ranges and is misclassified.
-    """
+    """Read the address layout from the XBE being analyzed. Call this first."""
     from tools.xbe_parser.xbe_parser import XBEParser
 
     xbe = XBEParser(xbe_path).parse()

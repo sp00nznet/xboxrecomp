@@ -376,7 +376,8 @@ The BC "enhancements" ride on the EDRAM manager, driven by `LaunchArguments.txt`
 3. **Record indirect targets at runtime and feed them back into the next build.**
    This is exactly `VirtualDispatchTraceFiles` + `UpdateEnlightenments: true`: log every
    resolved indirect target to JSON, merge it into the next codegen run, iterate to a fixpoint.
-   Directly replaces the guessing in `tools/recomp/analyze_unresolved.py`.
+   Built since, as `tools/recomp/icall_feedback.py`; see
+   [indirect-calls.md](indirect-calls.md#target-feedback-measure-instead-of-guess).
 
 4. **Cache TLS registers into locals per function.** Every `g_eax` touch is a TLS indirection.
    Load the live set at entry; write back at exit and before any call or callout. This will not

@@ -234,8 +234,8 @@ def load_image(xbe_path: str, analysis_json: Optional[str] = None) -> BinaryImag
 
     Args:
         xbe_path: Path to the .xbe file.
-        analysis_json: Optional path to burnout3_analysis.json.
-                       If None, auto-detected from standard locations.
+        analysis_json: Optional path to the JSON tools.xbe_parser wrote.
+                       If None, auto-detected (see _find_analysis_json).
 
     Returns:
         A fully initialized BinaryImage instance.
