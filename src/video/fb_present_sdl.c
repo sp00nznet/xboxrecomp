@@ -46,6 +46,7 @@
 #include <time.h>
 
 #include "video_player.h"
+#include "../platform/env_switch.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
 
@@ -263,12 +264,6 @@ static int start_guest(void)
 
 /* ── The window, on the process main thread ───────────────────────────── */
 
-static int env_on(const char *name)
-{
-    const char *e = getenv(name);
-    return e && *e && *e != '0';
-}
-
 int xbox_HostWindowMain(int (*guest_main)(void))
 {
     SDL_Window *win;
@@ -283,11 +278,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
      * into an SDL_QUIT that a headless run never reads. Set before the
      * headless return: audio and input start SDL subsystems there too. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-    if (!env_on("RECOMP_FB_WINDOW") || env_on("RECOMP_HEADLESS"))
+    if (!xbox_EnvOn("RECOMP_FB_WINDOW") || xbox_EnvOn("RECOMP_HEADLESS"))
         return guest_main();
 
     e = getenv("RECOMP_PRESENT_VSYNC");
-    vsync = !e || env_on("RECOMP_PRESENT_VSYNC");
+    vsync = !e || xbox_EnvOn("RECOMP_PRESENT_VSYNC");
     e = getenv("RECOMP_WINDOW_SCALE");
     scale = e ? atoi(e) : 2;
     if (scale < 1 || scale > 8)
@@ -301,7 +296,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     }
     /* Honor the same fullscreen environment setting as the Windows presenter. */
     Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
-    if (env_on("RECOMP_FULLSCREEN"))
+    if (xbox_EnvOn("RECOMP_FULLSCREEN"))
         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,

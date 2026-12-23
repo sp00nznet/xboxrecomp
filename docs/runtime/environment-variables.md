@@ -10,9 +10,10 @@ Almost everything here is **off by default**. A switch that changes behaviour is
 
 How to read the tables:
 
-- **Default** is what happens with the variable unset. "off" means the variable has to be present (or non-zero, where the entry says so). "on" means it is active until you set `0`.
+- **Default** is what happens with the variable unset. "off" means it stays off until you set it, and "on" means it is active until you set `0`.
+- **To turn a switch on, set it to `1`. To turn it off, set it to `0` or remove it.** Two still count as on at `0`, so remove those instead: `RECOMP_INPUT_DIAG` and `RECOMP_WIN_PLACEHOLDER`.
 - **Where** is the source file that reads it, so the code is one search away.
-- Values are text. A flag is "set" when the variable exists, unless the entry says `1` or non-zero is required.
+- Values are text. A variable that takes an address, a path or a number is "set" when it exists; to turn that one off, remove it.
 
 ## Bring-up and diagnostics
 

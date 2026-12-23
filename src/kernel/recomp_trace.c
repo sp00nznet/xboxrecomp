@@ -17,6 +17,7 @@
 #include <stddef.h>
 
 #include "xbox_memory_layout.h"
+#include "../platform/env_switch.h"
 
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
@@ -111,7 +112,9 @@ static int prof_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        on = getenv("RECOMP_TRACE_PROFILE") ? 1 : 0;
+        const char *v = getenv("RECOMP_TRACE_PROFILE");
+        /* A count, so 0x100000 is on although it starts with a 0. */
+        on = xbox_EnvOn("RECOMP_TRACE_PROFILE") || (v && strtoull(v, NULL, 0));
         if (on)
             atexit(prof_report);
     }
@@ -160,7 +163,7 @@ void recomp_trace_enter(const char *name, uint32_t va)
     /* The stack arguments too, when asked. Registers alone do not say which
      * argument arrived null, and for a function with a long argument list,
      * counting pushes back from the call site is guesswork. */
-    if (getenv("RECOMP_TRACE_ARGS")) {
+    if (xbox_EnvOn("RECOMP_TRACE_ARGS")) {
         const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
         int n = atoi(getenv("RECOMP_TRACE_ARGS"));
         int i;
@@ -178,7 +181,7 @@ void recomp_trace_enter(const char *name, uint32_t va)
         /* Follow the pointer arguments one level. A matrix that arrives as
          * NaN was copied from somewhere, and the object it came from is what
          * needs looking at -- the value alone says only that it is wrong. */
-        if (getenv("RECOMP_TRACE_DEREF")) {
+        if (xbox_EnvOn("RECOMP_TRACE_DEREF")) {
             for (i = 1; i <= n; i++) {
                 uint32_t a = *(const uint32_t *)(mem + g_esp + i * 4);
                 int k;

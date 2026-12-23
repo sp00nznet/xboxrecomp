@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "platform/host_time.h"
+#include "platform/env_switch.h"
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -883,7 +884,7 @@ static void irql_track_gated(KIRQL old_level, KIRQL new_level, void *ra,
      * whose old level is not the level the raise set is a calling-convention
      * bug upstream of here, not a title doing something exotic. */
     if (s_trace < 0)
-        s_trace = getenv("RECOMP_IRQL_TRACE") ? 1 : 0;
+        s_trace = xbox_EnvOn("RECOMP_IRQL_TRACE");
     if (s_trace && InterlockedIncrement(&s_traced) <= 20) {
         fprintf(stderr, "  [IRQL] tid %lu %s %d->%d depth=%ld\n",
                 (unsigned long)GetCurrentThreadId(),

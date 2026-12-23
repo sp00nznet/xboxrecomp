@@ -25,6 +25,7 @@
 #include "apu_wav.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
+#include "../platform/env_switch.h"
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -175,12 +176,10 @@ const char *mcpx_apu_phys_class(uint64_t addr)
     return "ram";
 }
 
-/* A diagnostic switch is on when set to anything but empty or a leading
- * '0', as RECOMP_HEADLESS is read: =0 turns it off rather than on. */
+/* The toolkit's one reading of an on/off switch, under the APU's own name. */
 int apu_env_on(const char *name)
 {
-    const char *e = getenv(name);
-    return e && *e && *e != '0';
+    return xbox_EnvOn(name);
 }
 
 /* RECOMP_APU_TRACE register lines, read once: every MMIO access tests it. */

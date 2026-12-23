@@ -40,6 +40,7 @@
 #include "keyboard.h"   /* src/input */
 #include "gpu_present.h"
 #include "recomp_exit_hook.h"   /* src/platform */
+#include "../platform/env_switch.h"
 #include <stdbool.h>
 #include "pvideo_scanout.h"
 #include "../nv2a/nv2a_mmio_hook.h"
@@ -292,7 +293,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
          * would otherwise be skipped. RECOMP_CLOSE_KEEPS_RUNNING=1 only
          * closes the window, as before. */
         InterlockedExchange(&s_fb_running, 0);
-        if (!getenv("RECOMP_CLOSE_KEEPS_RUNNING")) {
+        if (!xbox_EnvOn("RECOMP_CLOSE_KEEPS_RUNNING")) {
             fprintf(stderr, "  [FBWIN] window closed: exiting\n");
             recomp_exit_hook_run("window");
             fflush(stdout);
@@ -319,7 +320,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
          * one time in ten. That ambiguity is expensive when the only way
          * to test is to ask someone to press a key and describe what
          * happened. This answers "did it arrive" on its own. */
-        if (getenv("RECOMP_KEY_TRACE")) {
+        if (xbox_EnvOn("RECOMP_KEY_TRACE")) {
             static unsigned n;
             if (n++ < 40) {
                 fprintf(stderr, "  [KEY] down vk=0x%02X\n", (unsigned)w);
@@ -645,7 +646,7 @@ void xbox_FramebufferWindowStart(void)
 {
     HANDLE th;
 
-    if (!getenv("RECOMP_FB_WINDOW"))
+    if (!xbox_EnvOn("RECOMP_FB_WINDOW"))
         return;
     if (InterlockedCompareExchange(&s_fb_running, 1, 0) != 0)
         return;

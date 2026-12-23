@@ -28,6 +28,7 @@
  * the runtime's screen-space epilogue (RCC of R12.w, then a MAD into oPos).
  */
 #include "nv2a_vsh_interp.h"
+#include "../platform/env_switch.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -47,7 +48,7 @@ static uint32_t s_program_revision;
 static int vsh_dump_enabled(void)
 {
     if (s_const_trace < 0)
-        s_const_trace = getenv("RECOMP_VSH_DUMP") != NULL;
+        s_const_trace = xbox_EnvOn("RECOMP_VSH_DUMP");
     return s_const_trace;
 }
 
@@ -601,7 +602,7 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
         mode = (d && d[0] == '0') ? 0 : 1;
         if (c && c[0] == '1')
             mode = 2;
-        if (getenv("RECOMP_VSH_DUMP"))
+        if (xbox_EnvOn("RECOMP_VSH_DUMP"))
             mode = 0;
     }
     if (mode == 1)
@@ -642,7 +643,7 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
     uint32_t s;
 
     if (dump < 0)
-        dump = getenv("RECOMP_VSH_DUMP") != NULL;
+        dump = xbox_EnvOn("RECOMP_VSH_DUMP");
     if (dump && ndumped < 16) {
         /* By content: titles reload different programs into the same slot. */
         uint32_t h = 2166136261u, t;
