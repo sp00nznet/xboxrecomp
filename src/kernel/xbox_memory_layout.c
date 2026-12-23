@@ -4145,6 +4145,21 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
     return 1;
 }
 
+/* Free block `at` has joined its neighbour: take its slot out of the table.
+ * Without RECOMP_HEAP_RECLAIM the slot stays, empty, because it decides which
+ * later frees merge and so which addresses a title gets. It keeps its address
+ * then: heap_block_at binary-searches the table by address. */
+static void heap_drop_slot(int at)
+{
+    if (!xbox_HeapReclaimEnabled()) {
+        g_heap_blocks[at].size = 0;
+        return;
+    }
+    g_heap_block_count--;
+    memmove(&g_heap_blocks[at], &g_heap_blocks[at + 1],
+            (size_t)(g_heap_block_count - at) * sizeof g_heap_blocks[0]);
+}
+
 /* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
  * front of and behind the piece stays free. Returns 0 when the block has no
  * room for them. Caller holds g_heap_lock. */
@@ -5015,15 +5030,9 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
     if (!xbox_va)
         return 0;
     AcquireSRWLockShared(&g_heap_lock);
-    for (i = 0; i < g_heap_block_count; i++) {
-        if (g_heap_blocks[i].free)
-            continue;
-        if (xbox_va >= g_heap_blocks[i].addr &&
-            xbox_va <  g_heap_blocks[i].addr + g_heap_blocks[i].size) {
-            r = g_heap_blocks[i].size - (xbox_va - g_heap_blocks[i].addr);
-            break;
-        }
-    }
+    i = heap_block_at(xbox_va);
+    if (i >= 0 && !g_heap_blocks[i].free)
+        r = g_heap_blocks[i].size - (xbox_va - g_heap_blocks[i].addr);
     ReleaseSRWLockShared(&g_heap_lock);
     return r;
 }
@@ -5042,10 +5051,8 @@ void xbox_HeapFree(uint32_t xbox_va)
                 frees, xbox_va, g_heap_block_count);
         fflush(stderr);
     }
-    for (int i = 0; i < g_heap_block_count; i++) {
-        if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
-            continue;
-        }
+    int i = heap_block_at(xbox_va);
+    if (i >= 0 && g_heap_blocks[i].addr == xbox_va && !g_heap_blocks[i].free) {
         g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
@@ -5056,27 +5063,21 @@ void xbox_HeapFree(uint32_t xbox_va)
         /* Coalesce with neighbours. Blocks are recorded in bump order, so
          * index order is address order and adjacency is a simple end==start
          * test. Keeps large contiguous requests satisfiable after a lot of
-         * small churn. Under RECOMP_HEAP_RECLAIM the neighbour search steps
-         * over the empty slots (size 0) earlier merges leave behind; without
-         * that, one merge stops every later one dead.
-         *
-         * An emptied slot keeps its address: heap_block_at binary-searches
-         * the table by address. */
+         * small churn. RECOMP_HEAP_RECLAIM takes a merged block's slot out of
+         * the table (heap_drop_slot). Left behind empty, one merge stops every
+         * later one dead, and the table fills up over a long session: from
+         * then on nothing that is allocated can be freed. */
         {
             int n = i + 1, p = i - 1, m = i;
-            if (xbox_HeapReclaimEnabled()) {
-                while (n < g_heap_block_count && g_heap_blocks[n].size == 0) n++;
-                while (p >= 0 && g_heap_blocks[p].size == 0) p--;
-            }
             if (n < g_heap_block_count && g_heap_blocks[n].free &&
                 g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                 g_heap_blocks[i].size += g_heap_blocks[n].size;
-                g_heap_blocks[n].size = 0;
+                heap_drop_slot(n);
             }
             if (p >= 0 && g_heap_blocks[p].free &&
                 g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                 g_heap_blocks[p].size += g_heap_blocks[i].size;
-                g_heap_blocks[i].size = 0;
+                heap_drop_slot(i);
                 m = p;
             }
             /* After the merge, so a page this block shared with a neighbour
