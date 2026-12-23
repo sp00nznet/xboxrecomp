@@ -762,7 +762,10 @@ static DWORD wait_single(w32_object *o, DWORD ms)
             until = o->waitable_due_time;
             bounded = 1;
         }
-        int rc = bounded ? pthread_cond_timedwait(&o->cond, &o->lock, &until)
+        /* A poll (ms 0) has its answer. Given a deadline that has just passed,
+         * Linux still sleeps for the timer slack: 56 us instead of 0.1. */
+        int rc = !ms     ? ETIMEDOUT
+               : bounded ? pthread_cond_timedwait(&o->cond, &o->lock, &until)
                          : pthread_cond_wait(&o->cond, &o->lock);
         if (rc == ETIMEDOUT && timed && !timespec_before(&until, &ts)) {
             result = WAIT_TIMEOUT; break;

@@ -200,8 +200,8 @@ static NTSTATUS xbox_wait_result_to_ntstatus(DWORD result, ULONG count)
 /*
  * RECOMP_WAIT_LOG=1: a debug aid, off by default. Logs each single-object wait
  * that timed out or lasted at least 500 ms, with the thread, handle, timeout and
- * result. It changes no wait's behaviour; it only adds a stderr line after the
- * wait. Use it to see what a title is blocked on.
+ * result. A poll (timeout 0) is left out. It changes no wait's behaviour; it only
+ * adds a stderr line after the wait. Use it to see what a title is blocked on.
  */
 static int wait_log_on(void)
 {
@@ -217,6 +217,8 @@ static void wait_log(const char *who, HANDLE h, DWORD ms, DWORD result,
                      ULONGLONG t0)
 {
     ULONGLONG waited = GetTickCount64() - t0;
+    if (!ms)
+        return;     /* a poll blocks nothing, and a title can make them nonstop */
     if (result != WAIT_TIMEOUT && waited < 500)
         return;
     fprintf(stderr, "  [WAIT] %s tid=%lu handle=%p timeout=%lu ms result=%lu waited=%llu ms\n",
