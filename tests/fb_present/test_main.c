@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Counted, not drawn. */
+static int redraws;
+#define StretchDIBits(...) (++redraws)
+
 #define xbox_GetMemoryOffset present_test_memory_offset
 #include "../../src/video/fb_present.c"
 #undef xbox_GetMemoryOffset
@@ -167,6 +171,41 @@ static int test_lock_excludes_reader(void)
     return ok && copy_result && output_is(0x00556677u);
 }
 
+/* gdi_blit twice: how often did it draw? */
+static int draws(HWND hwnd, HDC hdc)
+{
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    redraws = 0;
+    gdi_blit(hwnd, hdc, &bi);
+    gdi_blit(hwnd, hdc, &bi);
+    return redraws;
+}
+
+static int test_redraws_only_a_change(void)
+{
+    HWND hwnd = CreateWindowExA(0, "STATIC", "", WS_POPUP, 0, 0, 64, 48,
+                                HWND_MESSAGE, NULL, NULL, NULL);   /* needs no desktop */
+    HDC hdc = GetDC(hwnd);
+    int ok;
+
+    if (!hwnd || !hdc)
+        return 0;
+    s_rgb = output;
+    ok = draws(hwnd, hdc) == 1;                     /* the first frame */
+    output[FRAME_PIXELS - 1] ^= 1u;
+    ok = draws(hwnd, hdc) == 1 && ok;               /* its last pixel changed */
+    SetWindowPos(hwnd, NULL, 0, 0, 96, 48, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ok = draws(hwnd, hdc) == 1 && ok;               /* another size */
+    fb_wndproc(hwnd, WM_PAINT, 0, 0);
+    ok = draws(hwnd, hdc) == 1 && ok;               /* uncovered */
+    ok = draws(hwnd, hdc) == 0 && ok;
+    s_rgb = NULL;
+    ReleaseDC(hwnd, hdc);
+    DestroyWindow(hwnd);
+    return ok;
+}
+
 static DWORD WINAPI stress_publish(LPVOID unused)
 {
     unsigned i;
@@ -228,6 +267,8 @@ int main(void)
         fprintf(stderr, "Presentation reader did not respect the snapshot lock\n");
     if (ok && !(ok = test_concurrent_frames()))
         fprintf(stderr, "Concurrent presentation produced a torn frame\n");
+    if (ok && !(ok = test_redraws_only_a_change()))
+        fprintf(stderr, "The window did not redraw a change, or redrew the same picture\n");
 
     InterlockedExchange(&s_fb_running, 0);
     CloseHandle(started);
