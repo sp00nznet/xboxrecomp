@@ -3550,6 +3550,133 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
  * carried in every build that never turns the executor on. */
 static Nv2aVshOutput *s_xf;
 
+/* RECOMP_VSH_BATCH=1 runs a batch's vertex program for NV2A_VSH_GROUP vertices
+ * at a time (nv2a_vsh_group_run) instead of one, and once for an index that
+ * occurs again. The vertices come out the same. */
+static int s_vsh_batch = -1;
+
+#define EACH_VERTEX for (i = 0; i < NV2A_VSH_GROUP; i++)
+
+/* Attribute a of a group's vertices as fetch_attr reads it, a row for each
+ * channel. The elements' words are collected first, inside bounds checked once
+ * for all of them, so that converting them is a plain loop. */
+static void fetch_attr_group(const VertexAttr *a, const uint32_t *idx,
+                             float (*out)[NV2A_VSH_GROUP])
+{
+    const uint32_t words = (attr_elem_bytes(a) + 3) / 4;
+    const uint32_t n = a->type == 0 ? 4 : a->type == 6 ? 3 : a->size < 4 ? a->size : 4;
+    uint32_t w[4][NV2A_VSH_GROUP], lo = idx[0], hi = idx[0], i, k;
+    const uint8_t *p;
+    uint64_t at, bytes;
+
+    EACH_VERTEX {
+        lo = idx[i] < lo ? idx[i] : lo;
+        hi = idx[i] > hi ? idx[i] : hi;
+    }
+    at = (uint64_t)a->offset + (uint64_t)lo * a->stride;
+    bytes = (uint64_t)(hi - lo) * a->stride + words * 4;
+    if (s_gpu.inline_active || !a->offset || !a->stride || a->type == 3 || a->type > 6
+        || bytes > XBOX_CONTIG_SIZE || !guest_span_ok(at, (uint32_t)bytes)) {
+        EACH_VERTEX {                         /* no array in memory, or not all of it */
+            float v[4];
+            fetch_attr(a, idx[i], v);
+            for (k = 0; k < 4; k++)
+                out[k][i] = v[k];
+        }
+        return;
+    }
+    p = (const uint8_t *)xbox_GetMemoryOffset() + at;
+    for (k = 0; k < words; k++)
+        EACH_VERTEX
+            memcpy(&w[k][i], p + (size_t)(idx[i] - lo) * a->stride + k * 4, 4);
+    for (k = 0; k < 4; k++) {
+        float *o = out[k];
+        const uint32_t *v = w[a->type == 2 ? k : k / 2];
+
+        if (k >= n) {
+            EACH_VERTEX o[i] = k == 3 ? 1.0f : 0.0f;
+        } else if (a->type == 2) {
+            memcpy(o, v, sizeof *out);
+        } else if (a->type == 0 || a->type == 4) {
+            const uint32_t shift = a->type == 0 && k < 3 ? 16 - k * 8 : k * 8;
+            EACH_VERTEX o[i] = (float)(int)(w[0][i] >> shift & 255) / 255.0f;
+        } else if (a->type == 6) {
+            const uint32_t shift = k == 0 ? 21 : k == 1 ? 10 : 0;
+            const uint32_t keep = k == 2 ? 22 : 21;
+            const float most = k == 2 ? 511.0f : 1023.0f;
+            EACH_VERTEX o[i] = (float)((int32_t)(w[0][i] << shift) >> keep) / most;
+        } else {
+            const uint32_t shift = k & 1 ? 0 : 16;
+            const float most = a->type == 1 ? 32767.0f : 1.0f;
+            EACH_VERTEX o[i] = (float)((int32_t)(v[i] << shift) >> 16) / most;
+        }
+    }
+}
+
+/* Vertices at[0] to at[n - 1] of the batch, into s_xf. */
+static void vsh_batch_group(const uint32_t *at, uint32_t n, uint32_t inputs)
+{
+    Nv2aVshOutput *out[NV2A_VSH_GROUP];
+    uint32_t idx[NV2A_VSH_GROUP], a, i, k;
+
+    EACH_VERTEX {                             /* the last one again to the end */
+        out[i] = &s_xf[at[i < n ? i : n - 1]];
+        idx[i] = s_gpu.idx[at[i < n ? i : n - 1]];
+    }
+    for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+        float (*in)[NV2A_VSH_GROUP] = nv2a_vsh_group_input(a);
+
+        if (!(inputs >> a & 1))
+            continue;
+        if (s_gpu.attr[a].size)
+            fetch_attr_group(&s_gpu.attr[a], idx, in);
+        else                                  /* as in transform_vertex */
+            for (k = 0; k < 4; k++)
+                EACH_VERTEX in[k][i] = s_gpu.imm_attr[a][k];
+    }
+    nv2a_vsh_group_run(n, out);
+}
+#undef EACH_VERTEX
+
+/* Is `out`, a vertex in s_xf, done? The first one of a batch runs them all. */
+static int vsh_batch(const Nv2aVshOutput *out)
+{
+    static uint32_t first[1024], from[NV_MAX_INDICES];
+    static int ran;
+    const uint32_t *idx = s_gpu.idx;
+    uint32_t at[NV2A_VSH_GROUP], i, m = 0, inputs;
+
+    if (out != s_xf)
+        return ran;
+    if (s_vsh_batch < 0) {
+        const char *e = getenv("RECOMP_VSH_BATCH");
+        s_vsh_batch = e && e[0] && e[0] != '0';
+    }
+    ran = s_vsh_batch && nv2a_vsh_group_begin(s_gpu.idx_count, &inputs);
+    if (!ran)
+        return 0;
+    for (i = 0; i < s_gpu.idx_count; i++) {
+        /* Where such an index was last, in this batch or an older one: only a
+         * hint. from[i] is the vertex before i with the same index, or i. */
+        uint32_t *hint = &first[idx[i] % 1024];
+
+        from[i] = (*hint < i && idx[*hint] == idx[i]) ? *hint : i;
+        if (from[i] != i)
+            continue;
+        at[m++] = *hint = i;
+        if (m == NV2A_VSH_GROUP) {
+            vsh_batch_group(at, m, inputs);
+            m = 0;
+        }
+    }
+    if (m)
+        vsh_batch_group(at, m, inputs);
+    for (i = 0; i < s_gpu.idx_count; i++)
+        if (from[i] != i)
+            s_xf[i] = s_xf[from[i]];
+    return 1;
+}
+
 /* Does this batch run the title's vertex program? RECOMP_NO_VSH turns the
  * interpreter off (the batch then falls to the screen-space heuristics). */
 static int batch_uses_program(void)
@@ -3566,6 +3693,8 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
     float in[NV2A_VSH_INPUTS][4];
     uint32_t a;
 
+    if (batch_uses_program() && vsh_batch(out))
+        goto placed;
     if (!batch_uses_program())
         return ffp_vertex(index, out);
     for (a = 0; a < NV2A_VSH_INPUTS; a++) {
@@ -3583,6 +3712,7 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
     }
     if (!nv2a_vsh_run((const float (*)[4])in, out))
         return 0;
+placed:
     /* oPos.w == 0 comes from a program that never divided by w: x, y and z
      * are already surface units. The hardware draws such a vertex (xemu
      * clamps w away from zero, in front of the eye), but raster_xf_clipped
