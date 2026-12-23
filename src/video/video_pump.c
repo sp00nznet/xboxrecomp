@@ -18,6 +18,7 @@
 #include "video_player.h"
 #include "d3d/d3d8_xbox.h"
 #include "d3d/d3d8_internal.h"
+#include "../platform/host_thread_name.h"
 
 #define VP_WINDOW_W 640
 #define VP_WINDOW_H 480
@@ -57,6 +58,7 @@ static HWND vp_create_window(void)
 
 static DWORD WINAPI vp_thread(LPVOID unused)
 {
+    xbox_HostThreadName("video-pump");
     IDirect3D8 *d3d;
     IDirect3DDevice8 *dev = NULL;
     D3DPRESENT_PARAMETERS pp;

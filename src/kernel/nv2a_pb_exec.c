@@ -34,6 +34,7 @@
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 #include "nv2a_flip_hold.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
+#include "../platform/host_thread_name.h"
 #if !defined(_WIN32)
 #include <pthread.h>              /* the raster worker pool */
 #include <unistd.h>               /* sysconf(_SC_NPROCESSORS_ONLN) */
@@ -3055,6 +3056,7 @@ static struct {
 
 static DWORD WINAPI raster_worker(LPVOID arg)
 {
+    xbox_HostThreadName("raster-worker");
     int k = (int)(intptr_t)arg;
     for (;;) {
         WaitForSingleObject(s_pool.start[k], INFINITE);
@@ -3145,6 +3147,7 @@ static struct {
 
 static void *raster_worker(void *arg)
 {
+    xbox_HostThreadName("raster-worker");
     int k = (int)(intptr_t)arg;
     unsigned long seen = 0;
     for (;;) {

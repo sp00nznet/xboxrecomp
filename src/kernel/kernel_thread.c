@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../platform/host_thread_name.h"
 
 /* ============================================================================
  * Thread Start Wrapper
@@ -32,6 +33,7 @@ typedef struct _XBOX_THREAD_START_INFO {
 
 static DWORD WINAPI xbox_thread_wrapper(LPVOID lpParameter)
 {
+    xbox_HostThreadName("guest");
     XBOX_THREAD_START_INFO info = *(XBOX_THREAD_START_INFO*)lpParameter;
 
     /* Free the start info before calling the routine - the routine may

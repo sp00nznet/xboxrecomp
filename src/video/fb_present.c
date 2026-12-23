@@ -43,6 +43,7 @@
 #include <stdbool.h>
 #include "pvideo_scanout.h"
 #include "../nv2a/nv2a_mmio_hook.h"
+#include "../platform/host_thread_name.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -493,6 +494,7 @@ static int fb_show(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
 
 static DWORD WINAPI fb_thread(LPVOID unused)
 {
+    xbox_HostThreadName("present");
     HWND hwnd;
     HDC hdc;
     BITMAPINFO bi;

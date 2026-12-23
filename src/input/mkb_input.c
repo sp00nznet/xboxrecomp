@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "../platform/host_thread_name.h"
 
 /* ---- configuration ----------------------------------------------------- */
 
@@ -221,6 +222,7 @@ static LRESULT CALLBACK mkb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 static DWORD WINAPI mkb_thread(LPVOID unused)
 {
+    xbox_HostThreadName("mkb-input");
     WNDCLASSA wc;
     HWND hwnd;
     RAWINPUTDEVICE rid[2];

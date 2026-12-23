@@ -48,6 +48,7 @@
 #include "video_player.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
+#include "../platform/host_thread_name.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -216,6 +217,7 @@ static Uint32 s_guest_done_event;
 
 static void *guest_thread(void *arg)
 {
+    xbox_HostThreadName("guest-main");
     SDL_Event ev;
 
     (void)arg;

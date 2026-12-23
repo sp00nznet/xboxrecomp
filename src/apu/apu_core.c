@@ -20,6 +20,7 @@
  */
 
 #include "apu_state.h"
+#include "../platform/host_thread_name.h"
 #include "apu.h"
 #include "apu_xaudio2.h"
 #include "apu_wav.h"
@@ -1312,6 +1313,7 @@ static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
 
 static void *mcpx_apu_frame_thread(void *arg)
 {
+    xbox_HostThreadName("apu-frame");
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
 #if defined(__APPLE__)
     /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms

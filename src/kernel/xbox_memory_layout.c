@@ -21,6 +21,7 @@
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
+#include "../platform/host_thread_name.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1726,6 +1727,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
+    xbox_HostThreadName("nv2a-exec");
     volatile uint32_t *regs = (volatile uint32_t *)param;
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
@@ -2424,6 +2426,7 @@ static void watch_posix_diff(void)
 
 static void *watch_posix_reprotect(void *unused)
 {
+    xbox_HostThreadName("watch-protect");
     struct timespec ts = { 0, 200 * 1000 };   /* 200 us window */
     (void)unused;
     for (;;) {
@@ -2518,6 +2521,7 @@ static int watch_arm(uint32_t va);
  * for a few seconds and then does nothing for the rest of the run. */
 static DWORD WINAPI watch_resolver(LPVOID unused)
 {
+    xbox_HostThreadName("watch-resolver");
     unsigned tries;
 
     (void)unused;
@@ -2654,6 +2658,7 @@ void xbox_PeekSample(const char *label)
 
 static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
 {
+    xbox_HostThreadName("watchdog");
     const uint8_t *mem;
     uint32_t esp, i;
 
