@@ -1356,6 +1356,7 @@ static void *mcpx_apu_frame_thread(void *arg)
          * forever to post its next command: Burnout 3 stalls in
          * sub_002F805E polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
+        mcpx_apu_dsp_boot_poll(d);
 
         int kind = mcpx_apu_frame_kind(d, qemu_clock_get_us(QEMU_CLOCK_REALTIME));
         bool fe_trapped = kind == APU_FRAME_TRAPPED;

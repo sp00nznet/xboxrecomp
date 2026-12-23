@@ -4070,6 +4070,11 @@ ptrdiff_t xbox_GetMemoryOffset(void)
     return g_memory_offset;
 }
 
+void *xbox_GetMcpxBase(void)
+{
+    return g_mcpx_memory;
+}
+
 /* ── Dynamic heap allocator ────────────────────────────────
  *
  * Simple bump allocator for MmAllocateContiguousMemory and similar.

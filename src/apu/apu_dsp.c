@@ -185,6 +185,73 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
     }
 }
 
+/* ── The program a DSP starts with ───────────────────────────────────────
+ *
+ * To start a DSP, the title puts a program at the start of the DSP's scratch
+ * space and releases it from reset (GPRST or EPRST, both bits set). The
+ * chip's boot ROM then copies the first 0x800 words of the scratch space
+ * into program memory. Nothing runs that program here, but a title may look
+ * for it: the DirectSound of XDK 5849 reads one word of its encoder program
+ * back from the EP in every DoWork. Without the word it takes the encoder
+ * for dead, resets both DSPs and stalls for 10 ms, every time. That is a
+ * hole in the sound, and 10 ms of the title's own time.
+ *
+ * Reset registers and program memory are in the DSPs' windows, which are
+ * plain guest memory (xbox_memory_layout.c), so the frame thread looks for a
+ * release once a pass. It misses a reset that is over before the next pass;
+ * the program of the release before is still there then. */
+#define DSP_PROGRAM_WORDS 0x800u
+#define DSP_PAGE_WORDS    (0x1000u / 4)
+
+extern void *xbox_GetMcpxBase(void);      /* xbox_memory_layout.h */
+
+static int s_dsp_running[2];              /* GP, EP: released, as last seen */
+
+static void dsp_load_program(MCPXAPUState *d, volatile uint32_t *program,
+                             uint32_t table_reg, uint32_t last_reg)
+{
+    uint32_t table = qatomic_read(&d->regs[table_reg]);
+    uint32_t last = qatomic_read(&d->regs[last_reg]);
+    uint32_t n, i;
+
+    for (n = 0; n < DSP_PROGRAM_WORDS / DSP_PAGE_WORDS; n++) {
+        const uint32_t *from;
+        uint32_t page;
+
+        if (!table || n > last)
+            return;                        /* not in the scratch space */
+        page = *(const uint32_t *)mcpx_apu_phys(table + n * 8);
+        if (!page || (page & 0xFFF))
+            return;
+        from = (const uint32_t *)mcpx_apu_phys(page);
+        for (i = 0; i < DSP_PAGE_WORDS; i++)
+            *program++ = from[i] & 0xFFFFFF;       /* 24-bit words */
+    }
+}
+
+void mcpx_apu_dsp_boot_poll(MCPXAPUState *d)
+{
+    static const struct { uint32_t window, table, last; } dsp[2] = {
+        { 0x30000u, NV_PAPU_GPSADDR, NV_PAPU_GPSMAXSGE },
+        { 0x50000u, NV_PAPU_EPSADDR, NV_PAPU_EPSMAXSGE },
+    };
+    const uint32_t run = NV_PAPU_GPRST_GPRST | NV_PAPU_GPRST_GPDSPRST;
+    uint8_t *mcpx = (uint8_t *)xbox_GetMcpxBase();
+    int i;
+
+    if (!mcpx)
+        return;
+    for (i = 0; i < 2; i++) {
+        volatile uint32_t *mem = (volatile uint32_t *)(mcpx + dsp[i].window);
+        int running = (mem[NV_PAPU_GPRST / 4] & run) == run;
+
+        if (running && !s_dsp_running[i])
+            dsp_load_program(d, mem + NV_PAPU_GPPMEM / 4,
+                             dsp[i].table, dsp[i].last);
+        s_dsp_running[i] = running;
+    }
+}
+
 void mcpx_apu_dsp_init(MCPXAPUState *d)
 {
     /* The doorbell ack's state is file-static, so it outlives an instance:
@@ -195,6 +262,7 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     s_dsp_ack_auto = 0;
     s_dsp_ack_auto_page = 0;
     s_gp_in_reset = 0;
+    s_dsp_running[0] = s_dsp_running[1] = 0;
 
     /* Allocate minimal DSP state for GP and EP.
      * We need these to exist so reset doesn't crash,
