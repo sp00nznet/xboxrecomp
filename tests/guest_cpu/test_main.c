@@ -21,9 +21,8 @@
  *  - a bridge-run callback on a guest thread takes the CPU the call let go
  *    of; a host thread's does not;
  *  - the counters: holds, waits, yields, the longest hold and where it ended;
- *  - free time: 60 ms held counts (almost) none, 60 ms let go for a kernel
- *    call counts (at least) 60 ms, a reset starts the window again, and
- *    with the lock off there is no window.
+ *  - free time: none while the CPU is held, all of it while a kernel call
+ *    has let go; a reset starts the window again; no window with the lock off.
  * A watchdog fails the test instead of hanging it.
  */
 #include "kernel.h"
@@ -687,40 +686,51 @@ static void dispatch_call(void)
 
 /* ── Free time ────────────────────────────────────────────────────── */
 
+#define MS 1000000ull
+
+/* Sleep until ms have passed on the clock the window is measured with. */
+static void pass_ms(int ms)
+{
+    uint64_t t0 = xbox_HostNowNs();
+    while (xbox_HostNowNs() - t0 < (uint64_t)ms * MS)
+        Sleep(1);
+}
+
 static void free_time(void)
 {
     XboxGuestCpuStats st;
-    long held_free, window;
+    uint64_t before;
 
     set_lock(NULL);
     xbox_GuestCpuStatsGet(&st, 1);
-    check(st.free_us == 0 && st.window_us == 0, "free: lock off, no window");
+    check(st.free_ns == 0 && st.window_ns == 0, "free: lock off, no window");
 
-    set_lock("1");
-    xbox_GuestCpuJoin();                    /* holds the CPU */
-    xbox_GuestCpuStatsGet(&st, 1);          /* the window starts */
-    Sleep(60);                              /* guest code, 60 ms */
+    set_lock("1");                          /* the window starts */
+    pass_ms(20);
     xbox_GuestCpuStatsGet(&st, 0);
-    held_free = st.free_us;
-    window = st.window_us;
-    printf("    held 60 ms: free %ld us of %ld us\n", held_free, window);
-    check(window >= 55000 && held_free < 10000,
-          "free: 60 ms holding the CPU is almost no free time");
+    check(st.window_ns >= 20 * MS && st.free_ns == st.window_ns,
+          "free: all of the window before a guest thread runs");
+
+    xbox_GuestCpuJoin();                    /* holds the CPU */
+    xbox_GuestCpuStatsGet(&st, 1);
+    pass_ms(60);                            /* guest code, 60 ms */
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.window_ns >= 60 * MS && st.free_ns == 0,
+          "free: none while a guest thread holds the CPU");
 
     xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 233);   /* NtWaitForSingleObject */
-    Sleep(60);                              /* blocked, nobody else runs */
+    pass_ms(60);                            /* blocked, nobody else runs */
     xbox_GuestCpuStatsGet(&st, 0);
-    check(st.free_us - held_free >= 55000,
-          "free: a free spell still open counts up to now");
+    check(st.free_ns >= 60 * MS, "free: a spell still open counts up to now");
     xbox_GuestCpuAcquire();
     xbox_GuestCpuStatsGet(&st, 0);
-    printf("    let go 60 ms: free %ld us of %ld us\n", st.free_us, st.window_us);
-    check(st.free_us - held_free >= 55000 && st.free_us <= st.window_us,
-          "free: 60 ms let go for a blocking call is 60 ms free");
+    before = st.window_ns;
+    check(st.free_ns >= 60 * MS && st.window_ns - st.free_ns >= 60 * MS,
+          "free: the 60 ms let go, and not the 60 ms held");
 
     xbox_GuestCpuStatsGet(&st, 1);          /* a reset starts a new window */
     xbox_GuestCpuStatsGet(&st, 0);
-    check(st.free_us < 5000 && st.window_us < 5000,
+    check(st.free_ns == 0 && st.window_ns < before,
           "free: a reset starts the window again");
     xbox_GuestCpuPart();
 }

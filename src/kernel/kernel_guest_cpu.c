@@ -83,9 +83,8 @@ static uint64_t s_quantum_ns;               /* RECOMP_GUEST_QUANTUM */
  * free CPU for the head, so a returning caller may not barge. */
 static int s_free = 1;
 static int s_granted;
-/* How long the CPU has been free (no guest code running) in the report's
- * window: s_free_ns closed spells, s_free_at when the open one began (0: the
- * window has not started), s_window_at the window's start. Under s_lock. */
+/* How long the CPU has been free (no guest code running) since s_window_at:
+ * s_free_ns in spells that ended, and the open one since s_free_at. */
 static uint64_t s_free_ns, s_free_at, s_window_at;
 static unsigned s_next_ticket, s_head, s_waiting;
 static volatile LONG s_owner_tid;
@@ -124,6 +123,8 @@ static void guest_cpu_config(void)
                 (unsigned long)(s_quantum_ns / 1000000ull));
         fflush(stderr);
     }
+    s_free_ns = 0;
+    s_free_at = s_window_at = xbox_HostNowNs();
 }
 
 /* The config is read here, under the INIT_ONCE, so no thread sees s_on set
@@ -211,20 +212,17 @@ static void turn_ended(uint64_t end_ns, int kind, uint32_t where)
     }
 }
 
-/* Under s_lock: the CPU is taken (free 0) or let go (free 1), timed for
- * the [GUEST] line's free time. */
-static void cpu_set_free(int free)
+/* Under s_lock: the CPU is let go (1) or taken (0), timed for the [GUEST]
+ * line's free time. */
+static void cpu_set_free(int is_free)
 {
-    if (free == s_free)
-        return;
-    if (s_window_at) {
-        uint64_t now = xbox_HostNowNs();
-        if (free)
-            s_free_at = now;
-        else if (s_free_at)
-            s_free_ns += now - s_free_at;
-    }
-    s_free = free;
+    uint64_t now = xbox_HostNowNs();
+
+    if (is_free)
+        s_free_at = now;
+    else
+        s_free_ns += now - s_free_at;
+    s_free = is_free;
 }
 
 /* Take the CPU. barge: a returning caller (back from a kernel call or into
@@ -483,22 +481,17 @@ void xbox_GuestCpuStatsGet(XboxGuestCpuStats *out, int reset)
     out->max_turn_kind = (int)GC_TAKE(s_max_turn_kind);
     out->max_turn_where = (uint32_t)GC_TAKE(s_max_turn_where);
 #undef GC_TAKE
-    out->free_us = out->window_us = 0;
+    out->free_ns = out->window_ns = 0;
     if (!xbox_GuestCpuOn())
         return;
     EnterCriticalSection(&s_lock);
     {
         uint64_t now = xbox_HostNowNs();
-        uint64_t free_ns = s_free_ns + (s_free && s_free_at ? now - s_free_at : 0);
-        if (s_window_at) {
-            out->free_us = (long)(free_ns / 1000u);
-            out->window_us = (long)((now - s_window_at) / 1000u);
-        }
-        /* The first read starts the window; a reset starts a new one. */
-        if (reset || !s_window_at) {
+        out->free_ns = s_free_ns + (s_free ? now - s_free_at : 0);
+        out->window_ns = now - s_window_at;
+        if (reset) {
             s_free_ns = 0;
-            s_free_at = s_free ? now : 0;
-            s_window_at = now;
+            s_free_at = s_window_at = now;
         }
     }
     LeaveCriticalSection(&s_lock);
@@ -521,6 +514,6 @@ void xbox_GuestCpuReport(void)
             s.turns, s.preempts, s.releases, s.switches, s.waits,
             s.max_turn_us / 1000.0,
             where_str(s.max_turn_kind, s.max_turn_where, w, sizeof w),
-            s.max_wait_us / 1000.0, s.free_us / 1000.0, s.window_us / 1000.0);
+            s.max_wait_us / 1000.0, s.free_ns / 1e6, s.window_ns / 1e6);
     fflush(stderr);
 }

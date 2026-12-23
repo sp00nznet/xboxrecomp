@@ -836,11 +836,11 @@ typedef struct {
     long max_turn_us, max_wait_us;
     int max_turn_kind;                  /* XBOX_GUEST_CPU_* */
     uint32_t max_turn_where;
-    /* Of the window (since the last reset, or since the first read), how
-     * long no guest code ran: every guest thread blocked, or in a kernel
-     * call. Low free time with frames short of the title's rate means its
-     * own code is the limit; high, that it is waiting on something. */
-    long free_us, window_us;
+    /* Of the window (since the last reset, or since the lock was turned
+     * on), how long no guest code ran: every guest thread blocked, or in a
+     * kernel call. Low free time with frames short of the title's rate means
+     * its own code is the limit; high, that it is waiting on something. */
+    uint64_t free_ns, window_ns;
 } XboxGuestCpuStats;
 void     xbox_GuestCpuStatsGet(XboxGuestCpuStats *out, int reset);
 void     xbox_GuestCpuReport(void);     /* the [GUEST] line, once per 600 vblanks */
