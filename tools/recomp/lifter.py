@@ -445,7 +445,6 @@ _EFLAGS_SETTERS = frozenset({
 # Instructions with undefined/unpredictable flags (clear tracking)
 _FLAGS_UNDEFINED = frozenset({
     "div", "idiv",  # Flags partially undefined
-    "rdtsc",               # Special instructions
     # popfd is in neither set. It REPLACES every flag with whatever was
     # pushed, so the last comparison is gone, but the new flags are known at
     # run time: popfd loads g_eflags, and the flag state after it is
@@ -481,9 +480,10 @@ _EFLAGS_PRESERVE = frozenset({
     # pushfd READS the flags and leaves them alone, so it belongs here.
     # popfd does NOT -- see the note in _FLAGS_UNDEFINED.
     "pushfd", "pushal", "pushad", "popal", "popad",
-    # cpuid writes eax..edx and no flags.
-    "cpuid",
-    "sgdt", "ljmp", "sfence", "wbinvd",
+    # cpuid writes eax..edx and no flags, rdtsc edx:eax and none.
+    "cpuid", "rdtsc",
+    "xlat", "xlatb", "in", "out",
+    "sgdt", "ljmp", "sfence", "lfence", "mfence", "wbinvd",
     "stmxcsr", "ldmxcsr",
     # SSE scalar float
     "movss", "movsd",
@@ -493,11 +493,12 @@ _EFLAGS_PRESERVE = frozenset({
     "minsd", "maxsd", "sqrtsd",
     "cvtsi2ss", "cvtss2si", "cvttss2si",
     "cvtsi2sd", "cvtsd2si", "cvttsd2si",
-    "cvtss2sd", "cvtsd2ss", "cvtps2dq", "cvttps2dq",
+    "cvtss2sd", "cvtsd2ss", "cvtps2dq", "cvttps2dq", "cvtpi2ps",
     "cmpss", "cmpsd",
     "cmpltss", "cmpeqss", "cmpleps", "cmpneqss",
     # SSE packed float
     "movaps", "movups", "movlps", "movhps", "movlhps", "movhlps",
+    "movntps",
     "addps", "subps", "mulps", "divps",
     "minps", "maxps", "sqrtps", "rsqrtps", "rcpps",
     "shufps", "unpcklps", "unpckhps",
@@ -505,7 +506,7 @@ _EFLAGS_PRESERVE = frozenset({
     "cmpps", "cmpneqps",
     "movmskps",
     # SSE2 packed double
-    "movapd", "movupd",
+    "movapd", "movupd", "movntpd", "movntdq", "xorpd",
     "addpd", "subpd", "mulpd", "divpd",
     # SSE/MMX integer
     "movd", "movq", "movntq",
@@ -782,8 +783,10 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return "_fb"
         elif flag_setter == "shr":
             return _top_bit("_fa << 1")
-        elif flag_setter in ("shl", "sal"):
+        elif flag_setter in ("shl", "sal", "shld"):
             return f"({_top_bit('_fa')} ^ (uint32_t)(_cf != 0))"
+        elif flag_setter == "shrd":
+            return _top_bit("_fa ^ (_fa << 1)")
         elif flag_setter == "sar":
             return "0"
         else:
@@ -892,7 +895,7 @@ def _make_condition(jcc, flag_setter, flag_ops):
     # "edx < edx", always false. _cf is computed before the write, so it holds
     # for every operand shape, and the translator declares it exactly when a
     # branch like this one is going to read it.
-    if flag_setter in CF_TRACKED:
+    if flag_setter in CF_TRACKED or flag_setter in ("shld", "shrd"):
         if jcc in ("jb", "jnae", "jc"):
             return "_cf", desc
         if jcc in ("jae", "jnb", "jnc"):
@@ -1198,7 +1201,8 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return "(_cf || _flags != 0)", desc
         if jcc in ("ja", "jnbe"):
             return "(!_cf && _flags == 0)", desc
-        return None
+        # SF, OF and PF: from the last pair compared, snapshotted like a cmp.
+        return _make_condition(jcc, "cmp", flag_ops)
 
     return None
 
@@ -2380,11 +2384,16 @@ class Lifter:
         w = (_operand_width(ops[0]) or 4) * 8
         expr = (f"({dst} << _c) | ({src} >> ({w} - _c))" if m == "shld"
                 else f"({dst} >> _c) | ({src} << ({w} - _c))")
+        # CF is the last bit shifted out. It was never written, so the adc or
+        # jc after a 64-bit shift read the carry of an earlier instruction.
+        last = f"{w} - _c" if m == "shld" else "_c - 1"
+        carry = (f"_cf = (int)((({dst}) >> ({last})) & 1u); "
+                 if self.needs_cf else "")
         # A masked count of zero leaves the destination AND the flags alone,
         # so the result snapshot lives inside the guard with the write.
         return ["{ uint32_t _c = (uint32_t)(%s) & 31u; if (_c && _c < %uu) {"
-                " %s %s } }  /* %s */"
-                % (cnt, w, _fmt_operand_write(ops[0], expr),
+                " %s%s %s } }  /* %s */"
+                % (cnt, w, carry, _fmt_operand_write(ops[0], expr),
                    self._result_snapshot(ops, m), m)]
 
     def _lift_shld(self, insn, ops):
@@ -2401,8 +2410,9 @@ class Lifter:
             # dst = dst * src, or dst = src * imm
             a, b = _fmt_operand_read(ops[nops - 2]), _fmt_operand_read(ops[nops - 1])
             sx = self._SNAP_SX.get(_operand_width(ops[0]) or 4, "(int32_t)")
+            carry = " _cf = (int)_fa;" if self.needs_cf else ""
             return [f"_fa = ((int64_t){sx}({a}) * (int64_t){sx}({b})"
-                    f" != (int64_t){sx}((uint32_t)({a}) * (uint32_t)({b})));",
+                    f" != (int64_t){sx}((uint32_t)({a}) * (uint32_t)({b})));{carry}",
                     _fmt_operand_write(ops[0], f"(uint32_t)((int32_t){a} * (int32_t){b})")]
         return ["/* imul: unexpected form */"]
 
@@ -3267,7 +3277,8 @@ class Lifter:
         """REPE/REPNE CMPS and SCAS: compare element by element.
 
         `_flags` holds ZF of the last comparison, which is all je/jne/sete
-        ask. CF matters too wherever the function reads it: MSVC's memcmp
+        ask; the pair compared goes into _fa/_fb for jl, js, jp and the like.
+        CF matters too wherever the function reads it: MSVC's memcmp
         and basic_string::compare finish a mismatch with
         `sbb eax, eax; sbb eax, -1`, which turns CF -- "the first differing
         element of the first operand is below the second's" -- into -1 or
@@ -3281,6 +3292,8 @@ class Lifter:
         A zero count leaves the flags as they were. _cf does that by itself
         (only an iteration writes it); for _flags, lift_basic_block loads
         the incoming ZF before this loop when a tracked setter provides it.
+        ponytail: SF, OF and PF of a zero count are not carried over, the pair
+        still holds the setter before. No compiler emits a jl/js there.
         """
         continue_on_equal = "repne" not in m and "repnz" not in m
         stop_condition = "!_flags" if continue_on_equal else "_flags"
@@ -3289,14 +3302,15 @@ class Lifter:
         lines = [
             f"{{ int32_t _st = RECOMP_DF_STEP({step});",
             "while (ecx != 0) {",
-            f"    _flags = ({first} == {second});",
+            f"    _fa = {first}; _fb = {second}; _flags = (_fa == _fb);",
         ]
         if self.needs_cf:
-            lines.append(f"    _cf = ({first} < {second});")
+            lines.append("    _cf = (_fa < _fb);")
+        sx = self._SNAP_SX[step]
         lines += [
             f"    {advance}",
             f"    if ({stop_condition}) break;",
-            f"}} }} /* {m} */",
+            f"}} _fas = (int32_t){sx}(_fa); _fbs = (int32_t){sx}(_fb); }} /* {m} */",
         ]
         return lines
 
@@ -3786,8 +3800,10 @@ class Lifter:
                     if m.endswith("sd") and _is_xmm(op):
                         return f"{op.reg}.d[0]"
                     return _sse_read(op)
+                # CF is "below or unordered", which is not (a >= b) in C.
+                carry = " _cf = !(_fca >= _fcb);" if self.needs_cf else ""
                 return [f"_fca = {compare_read(ops[0])}; _fcb = {compare_read(ops[1])};"
-                        f" /* {m} */"]
+                        f"{carry} /* {m} */"]
 
         # ── Bitwise ──
         # Done on the integer lanes: these carry sign-mask and select idioms

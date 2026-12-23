@@ -641,6 +641,51 @@ CASES.extend([
          ["xadd al, cl", "sets dl", "movzx eax, dl"], _PAIRS),
 ])
 
+# Flags the lifter lost, found by putting every flag reader after every flag
+# writer. shld/shrd, the two-operand imul and comiss never wrote CF, a string
+# compare answered ZF and CF alone, and an instruction that writes no flag
+# could make the tracker forget the compare before it. The masks leave out
+# what Intel calls undefined: OF after a shift by more than one.
+def _flags_into_eax(mask):
+    return ["pushfd", "pop eax", "and eax, " + mask]
+
+
+for _name, _op, _mask in (
+        ("shld_1", "shld eax, ecx, 1", "08C5h"), ("shrd_1", "shrd eax, ecx, 1", "08C5h"),
+        ("shld_9", "shld eax, ecx, 9", "0C5h"), ("shrd_9", "shrd eax, ecx, 9", "0C5h"),
+        ("shld_r16", "shld ax, cx, 1", "08C5h"), ("shrd_r16", "shrd ax, cx, 3", "0C5h")):
+    CASES.append(Case("flags_" + _name, "CF, ZF, SF, PF (and OF) of a double shift",
+        [_op] + _flags_into_eax(_mask), _PAIRS))
+for _name, _setup, _count in (
+        ("cmpsb", ["mov esi, esp", "lea edi, [esp+4]"], None),
+        ("cmpsw", ["mov esi, esp", "lea edi, [esp+4]"], None),
+        ("cmpsd", ["mov esi, esp", "lea edi, [esp+4]"], None),
+        ("scasb", ["lea edi, [esp+4]"], None),
+        ("scasd", ["lea edi, [esp+4]"], None),
+        ("repe cmpsb", ["mov esi, esp", "lea edi, [esp+4]"], 4),
+        ("repne scasw", ["lea edi, [esp+4]"], 2)):
+    CASES.append(Case("flags_" + _name.replace(" ", "_"),
+        "a string compare sets every flag as cmp does, at its element's width",
+        ["push esi", "push edi", "push ecx", "push eax"] + _setup
+        + (["mov ecx, %d" % _count] if _count else []) + [_name]
+        + _flags_into_eax("08C5h") + ["add esp, 8", "pop edi", "pop esi"], _PAIRS))
+CASES.extend([
+    Case("imul2_sbb", "CF after a two-operand imul: the product did not fit",
+         ["imul eax, ecx", "sbb eax, eax"], _PAIRS),
+    Case("imul3_adc_r16", "the same for the 16-bit immediate form",
+         ["imul ax, cx, 0101h", "mov eax, 0", "adc eax, 0"], _PAIRS),
+    Case("comiss_sbb", "CF after comiss: below, or unordered",
+         ["movss xmm0, dword ptr [eax]", "comiss xmm0, dword ptr [eax+16]",
+          "sbb eax, eax"], _SSE, "sse"),
+    Case("xlatb_keeps_flags", "a table lookup between a compare and its reader",
+         ["push ebx", "push ecx", "mov ebx, esp", "cmp eax, ecx", "mov al, 0",
+          "xlatb", "setl al", "movzx eax, al", "pop ecx", "pop ebx"], _PAIRS),
+    Case("movntps_keeps_flags", "so does a non-temporal store",
+         ["mov ecx, dword ptr [eax]", "cmp ecx, dword ptr [eax+16]",
+          "movntps xmmword ptr [eax+32], xmm0", "setl al", "movzx eax, al"],
+         _SSE, "sse"),
+])
+
 # cmpxchg8b: compare edx:eax with the qword; on a match ZF=1 and ecx:ebx is
 # stored, else ZF=0 and the qword is loaded into edx:eax. The qword on the
 # stack is ecx:0 (or ecx:1), against edx:eax = 0:eax, so the equal pairs take
