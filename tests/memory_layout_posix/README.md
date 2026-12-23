@@ -33,8 +33,8 @@ MSVC generator and fails under Ninja or Unix Makefiles.
 
 The model maps 64 MB at a base address and then 28 mirror views of the same
 pages at 64 MB intervals, because the console's 26-bit address bus wraps: guest
-`0x04070000` has to read what `0x00070000` holds. Five properties, each naming a
-distinct way that went wrong on arm64 macOS:
+`0x04070000` has to read what `0x00070000` holds. Seven properties, each naming
+a distinct way that went wrong on arm64 macOS or, for the last two, on Linux:
 
 1. **`xbox_MemoryLayoutInit` succeeds.** Every entry in `try_bases[]` sits below
    4 GB, which on Apple Silicon is inside `__PAGEZERO` and unmappable, and the
@@ -56,6 +56,23 @@ distinct way that went wrong on arm64 macOS:
    disabled itself and the diagnostic silently did nothing on every Apple
    Silicon host. Asserting only "page zero faults" would be satisfied by a fix
    that traps it and clobbers the TIB, which is why the TIB is checked too.
+6. **The whole 4 GB guest window is held, and its gaps fault.** Linux puts a new
+   mapping right below the last one. With only RAM and the mirrors held,
+   whatever the process had mapped before init sat on guest `0x80000000`, and
+   the layout came up without its contiguous window: 4 of 15 boots with a window
+   open. The test maps 1 GB first, which makes it happen every time. Held but
+   readable would hide wild pointers, so a read in a gap has to fault. A
+   `VirtualAlloc` that asks for an address in a gap still gets it. And it may
+   not count as memory, or a host with less than 4 GB refuses it: the test
+   limits itself to 3 GB of writable memory.
+7. **Another thread can map memory meanwhile.** The reservation used to be
+   opened window by window, at init and again at shutdown. Another thread's
+   `mmap` could land in such a hole: then a window was missing, or shutdown
+   unmapped that thread's memory. About one run in a thousand of this test
+   crashed that way, because the memory was a malloc arena. The test now does
+   up to 200 inits and shutdowns next to a thread that asks for the first
+   mirror's address, or with `RECOMP_EXT_VMA` for the range `guest_vmem` takes
+   above the mirrors, which caught it in every run.
 
 Deliberately not asserted: the tiled aperture at `0xF0000000`. That is a
 specific architectural alias the layout protects by sacrificing a wrap mirror,
