@@ -11,7 +11,10 @@
  *     ramping across the frame.
  *   - mono_hrtf_*: a mono 3D voice was filtered into two HRTF channels, but
  *     the bin mixer still selected channels using the one-channel source
- *     format and copied the left result into every bin.
+ *     format and copied the left result into every bin. Then it alternated
+ *     them over the four submixes, which DirectSound programs front left,
+ *     back left, front right, back right: both front bins got the left ear
+ *     and both back bins the right one.
  *   - voice_fields_*: voice_set_mask was a plain read-modify-write, so the
  *     frame thread's envelope write could put back a VOICE_OFF's active bit.
  *   - idle_traps_*: each frame trapped on the first idle voice in the list,
@@ -223,28 +226,28 @@ static void mono_hrtf_keeps_binaural_channels(void)
     static MCPXAPUState d;
     static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
     const uint16_t v = 0;
-    const uint32_t vola_binaural =
-        0xFFFFFFFFu &
-        ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0 &
-        ~NV_PAVS_VOICE_TAR_VOLA_VOLUME1;
     HrtfFilter *hrtf;
 
     memset(s_ram, 0, RAM_SIZE);
     memset(&d, 0, sizeof(d));
     memset(mixbins, 0, sizeof(mixbins));
     d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
-    d.vp.hrtf_submix[0] = 6;
-    d.vp.hrtf_submix[1] = 7;
-    d.vp.hrtf_submix[2] = 8;
-    d.vp.hrtf_submix[3] = 9;
+    /* As DirectSound programs them: front left, back left, front right,
+     * back right. All four are audible here, as on a surround console; a
+     * stereo one mutes the two back ones, volumes 1 and 3. */
+    fe_method(&d, NV1BA0_PIO_SET_HRTF_SUBMIXES, 0x09070806);
 
     set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
                   NV_PAVS_VOICE_CFG_FMT_MULTIPASS | (20u << 16));
     set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE,
                   NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
     set_voice_reg(v, NV_PAVS_VOICE_CFG_HRTF_TARGET, 0);
-    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA, vola_binaural);
-    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA,
+                  0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0
+                              & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB,
+                  0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLB_VOLUME2
+                              & ~NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
     set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
         mixbins[20][i] = 1.0f;
@@ -258,10 +261,13 @@ static void mono_hrtf_keeps_binaural_channels(void)
     voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         if (fabsf(mixbins[6][i] - 1.0f) > 1e-6f ||
-            fabsf(mixbins[7][i] + 1.0f) > 1e-6f) {
+            fabsf(mixbins[7][i] + 1.0f) > 1e-6f ||
+            fabsf(mixbins[8][i] - 1.0f) > 1e-6f ||
+            fabsf(mixbins[9][i] + 1.0f) > 1e-6f) {
             CHECK(0,
-                  "mono HRTF sample %d routed left/right as %f/%f, expected 1/-1",
-                  i, mixbins[6][i], mixbins[7][i]);
+                  "mono HRTF sample %d routed left/right as %f/%f in front and "
+                  "%f/%f behind, expected 1/-1 in both",
+                  i, mixbins[6][i], mixbins[7][i], mixbins[8][i], mixbins[9][i]);
             break;
         }
     }
