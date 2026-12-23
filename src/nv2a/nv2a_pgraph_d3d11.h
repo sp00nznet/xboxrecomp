@@ -12,9 +12,8 @@
  *   - Texture binding → D3D11 shader resource views
  *   - Clear commands → D3D11 ClearRenderTargetView
  *
- * Vertex formats observed in menus:
+ * Vertex format it understands:
  *   5 dwords per vertex: float X, float Y, float U, float V, D3DCOLOR
- *   Drawn as TRIANGLE_STRIP (mode 6)
  *
  * This module is designed to be reusable across Xbox recompilation projects.
  * See: https://github.com/sp00nznet/xboxrecomp
@@ -37,10 +36,6 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param);
 
 /* Flush any pending draw commands (call at end of frame). */
 void pgraph_d3d11_flush(void);
-
-/* Set chyron scroll: pass frame counter to animate, 0 to disable.
- * Applies horizontal scroll offset to vertices in the chyron Y band. */
-void pgraph_d3d11_set_chyron_scroll(uint32_t frame);
 
 /* Statistics */
 typedef struct {

@@ -78,4 +78,4 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws);
 int  xbox_HostWindowMain(int (*guest_main)(void));
 #endif
 
-#endif /* BURNOUT3_VIDEO_PLAYER_H */
+#endif /* XBOXRECOMP_VIDEO_PLAYER_H */

@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(nv2a_translator_test C)
+# Only xbox_nv2a: the test brings its own device, and no guest memory.
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../../src/platform platform)
+add_subdirectory(../../src/nv2a nv2a)
+add_executable(nv2a_translator_test test_main.c)
+target_include_directories(nv2a_translator_test PRIVATE ../../src)
+target_link_libraries(nv2a_translator_test PRIVATE xbox_nv2a platform)
+enable_testing()
+add_test(NAME nv2a_translator_test COMMAND nv2a_translator_test)

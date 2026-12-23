@@ -9,10 +9,11 @@ Hardware emulation of the Xbox's NV2A GPU (a custom NVIDIA chip derived from GeF
 | `nv2a_state.h` | 233 | GPU state struct (PMC, PFIFO, PGRAPH, PCRTC, PRAMDAC, VRAM, RAMIN) |
 | `nv2a_regs.h` | 1,522 | Complete register definitions (1500+ defines for all GPU blocks) |
 | `qemu_shim.h` | 397 | QEMU → Win32 type abstraction (hwaddr, MemoryRegion, threading, bit ops) |
-| `nv2a_core.c` | 791 | Register read/write handlers for all GPU blocks + pgraph_method() |
-| `nv2a_mmio_hook.c` | 412 | VEH x86-64 instruction decoder for 0xFD000000+ MMIO |
-| `nv2a_mmio_hook.h` | 54 | MMIO hook public API |
-| `nv2a_pb_test.c` | 352 | Push buffer test harness (generates and validates GPU frames) |
+| `nv2a_core.c` | 789 | Register read/write handlers for all GPU blocks + pgraph_method() |
+| `nv2a_mmio_hook.c` | 487 | VEH x86-64 instruction decoder for 0xFD000000+ MMIO |
+| `nv2a_mmio_hook.h` | 60 | MMIO hook public API |
+| `nv2a_pgraph_d3d11.c` | 447 | Draws screen-space 2D from push buffer methods through `xbox_d3d8` |
+| `nv2a_pb_test.c` | 257 | Push buffer test harness (generates and dispatches a GPU frame) |
 
 ## Quick Start
 
@@ -120,7 +121,7 @@ NV_PGRAPH_INTR_EN           // Interrupt enable
 NV097_SET_BEGIN_END          // 0x17FC - Start/end primitive
 NV097_INLINE_ARRAY           // 0x1818 - Inline vertex data
 NV097_SET_SURFACE_FORMAT     // 0x0208 - Render target format
-NV097_CLEAR_SURFACE          // 0x01D0 - Clear color/depth
+NV097_CLEAR_SURFACE          // 0x1D94 - Clear color/depth
 NV097_SET_TRANSFORM_CONSTANT // 0x0B80 - Upload transform matrices
 NV097_SET_VIEWPORT_OFFSET    // 0x0A20 - Viewport transform
 NV097_SET_VIEWPORT_SCALE     // 0x0AF0 - Viewport scale
@@ -213,28 +214,25 @@ void pgraph_method(NV2AState *d, uint32_t subchannel, uint32_t method, uint32_t 
 
 ## Push Buffer Test
 
-`nv2a_pb_test.c` validates the pipeline by generating a complete frame:
+`nv2a_pb_test.c` checks the path from push buffer commands to the screen
+without the game: each frame it generates commands in a buffer of its own,
+parses them and hands them to `pgraph_method()`. You should see the background
+change color slowly, with a turning triangle on it.
 
 ```c
-// Generates 80 dwords of GPU commands:
-// - Viewport setup (640x480)
-// - Surface format (A8R8G8B8 color + D24S8 depth)
-// - Clear to cornflower blue
-// - Draw 5 triangles with inline vertex data
-// - Page flip
+extern void nv2a_pb_test_set_active(int active);
+extern void nv2a_pb_test_frame(void);
 
-// Toggle at runtime with G key (in game projects)
+pgraph_d3d11_init();            // draw what pgraph_method() receives
+nv2a_pb_test_set_active(1);
+
+// then once per frame, before you present:
 nv2a_pb_test_frame();
+pgraph_d3d11_flush();
 ```
 
-To customize the push buffer addresses for your game:
-
-```c
-// Define BEFORE including nv2a_pb_test.c or in your CMakeLists:
-#define PB_BASE_ADDR   0x35D69C  // Your game's PB base pointer address
-#define PB_WRITE_ADDR  0x35D6A0  // Your game's PB write pointer address
-#define PB_END_ADDR    0x35D6A4  // Your game's PB end pointer address
-```
+It needs `nv2a_init_standalone()` first (see Quick Start) and nothing from the
+game: no addresses, no guest memory.
 
 ## QEMU Shim Layer
 
@@ -260,9 +258,9 @@ SET_MASK(v, mask, val)// Set masked field
 
 ## Current Limitations
 
-- **PGRAPH is register-level only** — no actual 3D rendering. Push buffer methods update register state and track frame statistics, but don't produce pixels.
+- **PGRAPH draws simple 2D only** — `pgraph_d3d11_method()` clears the screen and draws screen-space vertices with a color. Everything else only updates register state and frame statistics.
 - **PFIFO is simplified** — no hardware channel switching. Commands are processed synchronously.
 - **No shader execution** — NV2A vertex/pixel programs are not emulated.
 - **No texture fetch** — Texture state is tracked but not sampled.
 
-For actual rendering, use `xbox_d3d8` (the D3D8→D3D11 layer) or build a rendering backend that reads PGRAPH state and issues D3D11 draw calls.
+For actual rendering, use the push buffer executor (`src/kernel/nv2a_pb_exec.c`, see [pushbuffer-executor.md](../../docs/technical/pushbuffer-executor.md)) or `xbox_d3d8` (the D3D8→D3D11 layer).
