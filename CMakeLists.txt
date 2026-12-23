@@ -82,10 +82,11 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_video
 )
 add_library(xboxrecomp INTERFACE)
-if(UNIX AND NOT APPLE)
+if((UNIX AND NOT APPLE) OR MINGW)
     # The archives call each other both ways (the APU reaches the kernel's
     # memory map, the kernel raises the APU's interrupt). GNU ld scans each
-    # archive once, so it needs the group; MSVC and ld64 rescan on their own.
+    # archive once, so it needs the group, on MinGW too; MSVC and ld64 rescan
+    # on their own.
     target_link_libraries(xboxrecomp INTERFACE
         -Wl,--start-group ${XBOXRECOMP_LIBS} -Wl,--end-group)
 else()

@@ -63,9 +63,7 @@ static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
 static double now_s(void)
 {
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+    return (double)clock() / CLOCKS_PER_SEC;    /* timespec_get: not in MinGW's msvcrt */
 }
 
 /* n constant rows from row `at`, values from `base`, one way or the other. */

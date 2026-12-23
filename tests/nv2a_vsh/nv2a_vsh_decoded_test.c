@@ -79,9 +79,7 @@ static int compare_once(const float in[NV2A_VSH_INPUTS][4], const char *what)
 
 static double now_s(void)
 {
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+    return (double)clock() / CLOCKS_PER_SEC;    /* timespec_get: not in MinGW's msvcrt */
 }
 
 int main(void)
