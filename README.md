@@ -20,6 +20,11 @@ on, or find out what people are stuck on before you duplicate the effort.
 
 **Title-agnostic.** The runtime, kernel layer, D3D8 abstraction, NV2A translator, and the Python pipeline (parser → disasm → func_id → abi_analysis → recomp) all derive per-title layout and behavior from the XBE itself. *Burnout 3: Takedown* was the reference title the toolkit was built against, so many docs use its metrics as examples — see `docs/technical/candidate-games.md` for ports in progress.
 
+> [!IMPORTANT]
+> **New here? Your game goes in its OWN repo, never in this one.** Fork xboxrecomp, then run
+> `py -3 -m tools.new_game ../my-game-recomp --fork https://github.com/YOU/xboxrecomp.git`.
+> SDK fixes go back as opt-in pull requests from your fork. See **[Game Repo Workflow](docs/GAME_REPO_WORKFLOW.md)**.
+
 ### Recent Changes
 
 **Current version: v0.19.0 — _"Out of Turn"_ (December 2026).**
@@ -127,7 +132,7 @@ When embedding xboxrecomp with `add_subdirectory`, a parent may instead define
 its own `xbox_d3d8` target before adding the toolkit. The default remains the
 bundled D3D11 implementation on Windows and OpenGL implementation on POSIX.
 
-**This repo builds libraries only — there is no game `.exe` here, and building it will never produce one.** The executable is built by *your* game project, which lives in its own directory and links these libraries. Start it by copying [`templates/new-game/`](templates/new-game/): it has the `CMakeLists.txt` that produces the `.exe` and the `main.c` that boots the guest. See [Getting Started, Step 6](docs/GETTING_STARTED.md#step-6-create-your-game-project).
+**This repo builds libraries only — there is no game `.exe` here, and building it will never produce one.** The executable is built by *your* game project, which lives in its own directory and links these libraries. Start it by copying [`templates/new-game/`](templates/new-game/): it has the `CMakeLists.txt` that produces the `.exe` and the `main.c` that boots the guest. See [Getting Started, Step 6](docs/GETTING_STARTED.md#step-6-create-your-game-project). Keep that project in its own repo: game work never lands here (see [Where Game Work Lives](CONTRIBUTING.md#where-game-work-lives)).
 
 ### Integration Pattern
 
@@ -256,7 +261,7 @@ py -3 -m tools.recomp game_files/default.xbe --all --split 250 --gen-dir ../myga
 cd ../mygame
 cmake -S . -B build
 cmake --build build --config Release
-build\Release\your_game_recomp.exe          # named after project() in your CMakeLists
+build\Release\mygame_recomp.exe            # project() in CMakeLists; tools.new_game names it <folder>_recomp
 ```
 
 ### An optional front end

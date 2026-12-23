@@ -33,6 +33,7 @@ src/recomp/gen/
 
 # Game files (user must provide their own legally-owned copies)
 game/
+game_files/
 *.xbe
 *.iso
 *.xiso

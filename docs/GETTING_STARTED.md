@@ -43,6 +43,12 @@ Optional but very helpful:
 
 ## Step 0: Set Up Your Project
 
+> [!IMPORTANT]
+> **Start here: your game lives in its own repo, linked to your fork of xboxrecomp.**
+> One command sets it up: `py -3 -m tools.new_game ../my-game-recomp --fork https://github.com/YOU/xboxrecomp.git`.
+> Never commit game work to xboxrecomp. See **[Game Repo Workflow](GAME_REPO_WORKFLOW.md)**.
+> The manual steps below still work if you prefer them.
+
 Two directories, and it matters which is which:
 
 - **`xboxrecomp/`** — this toolkit. Building it produces **static libraries only**. It has no `main()`, so it can never produce a game `.exe`, no matter how you invoke CMake.
@@ -290,7 +296,14 @@ not have to build it separately), globs `src/recomp/gen/*.c` with
 `CONFIGURE_DEPENDS`, links the `xboxrecomp` umbrella target plus the Windows
 SDK libraries, and sets `/bigobj` and `/LARGEADDRESSAWARE`.
 
-**2. `src/main.c`** — fill in the three constants from your Step 2 output:
+**2. `src/main.c`** — let the tool fill it in from the XBE (from the toolkit root;
+it never overwrites a `main.c` you already edited):
+
+```bash
+py -3 -m tools.new_game ../my_xbox_game --xbe game_files/default.xbe
+```
+
+Or fill in the three constants by hand from your Step 2 output:
 
 ```c
 #define YOUR_GAME_ENTRY_POINT   0x001D2807          /* XBE entry point VA */
