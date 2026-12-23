@@ -5,7 +5,7 @@ Python tools that transform an Xbox executable (XBE) into compilable C source co
 ## Prerequisites
 
 ```bash
-pip install capstone    # x86 disassembly engine
+py -3 -m pip install capstone    # x86 disassembly engine (python3 on Linux/macOS)
 ```
 
 Python 3.10+ required. On Windows, use `py -3` instead of `python3`.
