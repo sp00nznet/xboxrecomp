@@ -90,6 +90,14 @@ class AnalysisCache:
         for src in sorted(Path(__file__).parent.glob("*.py")):
             h.update(src.name.encode())
             h.update(src.read_bytes())
+        # So is the translator's decoder, which the sweep and the callback
+        # probes decode through, and the config it reads its limits from:
+        # a change there changes functions.json just as surely.
+        from ..recomp import config as recomp_config, disasm as recomp_disasm
+        for module in (recomp_config, recomp_disasm):
+            src = Path(module.__file__)
+            h.update(("recomp/" + src.name).encode())
+            h.update(src.read_bytes())
         return h.hexdigest()
 
     def is_valid(self, xbe_path: str, analysis_json_path: str,

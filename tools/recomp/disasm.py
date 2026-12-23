@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_OP_IMM, CS_OP_MEM
 
+from .config import MAX_INSN_LEN
+
 
 # LOOP family: ECX is the counter, not a flag. They branch, so they end a
 # block like any other conditional jump, but they need their own lifting.
@@ -20,6 +22,41 @@ COND_JUMPS = frozenset({
     "jbe", "ja", "jnae", "jna", "js", "jns", "jp", "jnp",
     "jl", "jge", "jle", "jg", "jcxz", "jecxz",
 }) | LOOP_JUMPS
+
+
+def iter_disasm(cs, code, address, start=0, end=None, batch=32):
+    """Yield exactly what cs.disasm(code[start:end], address) yields, but
+    decode only about as far as the caller reads.
+
+    Capstone's disasm() hands the whole buffer to cs_disasm with no count,
+    which decodes everything up to the first byte that does not decode into
+    one array before it yields the first instruction. Most callers stop
+    after a few instructions -- at a jmp, a ret, an address already decoded
+    -- and many pass the rest of the section, megabytes of it. The
+    function passes probe thousands of addresses that way.
+
+    So decode `batch` instructions at a time, each batch starting where the
+    last one ended, from a window `batch + 1` longest instructions wide.
+    Every instruction a batch decodes, and the one it fails on if it does,
+    starts at least two longest instructions before the window's edge --
+    the decoder never reads past one -- unless the window already runs to
+    `end`. Each therefore decodes exactly as it would in the whole buffer,
+    and a batch that comes back short has met `end` or a byte that does not
+    decode, which is where the unbounded call stops too.
+    """
+    start, end, _ = slice(start, end).indices(len(code))
+    window = (batch + 1) * MAX_INSN_LEN
+    while start < end:
+        decoded = 0
+        for insn in cs.disasm(code[start:min(end, start + window)],
+                              address, batch):
+            decoded += 1
+            yield insn
+        if decoded < batch:
+            return
+        next_address = insn.address + insn.size
+        start += next_address - address
+        address = next_address
 
 
 @dataclass
@@ -186,7 +223,7 @@ class Disassembler:
         """Instructions from `entry` up to the end of raw_bytes[:size], the way
         Capstone's disasm walks them: it stops at the first undecodable byte."""
         if self._cfg_cache is None:
-            for cs_insn in self._cs.disasm(raw_bytes[offset:size], entry):
+            for cs_insn in iter_disasm(self._cs, raw_bytes, entry, offset, size):
                 yield self._decode_instruction(cs_insn)
             return
         address = entry
@@ -296,8 +333,8 @@ class Disassembler:
             for addr in [a for a, i in decoded.items()
                          if a < point < a + i.size]:
                 del decoded[addr]
-            for cs_insn in self._cs.disasm(raw_bytes[point - start_va:size],
-                                           point):
+            for cs_insn in iter_disasm(self._cs, raw_bytes, point,
+                                       point - start_va, size):
                 if cs_insn.address in decoded:
                     break          # rejoined a stream we already have
                 # The misaligned stream did not only straddle `point`: until
