@@ -145,6 +145,8 @@ static uint32_t open_file(const char *name)
     return g_eax == 0 ? *(uint32_t *)(mem + HANDLE_VA) : 0;
 }
 
+#define IOSB_UNTOUCHED 0xFFFFFFFFu     /* what read4 leaves in the block */
+
 /* Reads 4 bytes at offset 0; returns the status, *got the byte count. */
 static uint32_t read4(uint32_t h, uint32_t *got)
 {
@@ -152,10 +154,22 @@ static uint32_t read4(uint32_t h, uint32_t *got)
 
     memset(mem + OFF_VA, 0, 8);
     memset(mem + BUF_VA, 0, 4);
-    *(uint32_t *)(mem + IOSB_VA + 4) = 0xFFFFFFFFu;
+    *(uint32_t *)(mem + IOSB_VA)     = IOSB_UNTOUCHED;
+    *(uint32_t *)(mem + IOSB_VA + 4) = IOSB_UNTOUCHED;
     call(1, args, 8);
     *got = *(uint32_t *)(mem + IOSB_VA + 4);
     return g_eax;
+}
+
+/* Whether a read ended: the call returns end of file. NT leaves the status
+ * block of a read that fails at once alone, and a runtime may also fill it in
+ * ("end of file, 0 bytes"): both are an end, any other block is not. */
+static int ended(uint32_t st, uint32_t got)
+{
+    uint32_t block = *(uint32_t *)(mem + IOSB_VA);
+    return st == 0xC0000011u
+        && ((block == 0xC0000011u && got == 0)
+         || (block == IOSB_UNTOUCHED && got == IOSB_UNTOUCHED));
 }
 
 static void close_file(uint32_t h)
@@ -237,13 +251,11 @@ static void path_cases(void)
     Sleep(250);
     st = read4(movie, &got);
     snprintf(detail, sizeof detail, "status 0x%08X got %u", st, got);
-    check(st == 0xC0000011u && got == 0,
+    check(ended(st, got),
           "A held past the hold: the read is end of file", detail);
-    st = *(uint32_t *)(mem + IOSB_VA);
-    check(st == 0xC0000011u, "...and the status block says so", NULL);
     a_down = 0;
     st = read4(movie, &got);
-    check(st == 0xC0000011u && got == 0, "the movie stays ended", NULL);
+    check(ended(st, got), "the movie stays ended", NULL);
 
     a_down = 0;
     read4(data, &got);
@@ -277,7 +289,7 @@ static void path_cases(void)
         Sleep(250);
         st = read4(movie, &got);
         snprintf(detail, sizeof detail, "status 0x%08X got %u", st, got);
-        check(st == 0xC0000011u && got == 0,
+        check(ended(st, got),
               "after 20 opens and closes a hold still ends the movie", detail);
         close_file(movie);
     }
@@ -317,7 +329,7 @@ static void path_cases(void)
         st = read4(movie, &got);
         snprintf(detail, sizeof detail, "status 0x%08X got %u, A 0x%02X at %lu ms",
                  st, got, report[4], (unsigned long)GetTickCount() - t0);
-        check(report[4] == 0xFF && st == 0xC0000011u && got == 0,
+        check(report[4] == 0xFF && ended(st, got),
               "script A held past the hold: the read is end of file", detail);
         close_file(movie);
 
