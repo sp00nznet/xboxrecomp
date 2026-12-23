@@ -544,6 +544,39 @@ CASES = [
     Case("btc_flip", "btc complements it", ["btc eax, 5"], _PAIRS),
     Case("btr_reg", "btr with a register bit index, which is taken mod 32",
          ["btr eax, ecx"], _PAIRS),
+    Case("bt_then_operand_changes", "CF is the bit bt saw, not the new value's",
+         ["bt eax, ecx", "mov eax, ecx", "setb al", "movzx eax, al"], _PAIRS),
+    *[Case(op + "_reg16", op + " on a word takes its bit index mod 16",
+           [op + " ax, cx", "sbb ecx, ecx", "xor eax, ecx"], _PAIRS)
+      for op in ("bt", "btr", "bts", "btc")],
+    # A register offset into memory is signed and counts from the operand's
+    # address: 16 zero bytes, a base in the middle, bits -64 to 63.
+    *[Case("bts_mem%d_string" % (size * 8),
+           "bts [mem], reg reaches the element that holds the bit",
+           ["push 0", "push 0", "push 0", "push 0", "movsx eax, al",
+            "sar eax, 1", "bts %s ptr [esp+8], %s" % (name, reg),
+            "pop eax", "pop ecx", "pop edx", "lea eax, [eax+ecx*2]",
+            "lea eax, [eax+edx*4]", "pop edx", "lea eax, [eax+edx*8]"],
+           [(a, 0) for a in (0, 1, 2, 0x1e, 0x20, 0x3e, 0x40, 0x7e, 0x80,
+                             0x9e, 0xc0, 0xe0, 0xfe)])
+      for size, name, reg in ((2, "word", "ax"), (4, "dword", "eax"))],
+
+    # stc/clc/cmc, the rotates and the bit tests write CF and leave the flags
+    # of the compare before them. (SF and PF are undefined after a bit test.)
+    *[Case("carry_only_" + op.split()[0], op.split()[0] + " leaves ZF, SF, PF",
+           ["mov edx, eax", "cmp eax, ecx", op, "lahf", "movzx eax, ah",
+            "and eax, " + ("041h" if op[0] == "b" else "0C5h")], _PAIRS)
+      for op in ("stc", "clc", "cmc", "rol edx, 3", "ror edx, 3", "rcl edx, 3",
+                 "rcr edx, 3", "bt edx, 5", "bts edx, 5", "btr edx, 5",
+                 "btc edx, 5")],
+    *[Case("carry_only_%s_%s" % (op.split()[0], cc),
+           cc + " combines the new CF with the older flags",
+           ["mov edx, eax", "cmp eax, ecx", op, cc + " al", "movzx eax, al"],
+           _PAIRS)
+      for op, ccs in (("cmc", ("seta", "setbe", "setl", "setg")),
+                      ("rol edx, 3", ("seta", "setbe")),
+                      ("bts edx, 5", ("seta", "setbe")))
+      for cc in ccs],
 
     # An x87 compare against a NaN is unordered: C3, C2 and C0 all set. The
     # model reported "equal", so `fucompp; fnstsw ax; test ah,44h; jp` -- how

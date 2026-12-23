@@ -415,12 +415,8 @@ CF_TRACKED = frozenset({
     "add", "sub", "adc", "sbb", "shl", "shr", "sar",
 })
 
-# bt reports CF without touching the operand, so its CF can be rebuilt at the
-# consumer by reading the bit again. The other three WRITE the bit they report,
-# so the same read gives the value after the write -- always 1 after bts,
-# always 0 after btr, inverted after btc. Their CF only exists if it was
-# captured before the write, which is what _cf is for, so they are listed
-# separately and _function_needs_cf treats them as CF producers.
+# bt only reports a bit in CF. These three also WRITE the bit they report, so
+# the carry has to be taken before the write.
 BT_MODIFY = frozenset({"bts", "btr", "btc"})
 
 # Arithmetic that writes its destination and leaves ZF as (destination == 0).
@@ -441,6 +437,13 @@ _EFLAGS_SETTERS = frozenset({
     "cmpxchg8b",         # 64-bit compare-and-exchange sets ZF (only)
     "xadd",              # Exchange-and-add sets flags
 })
+
+# Instructions that write CF and leave ZF, SF and PF to the instruction
+# before them: stc/clc/cmc, the bit tests (which leave the last two undefined)
+# and the rotates (which also write OF). Their lift puts the carry in _cf, and
+# the tracked state after one is (mnemonic, [the state before it]).
+_ROTATES = frozenset({"rol", "ror", "rcl", "rcr"})
+_CF_ONLY = _ROTATES | BT_MODIFY | {"bt", "stc", "clc", "cmc"}
 
 # Instructions with undefined/unpredictable flags (clear tracking)
 _FLAGS_UNDEFINED = frozenset({
@@ -582,15 +585,30 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return f"({dest} != 0)", desc
         return None
 
-    # After stc/clc/cmc, CF is _cf (the lift writes it) and nothing else is
-    # known: the other flags keep whatever the instruction before left, and
-    # that setter is no longer the tracked one.
-    if flag_setter == "__cf_only":
+    # CF is _cf (the lift writes it), the other flags are those of the setter
+    # before, which flag_ops holds.
+    if flag_setter in _CF_ONLY:
         if jcc in ("jb", "jnae", "jc"):
             return "_cf", desc
         if jcc in ("jae", "jnb", "jnc"):
             return "!_cf", desc
-        return None
+        before = flag_ops[0] if flag_ops else (None, [])
+        # __zf_from_dest reads a register, which a rotate or bts may have
+        # changed. A rotate's own OF is not kept.
+        if before[0] in (None, "__zf_from_dest") or (
+                flag_setter in _ROTATES and jcc in (
+                    "jo", "jno", "jl", "jnge", "jge", "jnl",
+                    "jle", "jng", "jg", "jnle")):
+            return None
+        if jcc in ("jbe", "jna", "ja", "jnbe"):
+            zero = _make_condition("je", *before)
+            if not zero:
+                return None
+            return (f"(_cf || {zero[0]})" if jcc in ("jbe", "jna")
+                    else f"(!_cf && !{zero[0]})"), desc
+        # A rule of the earlier setter that needs its own carry is lost with it.
+        rest = _make_condition(jcc, *before)
+        return None if rest and "_cf" in rest[0] else rest
 
     # A cmp/test that is not fused with its jcc snapshots its operands into
     # _fa/_fb (zero-extended) and _fas/_fbs (sign-extended) at the point the
@@ -1077,68 +1095,6 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return f"({slhs} < 0)", desc
         if jcc == "jns":
             return f"({slhs} >= 0)", desc
-        return None
-
-    # ── rol/ror/rcl/rcr: rotation, only CF/OF affected ──
-    if flag_setter in ("rol", "ror", "rcl", "rcr"):
-        # rcl/rcr leave their carry-out in _cf (RC_ROT writes it back), and
-        # _function_needs_cf declares _cf for any function containing them.
-        # rol/ror write it too, when the function declares it for a carry
-        # condition after one.
-        if flag_setter in ("rcl", "rcr", "rol", "ror"):
-            if jcc in ("jb", "jnae", "jc"):
-                return "_cf", desc
-            if jcc in ("jae", "jnb", "jnc"):
-                return "!_cf", desc
-        # ZF/SF not modified by rotations - can't resolve most conditions
-        return None
-
-    # ── bsf/bsr: bit scan, ZF set if source is zero ──
-    # ── bt/bts/btr/btc: bit test, sets CF ──
-    if flag_setter in ("bt", "bts", "btr", "btc"):
-        # THE THREE THAT WRITE THE BIT CANNOT BE REBUILT BY READING IT.
-        #
-        # Every form below answers CF by reading the tested bit a second time,
-        # at the consumer. That is exact for `bt`, which reports the bit and
-        # leaves it alone. bts/btr/btc report the bit and then MODIFY it, so by
-        # the time the consumer looks, the answer is the value they wrote:
-        # always 1 after bts, always 0 after btr, inverted after btc. The
-        # test-and-set idiom -- "did I just claim this, or was it already
-        # taken?" -- therefore always answered "already taken" after bts and
-        # "free" after btr, with no way for guest code to observe the truth.
-        #
-        # The lift already captures the pre-write value into _cf (see the
-        # bt/bts/btr/btc arm of _lift_misc), and _function_needs_cf now counts
-        # these three as CF producers so that capture is always emitted when a
-        # carry condition consumes it. So answer from the snapshot.
-        if flag_setter in BT_MODIFY:
-            if jcc in ("jb", "jnae", "jc"):
-                return "_cf", desc
-            if jcc in ("jae", "jnb", "jnc"):
-                return "!_cf", desc
-            return None
-        if rhs is None:
-            return None
-        # Same bit-string rule as the lifter above: a memory bit base with a
-        # register offset addresses a string, so the dword is chosen by
-        # offset/32 and only then is the bit offset%32. This is the half that
-        # does the testing -- MSVC's strpbrk loop is "bt [esp], eax" fused with
-        # the jae that follows it.
-        if (len(flag_ops) >= 2 and flag_ops[0].type == "mem"
-                and flag_ops[1].type != "imm"):
-            base = _fmt_mem(flag_ops[0])
-            off = _fmt_operand_read(flag_ops[1])
-            bit = (f"((MEM32(({base}) + (((int32_t)({off}) >> 5) * 4))"
-                   f" >> (({off}) & 31)) & 1)")
-            if jcc in ("jb", "jnae", "jc"):
-                return bit, desc
-            if jcc in ("jae", "jnb", "jnc"):
-                return f"!{bit}", desc
-            return None
-        if jcc in ("jb", "jnae", "jc"):
-            return f"(({lhs} >> ({rhs} & 31)) & 1)", desc
-        if jcc in ("jae", "jnb", "jnc"):
-            return f"!(({lhs} >> ({rhs} & 31)) & 1)", desc
         return None
 
     # ── cmpxchg: compares accumulator with dest, sets ZF on match ──
@@ -1713,29 +1669,19 @@ class Lifter:
             # underscore came back "contains a wildcard" and the engine loaded
             # no content at all.
             #
-            # An immediate offset is genuinely limited to 0..31 within the
-            # addressed dword, so it keeps the simple form.
+            # The string is made of words when the operand is 16 bits wide,
+            # and its offset is then the signed 16-bit register. An immediate
+            # offset, and any offset into a register, is taken modulo the
+            # operand width instead: "bts eax, 37" sets bit 5.
+            width = (_operand_width(dst) or 4) * 8
+            index = (f"({_fmt_imm(bit.imm & (width - 1))})" if bit.type == "imm"
+                     else f"({_fmt_operand_read(bit)} & {width - 1})")
             if dst.type == "mem" and bit.type != "imm":
-                base = _fmt_mem(dst)
-                off = _fmt_operand_read(bit)
-                word = f"MEM32(({base}) + (((int32_t)({off}) >> 5) * 4))"
-                index = f"(({off}) & 31)"
-                out = []
-                if self.needs_cf:
-                    out.append(f"_cf = (int)(({word} >> {index}) & 1u);"
-                               f" /* {m}: CF = bit */")
-                update = {"btr": f"{word} & ~(1u << {index})",
-                          "bts": f"{word} | (1u << {index})",
-                          "btc": f"{word} ^ (1u << {index})"}.get(m)
-                if update:
-                    out.append(f"{word} = ({update}); /* {m} */")
-                elif not out:
-                    out.append(f"/* bt {insn.op_str}: no CF consumer */")
-                return out
-
-            index = (f"({_fmt_imm(bit.imm)})" if bit.type == "imm"
-                     else f"({_fmt_operand_read(bit)} & 31)")
-            value = _fmt_operand_read(dst)
+                value = (f"MEM{width}(({_fmt_mem(dst)}) + (((int{width}_t)"
+                         f"({_fmt_operand_read(bit)}) >> {width // 16 + 3})"
+                         f" * {width // 8}))")
+            else:
+                value = _fmt_operand_read(dst)
             out = []
             if self.needs_cf:
                 out.append(f"_cf = (int)(({value} >> {index}) & 1u);"
@@ -1744,7 +1690,8 @@ class Lifter:
                       "bts": f"{value} | (1u << {index})",
                       "btc": f"{value} ^ (1u << {index})"}.get(m)
             if update:
-                out.append(_fmt_operand_write(dst, f"({update})")
+                out.append((f"{value} = ({update});" if value.startswith("MEM")
+                            else _fmt_operand_write(dst, f"({update})"))
                            + f" /* {m} */")
             elif not out:
                 out.append(f"/* bt {insn.op_str}: no CF consumer */")
@@ -1777,10 +1724,6 @@ class Lifter:
             return self._lift_shld(insn, ops)
         if m == "shrd":
             return self._lift_shrd(insn, ops)
-        if m == "bt":
-            if len(ops) >= 2:
-                return [f"/* bt {_fmt_operand_read(ops[0])}, {_fmt_operand_read(ops[1])} - bit test */"]
-            return [f"/* bt {insn.op_str} */"]
         if m == "emms":
             # A statement rather than a comment: emms genuinely has no
             # effect here (mm/x87 aliasing is not modelled), and a
@@ -4434,9 +4377,6 @@ def lift_basic_block(lifter, bb, flag_state=None):
     else:
         last_flag_setter = None
         last_flag_ops = []
-    # What stc/clc/cmc replaced: after popfd the other flags already sit in
-    # g_eflags, so a pushfd there has nothing missing to flag.
-    cf_only_over = None
 
     while i < len(insns):
         curr = insns[i]
@@ -4521,19 +4461,15 @@ def lift_basic_block(lifter, bb, flag_state=None):
         if curr.mnemonic == "pushfd" and last_flag_setter:
             state = (last_flag_setter, last_flag_ops)
             stmts.extend(publish_flags(state))
-            in_eflags = last_flag_setter == "eflags" or (
-                last_flag_setter == "__cf_only" and cf_only_over == "eflags")
             missing = [name for jcc, name in (("jb", "CF"), ("jp", "PF"),
                                               ("je", "ZF"), ("js", "SF"),
                                               ("jo", "OF"))
-                       if not in_eflags and not _make_condition(jcc, *state)]
+                       if not _make_condition(jcc, *state)]
             if missing:
-                source = ("stc/clc/cmc" if last_flag_setter == "__cf_only"
-                          else last_flag_setter)
                 lifter.unimplemented.setdefault("pushfd (flags)", []).append(
                     curr.address)
                 stmts.append(f'RECOMP_UNIMPL("pushfd: {",".join(missing)} not'
-                             f' rebuilt after {source}, kept from g_eflags",'
+                             f' rebuilt after {last_flag_setter}, kept from g_eflags",'
                              f' 0x{curr.address:08X}u);')
         elif curr.mnemonic == "pushfd":
             # No tracked setter (function entry, after a call, a join whose
@@ -4648,11 +4584,13 @@ def lift_basic_block(lifter, bb, flag_state=None):
         elif curr.mnemonic in FLAG_SETTERS:
             last_flag_setter, last_flag_ops = normalise_zero_test(
                 curr.mnemonic, list(curr.operands))
-        elif curr.mnemonic in ("stc", "clc", "cmc"):
-            # CF is now _cf (the lift writes it); nothing else is tracked.
-            if last_flag_setter != "__cf_only":
-                cf_only_over = last_flag_setter
-            last_flag_setter, last_flag_ops = "__cf_only", []
+        elif curr.mnemonic in _CF_ONLY:
+            # The state before it still owns the other flags. A rotate stays
+            # named under a later stc or bt, because it also took OF.
+            if last_flag_setter not in _CF_ONLY:
+                last_flag_ops = [(last_flag_setter, last_flag_ops)]
+            if last_flag_setter not in _ROTATES:
+                last_flag_setter = curr.mnemonic
         elif curr.mnemonic == "popfd":
             # Every flag now comes from the image popfd loaded.
             last_flag_setter, last_flag_ops = "eflags", []

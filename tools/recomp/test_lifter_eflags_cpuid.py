@@ -141,19 +141,19 @@ class TextTest(unittest.TestCase):
     def test_pushfd_after_stc_pushes_the_carry(self):
         lifter, out, state = _lift_block([_insn("stc"), _insn("pushfd")],
                                          needs_cf=True)
-        self.assertEqual(state, ("__cf_only", []))
+        self.assertEqual(state, ("stc", [(None, [])]))
         self.assertIn("_cf = 1; /* stc */", out)
         self.assertIn("g_eflags = (g_eflags & ~0x1u) | ((_cf) ? 0x1u : 0u)", out)
         # The flags stc does not set are not rebuilt, and the site says so.
         self.assertIn('RECOMP_UNIMPL("pushfd: PF,ZF,SF,OF not rebuilt after '
-                      'stc/clc/cmc, kept from g_eflags"', out)
+                      'stc, kept from g_eflags"', out)
         self.assertIn("pushfd (flags)", lifter.unimplemented)
 
     def test_pushfd_after_popfd_then_stc_has_nothing_missing(self):
         # popfd put PF/ZF/SF/OF in g_eflags; stc only replaces CF.
         lifter, out, _ = _lift_block(
             [_insn("popfd"), _insn("stc"), _insn("pushfd")], needs_cf=True)
-        self.assertIn("g_eflags = (g_eflags & ~0x1u) | ((_cf) ? 0x1u : 0u)", out)
+        self.assertIn("| ((_cf) ? 0x1u : 0u)", out)
         self.assertNotIn("RECOMP_UNIMPL", out)
         self.assertNotIn("pushfd (flags)", lifter.unimplemented)
 

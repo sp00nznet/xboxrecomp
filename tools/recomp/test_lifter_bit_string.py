@@ -36,7 +36,7 @@ class BitStringTest(unittest.TestCase):
     def test_bts_selects_the_dword_by_offset(self):
         generated = _lift("bts", Operand(type="reg", reg="eax"))
         self.assertIn("(((int32_t)(eax) >> 5) * 4)", generated)
-        self.assertIn("(eax) & 31", generated)
+        self.assertIn("eax & 31", generated)
 
     def test_bt_selects_the_dword_by_offset(self):
         generated = _lift("bt", Operand(type="reg", reg="eax"))
