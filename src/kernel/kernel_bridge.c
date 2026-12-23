@@ -30,6 +30,7 @@
 #include "kernel_missing.h"
 #include "xbox_memory_layout.h"
 #include "platform/host_time.h"
+#include "../platform/host_thread_name.h"
 #include "recomp_icall_feedback.h"
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
@@ -727,6 +728,7 @@ void guest_cpu_part(void);
 
 static DWORD WINAPI bridge_thread_main(LPVOID param)
 {
+    xbox_HostThreadName("guest");
     struct bridge_thread_start *s = (struct bridge_thread_start *)param;
     recomp_func_t fn = s->fn;
     uint32_t ctx1 = s->ctx1, ctx2 = s->ctx2;
@@ -2945,6 +2947,7 @@ static volatile LONG g_vbl_ack_seen_ms;
 
 static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
 {
+    xbox_HostThreadName("vblank-ack");
     int r = XBOX_VBL_ACK_ON_TIME;
 
     (void)unused;
@@ -3824,6 +3827,7 @@ static void kernel_timer_loop_ns(void)
 
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 {
+    xbox_HostThreadName("kernel-timer");
     int slot = xbox_worker_stack_alloc();
 
     (void)unused;

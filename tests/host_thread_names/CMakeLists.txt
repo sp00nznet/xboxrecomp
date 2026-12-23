@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(host_thread_names C)
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(host_thread_names_test test_main.c)
+target_include_directories(host_thread_names_test PRIVATE ../../src ../../src/apu)
+# test_main.c defines every xa2_* function, so no host audio device is opened.
+target_link_libraries(host_thread_names_test PRIVATE xboxrecomp)
+enable_testing()
+add_test(NAME host_thread_names COMMAND host_thread_names_test)
