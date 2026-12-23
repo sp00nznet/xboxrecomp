@@ -28,7 +28,7 @@ uint32_t nv2a_pb_exec_flip_count(void) { return 0; }
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 
-static const char *const LOG = "usb_input_diag_test.log";
+static const char *LOG = "usb_input_diag_test.log";
 
 /* One report of `pad`; what it added to the log, without the once-a-second
  * repeat (each step here takes far less than that). */
@@ -55,13 +55,22 @@ static const char *report(int pad)
     return text;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     static const char *const name[8] = {
         " a=200 ", " b=200 ", " x=200 ", " y=200 ",
         " black=200 ", " white=200 ", " lt=200 ", " rt=200 " };
     const char *t;
     int i;
+
+    if (argc > 1 && !strcmp(argv[1], "off")) {       /* RECOMP_INPUT_DIAG=0 */
+        LOG = "usb_input_diag_off.log";
+        CHECK(freopen(LOG, "w", stderr) != NULL);
+        CHECK(strstr(report(0), "[INPUT]") == NULL);
+        fclose(stderr);
+        remove(LOG);
+        return failures != 0;
+    }
 
 #ifdef _WIN32
     _putenv_s("RECOMP_INPUT_DIAG", "1");

@@ -242,6 +242,13 @@ static int stick_moved(SHORT a, SHORT b)
     return d > INPUT_DIAG_STICK || d < -INPUT_DIAG_STICK;
 }
 
+/* Unset, empty and 0 are off, as RECOMP_KEYBOARD itself is read. */
+static int env_on(const char *name)
+{
+    const char *e = getenv(name);
+    return e && *e && *e != '0';
+}
+
 static void input_diag(DWORD rc, const XBOX_GAMEPAD *pad)
 {
     extern int xbox_FramebufferKeyDown(int vk);
@@ -253,7 +260,7 @@ static void input_diag(DWORD rc, const XBOX_GAMEPAD *pad)
     unsigned long now;
 
     if (diag < 0)
-        diag = getenv("RECOMP_INPUT_DIAG") != NULL;
+        diag = env_on("RECOMP_INPUT_DIAG");
     if (!diag)
         return;
     memset(&g, 0, sizeof g);
@@ -276,7 +283,7 @@ static void input_diag(DWORD rc, const XBOX_GAMEPAD *pad)
     fprintf(stderr, "  [INPUT] kbd_env=%d window_has_RETURN=%d "
             "InputGetState=%lu buttons=0x%04X a=%u b=%u x=%u y=%u black=%u "
             "white=%u lt=%u rt=%u lx=%d ly=%d rx=%d ry=%d\n",
-            getenv("RECOMP_KEYBOARD") ? 1 : 0, xbox_FramebufferKeyDown(0x0D),
+            env_on("RECOMP_KEYBOARD"), xbox_FramebufferKeyDown(0x0D),
             (unsigned long)rc, (unsigned)g.wButtons,
             g.bAnalogButtons[XBOX_BUTTON_A], g.bAnalogButtons[XBOX_BUTTON_B],
             g.bAnalogButtons[XBOX_BUTTON_X], g.bAnalogButtons[XBOX_BUTTON_Y],

@@ -10,3 +10,5 @@ target_include_directories(usb_input_diag_test PRIVATE ../../src/usb ../../src/i
 target_link_libraries(usb_input_diag_test PRIVATE platform)
 enable_testing()
 add_test(NAME usb_input_diag_test COMMAND usb_input_diag_test)
+add_test(NAME usb_input_diag_off COMMAND usb_input_diag_test off)
+set_tests_properties(usb_input_diag_off PROPERTIES ENVIRONMENT "RECOMP_INPUT_DIAG=0")
