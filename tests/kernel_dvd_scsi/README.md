@@ -1,8 +1,9 @@
 # DVD SCSI pass-through
 
 Windows regression using synthetic guest memory only; no game assets.
-Sends a READ DVD STRUCTURE (0xAD) pass-through to the synthetic DVD handle and
-checks the status is GOOD and the DataBuffer is zeroed.
+Sends READ DVD STRUCTURE (0xAD) pass-throughs to the synthetic DVD handle and
+checks the status is GOOD, the DataBuffer is zeroed by default, and with
+`RECOMP_DVD_STRUCTURE` holds a DVD-ROM drive's reply without writing past it.
 
 ```powershell
 cmake -S tests/kernel_dvd_scsi -B build/dvd-scsi -A x64
