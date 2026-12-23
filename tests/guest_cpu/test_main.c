@@ -20,7 +20,9 @@
  *    any kernel call hands over, as NtYieldExecution does;
  *  - a bridge-run callback on a guest thread takes the CPU the call let go
  *    of; a host thread's does not;
- *  - the counters: holds, waits, yields, the longest hold and where it ended.
+ *  - the counters: holds, waits, yields, the longest hold and where it ended;
+ *  - free time: none while the CPU is held, all of it while a kernel call
+ *    has let go; a reset starts the window again; no window with the lock off.
  * A watchdog fails the test instead of hanging it.
  */
 #include "kernel.h"
@@ -682,6 +684,57 @@ static void dispatch_call(void)
     set_lock("0");
 }
 
+/* ── Free time ────────────────────────────────────────────────────── */
+
+#define MS 1000000ull
+
+/* Sleep until ms have passed on the clock the window is measured with. */
+static void pass_ms(int ms)
+{
+    uint64_t t0 = xbox_HostNowNs();
+    while (xbox_HostNowNs() - t0 < (uint64_t)ms * MS)
+        Sleep(1);
+}
+
+static void free_time(void)
+{
+    XboxGuestCpuStats st;
+    uint64_t before;
+
+    set_lock(NULL);
+    xbox_GuestCpuStatsGet(&st, 1);
+    check(st.free_ns == 0 && st.window_ns == 0, "free: lock off, no window");
+
+    set_lock("1");                          /* the window starts */
+    pass_ms(20);
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.window_ns >= 20 * MS && st.free_ns == st.window_ns,
+          "free: all of the window before a guest thread runs");
+
+    xbox_GuestCpuJoin();                    /* holds the CPU */
+    xbox_GuestCpuStatsGet(&st, 1);
+    pass_ms(60);                            /* guest code, 60 ms */
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.window_ns >= 60 * MS && st.free_ns == 0,
+          "free: none while a guest thread holds the CPU");
+
+    xbox_GuestCpuRelease(XBOX_GUEST_CPU_KERNEL, 233);   /* NtWaitForSingleObject */
+    pass_ms(60);                            /* blocked, nobody else runs */
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.free_ns >= 60 * MS, "free: a spell still open counts up to now");
+    xbox_GuestCpuAcquire();
+    xbox_GuestCpuStatsGet(&st, 0);
+    before = st.window_ns;
+    check(st.free_ns >= 60 * MS && st.window_ns - st.free_ns >= 60 * MS,
+          "free: the 60 ms let go, and not the 60 ms held");
+
+    xbox_GuestCpuStatsGet(&st, 1);          /* a reset starts a new window */
+    xbox_GuestCpuStatsGet(&st, 0);
+    check(st.free_ns == 0 && st.window_ns < before,
+          "free: a reset starts the window again");
+    xbox_GuestCpuPart();
+}
+
 int main(void)
 {
     HANDLE wd;
@@ -704,6 +757,7 @@ int main(void)
     short_call();
     back_edge();
     wake();
+    free_time();
     dispatch_call();
     callback();
 

@@ -83,6 +83,9 @@ static uint64_t s_quantum_ns;               /* RECOMP_GUEST_QUANTUM */
  * free CPU for the head, so a returning caller may not barge. */
 static int s_free = 1;
 static int s_granted;
+/* How long the CPU has been free (no guest code running) since s_window_at:
+ * s_free_ns in spells that ended, and the open one since s_free_at. */
+static uint64_t s_free_ns, s_free_at, s_window_at;
 static unsigned s_next_ticket, s_head, s_waiting;
 static volatile LONG s_owner_tid;
 
@@ -120,6 +123,8 @@ static void guest_cpu_config(void)
                 (unsigned long)(s_quantum_ns / 1000000ull));
         fflush(stderr);
     }
+    s_free_ns = 0;
+    s_free_at = s_window_at = xbox_HostNowNs();
 }
 
 /* The config is read here, under the INIT_ONCE, so no thread sees s_on set
@@ -207,6 +212,19 @@ static void turn_ended(uint64_t end_ns, int kind, uint32_t where)
     }
 }
 
+/* Under s_lock: the CPU is let go (1) or taken (0), timed for the [GUEST]
+ * line's free time. */
+static void cpu_set_free(int is_free)
+{
+    uint64_t now = xbox_HostNowNs();
+
+    if (is_free)
+        s_free_at = now;
+    else
+        s_free_ns += now - s_free_at;
+    s_free = is_free;
+}
+
 /* Take the CPU. barge: a returning caller (back from a kernel call or into
  * a callback) takes a free, ungranted CPU past the queue, and when the CPU
  * is held it asks for it now: its wait just completed, and the console's
@@ -222,7 +240,7 @@ static void guest_cpu_acquire(int barge)
 
     EnterCriticalSection(&s_lock);
     if (s_free && !s_granted && (barge || !s_waiting)) {
-        s_free = 0;
+        cpu_set_free(0);
     } else {
         my = s_next_ticket++;
         s_waiting++;
@@ -240,7 +258,7 @@ static void guest_cpu_acquire(int barge)
                 && (barge || xbox_HostNowNs() - t0 >= s_quantum_ns))
                 preempt_set(1);
         }
-        s_free = 0;
+        cpu_set_free(0);
         s_granted = 0;
         s_head++;
         s_waiting--;
@@ -274,7 +292,7 @@ static void guest_cpu_handoff(int kind, uint32_t where)
     turn_ended(xbox_HostNowNs(), kind, where);
     EnterCriticalSection(&s_lock);
     preempt_set(0);                     /* the waiter's turn comes now */
-    s_free = 1;
+    cpu_set_free(1);
     InterlockedExchange(&s_owner_tid, 0);
     if (s_waiting) {
         s_granted = 1;
@@ -295,7 +313,7 @@ static void guest_cpu_soft_release(int kind, uint32_t where, int wake)
     t_soft_kind = kind;
     t_soft_where = where;
     EnterCriticalSection(&s_lock);
-    s_free = 1;
+    cpu_set_free(1);
     InterlockedExchange(&s_owner_tid, 0);
     if (wake && s_waiting)
         WakeAllConditionVariable(&s_cv);
@@ -463,6 +481,20 @@ void xbox_GuestCpuStatsGet(XboxGuestCpuStats *out, int reset)
     out->max_turn_kind = (int)GC_TAKE(s_max_turn_kind);
     out->max_turn_where = (uint32_t)GC_TAKE(s_max_turn_where);
 #undef GC_TAKE
+    out->free_ns = out->window_ns = 0;
+    if (!xbox_GuestCpuOn())
+        return;
+    EnterCriticalSection(&s_lock);
+    {
+        uint64_t now = xbox_HostNowNs();
+        out->free_ns = s_free_ns + (s_free ? now - s_free_at : 0);
+        out->window_ns = now - s_window_at;
+        if (reset) {
+            s_free_ns = 0;
+            s_free_at = s_window_at = now;
+        }
+    }
+    LeaveCriticalSection(&s_lock);
 }
 
 /* Beside the [NV2A] vblank line, once per 600 vblanks, when the lock is on. */
@@ -478,10 +510,10 @@ void xbox_GuestCpuReport(void)
         return;
     fprintf(stderr, "  [GUEST] cpu: turns %ld (preempts %ld), kernel calls %ld"
             " of which switched %ld, waits %ld; longest turn %.2f ms (%s),"
-            " longest wait %.2f ms\n",
+            " longest wait %.2f ms; free %.0f of %.0f ms\n",
             s.turns, s.preempts, s.releases, s.switches, s.waits,
             s.max_turn_us / 1000.0,
             where_str(s.max_turn_kind, s.max_turn_where, w, sizeof w),
-            s.max_wait_us / 1000.0);
+            s.max_wait_us / 1000.0, s.free_ns / 1e6, s.window_ns / 1e6);
     fflush(stderr);
 }
