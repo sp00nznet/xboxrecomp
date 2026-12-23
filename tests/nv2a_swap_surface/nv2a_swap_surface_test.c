@@ -5,7 +5,8 @@
  * larger surface is then an intermediate, and showing it instead of the back
  * buffer gave a black window over a correctly drawn race. When the swap names
  * nothing, or something the frame did not draw into, the biggest surface
- * drawn is shown. */
+ * drawn is shown. A frame that draws more surfaces than the executor keeps
+ * still shows the one named. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,7 +45,7 @@ static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, 
 static void put32(uint32_t at, uint32_t v) { memcpy(s_mem + at, &v, 4); }
 static void putf(uint32_t at, float f) { memcpy(s_mem + at, &f, 4); }
 
-enum { W = 16, H = 16, BACK = 0x8000, BACK2 = 0x9000, SCENE = 0xA000 };
+enum { W = 16, H = 16, SMALL = 0x4000, BACK = 0x8000, BACK2 = 0x9000, SCENE = 0xA000 };
 enum { V = 2 };                                 /* source mux: input */
 #define XYZW 0x1B
 
@@ -82,6 +83,14 @@ static void swap(uint32_t framebuffer)
         m(0x0100, ((framebuffer | 1u) << 5) | 1u);
     m(0x012C, 0);                               /* FLIP_INCREMENT_WRITE */
     m(0x0130, 0);                               /* FLIP_STALL */
+}
+
+/* `n` small targets, each its own surface, as cube map faces are. */
+static void draw_small_targets(int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        draw_into(SMALL + 0x100u * (uint32_t)i, 4);     /* 4 x H pixels */
 }
 
 static int shown(uint32_t surf, uint32_t pitch)
@@ -133,6 +142,33 @@ int main(void)
     /* One this frame did not draw into, though the previous one did. */
     draw_into(SCENE, W * 2);
     swap(BACK);
+    CHECK(shown(SCENE, W * 2 * 4));
+
+    /* More targets than are kept (16), the back buffer drawn after them. */
+    draw_into(SCENE, W * 2);
+    draw_small_targets(16);
+    draw_into(BACK, W);
+    swap(BACK);
+    CHECK(shown(BACK, W * 4));
+
+    /* The frame after that starts with an empty list. */
+    draw_into(SCENE, W * 2);
+    draw_into(BACK2, W);
+    swap(BACK2);
+    CHECK(shown(BACK2, W * 4));
+
+    /* The back buffer drawn before them. */
+    draw_into(BACK, W);
+    draw_into(SCENE, W * 2);
+    draw_small_targets(20);
+    swap(BACK);
+    CHECK(shown(BACK, W * 4));
+
+    /* As many, and no framebuffer named: still the biggest surface. */
+    draw_into(SCENE, W * 2);
+    draw_small_targets(20);
+    draw_into(BACK, W);
+    swap(0);
     CHECK(shown(SCENE, W * 2 * 4));
 
     if (!s_fail)

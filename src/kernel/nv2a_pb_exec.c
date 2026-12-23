@@ -253,7 +253,7 @@ typedef struct {
 
 #define NV_VERTEX_ATTRS 16
 #define NV_MAX_INDICES  65536
-#define NV_FRAME_SURFACES 16   /* surfaces a frame is tracked over (note_drawn) */
+#define NV_FRAME_SURFACES 16   /* surfaces kept per frame, the largest (note_drawn) */
 #define NV_MAX_INLINE   65536           /* dwords of INLINE_ARRAY per batch */
 
 /* Texture stage 0, decoded from what the title programmed.
@@ -311,8 +311,9 @@ static struct {
      * biggest surface drawn since the last flip is the one being presented. */
     uint32_t drawn_pitch, drawn_x, drawn_y, drawn_w, drawn_h, drawn_bpp;
     int drawn_stale;      /* set at a flip: the next draw starts a new frame */
-    /* Every surface drawn since the last flip, and the framebuffer the
-     * title's swap named (physical, 0 for none): see present_named(). */
+    /* The surfaces drawn since the last flip, the largest of them when there
+     * are more than fit (note_drawn), and the framebuffer the title's swap
+     * named (physical, 0 for none): see present_named(). */
     struct {
         uint32_t offset, pitch, x, y, w, h, bpp;
     } frame_surf[NV_FRAME_SURFACES];
@@ -628,6 +629,32 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
 
 static uint32_t surface_bpp(void);
 
+/* Which entry of the full surface list a new surface takes: the smallest, when
+ * the new one is at least that large; NV_FRAME_SURFACES when it is not.
+ *
+ * The back buffer is among the larger surfaces of a frame, and what fills the
+ * list is small: cube map faces, shadow maps, bloom steps. Going by size keeps
+ * it whether it is drawn first or last; dropping the oldest or the least
+ * recently drawn entry would lose one drawn early.
+ *
+ * A list that grows would never drop anything. It is not worth an allocation,
+ * its failure path and a longer search on a path that runs per triangle: to
+ * lose the back buffer here a frame has to draw 16 other surfaces at least as
+ * large. At 640x480 in 32 bits those take about 19 MB of the console's 64. */
+static uint32_t frame_surf_replace(uint32_t area)
+{
+    uint32_t i, at = NV_FRAME_SURFACES;
+
+    for (i = 0; i < NV_FRAME_SURFACES; i++) {
+        uint32_t a = s_gpu.frame_surf[i].w * s_gpu.frame_surf[i].h;
+        if (a <= area) {
+            at = i;
+            area = a;
+        }
+    }
+    return at;
+}
+
 static void note_drawn(void)
 {
     uint32_t i;
@@ -637,6 +664,8 @@ static void note_drawn(void)
     for (i = 0; i < s_gpu.frame_surfs; i++)
         if (s_gpu.frame_surf[i].offset == s_gpu.color_offset)
             break;
+    if (i == NV_FRAME_SURFACES)
+        i = frame_surf_replace(s_gpu.clip_w * s_gpu.clip_h);
     if (i < NV_FRAME_SURFACES
         && (i == s_gpu.frame_surfs
             || s_gpu.clip_w * s_gpu.clip_h
