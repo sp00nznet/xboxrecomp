@@ -178,7 +178,7 @@ The recompiler output (`tools/recomp`) generates these automatically. The xboxre
 - **Windows 11/10** (D3D11 backend) — or **Linux** / **macOS**, x86-64 or arm64 (OpenGL + SDL2 backend)
 - **Linux**: `tools/linux/install_deps.sh` installs the build dependencies
 - **macOS**: `tools/macos/setup.sh` (Homebrew SDL2 + libepoxy; `--test` adds the Docker images the conformance suite needs)
-- **Python 3.10+** with `capstone` (`pip install capstone`)
+- **Python 3.10+** with `capstone` (`py -3 -m pip install capstone`: plain `pip` can belong to a different Python than `py -3`)
 - **Visual Studio 2022** (MSVC compiler) on Windows; Clang or GCC elsewhere
 - **CMake 3.20+**
 - An original Xbox game disc image (you must own the game)
@@ -211,11 +211,11 @@ py -3 -m tools.xbe_parser game_files/default.xbe --json game_files/default_analy
 #    Output: section map, kernel imports, entry point, XDK version
 
 # 4. Disassemble — find all functions
-py -3 -m tools.disasm game_files/default.xbe --text-only
+py -3 -m tools.disasm game_files/default.xbe -v
 #    Output: tools/disasm/output/ (functions.json, xrefs.json, strings.json)
-#    --text-only does what it says: only .text. A title with code in its XDK
-#    library sections (D3D, DSOUND, XPP...) needs them named explicitly, e.g.
-#    --extra-sections XIPS,DOLBY. Drop --text-only to take every code section.
+#    Sweeps every code section, XDK libraries (D3D, DSOUND, XPP...) included.
+#    The runtime runs the title's own D3D/DSOUND code, so it must be lifted.
+#    --text-only (only .text) leaves calls into those sections as empty stubs.
 
 # 5. Identify library functions
 py -3 -m tools.func_id game_files/default.xbe -v
@@ -246,7 +246,9 @@ cp -r templates/new-game ../mygame        # Windows cmd: xcopy /E /I templates\n
 #    --gen-dir writes the generated code into your game project, where the
 #    template's CMakeLists globs src/recomp/gen/*.c. Without it the output
 #    lands in this repo (src/game/recomp/gen/) and nothing compiles it.
-py -3 -m tools.recomp game_files/default.xbe --all --split 250 --gen-dir ../mygame/src/recomp/gen
+py -3 -m tools.recomp game_files/default.xbe --all --split 250 --split-functions 1000 --gen-dir ../mygame/src/recomp/gen
+#    --split-functions 1000 cuts huge functions into chunks MSVC compiles in
+#    seconds; without it one function can keep the build going for hours.
 #    Output: recomp_0000.c ... recomp_dispatch.c, recomp_funcs.h (millions of
 #    lines of C), plus recomp_types.h — the runtime register model the
 #    generated code includes. You do not supply that one; if the build says
@@ -469,8 +471,8 @@ The toolchain is intentionally lightweight:
 
 ```
 Python 3.10+
-capstone        # x86 disassembly  (pip install capstone)
-pytest          # test suite only  (pip install pytest)
+capstone        # x86 disassembly  (py -3 -m pip install capstone)
+pytest          # test suite only  (py -3 -m pip install pytest)
 ```
 
 That's it for the core pipeline — no IDA, no Ghidra, no proprietary tools. Just the standard library + Capstone. (Optional `tools/ghidra_naming` and `tools/ida_naming` helpers use headless Ghidra or IDA purely to recover symbol names; neither is ever required to produce a working build.)

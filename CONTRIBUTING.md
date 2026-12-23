@@ -9,7 +9,7 @@ You need:
 - **Windows 10/11** (the runtime targets Win32 APIs directly)
 - **Visual Studio 2022** with the C/C++ workload (MSVC compiler required)
 - **CMake 3.20+**
-- **Python 3.10+** with `capstone` installed (`pip install capstone`)
+- **Python 3.10+** with `capstone` installed (`py -3 -m pip install capstone`: plain `pip` can belong to a different Python than `py -3`)
 - **Git**
 
 Build the toolkit libraries:
