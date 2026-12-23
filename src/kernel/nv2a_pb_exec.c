@@ -46,8 +46,10 @@
 #include "nv2a_backend.h"
 #if defined(_WIN32)
 #include <windows.h>
+#endif
+#if defined(_MSC_VER)
 #define NV_TLS __declspec(thread)
-#else
+#else                   /* MinGW too: gcc ignores __declspec(thread) */
 #define NV_TLS __thread
 #endif
 
@@ -276,7 +278,38 @@ typedef struct {
     int      valid;
 } Texture;
 
+/* What a pixel reads: the state the rasteriser's per-pixel code looks at. A
+ * batch carries a copy of it to the worker threads and is drawn later, while
+ * the executor goes on to the next batch and changes the live one.
+ *
+ * The live copy is part of s_gpu under the same names (s_gpu.pitch is
+ * s_gpu.rs.pitch), so the executor's code reads and sets it like the rest.
+ * Code that runs per pixel must not: it reads RS, which is the live state on
+ * the executor thread and the batch's own copy on a worker. State a new
+ * per-pixel feature needs goes in this list. */
+#define RASTER_STATE_FIELDS                                                    \
+    Texture  texs[4];                   /* one per texture stage */            \
+    Nv2aCombiner rc;                                                           \
+    uint8_t *surface;                   /* host address of surface row 0 */    \
+    uint32_t pitch, format;                                                    \
+    uint32_t clip_x, clip_w, clip_y, clip_h;       /* real (anti-aliased) pixels */ \
+    uint32_t swz_on, swz_mx, swz_my;    /* s_swz_*, for this surface */        \
+    uint32_t clip_plane_mode;           /* SET_SHADER_CLIP_PLANE_MODE */       \
+    uint32_t shadow_func;               /* SET_SHADOW_COMPARE_FUNC */          \
+    uint32_t alpha_test, alpha_func, alpha_ref;                                \
+    uint32_t color_mask;        /* SET_COLOR_MASK: A<<24 R<<16 G<<8 B */       \
+    uint32_t depth_test, depth_func, depth_mask;                               \
+    uint32_t zpass_enable;                                                     \
+    uint32_t blend_enable, blend_sfactor, blend_dfactor;                       \
+    uint32_t blend_equation, blend_color;
+
+typedef struct { RASTER_STATE_FIELDS } RasterState;
+
 static struct {
+    union {
+        struct { RASTER_STATE_FIELDS };
+        RasterState rs;
+    };
     VertexAttr attr[NV_VERTEX_ATTRS];
     uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
     uint32_t   idx[NV_MAX_INDICES];     /* DRAW_ARRAYS starts are 24-bit */
@@ -296,7 +329,7 @@ static struct {
     int        inline_active;
     uint32_t   draws, verts, nonzero_draws;
     float      min_x, max_x, min_y, max_y;
-    uint32_t color_offset, color_base, pitch, format;
+    uint32_t color_offset, color_base;
     /* The surface the last batch actually drew into. A double-buffered title
      * has already pointed color_offset at the next buffer and cleared it by
      * the time the flip arrives, so dumping the current one dumps the frame
@@ -312,7 +345,6 @@ static struct {
     int drawn_stale;      /* set at a flip: the next draw starts a new frame */
     uint64_t pixels;
     uint32_t pixel_max;   /* brightest value any pixel write carried */
-    uint32_t clip_x, clip_w, clip_y, clip_h;       /* real (anti-aliased) pixels */
     uint32_t clip_raw_h, clip_raw_v;    /* SET_SURFACE_CLIP_* as sent: logical */
     float    aa_sx, aa_sy;              /* anti-aliasing scale of the surface */
     uint32_t clear_color;
@@ -323,22 +355,14 @@ static struct {
      * identical on screen and want opposite fixes: the batch carried no
      * texture coordinates, or it did and the stage was not usable. */
     uint32_t batches_textured, batches_no_uv, batches_no_tex;
-    uint32_t blend_enable, blend_sfactor, blend_dfactor;
-    uint32_t blend_equation, blend_color;
-    uint32_t color_mask;        /* SET_COLOR_MASK: A<<24 R<<16 G<<8 B */
     /* Visibility tests (D3D's Begin/EndVisibilityTest): pixels that pass the
      * depth test while counting is on, reported by GET_REPORT. */
-    uint32_t zpass_enable, zpass_count, reports;
+    uint32_t zpass_count, reports;
     uint32_t blend_pairs[16];   /* sfactor<<16 | dfactor seen, for the report */
     int blend_npairs;
-    Texture  texs[4];                   /* one per texture stage */
-    /* Register combiners and the per-pixel state around them. rc_seen: the
-     * title has programmed the combiners, so they decide every pixel's
-     * colour; until then the old "stage 0 texel * diffuse" stands in. */
-    Nv2aCombiner rc;
+    /* rc_seen: the title has programmed the combiners, so they decide every
+     * pixel's colour; until then the old "stage 0 texel * diffuse" stands in. */
     int      rc_seen;
-    uint32_t clip_plane_mode;           /* SET_SHADER_CLIP_PLANE_MODE */
-    uint32_t alpha_test, alpha_func, alpha_ref;
     uint32_t fog_enable, fog_mode, fog_color;
     float    fog_param[2];
     /* Vertex programs (nv2a_vsh_interp.c) and the depth buffer, which
@@ -351,7 +375,6 @@ static struct {
     float xf_min[3], xf_max[3];
     uint32_t xf_fmt[16];  /* attribute formats seen: type | size<<4 | slot<<8 */
     int xf_nfmt, xf_seeded;
-    uint32_t depth_test, depth_func, depth_mask;
     uint32_t zeta_offset, zstencil_clear;
     /* SET_CLEAR_RECT_HORIZONTAL / _VERTICAL (x0 | x1 << 16, inclusive):
      * the area CLEAR_SURFACE covers on a swizzled surface (clear_surface).
@@ -366,6 +389,9 @@ static struct {
     int      composite_set;
     uint32_t batches_ffp;
 } s_gpu;
+
+static NV_TLS RasterState *t_rs = &s_gpu.rs;
+#define RS (*t_rs)
 
 /* The last value written to every Kelvin method, as the GPU's register file
  * would hold it. State the executor does not model explicitly (lights,
@@ -745,6 +771,9 @@ static void dump_surface_bmp(void)
         fprintf(stderr, "  [GPU] framebuffer dump: %s (%ux%u from 0x%08X %ubpp)\n",
                 path, w, h, s_gpu.color_offset, bpp);
 }
+
+/* Waits until the workers have drawn every batch handed to them. */
+static void pipe_drain(void);
 
 /* Defined below, next to the rest of the rasteriser; the clear path uses it
  * for RECOMP_RASTER_TEST. */
@@ -1359,7 +1388,7 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
 
 static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
 {
-    return sample_tex(&s_gpu.texs[0], 0, u, v, argb);
+    return sample_tex(&RS.texs[0], 0, u, v, argb);
 }
 
 /* Write a bound texture out as a BMP, through the sampler rather than around it.
@@ -1386,6 +1415,7 @@ static void dump_texture_bmp(uint32_t seq)
 
     if (!prefix || !w || !h || w > 4096 || h > 4096)
         return;
+    pipe_drain();                          /* it may be a surface being drawn */
     row_bytes = w * 3;
     pad = (4 - (row_bytes & 3)) & 3;
     filesz = 54 + (row_bytes + pad) * h;
@@ -1439,18 +1469,16 @@ static void dump_texture_bmp(uint32_t seq)
  * This is not a micro-optimisation for its own sake: the loader's video
  * paces on frames actually presented, so the rasteriser's throughput is the
  * playback rate. */
-static uint8_t *s_surface;          /* host address of surface row 0 */
-
 /* Element index of pixel (x, y) in the current colour surface, relative to
  * the `row` it sets: the row itself, or the surface base for a swizzled one. */
 static inline size_t surface_index(int x, int y, uint8_t **row)
 {
-    if (s_swz_on) {
-        *row = s_surface;
-        return swizzle_deposit((uint32_t)x, s_swz_mx)
-             | swizzle_deposit((uint32_t)y, s_swz_my);
+    if (RS.swz_on) {
+        *row = RS.surface;
+        return swizzle_deposit((uint32_t)x, RS.swz_mx)
+             | swizzle_deposit((uint32_t)y, RS.swz_my);
     }
-    *row = s_surface + (size_t)y * s_gpu.pitch;
+    *row = RS.surface + (size_t)y * RS.pitch;
     return (size_t)x;
 }
 
@@ -1462,7 +1490,10 @@ static int surface_begin_batch(const uint8_t *mem)
 
     if (surface_hits_image(base, (s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch))
         return 0;
-    s_surface = (uint8_t *)mem + base;
+    s_gpu.surface = (uint8_t *)mem + base;
+    s_gpu.swz_on = s_swz_on;
+    s_gpu.swz_mx = s_swz_mx;
+    s_gpu.swz_my = s_swz_my;
     return 1;
 }
 
@@ -1474,7 +1505,7 @@ static void blend_factor(uint32_t f, const float s[4], const float d[4],
 {
     int k;
     for (k = 0; k < 4; k++) {
-        float c = (float)((s_gpu.blend_color >> (k == 3 ? 24 : 16 - 8 * k))
+        float c = (float)((RS.blend_color >> (k == 3 ? 24 : 16 - 8 * k))
                           & 0xFF) / 255.0f;
         switch (f) {
         case 0x0000: out[k] = 0.0f;            break;   /* ZERO                */
@@ -1490,8 +1521,8 @@ static void blend_factor(uint32_t f, const float s[4], const float d[4],
         case 0x0308: out[k] = k == 3 ? 1.0f : fminf(s[3], 1.0f - d[3]); break;
         case 0x8001: out[k] = c;               break;   /* CONSTANT_COLOR      */
         case 0x8002: out[k] = 1.0f - c;        break;
-        case 0x8003: out[k] = (float)(s_gpu.blend_color >> 24) / 255.0f; break;
-        case 0x8004: out[k] = 1.0f - (float)(s_gpu.blend_color >> 24) / 255.0f; break;
+        case 0x8003: out[k] = (float)(RS.blend_color >> 24) / 255.0f; break;
+        case 0x8004: out[k] = 1.0f - (float)(RS.blend_color >> 24) / 255.0f; break;
         default:     out[k] = f ? 1.0f : 0.0f; break;
         }
     }
@@ -1503,14 +1534,14 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
     size_t xi;
 
     (void)mem;
-    if (x < (int)s_gpu.clip_x || x >= (int)(s_gpu.clip_x + s_gpu.clip_w))
+    if (x < (int)RS.clip_x || x >= (int)(RS.clip_x + RS.clip_w))
         return;
-    if (y < (int)s_gpu.clip_y || y >= (int)(s_gpu.clip_y + s_gpu.clip_h))
+    if (y < (int)RS.clip_y || y >= (int)(RS.clip_y + RS.clip_h))
         return;
     /* A swizzled target is 1<<log on a side, whatever the clip says: past
      * it the swizzle index wraps onto other texels (xemu bounds it too). */
-    if (s_swz_on && ((uint32_t)x >> ((s_gpu.format >> 16) & 0xF)
-                     || (uint32_t)y >> ((s_gpu.format >> 24) & 0xF)))
+    if (RS.swz_on && ((uint32_t)x >> ((RS.format >> 16) & 0xF)
+                     || (uint32_t)y >> ((RS.format >> 24) & 0xF)))
         return;
     s_gpu.pixels++;
     if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
@@ -1523,8 +1554,8 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
      * pair was written opaque. Menus never noticed; a race does: Burnout 3
      * finishes its 3D frame with screen-space passes that modulate or add
      * over the scene, and written opaque they paint the whole view over. */
-    if (s_gpu.blend_enable
-        && !(s_gpu.blend_sfactor == 1 && s_gpu.blend_dfactor == 0)) {
+    if (RS.blend_enable
+        && !(RS.blend_sfactor == 1 && RS.blend_dfactor == 0)) {
         uint32_t dst = 0xFF000000u;
         float sc[4], dc[4], sf[4], df[4], out[4];
         int k;
@@ -1540,11 +1571,11 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
             sc[k] = (float)((argb >> sh) & 0xFF) / 255.0f;
             dc[k] = (float)((dst  >> sh) & 0xFF) / 255.0f;
         }
-        blend_factor(s_gpu.blend_sfactor, sc, dc, sf);
-        blend_factor(s_gpu.blend_dfactor, sc, dc, df);
+        blend_factor(RS.blend_sfactor, sc, dc, sf);
+        blend_factor(RS.blend_dfactor, sc, dc, df);
         for (k = 0; k < 4; k++) {
             float a = sc[k] * sf[k], b = dc[k] * df[k];
-            switch (s_gpu.blend_equation) {
+            switch (RS.blend_equation) {
             case 0x800A: out[k] = a - b; break;               /* SUBTRACT     */
             case 0x800B: out[k] = b - a; break;               /* REV_SUBTRACT */
             case 0x8007: out[k] = fminf(sc[k], dc[k]); break; /* MIN          */
@@ -1555,12 +1586,12 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
         argb = pack_color(out);
     }
 
-    if (s_gpu.color_mask != 0x01010101u) {
+    if (RS.color_mask != 0x01010101u) {
         uint32_t keep = 0, old;
-        if (!(s_gpu.color_mask & 0x01000000u)) keep |= 0xFF000000u;
-        if (!(s_gpu.color_mask & 0x00010000u)) keep |= 0x00FF0000u;
-        if (!(s_gpu.color_mask & 0x00000100u)) keep |= 0x0000FF00u;
-        if (!(s_gpu.color_mask & 0x00000001u)) keep |= 0x000000FFu;
+        if (!(RS.color_mask & 0x01000000u)) keep |= 0xFF000000u;
+        if (!(RS.color_mask & 0x00010000u)) keep |= 0x00FF0000u;
+        if (!(RS.color_mask & 0x00000100u)) keep |= 0x0000FF00u;
+        if (!(RS.color_mask & 0x00000001u)) keep |= 0x000000FFu;
         if (keep == 0xFFFFFFFFu)
             return;
         if (bpp == 4) {
@@ -1613,7 +1644,7 @@ static void tex_filter_config(int *bilinear, int *aniso)
  * mirrors, clamps or reads the border colour as the title asked. */
 static int bilinear_accum(float su, float sv, uint32_t acc[4])
 {
-    const Texture *t = &s_gpu.texs[0];
+    const Texture *t = &RS.texs[0];
     float fx = su - 0.5f, fy = sv - 0.5f;
     int32_t x0 = (int32_t)floorf(fx), y0 = (int32_t)floorf(fy);
     uint32_t wx = (uint32_t)((fx - (float)x0) * 256.0f);
@@ -1705,6 +1736,7 @@ static void raster_triangle(const float a[2], const float b[2],
     uint32_t taps = 1;
     float tap_start[2] = {0.0f, 0.0f}, tap_step[2] = {0.0f, 0.0f};
 
+    pipe_drain();                          /* drawn here, after the jobs before */
     if (bpp != 4 && bpp != 2)
         return;
 
@@ -2454,6 +2486,7 @@ static float *zbuf_current(int create)
             return s_zbufs[i].z;
     if (!create)
         return NULL;
+    pipe_drain();                       /* workers may be using the one replaced */
     i = s_zbuf_next++ & 3;
     if (!s_zbufs[i].z)
         s_zbufs[i].z = (float *)malloc(sizeof(float) * NV_ZBUF_W * NV_ZBUF_H);
@@ -2478,7 +2511,7 @@ static void zbuf_clear(void)
 
 static int depth_pass(float z, float stored)
 {
-    switch (s_gpu.depth_func) {                   /* GL enums, as the NV2A */
+    switch (RS.depth_func) {                   /* GL enums, as the NV2A */
     case 0x200: return 0;
     case 0x201: return z <  stored;
     case 0x202: return z == stored;
@@ -2663,7 +2696,7 @@ static float depth_texel(const Texture *t, int32_t u, int32_t v, uint32_t bits)
 /* SET_SHADOW_COMPARE_FUNC: does the coordinate compare so with the depth? */
 static float shadow_compared(float ref, float z)
 {
-    switch (s_reg[0x1E6C / 4] & 7) {
+    switch (RS.shadow_func & 7) {
     case 0:  return 0.0f;
     case 1:  return ref >  z ? 1.0f : 0.0f;
     case 2:  return ref == z ? 1.0f : 0.0f;
@@ -2712,8 +2745,8 @@ static void rc_shadow(const Texture *t, float u, float v, float ref,
 static int rc_stage_fetch(int st, const float c[4], const float *cx,
                           const float *cy, float out[4])
 {
-    const Texture *t = &s_gpu.texs[st];
-    uint32_t mode = (s_gpu.rc.stage_program >> (st * 5)) & 0x1F, j;
+    const Texture *t = &RS.texs[st];
+    uint32_t mode = (RS.rc.stage_program >> (st * 5)) & 0x1F, j;
     float q = c[3] != 0.0f ? c[3] : 1.0f;
 
     switch (mode) {
@@ -2763,7 +2796,7 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
     case 5:                                       /* CLIPPLANE */
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         for (j = 0; j < 4; j++) {
-            int ge = (s_gpu.clip_plane_mode >> (st * 4 + j)) & 1;
+            int ge = (RS.clip_plane_mode >> (st * 4 + j)) & 1;
             if (ge ? c[j] >= 0.0f : c[j] < 0.0f)
                 return 0;
         }
@@ -2810,8 +2843,8 @@ static float fog_factor(float d)
 
 static int alpha_test_pass(float a)
 {
-    int v = (int)(a * 255.0f + 0.5f), r = (int)(s_gpu.alpha_ref & 0xFF);
-    switch (s_gpu.alpha_func) {
+    int v = (int)(a * 255.0f + 0.5f), r = (int)(RS.alpha_ref & 0xFF);
+    switch (RS.alpha_func) {
     case 0x200: return 0;                         /* NEVER    */
     case 0x201: return v <  r;                    /* LESS     */
     case 0x202: return v == r;                    /* EQUAL    */
@@ -2911,11 +2944,11 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
             }
             {
                 float *zp = T->zb ? &T->zb[(size_t)y * NV_ZBUF_W + x] : NULL;
-                int shade = (s_gpu.color_mask & 0x01010101u) || s_gpu.alpha_test;
+                int shade = (RS.color_mask & 0x01010101u) || RS.alpha_test;
                 /* Depth test, then shade, then alpha test, and only then the
                  * depth write: an alpha-tested texel that is cut away must
                  * not leave its depth behind (foliage, fences). */
-                if (zp && s_gpu.depth_test && !depth_pass(z, *zp)) {
+                if (zp && RS.depth_test && !depth_pass(z, *zp)) {
                     cnt->depth_fail++;
                     continue;
                 }
@@ -2937,7 +2970,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                         fog[0] = T->fogc[0]; fog[1] = T->fogc[1]; fog[2] = T->fogc[2];
                         fog[3] = (m0 * T->vfog[0] + m1 * T->vfog[1] + m2 * T->vfog[2]) / pw;
                         for (st = 0; st < 4 && keep; st++) {
-                            if (!((s_gpu.rc.stage_program >> (st * 5)) & 0x1F)) {
+                            if (!((RS.rc.stage_program >> (st * 5)) & 0x1F)) {
                                 t[st][0] = t[st][1] = t[st][2] = 0.0f;
                                 t[st][3] = 1.0f;
                                 continue;
@@ -2958,9 +2991,9 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                         }
                         if (!keep)
                             continue;
-                        nv2a_rc_eval(&s_gpu.rc, col, d1, fog,
+                        nv2a_rc_eval(&RS.rc, col, d1, fog,
                                      (const float (*)[4])t, out);
-                        if (s_gpu.alpha_test && !alpha_test_pass(out[3]))
+                        if (RS.alpha_test && !alpha_test_pass(out[3]))
                             continue;
                         argb = pack_color(out);
                     } else {
@@ -2991,16 +3024,16 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                                                       (uint32_t)(int32_t)floorf(tv), &texel))
                                 argb = modulate(texel, col);
                         }
-                        if (s_gpu.alpha_test
+                        if (RS.alpha_test
                             && !alpha_test_pass((float)(argb >> 24) / 255.0f))
                             continue;
                     }
                 }
-                if (zp && s_gpu.depth_mask)
+                if (zp && RS.depth_mask)
                     *zp = z;
-                if (s_gpu.zpass_enable)
+                if (RS.zpass_enable)
                     cnt->zpass++;
-                if (!(s_gpu.color_mask & 0x01010101u))
+                if (!(RS.color_mask & 0x01010101u))
                     continue;              /* colour writes off: depth only */
                 cnt->pixels++;
             }
@@ -3009,296 +3042,424 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
     }
 }
 
-/* Worker threads for big triangles.
+/* The worker threads: the rasteriser, pipelined behind the executor.
  *
- * The rasteriser is a software GPU, and a Burnout 3 frame is dominated by a
- * handful of full-screen passes -- composites, blurs, the menu backdrops --
- * each two triangles of 300,000 pixels through the register combiners. Those
- * split cleanly by row: every pixel reads only its own depth and colour, so
- * interleaved rows on N threads need no locking. Small triangles stay on the
- * executor thread, where waking workers would cost more than it saves.
- * RECOMP_RASTER_THREADS=<n> sets the count (1 = off); the default leaves a
- * few cores for the title and the host.
+ * The rasteriser is a software GPU. Its pixels split cleanly by row: every
+ * pixel reads only its own depth and colour, so interleaved rows on N threads
+ * need no locking. A frame made of a few full-screen passes splits well even
+ * drawn one batch at a time.
+ *
+ * A level is the opposite: hundreds of small batches a frame. Drawing each
+ * batch before decoding the next keeps the executor -- the thread the title
+ * waits on -- drawing, signalling and waiting, while the workers sleep most
+ * of the frame. So a batch is a job: its triangles, plus a copy of the
+ * per-pixel state (RasterState) as the batch left it.
+ *
+ * Off, the default, a job is drawn before the next batch is decoded: by the
+ * workers, or by the executor when it is too small to be worth waking them.
+ *
+ * RECOMP_RASTER_PIPELINE=1 lets jobs overlap: the executor publishes a job
+ * and goes on decoding, and the workers draw jobs in order. Worker k owns
+ * the rows y % n == k of every job, so it can start job j+1 while another
+ * worker is still on job j, and each pixel still sees its triangles in the
+ * order the title drew them.
+ *
+ * Whatever reads or writes what the workers draw, or tells the title the GPU
+ * has finished, drains the pipeline first (pipe_drain): surface changes,
+ * clears, flips, reports, semaphores, other subchannels, the non-program
+ * paths that draw on the executor, and the end of every pushbuffer scan,
+ * before DMA_GET says it is consumed (nv2a_pb_exec_sync). A batch that samples
+ * the surface it draws into is drawn on its own (job_samples_target).
+ *
+ * RECOMP_RASTER_THREADS=<n> sets the worker count (1 = none: the executor
+ * draws each batch itself); the default leaves a few cores for the title and
+ * the host.
  * ponytail: s_gpu.pixels/pixel_max in put_pixel are unsynchronised stats and
  * may undercount; nothing depends on them. */
 #define NV_RASTER_MAX_THREADS 16
 #define NV_RASTER_MT_MIN_PIXELS 8192
+#define NV_PIPE_JOBS 8          /* a power of two: the job counters wrap */
+#ifndef NV_PIPE_FIRST_JOB       /* tests/nv2a_raster_pipeline starts near the wrap */
+#define NV_PIPE_FIRST_JOB 0u
+#endif
+/* How long a thread with nothing to do spins before it sleeps; most jobs
+ * follow well within that. */
+#define NV_RASTER_SPIN 4000
 
-/* Worker k owns the rows y with y % n == k, for every triangle of the run,
- * in submission order. Each pixel therefore sees its triangles in the order
- * the title drew them, whichever thread draws it. */
-static void xf_rows_owned(const XfTri *tris, int ntris, int k, int n,
+/* A job's triangles. The vertices are copied: near-plane clipping passes
+ * stack locals, and the job is drawn after they are gone.
+ * ponytail: a fixed-size job, published when full; 2048 covers a typical
+ * batch, and a bigger one just becomes several jobs. */
+#define XF_QUEUE_MAX 2048
+typedef struct { XfTri t; Nv2aVshOutput v[3]; } XfQueued;
+typedef struct {
+    RasterState rs;             /* the per-pixel state the batch left */
+    XfQueued *q;
+    int n;
+} RasterJob;
+
+/* A job counter: one thread moves it on, others wait for it. Storing it
+ * publishes everything written before, and wakes whoever sleeps on it. */
+#if defined(_MSC_VER)
+#pragma comment(lib, "synchronization.lib")
+typedef struct { volatile LONG v; } PipeCount;
+
+static uint32_t pipe_load(PipeCount *c) { return (uint32_t)ReadAcquire(&c->v); }
+
+static void pipe_store(PipeCount *c, uint32_t v)
+{
+    InterlockedExchange(&c->v, (LONG)v);
+    WakeByAddressAll((PVOID)&c->v);             /* free when nobody sleeps */
+}
+
+/* Sleeps while *c is still `seen`; may return early. */
+static void pipe_sleep(PipeCount *c, uint32_t seen)
+{
+    WaitOnAddress(&c->v, &seen, sizeof seen, INFINITE);
+}
+
+static void pipe_pause(void) { YieldProcessor(); }
+#else
+#if defined(_WIN32)     /* MinGW: kernel32 only. It has no ReadAcquire, and the
+                         * pragma above that links WaitOnAddress is MSVC's. */
+typedef SRWLOCK PipeLock;
+typedef CONDITION_VARIABLE PipeMoved;
+#define pipe_lock(c)   AcquireSRWLockExclusive(&(c)->lock)
+#define pipe_unlock(c) ReleaseSRWLockExclusive(&(c)->lock)
+#define pipe_wait(c)   SleepConditionVariableSRW(&(c)->moved, &(c)->lock, INFINITE, 0)
+#define pipe_wake(c)   WakeAllConditionVariable(&(c)->moved)
+#else
+typedef pthread_mutex_t PipeLock;
+typedef pthread_cond_t PipeMoved;
+#define pipe_lock(c)   pthread_mutex_lock(&(c)->lock)
+#define pipe_unlock(c) pthread_mutex_unlock(&(c)->lock)
+#define pipe_wait(c)   pthread_cond_wait(&(c)->moved, &(c)->lock)
+#define pipe_wake(c)   pthread_cond_broadcast(&(c)->moved)
+#endif
+typedef struct {
+    uint32_t v;
+    int sleepers;
+    PipeLock lock;
+    PipeMoved moved;
+} PipeCount;
+
+static uint32_t pipe_load(PipeCount *c)
+{
+    return __atomic_load_n(&c->v, __ATOMIC_ACQUIRE);
+}
+
+/* The store and the look at `sleepers` cannot swap, nor can a sleeper's two
+ * steps below: either this sees the sleeper, or the sleeper sees v. */
+static void pipe_store(PipeCount *c, uint32_t v)
+{
+    __atomic_store_n(&c->v, v, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&c->sleepers, __ATOMIC_SEQ_CST)) {
+        pipe_lock(c);
+        pipe_wake(c);
+        pipe_unlock(c);
+    }
+}
+
+static void pipe_sleep(PipeCount *c, uint32_t seen)
+{
+    pipe_lock(c);
+    __atomic_add_fetch(&c->sleepers, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&c->v, __ATOMIC_SEQ_CST) == seen)
+        pipe_wait(c);
+    __atomic_sub_fetch(&c->sleepers, 1, __ATOMIC_SEQ_CST);
+    pipe_unlock(c);
+}
+
+static void pipe_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+#endif
+
+static struct {
+    int n;                                      /* workers; 0 = the executor draws */
+    int overlap;                                /* RECOMP_RASTER_PIPELINE */
+    RasterJob job[NV_PIPE_JOBS];
+    PipeCount head;                             /* jobs published */
+    uint32_t drained;                           /* head at the last drain */
+    PipeCount tail[NV_RASTER_MAX_THREADS];      /* jobs worker k has drawn */
+    XfCount cnt[NV_RASTER_MAX_THREADS];         /* worker k's counts, since the drain */
+} s_pipe;
+static int s_xfq_n;                             /* triangles in the job being filled */
+static long s_xfq_px;                           /* and the pixels their boxes cover */
+
+/* Workers that drew something between the last two drains, and how many there
+ * are. Diagnostics, and the only way a test can tell workers that drew from
+ * workers that were merely created -- tests/nv2a_raster_batch. */
+static int s_raster_last_workers = 1;
+int nv2a_raster_last_workers(void) { return s_raster_last_workers; }
+
+/* Worker k of n draws its rows -- y % n == k -- of each triangle in turn. */
+static void xf_rows_owned(const XfQueued *q, int ntris, int k, int n,
                           XfCount *cnt)
 {
     int i;
     for (i = 0; i < ntris; i++) {
-        int y0 = tris[i].miny + ((k - tris[i].miny) % n + n) % n;
-        xf_rows(&tris[i], y0, n, cnt);
+        int y0 = q[i].t.miny + ((k - q[i].t.miny) % n + n) % n;
+        xf_rows(&q[i].t, y0, n, cnt);
     }
 }
 
-/* Workers that actually drew in the most recent batch, and the configured
- * pool size. Diagnostics, and the only way a test can tell a pool that ran
- * from a pool that was merely created -- tests/nv2a_raster_posix_pool. */
-static int s_raster_last_workers = 1;
-int nv2a_raster_last_workers(void) { return s_raster_last_workers; }
+/* Waits until *c has reached `upto`. The counters wrap (20 to 40 hours of
+ * play), so what is compared is how far apart the two are. */
+static void pipe_until(PipeCount *c, uint32_t upto)
+{
+    int spins = 0;
+    uint32_t v;
+    while ((int32_t)((v = pipe_load(c)) - upto) < 0) {
+        if (++spins < NV_RASTER_SPIN)
+            pipe_pause();
+        else
+            pipe_sleep(c, v);
+    }
+}
+
+static void raster_work(int k)
+{
+    uint32_t j;
+    for (j = NV_PIPE_FIRST_JOB; ; j++) {
+        RasterJob *J = &s_pipe.job[j % NV_PIPE_JOBS];
+        XfCount cnt = {0, 0, 0};       /* added up here: cnt[] shares cache lines */
+
+        pipe_until(&s_pipe.head, j + 1);
+        t_rs = &J->rs;
+        xf_rows_owned(J->q, J->n, k, s_pipe.n, &cnt);
+        s_pipe.cnt[k].depth_fail += cnt.depth_fail;
+        s_pipe.cnt[k].pixels += cnt.pixels;
+        s_pipe.cnt[k].zpass += cnt.zpass;
+        pipe_store(&s_pipe.tail[k], j + 1);
+    }
+}
 
 #if defined(_WIN32)
-static struct {
-    int n;                                  /* threads incl. the caller */
-    HANDLE start[NV_RASTER_MAX_THREADS], done;
-    volatile LONG pending;
-    const XfTri *tris;
-    int ntris;
-    XfCount cnt[NV_RASTER_MAX_THREADS];
-} s_pool;
-
 static DWORD WINAPI raster_worker(LPVOID arg)
 {
-    int k = (int)(intptr_t)arg;
-    for (;;) {
-        WaitForSingleObject(s_pool.start[k], INFINITE);
-        memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
-        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &s_pool.cnt[k]);
-        if (InterlockedDecrement(&s_pool.pending) == 0)
-            SetEvent(s_pool.done);
+    raster_work((int)(intptr_t)arg);
+    return 0;
+}
+
+static int raster_worker_start(int k)
+{
+    HANDLE h = CreateThread(NULL, 0, raster_worker, (LPVOID)(intptr_t)k, 0, NULL);
+    if (h)
+        CloseHandle(h);
+    return h != NULL;
+}
+
+static int host_cpus(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int)si.dwNumberOfProcessors;
+}
+#else
+static void *raster_worker(void *arg)
+{
+    raster_work((int)(intptr_t)arg);
+    return NULL;
+}
+
+static int raster_worker_start(int k)
+{
+    pthread_t t;
+    pthread_mutex_init(&s_pipe.tail[k].lock, NULL);
+    pthread_cond_init(&s_pipe.tail[k].moved, NULL);
+    if (pthread_create(&t, NULL, raster_worker, (void *)(intptr_t)k) != 0)
+        return 0;
+    pthread_detach(t);
+    return 1;
+}
+
+static int host_cpus(void)
+{
+    return (int)sysconf(_SC_NPROCESSORS_ONLN);
+}
+#endif
+
+static void pipe_start(void)
+{
+    static int init;
+    const char *e;
+    int n, k, bilinear, aniso;
+
+    if (init)
+        return;
+    init = 1;
+    e = getenv("RECOMP_RASTER_PIPELINE");
+    s_pipe.overlap = e && atoi(e) != 0;
+    e = getenv("RECOMP_RASTER_THREADS");
+    n = e ? atoi(e) : host_cpus() - 4;
+    if (n > NV_RASTER_MAX_THREADS)
+        n = NV_RASTER_MAX_THREADS;
+    if (n <= 1)
+        return;
+#if !defined(_WIN32)
+    pthread_mutex_init(&s_pipe.head.lock, NULL);
+    pthread_cond_init(&s_pipe.head.moved, NULL);
+#endif
+    tex_filter_config(&bilinear, &aniso);       /* reads the environment once */
+    s_pipe.head.v = s_pipe.drained = NV_PIPE_FIRST_JOB;
+    for (k = 0; k < n; k++)
+        s_pipe.tail[k].v = NV_PIPE_FIRST_JOB;
+    /* Too few threads to be had: the rows are shared among those that started
+     * (none looks at n before the first job), or the executor draws. */
+    for (k = 0; k < n && raster_worker_start(k); k++)
+        ;
+    s_pipe.n = k;
+}
+
+int nv2a_raster_pool_size(void)
+{
+    pipe_start();
+    return s_pipe.n ? s_pipe.n : 1;
+}
+
+static void xf_count(const XfCount *cnt)
+{
+    s_gpu.xf_depth_fail += cnt->depth_fail;
+    s_gpu.xf_pixels += cnt->pixels;
+    s_gpu.zpass_count += cnt->zpass;
+}
+
+/* Everything published is drawn, and its counts are in s_gpu. */
+static void pipe_drain(void)
+{
+    uint32_t head = pipe_load(&s_pipe.head);
+    int k, ran = 0;
+
+    if (head == s_pipe.drained)
+        return;
+    for (k = 0; k < s_pipe.n; k++) {
+        pipe_until(&s_pipe.tail[k], head);
+        if (s_pipe.cnt[k].pixels)
+            ran++;
+        xf_count(&s_pipe.cnt[k]);
+        memset(&s_pipe.cnt[k], 0, sizeof s_pipe.cnt[k]);
+    }
+    s_raster_last_workers = ran;
+    s_pipe.drained = head;
+}
+
+/* Methods that touch what the workers draw, or tell the title how far the
+ * GPU has got. Everything else sets state a job carries its own copy of,
+ * feeds the vertex path, or is not modelled at all. */
+static int pipe_method_syncs(uint32_t subch, uint32_t method)
+{
+    if (subch != 0)
+        return 1;                       /* other classes, the kickoff latch */
+    return method < 0x0220              /* NOP/notify, flips, surfaces, zeta */
+        || (method >= 0x17C8 && method <= 0x17D0)   /* reports */
+        || (method >= 0x1D6C && method <= 0x1D9C);  /* semaphore, clears */
+}
+
+/* Does the job sample the surface or the depth buffer it draws into? A worker
+ * then reads rows that others write, at whatever job each has got to, so the
+ * job may not overlap any other. Every other texture that was drawn is safe:
+ * the change of surface since then drained the pipeline. */
+static int job_samples_target(const RasterJob *J)
+{
+    uint32_t base = dma_resolve(s_gpu.color_offset);
+    uint32_t zeta = dma_resolve(s_gpu.zeta_offset);
+    uint64_t end = base + (s_gpu.swz_on
+        ? (uint64_t)surface_bpp() << (((s_gpu.format >> 16) & 0xF)
+                                      + ((s_gpu.format >> 24) & 0xF))
+        : (uint64_t)(s_gpu.clip_y + s_gpu.clip_h) * s_gpu.pitch);
+    int st;
+
+    for (st = 0; st < 4; st++) {
+        const Texture *t = &s_gpu.texs[st];
+        uint64_t t_end;
+
+        if (!t->valid || !(J->q[0].t.use_rc
+                           ? (s_gpu.rc.stage_program >> (st * 5)) & 0x1F
+                           : st == 0))
+            continue;
+        t_end = t->offset + (uint64_t)tex_face_stride(t) * (t->cube ? 6 : 1);
+        if (t->offset == zeta || (t->offset < end && t_end > base))
+            return 1;
     }
     return 0;
 }
 
-static int raster_pool_size(void)
-{
-    static int init;
-    if (!init) {
-        const char *e = getenv("RECOMP_RASTER_THREADS");
-        SYSTEM_INFO si;
-        int n, k;
-        init = 1;
-        GetSystemInfo(&si);
-        n = e ? atoi(e) : (int)si.dwNumberOfProcessors - 4;
-        if (n < 1) n = 1;
-        if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
-        s_pool.n = n;
-        if (n > 1) {
-            s_pool.done = CreateEventA(NULL, FALSE, FALSE, NULL);
-            for (k = 0; k < n - 1; k++) {
-                s_pool.start[k] = CreateEventA(NULL, FALSE, FALSE, NULL);
-                CloseHandle(CreateThread(NULL, 0, raster_worker,
-                                         (LPVOID)(intptr_t)k, 0, NULL));
-            }
-        }
-    }
-    return s_pool.n;
-}
-
-static void xf_rows_parallel(const XfTri *T, int ntris, long px,
-                             XfCount *total)
-{
-    int n = raster_pool_size(), k;
-
-    if (n <= 1 || px < NV_RASTER_MT_MIN_PIXELS) {
-        s_raster_last_workers = 1;
-        for (k = 0; k < ntris; k++)
-            xf_rows(&T[k], T[k].miny, 1, total);
-        return;
-    }
-    s_pool.tris = T;
-    s_pool.ntris = ntris;
-    s_pool.pending = n - 1;
-    for (k = 0; k < n - 1; k++)
-        SetEvent(s_pool.start[k]);
-    {
-        XfCount mine = {0, 0, 0};
-        xf_rows_owned(T, ntris, n - 1, n, &mine);
-        WaitForSingleObject(s_pool.done, INFINITE);
-        total->depth_fail += mine.depth_fail;
-        total->pixels += mine.pixels;
-        total->zpass += mine.zpass;
-    }
-    {
-        int ran = 1;                          /* the caller always draws */
-        for (k = 0; k < n - 1; k++) {
-            if (s_pool.cnt[k].pixels) ran++;
-            total->depth_fail += s_pool.cnt[k].depth_fail;
-            total->pixels += s_pool.cnt[k].pixels;
-            total->zpass += s_pool.cnt[k].zpass;
-        }
-        s_raster_last_workers = ran;
-    }
-}
-#else
-/* The same pool on pthreads. One mutex and two conditions rather than a
- * per-worker event: a generation counter, bumped under the lock, is what a
- * worker waits on, so a batch that starts and finishes before a worker reaches
- * its wait is still seen -- a plain signal there would be lost and the batch
- * would hang on the join. */
-static struct {
-    int n;                                  /* threads incl. the caller */
-    pthread_mutex_t lock;
-    pthread_cond_t start, done;
-    unsigned long generation;
-    int pending;
-    const XfTri *tris;
-    int ntris;
-    XfCount cnt[NV_RASTER_MAX_THREADS];
-} s_pool;
-
-static void *raster_worker(void *arg)
-{
-    int k = (int)(intptr_t)arg;
-    unsigned long seen = 0;
-    for (;;) {
-        pthread_mutex_lock(&s_pool.lock);
-        while (s_pool.generation == seen)
-            pthread_cond_wait(&s_pool.start, &s_pool.lock);
-        seen = s_pool.generation;
-        pthread_mutex_unlock(&s_pool.lock);
-
-        memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
-        xf_rows_owned(s_pool.tris, s_pool.ntris, k, s_pool.n, &s_pool.cnt[k]);
-
-        pthread_mutex_lock(&s_pool.lock);
-        if (--s_pool.pending == 0)
-            pthread_cond_signal(&s_pool.done);
-        pthread_mutex_unlock(&s_pool.lock);
-    }
-    return NULL;
-}
-
-static int raster_pool_size(void)
-{
-    static int init;
-    if (!init) {
-        const char *e = getenv("RECOMP_RASTER_THREADS");
-        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        int n, k;
-        init = 1;
-        /* Same policy as the Windows branch: leave a few cores for the title
-         * and the host unless the variable says otherwise. */
-        n = e ? atoi(e) : (int)(cpus > 0 ? cpus : 1) - 4;
-        if (n < 1) n = 1;
-        if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
-        s_pool.n = n;
-        if (n > 1) {
-            pthread_mutex_init(&s_pool.lock, NULL);
-            pthread_cond_init(&s_pool.start, NULL);
-            pthread_cond_init(&s_pool.done, NULL);
-            for (k = 0; k < n - 1; k++) {
-                pthread_t t;
-                if (pthread_create(&t, NULL, raster_worker,
-                                   (void *)(intptr_t)k) != 0) {
-                    /* Short pool rather than no drawing: the rows this worker
-                     * would have owned must still be drawn by someone, so fall
-                     * back to the size that did start. */
-                    s_pool.n = k + 1;
-                    break;
-                }
-                pthread_detach(t);
-            }
-        }
-    }
-    return s_pool.n;
-}
-
-static void xf_rows_parallel(const XfTri *T, int ntris, long px,
-                             XfCount *total)
-{
-    int n = raster_pool_size(), k;
-
-    if (n <= 1 || px < NV_RASTER_MT_MIN_PIXELS) {
-        s_raster_last_workers = 1;
-        for (k = 0; k < ntris; k++)
-            xf_rows(&T[k], T[k].miny, 1, total);
-        return;
-    }
-
-    pthread_mutex_lock(&s_pool.lock);
-    s_pool.tris = T;
-    s_pool.ntris = ntris;
-    s_pool.pending = n - 1;
-    s_pool.generation++;
-    pthread_cond_broadcast(&s_pool.start);
-    pthread_mutex_unlock(&s_pool.lock);
-
-    {
-        XfCount mine = {0, 0, 0};
-        xf_rows_owned(T, ntris, n - 1, n, &mine);   /* the caller's share */
-        pthread_mutex_lock(&s_pool.lock);
-        while (s_pool.pending != 0)
-            pthread_cond_wait(&s_pool.done, &s_pool.lock);
-        pthread_mutex_unlock(&s_pool.lock);
-        total->depth_fail += mine.depth_fail;
-        total->pixels += mine.pixels;
-        total->zpass += mine.zpass;
-    }
-
-    {
-        int ran = 1;                          /* the caller always draws */
-        for (k = 0; k < n - 1; k++) {
-            if (s_pool.cnt[k].pixels) ran++;
-            total->depth_fail += s_pool.cnt[k].depth_fail;
-            total->pixels += s_pool.cnt[k].pixels;
-            total->zpass += s_pool.cnt[k].zpass;
-        }
-        s_raster_last_workers = ran;
-    }
-}
-#endif
-
-int nv2a_raster_pool_size(void) { return raster_pool_size(); }
-
-/* Triangles waiting for the end of their batch.
- *
- * A level is thousands of small triangles, each far below the size worth
- * waking the pool for, so they all drew on the executor thread while the
- * workers slept: Fallout: Brotherhood of Steel's first level ran at 5 fps
- * with the executor at 100% and every worker idle. Queuing a batch's
- * triangles and handing the whole run over at once costs one wake per batch.
- * GPU state cannot change inside a batch, so drawing later reads the same
- * state. The vertices are copied: near-plane clipping passes stack locals.
- * ponytail: a fixed-size queue flushed when full; 2048 covers a typical
- * batch, and a bigger one just splits into several runs. */
-#define XF_QUEUE_MAX 2048
-typedef struct { XfTri t; Nv2aVshOutput v[3]; } XfQueued;
-static XfQueued *s_xfq;
-static XfTri s_xfq_tris[XF_QUEUE_MAX];
-static int s_xfq_n;
-static long s_xfq_px;
-
+/* The batch, handed to the workers. */
 static void xf_queue_flush(void)
 {
-    XfCount cnt = {0, 0, 0};
-    int i;
+    uint32_t head = pipe_load(&s_pipe.head);
+    RasterJob *J = &s_pipe.job[head % NV_PIPE_JOBS];
+    long px = s_xfq_px;
 
     if (!s_xfq_n)
         return;
-    for (i = 0; i < s_xfq_n; i++)
-        s_xfq_tris[i] = s_xfq[i].t;
-    xf_rows_parallel(s_xfq_tris, s_xfq_n, s_xfq_px, &cnt);
-    s_gpu.xf_depth_fail += cnt.depth_fail;
-    s_gpu.xf_pixels += cnt.pixels;
-    s_gpu.zpass_count += cnt.zpass;
+    J->n = s_xfq_n;
     s_xfq_n = 0;
     s_xfq_px = 0;
+    if (s_pipe.n && (s_pipe.overlap || px >= NV_RASTER_MT_MIN_PIXELS)) {
+        int alone = !s_pipe.overlap || job_samples_target(J);
+
+        if (alone)
+            pipe_drain();
+        J->rs = s_gpu.rs;
+        pipe_store(&s_pipe.head, head + 1);
+        if (alone)
+            pipe_drain();
+    } else {                                    /* the executor draws it */
+        XfCount cnt = {0, 0, 0};
+        xf_rows_owned(J->q, J->n, 0, 1, &cnt);
+        xf_count(&cnt);
+        s_raster_last_workers = 1;
+    }
 }
 
 static void xf_queue_push(const XfTri *T)
 {
+    uint32_t head;
+    RasterJob *J;
     XfQueued *q;
 
-    if (!s_xfq && !(s_xfq = (XfQueued *)malloc(XF_QUEUE_MAX * sizeof *s_xfq))) {
-        XfCount cnt = {0, 0, 0};
-        xf_rows_parallel(T, 1, 0, &cnt);
-        return;
+    pipe_start();
+    head = pipe_load(&s_pipe.head);
+    J = &s_pipe.job[head % NV_PIPE_JOBS];
+    if (!s_xfq_n) {
+        int k;
+
+        /* A fresh job reuses the slot of job head - NV_PIPE_JOBS, which every
+         * worker has to be done with. */
+        for (k = 0; k < s_pipe.n; k++)
+            pipe_until(&s_pipe.tail[k], head - NV_PIPE_JOBS + 1);
+        if (!J->q)
+            J->q = (XfQueued *)malloc(XF_QUEUE_MAX * sizeof *J->q);
+        if (!J->q) {                            /* out of memory: draw it now */
+            XfCount cnt = {0, 0, 0};
+            pipe_drain();
+            xf_rows(T, T->miny, 1, &cnt);
+            xf_count(&cnt);
+            return;
+        }
     }
-    if (s_xfq_n == XF_QUEUE_MAX)
-        xf_queue_flush();
-    q = &s_xfq[s_xfq_n++];
+    q = &J->q[s_xfq_n++];
     q->t = *T;
     q->v[0] = *T->va; q->v[1] = *T->vb; q->v[2] = *T->vc;
     q->t.va = &q->v[0]; q->t.vb = &q->v[1]; q->t.vc = &q->v[2];
     q->t.a = q->v[0].pos; q->t.b = q->v[1].pos; q->t.c = q->v[2].pos;
     s_xfq_px += (long)(T->maxx - T->minx) * (T->maxy - T->miny);
+    if (s_xfq_n == XF_QUEUE_MAX)
+        xf_queue_flush();
+}
+
+/* For the pushbuffer walk: everything sent so far is drawn when this returns.
+ * Called at the end of a scan, before DMA_GET reaches PUT. */
+void nv2a_pb_exec_sync(void)
+{
+    pipe_drain();
 }
 
 static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
@@ -3939,6 +4100,7 @@ static void draw_primitive(void)
         uint64_t p0 = s_gpu.pixels;
         raster_batch();
         if (s_ftrace == 2) {
+            pipe_drain();                  /* so that `px` is this batch's */
             fprintf(stderr, "[FTRACE] %s prim %u n %u surf %08X %ux%u+%u+%u"
                     " pitch %u | tex %s %08X %ux%u fmt %02X | blend %u %X/%X"
                     " eq %X | z test %u func %X mask %u | tris %u px %llu\n",
@@ -4515,6 +4677,8 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
+    if (pipe_method_syncs(subch, method))
+        pipe_drain();
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
      * held 0xFF000000 at times, which put the write outside guest memory). */
@@ -4676,6 +4840,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         break;
     case 0x1E70: s_gpu.rc.stage_program = param; break;
     case 0x17F8: s_gpu.clip_plane_mode = param; break;
+    case 0x1E6C: s_gpu.shadow_func = param; break; /* SHADOW_COMPARE_FUNC */
 
     /* Alpha test and fog. */
     case 0x0300: s_gpu.alpha_test = param; break;
@@ -5210,6 +5375,7 @@ static void peek_chain(void)
 
 void nv2a_pb_exec_report(void)
 {
+    pipe_drain();
     peek_addresses();
     peek_chain();
     if (getenv("RECOMP_FIND_NAN")) {
