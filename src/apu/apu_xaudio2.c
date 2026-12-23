@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "apu_xaudio2.h"
+#include "apu_speakers.h"
 
 /* The XAudio2 backend is Windows-only. On POSIX hosts apu_sdl2.c provides
  * the same xa2_* functions over SDL2. */
@@ -24,7 +25,7 @@
 #pragma comment(lib, "ole32.lib")
 
 #define XA2_SAMPLE_RATE   48000
-#define XA2_CHANNELS      2
+#define XA2_CHANNELS      apu_speakers_channels()
 /* Device buffer size and count. Defaults 512 x 6 (10.7 ms each, 64 ms
  * worst case queued); RECOMP_AUDIO_BUF_SAMPLES and RECOMP_AUDIO_BUF_COUNT
  * override them at xa2_init, clamped to the static storage below.
@@ -69,7 +70,7 @@ static IXAudio2SourceVoice    *g_xa2_source = NULL;
  * XA2_NUM_BUFS slots the staging buffer was the oldest queued one, and
  * filling it overwrote audio the device had not played yet. */
 #define XA2_RING (XA2_NUM_BUFS + 1)
-static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX][2];
+static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX * APU_SPEAKERS_MAX];
 static int                     g_xa2_next_buf = 0;
 static int                     g_xa2_fill = 0;  /* samples staged in bufs[next_buf] */
 static unsigned  g_xa2_underruns;
@@ -81,7 +82,7 @@ static int                     g_xa2_frames_written = 0;
 int xa2_init(void)
 {
     HRESULT hr;
-    int com_initialized;
+    int com_initialized, surround;
     WAVEFORMATEX wfx = { 0 };
 
     if (g_xa2_initialized) return 1;
@@ -105,18 +106,28 @@ int xa2_init(void)
         goto fail;
     }
 
+    /* RECOMP_AUDIO_SPEAKERS: a voice of six channels needs a master as wide as
+     * the device is; one of two would fold them, and drop the bass. */
+    surround = apu_speakers_for(APU_SPEAKERS_MAX) > 2;
     hr = IXAudio2_CreateMasteringVoice(g_xa2, &g_xa2_master,
-        XA2_CHANNELS, XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
+        surround ? XAUDIO2_DEFAULT_CHANNELS : 2, XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
     if (FAILED(hr)) {
         fprintf(stderr, "[XA2] CreateMasteringVoice failed: 0x%08lX\n", hr);
         goto fail;
     }
+    if (surround) {
+        XAUDIO2_VOICE_DETAILS device;
+        IXAudio2MasteringVoice_GetVoiceDetails(g_xa2_master, &device);
+        apu_speakers_use(apu_speakers_for((int)device.InputChannels));
+        fprintf(stderr, "[XA2] %d channels to a device of %u\n",
+                XA2_CHANNELS, device.InputChannels);
+    }
 
     wfx.wFormatTag      = WAVE_FORMAT_PCM;
-    wfx.nChannels       = XA2_CHANNELS;
+    wfx.nChannels       = (WORD)XA2_CHANNELS;
     wfx.nSamplesPerSec  = XA2_SAMPLE_RATE;
     wfx.wBitsPerSample  = 16;
-    wfx.nBlockAlign     = XA2_CHANNELS * 2;
+    wfx.nBlockAlign     = (WORD)(XA2_CHANNELS * 2);
     wfx.nAvgBytesPerSec = XA2_SAMPLE_RATE * wfx.nBlockAlign;
 
     hr = IXAudio2_CreateSourceVoice(g_xa2, &g_xa2_source,
@@ -138,8 +149,8 @@ int xa2_init(void)
     g_xa2_initialized = 1;
     g_xa2_frames_written = 0;
 
-    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
-            XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES,
+    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
+            XA2_SAMPLE_RATE, XA2_CHANNELS > 2 ? "5.1" : "stereo", XA2_NUM_BUFS, XA2_BUF_SAMPLES,
             1000.0 * XA2_NUM_BUFS * XA2_BUF_SAMPLES / XA2_SAMPLE_RATE);
     return 1;
 
@@ -196,7 +207,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
         idx = g_xa2_next_buf;
         n = XA2_BUF_SAMPLES - g_xa2_fill;
         if (n > num_samples) n = num_samples;
-        memcpy(g_xa2_bufs[idx][g_xa2_fill], samples,
+        memcpy(&g_xa2_bufs[idx][g_xa2_fill * XA2_CHANNELS], samples,
                n * XA2_CHANNELS * sizeof(int16_t));
         g_xa2_fill += n;
         samples += n * XA2_CHANNELS;

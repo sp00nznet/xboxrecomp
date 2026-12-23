@@ -22,6 +22,7 @@
 #include "apu_state.h"
 #include "apu.h"
 #include "apu_xaudio2.h"
+#include "apu_speakers.h"
 #include "apu_wav.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
@@ -248,6 +249,7 @@ extern void xbox_DispatchGateLeave(void);
  * the rest are: the APU does not include the kernel header. */
 enum { XBOX_IRQ_APU = 1 };
 enum { XBOX_IRQ_POSTED = 0, XBOX_IRQ_GATED = 1, XBOX_IRQ_UNGATED = 2 };
+extern void xbox_kernel_set_audio_flags(uint32_t flags);
 extern int  xbox_IrqSafePointsOn(void);
 extern void xbox_IrqSetHandler(int line, void (*run)(void));
 extern int  xbox_IrqPost(int line);
@@ -559,9 +561,15 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
         if (high < 2 * MIXER_FRAME_SAMPLES)
             fprintf(stderr, "[APU] device buffers hold under two EP periods;"
                             " expect underruns\n");
+        /* RECOMP_AUDIO_SPEAKERS: with six channels the title finds a console
+         * set to surround, so its 3D sounds use the back pair as well. */
+        apu_wav_channels(apu_speakers_channels());
+        if (apu_speakers_channels() > 2)
+            xbox_kernel_set_audio_flags(2);          /* XC_AUDIO_FLAGS_SURROUND */
         return;
     }
     fprintf(stderr, "[APU] %s unavailable, falling back to waveOut\n", XA2_BACKEND_NAME);
+    apu_speakers_use(2);
 
     WAVEFORMATEX wfx = { 0 };
     wfx.wFormatTag      = WAVE_FORMAT_PCM;
@@ -905,6 +913,7 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 {
     int16_t period[MIXER_FRAME_SAMPLES][2];
     int16_t extra[MIXER_FRAME_SAMPLES][2];
+    int16_t out[MIXER_FRAME_SAMPLES * APU_SPEAKERS_MAX];   /* for the device */
 
     if ((d->ep_frame_div + 1) % 8) {
         return;
@@ -932,30 +941,31 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         mixer_render(extra, MIXER_FRAME_SAMPLES);
         mix_into(period, (const int16_t (*)[2])extra, MIXER_FRAME_SAMPLES);
     }
+    apu_speakers_join(out, (const int16_t (*)[2])period, MIXER_FRAME_SAMPLES,
+                      g_audio_muted);
 
     /* A period dropped while pacing is stalled never reaches the device,
      * so it stays out of the dump too. */
     if (!(xa2_is_active() && d->pace_stalled))
-        apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
+        apu_wav_write(out, MIXER_FRAME_SAMPLES);
 
     /* RECOMP_MUTE=1: the device gets silence. Everything up to here runs
      * as usual -- the mix, its pacing and the WAV tap above -- so a muted
      * run (a scripted test on a machine someone is using) can still be
      * checked for sound with RECOMP_AUDIO_WAV. */
     if (s_device_muted)
-        memset(period, 0, sizeof(period));
+        memset(out, 0, sizeof(out));
 
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
             int q = hs_poll();
             hs_submit(MIXER_FRAME_SAMPLES,
-                      xa2_submit_samples((const int16_t *)period,
-                                         MIXER_FRAME_SAMPLES), q);
+                      xa2_submit_samples(out, MIXER_FRAME_SAMPLES), q);
         }
         return;
     }
     if (g_waveout.initialized)
-        waveout_submit(d, (const int16_t (*)[2])period);
+        waveout_submit(d, (const int16_t (*)[2])out);
 }
 
 /* ============================================================

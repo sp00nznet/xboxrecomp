@@ -50,6 +50,14 @@ void xbox_kernel_set_version(USHORT major, USHORT minor, USHORT build, USHORT qf
     xbox_KrnlVersion.Qfe   = qfe;
 }
 
+/* The audio flags of the EEPROM. Stereo unless the host plays more. */
+static ULONG s_audio_flags = XC_AUDIO_FLAGS_STEREO;
+
+void xbox_kernel_set_audio_flags(ULONG flags)
+{
+    s_audio_flags = flags;
+}
+
 /* Crypto keys - zeroed, not needed for PC operation.
  * These are unique per-console on real hardware. */
 UCHAR xbox_EEPROMKey[16]              = {0};
@@ -246,7 +254,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         /* Stereo PCM matches the two-channel host output. 1 means mono;
          * advertising AC3 requires an encoded-output path. */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = 0x00000000;
+            *(PULONG)Value = s_audio_flags;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
@@ -328,6 +336,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
         { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
         { ULONG v = video_flags(); memcpy(blk + 0x34, &v, 4); }
+        memcpy(blk + 0x38, &s_audio_flags, 4);
         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */
         if (Type) *Type = 3;

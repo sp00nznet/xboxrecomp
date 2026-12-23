@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "apu_xaudio2.h"
+#include "apu_speakers.h"
 
 #if !defined(_WIN32)
 
@@ -27,7 +28,7 @@
 #include <time.h>
 
 #define SDLA_SAMPLE_RATE   48000
-#define SDLA_CHANNELS      2
+#define SDLA_CHANNELS      apu_speakers_channels()
 /* Device buffer size and count: the same knobs as the XAudio2 backend
  * (512 x 4 here: 10.7 ms per buffer, 43 ms queued at the high mark; the
  * XAudio2 backend defaults to 6, for borderless fullscreen on Windows). The
@@ -70,6 +71,21 @@ static int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The channels of the default device; 2 when SDL is too old to say. */
+static int device_channels(void)
+{
+    int n = 2;
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+    SDL_AudioSpec spec;
+    char *name = NULL;
+    memset(&spec, 0, sizeof(spec));
+    if (SDL_GetDefaultAudioInfo(&name, &spec, 0) == 0 && spec.channels > 0)
+        n = spec.channels;
+    SDL_free(name);
+#endif
+    return n;
+}
+
 int xa2_init(void)
 {
     SDL_AudioSpec want, have;
@@ -101,15 +117,19 @@ int xa2_init(void)
         g_audio_opened = 1;
     }
 
+    /* RECOMP_AUDIO_SPEAKERS */
+    if (apu_speakers_for(APU_SPEAKERS_MAX) > 2)
+        apu_speakers_use(apu_speakers_for(device_channels()));
+
     memset(&want, 0, sizeof(want));
     want.freq     = SDLA_SAMPLE_RATE;
     want.format   = AUDIO_S16SYS;
-    want.channels = SDLA_CHANNELS;
+    want.channels = (Uint8)SDLA_CHANNELS;
     want.samples  = (Uint16)g_buf_samples;
     want.callback = NULL;                       /* push: SDL_QueueAudio */
 
-    /* No format changes allowed: the mixer's 48 kHz s16 stereo is what the
-     * queue takes, and SDL converts for the device if it has to. */
+    /* No format changes allowed: the mixer's 48 kHz s16 is what the queue
+     * takes, and SDL converts for the device if it has to. */
     g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (g_dev == 0) {
         fprintf(stderr, "[SDL2] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
@@ -138,8 +158,9 @@ int xa2_init(void)
     g_initialized = 1;
 
     driver = SDL_GetCurrentAudioDriver();
-    fprintf(stderr, "[SDL2] audio initialized: driver %s (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
-            driver ? driver : "?", SDLA_SAMPLE_RATE, g_num_bufs, g_buf_samples,
+    fprintf(stderr, "[SDL2] audio initialized: driver %s (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
+            driver ? driver : "?", SDLA_SAMPLE_RATE, SDLA_CHANNELS > 2 ? "5.1" : "stereo",
+            g_num_bufs, g_buf_samples,
             1000.0 * g_num_bufs * g_buf_samples / SDLA_SAMPLE_RATE,
             driver && !strcmp(driver, "dummy") ? " [silent: no device output]" : "");
     return 1;

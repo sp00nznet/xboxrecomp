@@ -1014,6 +1014,8 @@ extern XBOX_KRNL_VERSION       xbox_KrnlVersion;
 
 /* Override the reported kernel version (ordinal 324). */
 void xbox_kernel_set_version(USHORT major, USHORT minor, USHORT build, USHORT qfe);
+/* The console's audio setting (XC_AUDIO_FLAGS_*): what speakers a title finds. */
+void xbox_kernel_set_audio_flags(ULONG flags);
 extern UCHAR                   xbox_EEPROMKey[16];
 extern UCHAR                   xbox_HDKey[16];
 extern UCHAR                   xbox_SignatureKey[16];
@@ -1242,6 +1244,10 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
 #define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
 #define XC_VIDEO_FLAGS_60Hz         0x00400000
+
+/* Audio flags in XC_AUDIO. */
+#define XC_AUDIO_FLAGS_STEREO       0x00000000
+#define XC_AUDIO_FLAGS_SURROUND     0x00000002
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);

@@ -9,6 +9,7 @@
  *   apu_wav_test check-kill <path>   parse what kill-write left
  *   apu_wav_test wd-write   <path>   write 1.5 s, close_nowait, _exit()
  *   apu_wav_test check-wd   <path>   parse what wd-write left: all of it
+ *   apu_wav_test six        <path>   six channels: the header and the data
  */
 #include "apu_wav.h"
 
@@ -135,6 +136,29 @@ int main(int argc, char **argv)
     } else if (!strcmp(mode, "check-kill")) {
         n = parse(path);
         CHECK("refresh covers the first second", n >= 48000 && n <= 72000);
+    } else if (!strcmp(mode, "six")) {
+        int16_t g[GRANULE * 6], back[GRANULE * 6];
+        unsigned char h[44];
+        FILE *f;
+        for (n = 0; n < GRANULE * 6; n++) g[n] = sig(n);
+        CHECK("open", apu_wav_open(path, 0));
+        apu_wav_channels(6);
+        apu_wav_write(g, GRANULE);
+        apu_wav_channels(2);                     /* too late to change */
+        apu_wav_write(g, GRANULE);
+        apu_wav_close();
+        f = fopen(path, "rb");
+        CHECK("header", f && fread(h, 1, 44, f) == 44);
+        CHECK("6 channels, 12 bytes a sample", h[22] == 6 && h[32] == 12 && le32(h + 28) == 576000);
+        CHECK("data size = 2 x 256 x 12", le32(h + 40) == 2 * GRANULE * 12);
+        for (n = 0; n < 2; n++) {
+            unsigned char b[GRANULE * 12];
+            long i;
+            CHECK("payload is there", fread(b, 1, sizeof b, f) == sizeof b);
+            for (i = 0; i < GRANULE * 6; i++) back[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8));
+            CHECK("payload is what was written", !memcmp(g, back, sizeof g));
+        }
+        fclose(f);
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         return 2;
