@@ -268,6 +268,12 @@ void *xbox_GetMemoryBase(void);
  * Returns 0 if memory is mapped at original Xbox addresses (ideal case).
  */
 ptrdiff_t xbox_GetMemoryOffset(void);
+
+/**
+ * Host address of the MCPX window (guest 0xFE800000: APU, AC'97, USB, NIC).
+ * NULL when it is not mapped.
+ */
+void *xbox_GetMcpxBase(void);
 /* Bytes of guest address space mapped, for bounds-checking a guest pointer
  * that came out of guest memory rather than from this side. */
 size_t xbox_GetMappedSize(void);

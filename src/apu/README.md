@@ -6,6 +6,8 @@ Hardware emulation of the Xbox's MCPX APU (Audio Processing Unit), extracted fro
 - **GP (Global Processor)** — DSP for global effects (reverb, chorus). Currently **stubbed** — effects bypass.
 - **EP (Encode Processor)** — DSP for AC3/DTS encoding. Currently **stubbed** — passthrough.
 
+Neither DSP runs a program, but the one a title starts it with is loaded into its program memory, because DirectSound checks that it is there.
+
 Audio output uses Windows `waveOut` at 48kHz stereo 16-bit.
 
 ## Files
