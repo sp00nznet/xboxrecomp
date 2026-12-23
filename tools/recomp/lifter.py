@@ -2183,7 +2183,8 @@ class Lifter:
         if len(ops) < 1:
             return ["/* push: no operand */"]
         val = _fmt_operand_read(ops[0])
-        if _is_word_operand(ops[0]):
+        if _is_word_operand(ops[0]) or (
+                ops[0].type == "imm" and insn.bytes_hex.startswith("66")):
             # A 66-prefixed push moves esp by 2, not 4.
             return [f"esp -= 2; MEM16(esp) = (uint16_t)({val});"]
         return [f"PUSH32(esp, {val});"]
@@ -3261,7 +3262,12 @@ class Lifter:
             step, acc = (4, "MEM32") if wide else (2, "MEM16")
             value = "eax" if wide else "LO16(eax)"
             return self._rep_compare(m, value, f"{acc}(edi)", step, False)
-        return [f"/* {m} */"]
+        if "lods" in m:
+            # Every load but the last is overwritten by the next one.
+            size = {"b": 1, "w": 2, "d": 4}[m[-1]]
+            return [f"if (ecx) {{ esi += (ecx - 1) * RECOMP_DF_STEP({size});"
+                    " ecx = 0;", *self._lift_string_op(insn, m.split()[-1]), "}"]
+        return self._unimplemented(insn, m)
 
     def _rep_compare(self, m, first, second, step, uses_esi):
         """REPE/REPNE CMPS and SCAS: compare element by element.
