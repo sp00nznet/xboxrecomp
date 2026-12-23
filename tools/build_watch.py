@@ -9,8 +9,8 @@ project's slow_chunks.txt (which templates/new-game/CMakeLists.txt reads and
 builds at /Od), configures again, and builds again. A chunk is only ever added, never removed:
 delete its line to try it optimised again.
 
-    py -3 -m tools.build_watch                 # from the game project
-    py -3 -m tools.build_watch ../my-game --stall 15
+    py -3 -m tools.build_watch ../my-game --stall 15   # from the toolkit folder
+    py -3 xboxrecomp/tools/build_watch.py              # from the game project
 
 MSVC writes an empty .obj when it starts a file and fills it at the end, so an
 empty .obj older than --stall is the chunk still being optimised.
@@ -41,7 +41,8 @@ def stalled(build_dir, since, stall_secs, now=None):
         except OSError:
             continue
         if st.st_size == 0 and since <= st.st_mtime <= now - stall_secs:
-            out.append(os.path.splitext(os.path.basename(obj))[0] + ".c")
+            # recomp_0053.obj from MSBuild, recomp_0053.c.obj from Ninja
+            out.append(os.path.basename(obj).split(".")[0] + ".c")
     return sorted(set(out))
 
 
@@ -110,10 +111,11 @@ def build_once(project, build, config, stall_secs, log, max_gb=0):
         if slow:
             kill_tree(proc)
             for c in slow:   # the stopped compile left its empty .obj behind
-                for obj in glob.glob(os.path.join(project, build, "**",
-                                                  c[:-2] + ".obj"), recursive=True):
-                    if os.path.getsize(obj) == 0:
-                        os.remove(obj)
+                for name in (c[:-2] + ".obj", c + ".obj"):
+                    for obj in glob.glob(os.path.join(project, build, "**", name),
+                                         recursive=True):
+                        if os.path.getsize(obj) == 0:
+                            os.remove(obj)
             return None, slow
     return proc.returncode, []
 

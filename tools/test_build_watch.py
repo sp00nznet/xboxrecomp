@@ -22,6 +22,30 @@ def test_stalled_finds_only_old_empty_chunk_objects(tmp_path):
     assert build_watch.stalled(str(tmp_path), now - 60, 600, now) == []
 
 
+def test_ninja_object_names(tmp_path, monkeypatch):
+    """Ninja names the object recomp_0053.c.obj, MSBuild recomp_0053.obj."""
+    now = time.time()
+    obj = tmp_path / "build" / "recomp_0053.c.obj"
+    obj.parent.mkdir()
+    obj.write_bytes(b"")
+    os.utime(obj, (now - 900, now - 900))
+    assert build_watch.stalled(str(tmp_path), now - 3600, 600, now) == ["recomp_0053.c"]
+
+    class Proc:                         # a build that never ends by itself
+        returncode = None
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(build_watch.subprocess, "Popen", lambda *a, **k: Proc())
+    monkeypatch.setattr(build_watch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(build_watch, "kill_tree", lambda proc: None)
+    monkeypatch.setattr(build_watch, "stalled", lambda *a: ["recomp_0053.c"])
+    assert build_watch.build_once(str(tmp_path), "build", "Release", 600, None) == \
+        (None, ["recomp_0053.c"])
+    assert not obj.exists()             # the empty object would count as built
+
+
 def test_add_slow_appends_once(tmp_path):
     p = str(tmp_path / "slow_chunks.txt")
     assert build_watch.add_slow(p, ["recomp_0053.c"]) == ["recomp_0053.c"]
