@@ -4665,6 +4665,10 @@ static void bridge_XeUnloadSection(void) { bridge_XeSection(0); }
  * lives in guest stack memory that a title can corrupt: records must climb
  * toward the stack top, stay inside the stack, and stay 4-byte aligned. A
  * chain that breaks any of those is truncated instead of followed.
+ *
+ * "The stack" is the one the caller stands on. A worker's comes from the
+ * heap, and so does a fiber's, not from XBOX_STACK_BASE..XBOX_STACK_TOP:
+ * bounded by those two, no handler ever ran on any thread but the first.
  */
 #define XBOX_SEH_END_OF_CHAIN 0xFFFFFFFFu
 #define XBOX_EXCEPTION_UNWINDING  0x02u
@@ -4678,6 +4682,7 @@ static void bridge_RtlUnwind(void)
     uint32_t reg          = BRIDGE_MEM32(XBOX_FS_BASE);
     uint32_t prev_reg     = 0;
     uint32_t scratch      = 0;
+    uint32_t esp          = g_esp;
     int      guard;
 
     /* An unwind with no record of its own still has to tell the handlers it
@@ -4697,7 +4702,7 @@ static void bridge_RtlUnwind(void)
 
         if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0 || reg == target_frame)
             break;
-        if ((reg & 3u) || reg < XBOX_STACK_BASE || reg >= XBOX_STACK_TOP)
+        if ((reg & 3u) || reg - esp >= XBOX_STACK_SIZE)
             break;                       /* not a stack frame: chain is broken */
         if (prev_reg && reg <= prev_reg)
             break;                       /* not climbing: cycle or corruption */
