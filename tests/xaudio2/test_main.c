@@ -43,14 +43,19 @@ static HRESULT fake_create(IXAudio2 **out)
     return create_result;
 }
 
-static HRESULT fake_master(IXAudio2MasteringVoice **out)
+static UINT32 device_channels = 2, master_channels, source_channels;
+
+static HRESULT fake_master(IXAudio2MasteringVoice **out, UINT32 channels)
 {
+    master_channels = channels ? channels : device_channels;
     if (SUCCEEDED(master_result)) *out = &master;
     return master_result;
 }
 
-static HRESULT fake_source(IXAudio2SourceVoice **out)
+static HRESULT fake_source(IXAudio2SourceVoice **out, const WAVEFORMATEX *format)
 {
+    source_channels = format->nChannels;
+    CHECK(format->nBlockAlign == format->nChannels * 2);
     if (SUCCEEDED(source_result)) *out = &source;
     return source_result;
 }
@@ -98,9 +103,11 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
 #define CoUninitialize() ((void)--com_refs)
 #define XAudio2Create(out, ...) fake_create(out)
 #undef IXAudio2_CreateMasteringVoice
-#define IXAudio2_CreateMasteringVoice(engine, out, ...) fake_master(out)
+#define IXAudio2_CreateMasteringVoice(engine, out, channels, ...) fake_master(out, channels)
+#undef IXAudio2MasteringVoice_GetVoiceDetails
+#define IXAudio2MasteringVoice_GetVoiceDetails(voice, out) ((void)((out)->InputChannels = master_channels))
 #undef IXAudio2_CreateSourceVoice
-#define IXAudio2_CreateSourceVoice(engine, out, ...) fake_source(out)
+#define IXAudio2_CreateSourceVoice(engine, out, format, ...) fake_source(out, format)
 #undef IXAudio2_Release
 #define IXAudio2_Release(...) ((void)++releases)
 #undef IXAudio2SourceVoice_Start
@@ -113,6 +120,7 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
 #define IXAudio2SourceVoice_GetState(source, state, ...) fake_state(state)
 #undef IXAudio2SourceVoice_SubmitSourceBuffer
 #define IXAudio2SourceVoice_SubmitSourceBuffer(source, buffer, ...) fake_submit(buffer)
+#include "../../src/apu/apu_speakers.c"
 #include "../../src/apu/apu_xaudio2.c"
 
 /* xa2_init reads the buffer variables on each call. */
@@ -254,6 +262,41 @@ int main(void)
             xa2_shutdown();
         }
         max_queue = 8;
+    }
+
+    /* RECOMP_AUDIO_SPEAKERS: six channels need a master as wide as the
+     * device. Whole samples of six are queued, in order. */
+    {
+        struct { const char *set; UINT32 device, want_master, want; } c[] = {
+            { "RECOMP_AUDIO_SPEAKERS=",       8, 2, 2 },
+            { "RECOMP_AUDIO_SPEAKERS=stereo", 8, 2, 2 },
+            { "RECOMP_AUDIO_SPEAKERS=auto",   2, 2, 2 },
+            { "RECOMP_AUDIO_SPEAKERS=auto",   8, 8, 6 },
+            { "RECOMP_AUDIO_SPEAKERS=5.1",    2, 2, 6 },
+        };
+        static int16_t period[256 * 6];
+        put_env("RECOMP_AUDIO_BUF_SAMPLES=");
+        put_env("RECOMP_AUDIO_BUF_COUNT=");
+        for (int i = 0; i < 256 * 6; i++) period[i] = (int16_t)(i * 7);
+        for (int k = 0; k < 5; k++) {
+            put_env(c[k].set);
+            reset();
+            s_mode = -2;
+            apu_speakers_use(2);
+            device_channels = c[k].device;
+            CHECK(xa2_init() == 1);
+            CHECK(master_channels == c[k].want_master && source_channels == c[k].want);
+            CHECK(apu_speakers_channels() == (int)c[k].want);
+            CHECK(xa2_submit_samples(period, 256) == 1);
+            CHECK(xa2_submit_samples(period, 256) == 1);
+            CHECK(queue_count == 1 && queued_bytes[0] == 512 * 2 * c[k].want);
+            CHECK(!memcmp(snapshots[0], period, 256 * 2 * c[k].want));
+            CHECK(!memcmp(snapshots[0] + 256 * 2 * c[k].want, period, 256 * 2 * c[k].want));
+            xa2_shutdown();
+        }
+        put_env("RECOMP_AUDIO_SPEAKERS=");
+        s_mode = -2;
+        apu_speakers_use(2);
     }
 
     /* Pacing contract (apu_core.c mcpx_apu_pace_step): submitting one

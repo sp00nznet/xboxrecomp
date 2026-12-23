@@ -21,6 +21,7 @@
 
 #include "apu_state.h"
 #include "apu.h"
+#include "apu_speakers.h"
 #include "fpconv.h"
 
 /* #define DEBUG_MCPX */
@@ -1668,6 +1669,10 @@ static void voice_process(MCPXAPUState *d,
         s_vstat[v].vol0 = vol[0]; s_vstat[v].vol1 = vol[1];
         s_vstat[v].bin0 = (uint8_t)bin[0]; s_vstat[v].bin1 = (uint8_t)bin[1];
     }
+
+    /* RECOMP_AUDIO_SPEAKERS: a voice that names no speaker gets one. */
+    apu_speakers_route(stereo, multipass ? dbg->multipass_bin : -1, bin, vol,
+                       d->vp.submix_headroom);
 
     if (voice_should_mute(v)) return;
 

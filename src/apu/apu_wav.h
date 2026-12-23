@@ -30,7 +30,11 @@
  * open while one is active is refused (returns 0). */
 int  apu_wav_open(const char *path, double max_secs);
 
-/* Append `count` stereo sample frames (interleaved L/R). No-op when closed. */
+/* The samples are `channels` wide (2 unless this says otherwise). Before the
+ * first write. */
+void apu_wav_channels(int channels);
+
+/* Append `count` sample frames (interleaved L/R). No-op when closed. */
 void apu_wav_write(const int16_t *samples, int count);
 
 /* Finalise the header and close. Safe to call more than once and from any

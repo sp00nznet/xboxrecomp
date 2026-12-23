@@ -4,7 +4,7 @@ set(CMAKE_C_STANDARD 11)
 add_subdirectory(../.. runtime)
 # test_main.c compiles apu_vp.c itself, to reach its static helpers, and
 # stands in for the little it uses from the rest of the APU.
-add_executable(apu_vp_test test_main.c)
+add_executable(apu_vp_test test_main.c ../../src/apu/apu_speakers.c)
 target_include_directories(apu_vp_test PRIVATE ../../src ../../src/apu)
 if(NOT WIN32)
     target_link_libraries(apu_vp_test PRIVATE platform)

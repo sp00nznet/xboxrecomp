@@ -28,6 +28,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "apu_speakers.h"
+
 /* ── DSP command doorbell acknowledgement ────────────────────────────────
  *
  * DirectSound does not stop at creating the device. It hands the audio DSP a
@@ -301,6 +303,10 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             d->monitor.frame_buf[off + i][1] = (int16_t)(right * 32767.0f);
         }
     }
+
+    /* RECOMP_AUDIO_SPEAKERS: each bin on its own speaker instead. */
+    if (d->monitor.point != MCPX_APU_DEBUG_MON_VP)
+        apu_speakers_fold(mixbins, d->monitor.frame_buf, off);
 
     g_dbg.gp.cycles = 0;
     g_dbg.ep.cycles = 0;
