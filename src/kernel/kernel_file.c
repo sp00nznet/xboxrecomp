@@ -96,13 +96,19 @@ static int xbox_is_cache_partition_image(const char *name)
     return name[14] == '\0';
 }
 
+/* The root directory of a cache partition, "PartitionN\" with N in 3..5. */
+static int xbox_is_cache_partition_root(PXBOX_OBJECT_ATTRIBUTES oa)
+{
+    return !oa->RootDirectory && xbox_path_partition_root(get_xbox_path(oa)) >= 3;
+}
+
 /* Volume handles opened on a cache partition. The free-space open of a
- * partition is redirected to the directory holding its image (see
- * NtCreateFile), so by the time NtQueryVolumeInformationFile sees the handle
- * nothing about it says which partition it was. NtCreateFile records it here
- * while it still knows, and NtClose forgets it before the handle value can be
- * reused. A full table only means a later query reports 16 KB, which is what
- * every handle got before. */
+ * partition is translated to a host directory (see NtCreateFile), so by the
+ * time NtQueryVolumeInformationFile sees the handle nothing about it says
+ * which partition it was. NtCreateFile records it here while it still knows,
+ * and NtClose forgets it before the handle value can be reused. A full table
+ * only means a later query reports 16 KB, which is what every handle got
+ * before. */
 #define XBOX_CACHE_VOL_MAX 16
 static PVOID volatile s_cache_vol[XBOX_CACHE_VOL_MAX];
 
@@ -367,7 +373,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
      * the failure as fatal. Redirecting to the directory that holds the image
      * gives a handle that is valid for exactly what the caller is going to do
      * with it, which is NtQueryVolumeInformationFile. */
-    int cache_volume = 0;
+    int cache_volume = (CreateOptions & XBOX_FILE_DIRECTORY_FILE)
+                    && xbox_is_cache_partition_root(ObjectAttributes);
     if ((CreateOptions & XBOX_FILE_DIRECTORY_FILE) &&
         GetFileAttributesW(win_path) != INVALID_FILE_ATTRIBUTES &&
         !(GetFileAttributesW(win_path) & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -1312,7 +1319,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         }
     }
 
-    int cache_volume = 0;
+    int cache_volume = (CreateOptions & XBOX_FILE_DIRECTORY_FILE)
+                    && xbox_is_cache_partition_root(ObjectAttributes);
     /* A partition device opened as a directory: the volume, for a free-space
      * query, rather than the image's bytes. As in the Win32 backend, the
      * directory holding the image answers that. */

@@ -588,6 +588,9 @@ enum {
 };
 int xbox_path_tree(const char *xbox_path);
 
+/* N when a guest path is the root directory of partition N (1-5), else 0. */
+int xbox_path_partition_root(const char *xbox_path);
+
 /* 1 when the directory holding host_path exists (kernel_file.c, per backend). */
 int xbox_host_parent_exists(const xbox_host_char *host_path);
 

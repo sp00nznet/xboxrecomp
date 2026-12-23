@@ -362,6 +362,46 @@ static void test_case_folding(void)
 }
 #endif
 
+/* PartitionN is the raw device, an image file. PartitionN\ is the root
+ * directory of the filesystem on it, the same tree as the files below it. */
+static void test_partition_root(void)
+{
+    char want[1200];
+
+    printf("partition device and partition root\n");
+    xbox_path_init(g_game, g_save);
+
+    snprintf(want, sizeof want, "%s" SEP "Partition4.img", g_save);
+    expect("\\Device\\Harddisk0\\Partition4", want, "Partition4 is the device");
+    snprintf(want, sizeof want, "%s" SEP "Cache", g_save);
+    expect("\\Device\\Harddisk0\\Partition4\\", want, "Partition4\\ is the cache directory");
+    snprintf(want, sizeof want, "%s", g_game);
+    expect("\\Device\\Harddisk0\\Partition1\\", want, "Partition1\\ is the game directory");
+    snprintf(want, sizeof want, "%s" SEP "Partition0.img", g_save);
+    expect("\\Device\\Harddisk0\\Partition0\\", want, "Partition0\\ is still the whole disk");
+
+    check(xbox_path_tree("\\Device\\Harddisk0\\Partition4") == XBOX_TREE_DEVICE,
+          "xbox_path_tree: Partition4 is a device");
+    check(xbox_path_tree("\\Device\\Harddisk0\\Partition4\\") == XBOX_TREE_HDD,
+          "xbox_path_tree: Partition4\\ is the HDD tree");
+
+    /* XAPI links a utility drive's letter to the root. */
+    {
+        XBOX_ANSI_STRING l, t;
+        l.Buffer = (PCHAR)"\\??\\N:"; l.Length = 6; l.MaximumLength = 7;
+        t.Buffer = (PCHAR)"\\Device\\Harddisk0\\Partition4\\";
+        t.Length = (USHORT)strlen(t.Buffer); t.MaximumLength = (USHORT)(t.Length + 1);
+        xbox_IoCreateSymbolicLink(&l, &t);
+        snprintf(want, sizeof want, "%s" SEP "Cache", g_save);
+        expect("N:\\", want, "a drive linked to Partition4\\ opens the cache directory");
+        check(xbox_path_partition_root("N:\\") == 4, "xbox_path_partition_root: through the link");
+        check(xbox_path_partition_root("N:\\a.cab") == 0, "xbox_path_partition_root: a file is no root");
+        check(xbox_path_partition_root("\\Device\\Harddisk0\\Partition4") == 0,
+              "xbox_path_partition_root: the device is no root");
+        xbox_IoDeleteSymbolicLink(&l);
+    }
+}
+
 int main(int argc, char **argv)
 {
     /* argv[1]: write the report there (Proton drops a console exe's stdout) */
@@ -392,6 +432,7 @@ int main(int argc, char **argv)
     test_default_root();
     test_save_dir_root();
     test_legacy_saves();
+    test_partition_root();
 #if !defined(_WIN32)
     test_case_folding();
 #endif
