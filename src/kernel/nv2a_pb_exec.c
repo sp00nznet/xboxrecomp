@@ -25,6 +25,7 @@
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -50,6 +51,66 @@
 #else
 #define NV_TLS __thread
 #endif
+
+/* The periodic report goes out in one write.
+ *
+ * stderr has no buffer, so every print is a write of its own, and the title
+ * waits for this thread. A log can make a write slow: PowerShell's
+ * Start-Process -RedirectStandardError opens the file write-through, and on a
+ * busy PC the report's 90 lines then took 30 ms and more. So what this file
+ * prints on the reporting thread is collected until report_end. Any other line
+ * goes straight out: the last one before a crash has to arrive. */
+static char s_report[32768];
+static size_t s_report_len;
+static XBOX_THREAD_LOCAL int t_in_report;
+
+static void report_write(void)
+{
+    fwrite(s_report, 1, s_report_len, stderr);
+    s_report_len = 0;
+}
+
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static int log_printf(FILE *f, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (t_in_report && f == stderr) {
+        size_t room = sizeof s_report - s_report_len;
+
+        va_start(ap, fmt);
+        n = vsnprintf(s_report + s_report_len, room, fmt, ap);
+        va_end(ap);
+        if (n >= 0 && (size_t)n < room) {
+            s_report_len += (size_t)n;
+            return n;
+        }
+        report_write();         /* no room: what is there first, then this */
+    }
+    va_start(ap, fmt);
+    n = vfprintf(f, fmt, ap);
+    va_end(ap);
+    return n;
+}
+#undef fprintf
+#undef fputc
+#define fprintf log_printf
+#define fputc(c, f) log_printf(f, "%c", c)
+
+static void report_begin(void)
+{
+    t_in_report = 1;
+}
+
+static void report_end(void)
+{
+    t_in_report = 0;
+    report_write();
+    fflush(stderr);
+}
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
@@ -3914,7 +3975,7 @@ static void draw_primitive(void)
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
     s_gpu.draws++;
-    if ((s_gpu.draws % 200) == 0)
+    if ((s_gpu.draws % 200) == 0 && exec_verbose())
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
 
@@ -5224,6 +5285,7 @@ void nv2a_pb_exec_report(void)
     }
     int i, j;
 
+    report_begin();
     {
         /* Frames per second of guest time, from flips between reports. */
         static uint32_t last_flips;
@@ -5350,5 +5412,5 @@ void nv2a_pb_exec_report(void)
     }
     for (i = 0; i < s_unhandled_count; i++)       /* the sort moved them */
         s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
-    fflush(stderr);
+    report_end();
 }
