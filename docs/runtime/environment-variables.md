@@ -164,6 +164,10 @@ See the [APU](../../src/apu/README.md) and [DirectSound](../../src/audio/README.
 
 See [xbox_input](../../src/input/README.md).
 
+`RECOMP_INPUT_DIAG=1` also prints pad 0's state: buttons, the eight analog buttons
+(A, B, X, Y, Black, White, triggers) and both sticks. It prints a line each time
+a button changes or a stick moves by an eighth of its range, and once a second.
+
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_KEYBOARD` | off | Keyboard acts as a controller. | `keyboard.c`, `usb_gamepad.c` |
