@@ -546,6 +546,10 @@ static void obj_release(w32_object *o)
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         if (o->fd >= 0) close(o->fd);
+    } else if (o->kind == K_THREAD) {
+        /* Nobody joins it, so without this the stack of an ended thread
+         * stays mapped until the process exits. */
+        if (o->thread_joinable) pthread_detach(o->thread);
     } else if (o->kind == K_WAITABLE_TIMER) {
         /* Waitable timers: no special cleanup needed */
     }

@@ -10,6 +10,12 @@
  *   1. SuspendThread(own handle) does not return until ResumeThread
  *   2. the same through the current-thread pseudo-handle
  *   3. ResumeThread reports the count the park left (1)
+ *
+ * A title may also start a thread for every file it loads. Each one's stack
+ * has to go once the thread ended and its handle is closed, or the process
+ * runs out of room for new ones: on Linux after about 32000 threads.
+ *
+ *   4. threads can be created and ended without end
  */
 #include "win32_compat.h"
 
@@ -65,11 +71,34 @@ static void run(int pseudo, const char *what)
     CloseHandle(h);
 }
 
+static DWORD WINAPI ends_at_once(LPVOID unused)
+{
+    (void)unused;
+    return 0;
+}
+
+static void many(void)
+{
+    char detail[64];
+    int i;
+
+    for (i = 0; i < 40000; i++) {
+        HANDLE h = CreateThread(NULL, 0, ends_at_once, NULL, 0, NULL);
+        if (!h)
+            break;
+        WaitForSingleObject(h, 5000);
+        CloseHandle(h);
+    }
+    snprintf(detail, sizeof detail, "CreateThread failed after %d", i);
+    check(i == 40000, "40000 threads created and ended, one by one", detail);
+}
+
 int main(void)
 {
     printf("win32 thread shim (POSIX)\n");
     run(0, "SuspendThread(own handle) parks the thread");
     run(1, "SuspendThread(pseudo-handle) parks the thread");
+    many();
     printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
