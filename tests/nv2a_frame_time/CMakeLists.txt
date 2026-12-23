@@ -12,4 +12,5 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-frame-time-test PRIVATE m pthread)
 endif()
-add_test(NAME nv2a-frame-time COMMAND nv2a-frame-time-test)
+add_test(NAME nv2a-frame-time COMMAND nv2a-frame-time-test
+         "${CMAKE_CURRENT_BINARY_DIR}/nv2a-frame-time.log")

@@ -297,7 +297,7 @@ interrupt, or to bring up a title the segment scan draws wrongly.
 ## Frame Times in the Report
 
 The periodic `[GPU]` report (`RECOMP_PB_REPORT_MS`) gives frames per second
-as an average, which hides single long frames: a race at 30 fps that stops
+as an average, which hides single long frames: a title at 30 fps that stops
 for a quarter of a second every few seconds still reads close to 30. So the
 same line also gives the longest host time between two flips since the last
 report, and how many frames went past 50, 100 and 250 ms:
@@ -307,5 +307,5 @@ report, and how many frames went past 50, 100 and 250 ms:
 ```
 
 A frame still open when the report prints counts towards the longest, so a
-stall shows in the report it happens in. `tests/nv2a_frame_time` checks the
-counts against a test clock.
+stall shows in the report it happens in. Every number on the line is host
+time. `tests/nv2a_frame_time` checks them against a test clock.

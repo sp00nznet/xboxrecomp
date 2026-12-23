@@ -1,6 +1,7 @@
 /* Frame times in the periodic [GPU] report (nv2a_pb_exec_frame_times): the
  * longest host time between two flips since the last report, the frame still
- * open included, and how many frames went past 50, 100 and 250 ms.
+ * open included, and how many frames went past 50, 100 and 250 ms; and the
+ * line itself, whose fps is flips over host time.
  *
  * The executor's clock is the test's: each flip (FLIP_INCREMENT_WRITE) is
  * sent at a chosen time, and the counts are read back. */
@@ -22,10 +23,10 @@ uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 uint32_t xbox_Nv2aFenceWordVa(void) { return 0; }
-/* The D3D semaphore hooks: an executor that tracks the title's GPU
- * semaphore calls them, one that does not leaves them unused. */
+/* Hooks an executor may or may not call; without a call they are unused. */
 uint32_t xbox_D3dSemaphoreVa(void) { return 0; }
 int xbox_D3dCaughtUpFillEnabled(void) { return 0; }
+void xbox_Nv2aProgressNotify(void) {}
 int nv2a_pb_dma_walk(void) { return 1; }
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
@@ -41,6 +42,7 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset) { (void)offset; return NULL;
 
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern void nv2a_pb_exec_frame_times(uint64_t *longest_ns, uint32_t over[3]);
+extern void nv2a_pb_exec_report(void);
 
 #define MS 1000000ull
 static int s_fail;
@@ -57,10 +59,25 @@ static void read_times(uint64_t *longest, uint32_t over[3])
     nv2a_pb_exec_frame_times(longest, over);
 }
 
-int main(void)
+/* The file has this text in one of its lines. */
+static int file_has(const char *path, const char *want)
+{
+    char line[512];
+    int hit = 0;
+    FILE *f = fopen(path, "r");
+
+    while (f && fgets(line, sizeof line, f))
+        hit |= strstr(line, want) != NULL;
+    if (f)
+        fclose(f);
+    return hit;
+}
+
+int main(int argc, char **argv)
 {
     uint64_t longest, t;
     uint32_t over[3];
+    int i;
 
     /* Nothing flipped yet: nothing to report. */
     s_now = 1000 * MS;
@@ -113,6 +130,21 @@ int main(void)
     flip_at(t += 10 * MS);
     read_times(&longest, over);
     CHECK(longest == 200 * MS && over[0] == 1 && over[1] == 1 && over[2] == 0);
+
+    /* The line: 30 flips in one second of host time, one of them 100 ms late.
+     * The test takes a few ms of CPU time, so a CPU clock reads no such rate. */
+    if (argc != 2 || !freopen(argv[1], "w", stderr)) {
+        puts("expected a path for the log");
+        return 2;
+    }
+    nv2a_pb_exec_report();
+    for (i = 0; i < 29; i++)
+        flip_at(t += 30 * MS);
+    flip_at(t += 130 * MS);
+    nv2a_pb_exec_report();
+    fflush(stderr);
+    CHECK(file_has(argv[1], "[GPU] 30.00 fps ("));
+    CHECK(file_has(argv[1], "; longest frame 130 ms, over 50/100/250 ms: 1/1/0"));
 
     printf(s_fail ? "FAIL\n" : "PASS\n");
     return s_fail;

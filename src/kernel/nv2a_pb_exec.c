@@ -5272,20 +5272,21 @@ void nv2a_pb_exec_report(void)
     int i, j;
 
     {
-        /* Frames per second of guest time, from flips between reports. */
+        /* Frames per second of host time, from flips between reports. Not
+         * clock(): outside Windows that is the CPU time of every thread. */
         static uint32_t last_flips;
-        static unsigned long last_ms;
-        unsigned long now = (unsigned long)(clock() * 1000.0 / CLOCKS_PER_SEC);
+        static uint64_t last_ns;
+        uint64_t now = xbox_HostNowNs();
         uint64_t longest;
         uint32_t over[3];
         nv2a_pb_exec_frame_times(&longest, over);
-        if (last_ms && now > last_ms)
+        if (last_ns && now > last_ns)
             fprintf(stderr, "[GPU] %.2f fps (%u flips); longest frame %.0f ms,"
                     " over 50/100/250 ms: %u/%u/%u%c",
-                    (s_gpu.flips - last_flips) * 1000.0 / (now - last_ms),
+                    (s_gpu.flips - last_flips) * 1e9 / (double)(now - last_ns),
                     s_gpu.flips, longest / 1e6, over[0], over[1], over[2], 10);
         last_flips = s_gpu.flips;
-        last_ms = now;
+        last_ns = now;
     }
     flip_hold_report();
     fprintf(stderr, "[GPU] surface 0x%08X pitch %u clip %ux%u+%u+%u"
