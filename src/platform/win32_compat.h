@@ -534,6 +534,9 @@ LPVOID MapViewOfFile(HANDLE mapping, DWORD access,
 LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access,
                        DWORD offHigh, DWORD offLow, SIZE_T count, LPVOID baseAddr);
 BOOL   UnmapViewOfFile(LPCVOID baseAddr);
+/* Hold address space. VirtualAlloc and MapViewOfFileEx at a fixed address in it
+ * take their part of it, and releasing that part gives it back; see the .c. */
+LPVOID w32_reserve(SIZE_T size);
 #define CreateFileMapping CreateFileMappingA
 
 /* ---- Aligned allocation ---------------------------------------------- */

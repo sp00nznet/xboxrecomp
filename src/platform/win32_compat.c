@@ -1540,11 +1540,21 @@ static void *mach_map_fixed(void *address, size_t size, int prot)
  * munmap cannot be called at all. */
 void view_register(void *addr, size_t len);
 size_t view_take(const void *addr);
+static BOOL view_unmap(void *addr);
+
+/* The address space w32_reserve holds. */
+static void  *s_held;
+static size_t s_held_size;
+static int   is_held(const void *addr, size_t size);
+static void *map_held(void *addr, size_t size, int prot, int fd, off_t off);
 
 LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD protect)
 {
     int prot  = prot_from_page(protect);
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+
+    if (address && is_held(address, size))
+        return map_held(address, size, prot ? prot : PROT_READ | PROT_WRITE, -1, 0);
 
     /* MEM_COMMIT on a region already reserved by a prior VirtualAlloc:
      * just adjust protection. */
@@ -1594,9 +1604,9 @@ BOOL VirtualFree(LPVOID address, SIZE_T size, DWORD freeType)
          * TRUE without unmapping -- as this used to -- made every release a
          * silent no-op: the caller believed the address was free, the next
          * allocation there failed, and nothing connected the two. */
-        size_t len = view_take(address);
-        if (size == 0) size = len;
-        if (size == 0) return FALSE;
+        if (size == 0) return view_unmap(address);
+        if (address == s_held) s_held_size = 0;
+        view_take(address);
         return munmap(address, size) == 0;
     }
     if (freeType & MEM_DECOMMIT)
@@ -1961,18 +1971,21 @@ int WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR wide, int wideCount,
 /* ===================================================================== */
 
 /* Registry of active views: UnmapViewOfFile takes no length, so we must
- * recover the mapping length here for munmap. */
-typedef struct { void *addr; size_t len; } w32_view;
+ * recover the mapping length here for munmap. `held`: lies in address space
+ * that w32_reserve holds. */
+typedef struct { void *addr; size_t len; int held; } w32_view;
 static w32_view        s_views[512];
 static pthread_mutex_t s_views_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void view_register(void *addr, size_t len)
+static void view_add(void *addr, size_t len, int held)
 {
     pthread_mutex_lock(&s_views_lock);
     for (int i = 0; i < 512; i++)
-        if (!s_views[i].addr) { s_views[i].addr = addr; s_views[i].len = len; break; }
+        if (!s_views[i].addr) { s_views[i] = (w32_view){ addr, len, held }; break; }
     pthread_mutex_unlock(&s_views_lock);
 }
+
+void view_register(void *addr, size_t len) { view_add(addr, len, 0); }
 
 /* Non-destructive counterpart to view_take, and interior-aware: VirtualQuery
  * is asked about addresses *within* a region at least as often as about its
@@ -2022,6 +2035,67 @@ size_t view_take(const void *addr)
         if (s_views[i].addr == addr) { len = s_views[i].len; s_views[i].addr = NULL; break; }
     pthread_mutex_unlock(&s_views_lock);
     return len;
+}
+
+/* Unmap the view that starts at addr, FALSE when there is none. */
+static BOOL view_unmap(void *addr)
+{
+    w32_view v = {0};
+
+    pthread_mutex_lock(&s_views_lock);
+    for (int i = 0; i < 512; i++)
+        if (s_views[i].addr == addr) { v = s_views[i]; s_views[i].addr = NULL; break; }
+    pthread_mutex_unlock(&s_views_lock);
+    if (!addr || !v.len) return FALSE;
+    if (v.held)
+        return mmap(addr, v.len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1, 0) == addr;
+    return munmap(addr, v.len) == 0;
+}
+
+/* Hold address space, one range at a time. Nobody else in the process is given
+ * an address in it, but VirtualAlloc and MapViewOfFileEx map at the ones they
+ * are asked for. One mmap replaces the reservation there, and one puts it back
+ * when that memory is released. munmap would leave a hole instead: another
+ * thread's mmap can land in it, and then the caller misses its mapping, or
+ * releases that thread's memory together with the range.
+ *
+ * Nothing can touch it, so it does not count as memory. VirtualAlloc's
+ * MEM_RESERVE is writable here, and Linux refuses a writable mapping larger
+ * than RAM and swap. Release it with VirtualFree and its size. */
+LPVOID w32_reserve(SIZE_T size)
+{
+    void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (p == MAP_FAILED) return NULL;
+    s_held = p;
+    s_held_size = size;
+    return p;
+}
+
+/* Whether all of it is held, with nothing mapped there yet. */
+static int is_held(const void *addr, size_t size)
+{
+    uintptr_t at = (uintptr_t)addr - (uintptr_t)s_held;
+    uintptr_t next = view_next_above(addr);
+
+    return at < s_held_size && size <= s_held_size - at
+        && !view_lookup(addr, NULL, NULL)
+        && (!next || size <= next - (uintptr_t)addr);
+}
+
+/* Only where is_held: MAP_FIXED replaces anything. */
+static void *map_held(void *addr, size_t size, int prot, int fd, off_t off)
+{
+    void *p = mmap(addr, size, prot,
+                   MAP_FIXED | (fd < 0 ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED),
+                   fd, off);
+    if (p == MAP_FAILED) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    view_add(p, size, 1);
+    return p;
 }
 
 /* An unnamed file descriptor that ftruncate and mmap both accept. Linux has
@@ -2084,6 +2158,9 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow
     int flags  = MAP_SHARED;
     int placeholder = 0;
 
+    if (baseAddr && is_held(baseAddr, len))
+        return map_held(baseAddr, len, prot, o->fd, off);
+
     /* Win32 MapViewOfFileEx *fails* when the requested address is unavailable.
      * Plain MAP_FIXED does the opposite: it silently unmaps whatever is there
      * and succeeds. The Xbox memory model asks for 28 mirror views at computed
@@ -2135,9 +2212,7 @@ LPVOID MapViewOfFile(HANDLE mapping, DWORD access, DWORD offHigh, DWORD offLow, 
 
 BOOL UnmapViewOfFile(LPCVOID baseAddr)
 {
-    size_t len = view_take(baseAddr);
-    if (len == 0) return FALSE;
-    return munmap((void *)baseAddr, len) == 0;
+    return view_unmap((void *)baseAddr);
 }
 
 /* ===================================================================== */
