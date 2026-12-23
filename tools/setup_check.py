@@ -50,7 +50,7 @@ def parse_version(text):
 def _run(cmd):
     """stdout+stderr of cmd, or None if it can't run."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     return (p.stdout or "") + (p.stderr or "")

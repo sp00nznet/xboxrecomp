@@ -1,3 +1,5 @@
+import sys
+
 from tools import setup_check as sc
 
 
@@ -76,3 +78,9 @@ def test_report_and_exit_code(tmp_path):
     log = tmp_path / "out.log"
     rc = sc.main(["--log", str(log)])
     assert rc in (0, 1) and log.read_text(encoding="utf-8").startswith("xboxrecomp setup check")
+
+
+def test_run_survives_bytes_that_are_not_text():
+    """A localized compiler or tool may print bytes the locale cannot decode."""
+    code = "import sys; sys.stdout.buffer.write(b'ok \\xff\\x81')"
+    assert sc._run([sys.executable, "-c", code]).startswith("ok ")
