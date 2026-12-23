@@ -65,6 +65,8 @@ DATA_EXPORTS = {
     "LaunchDataPage", "XboxHardwareInfo", "XboxKrnlVersion", "XboxHDKey",
     "XboxSignatureKey", "XboxLANKey", "XboxAlternateSignatureKeys",
     "XePublicKeyData", "XeImageFileName",
+    "KdDebuggerEnabled", "KdDebuggerNotPresent", "KiBugCheckData",
+    "MmGlobalData", "ObpObjectHandleTable", "XboxEEPROMKey",
     # NOT here: XcKeyTable (347) looks like a table but is a function --
     # VOID XcKeyTable(ULONG CipherSelect, PUCHAR KeyTable, PUCHAR Key) --
     # and kernel_bridge.c already sizes it as 3 args.

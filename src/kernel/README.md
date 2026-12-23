@@ -1,6 +1,6 @@
 # xbox_kernel — Xbox Kernel Replacement Layer
 
-Replaces all 371 Xbox kernel exports (347 function ordinals + 24 data exports) with Win32 equivalents. This is the foundation layer that every recompiled game needs — it provides memory layout, file I/O, threading, synchronization, and hardware abstraction.
+Replaces all 371 Xbox kernel exports (337 function ordinals + 34 data exports) with Win32 equivalents. This is the foundation layer that every recompiled game needs — it provides memory layout, file I/O, threading, synchronization, and hardware abstraction.
 
 All 371 ordinals are routed: every export now has either a per-ordinal `bridge_*` wrapper (real implementation or a documented stub) or a kernel data export entry. Verified by `tools/kernel_audit/test_bridge_ordinals.py`, which cross-checks routing, argument sizes, and data exports against the reference export table.
 
@@ -143,8 +143,9 @@ Some kernel ordinals are data exports (not functions). We allocate a kernel data
 #define KDATA_HARDWARE_INFO     0x000  // XBOX_HARDWARE_INFO struct
 #define KDATA_KRNL_VERSION      0x010  // XBOX_KRNL_VERSION struct
 #define KDATA_TICK_COUNT        0x020  // KeTickCount (updated by timer)
-#define KDATA_HD_KEY            0x030  // XboxHDKey (16 bytes)
-#define KDATA_EEPROM_KEY        0x050  // XboxEEPROMKey (16 bytes)
+#define KDATA_HD_KEY            0x100  // XboxHDKey (16 bytes)
+#define KDATA_SYSTEM_TIME       0x720  // KeSystemTime (updated by the hardware thread)
+#define KDATA_EEPROM_KEY        0x7C0  // XboxEEPROMKey (16 bytes)
 // ... more at documented offsets
 ```
 
