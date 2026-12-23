@@ -1,36 +1,23 @@
 /*
- * kernel_thunks.c - Xbox Kernel Thunk Table & Initialization
- *
- * Wires the kernel thunk table (an array whose address/size come from the
- * loaded XBE, not a hardcoded title) to our xbox_* function/data
- * implementations.
- *
- * The Xbox kernel thunk table is an array of function/data pointers that
- * game code calls through via indirect calls: call [thunk_addr].
- * Each entry corresponds to a kernel export ordinal.
+ * kernel_thunks.c - Kernel layer start-up, logging, and the host-side map of
+ * kernel ordinals
  *
  * This file provides:
- *   - xbox_kernel_thunk_table[] - the pointer slots
  *   - xbox_resolve_ordinal() - maps ordinal → function/data pointer
- *   - xbox_kernel_init() - fills the thunk table and initializes subsystems
+ *   - xbox_kernel_init() - opens the log and initializes subsystems
  *   - xbox_kernel_shutdown() - cleanup
  *   - xbox_log() - logging implementation
+ *
+ * The thunk table the title calls through is connected by
+ * xbox_kernel_bridge_init() in kernel_bridge.c, which also reports every
+ * import that has no implementation.
  */
 
 #include "kernel.h"
-#include "xbox_memory_layout.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <time.h>
-
-extern ptrdiff_t g_xbox_mem_offset;
-
-/* ============================================================================
- * Thunk Table Storage
- * ============================================================================ */
-
-ULONG_PTR xbox_kernel_thunk_table[XBOX_KERNEL_THUNK_TABLE_SIZE] = {0};
 
 /* ============================================================================
  * Logging Implementation
@@ -339,65 +326,15 @@ ULONG_PTR xbox_resolve_ordinal(ULONG ordinal)
 }
 
 /* ============================================================================
- * Fallback Ordinal List
- *
- * Reference import set kept in thunk-table order, used only when the XBE has
- * not been loaded into Xbox memory (no memory layout, no parsed thunk table).
- * When it is loaded, xbox_kernel_init() reads the actual ordinals out of the
- * mapped thunk table, so this fallback's specific titles never matter at
- * runtime -- it exists to keep the table populated when there is no XBE.
- * ============================================================================ */
-
-static const ULONG g_thunk_ordinals[XBOX_KERNEL_THUNK_TABLE_SIZE] = {
-      1,   2,   3,   4,   8,  15,  16,  17,  23,  24,   /* 0-9   */
-     40,  41,  42,  44,  46,  47,  49,  62,  65,  67,   /* 10-19 */
-     69,  71,  74,  81,  83,  84,  85,  86,  87,  95,   /* 20-29 */
-     97,  98,  99, 100, 107, 109, 113, 119, 124, 126,   /* 30-39 */
-    127, 128, 129, 137, 139, 142, 143, 145, 149, 150,   /* 40-49 */
-    151, 153, 156, 158, 159, 160, 161, 164, 165, 166,   /* 50-59 */
-    168, 169, 170, 171, 173, 175, 176, 178, 179, 180,   /* 60-69 */
-    181, 182, 184, 187, 189, 190, 193, 195, 196, 197,   /* 70-79 */
-    198, 199, 200, 202, 203, 207, 210, 211, 215, 217,   /* 80-89 */
-    218, 219, 222, 225, 226, 228, 233, 234, 236, 238,   /* 90-99 */
-    246, 247, 250, 252, 253, 255, 256, 258, 259, 260,   /* 100-109 */
-    269, 277, 279, 289, 291, 294, 301, 302, 304, 305,   /* 110-119 */
-    308, 312, 322, 323, 324, 325, 326, 327, 328, 335,   /* 120-129 */
-    336, 337, 338, 339, 340, 344, 345, 346, 347, 349,   /* 130-139 */
-    353, 354, 355, 356, 357, 358, 359,                   /* 140-146 */
-};
-
-/* ============================================================================
- * Unresolved Thunk Handler
- *
- * Called if game code tries to use a thunk slot that wasn't resolved.
- * Logs the error and triggers a debug break.
- * ============================================================================ */
-
-static void __stdcall xbox_unresolved_thunk(void)
-{
-    xbox_log(XBOX_LOG_ERROR, XBOX_LOG_THUNK,
-        "Call to unresolved kernel thunk! Return address is on the stack.");
-#ifdef _DEBUG
-    DebugBreak();
-#endif
-}
-
-/* ============================================================================
  * xbox_kernel_init - Initialize the kernel replacement layer
  *
  * Must be called before any game code runs. Sets up:
  *   1. Logging system
- *   2. Path translation
- *   3. Thunk table (all 147 entries)
+ *   2. The limit on open files (POSIX)
  * ============================================================================ */
 
 void xbox_kernel_init(void)
 {
-    ULONG resolved = 0;
-    ULONG unresolved = 0;
-    uint32_t thunk_base = 0;
-    uint32_t thunk_count = 0;
-
     /* Initialize logging */
     InitializeCriticalSection(&g_log_cs);
     g_log_cs_init = TRUE;
@@ -438,48 +375,6 @@ void xbox_kernel_init(void)
     }
 #endif
 
-    /* Fill thunk table.
-     *
-     * The slot->ordinal mapping normally comes from the in-memory thunk table
-     * of the loaded XBE (0x80000000|ordinal per entry, same source the kernel
-     * bridge reads). That makes the table match any title's import order.
-     * Without a mapped XBE, fall back to the static reference list below. */
-    xbox_kernel_get_thunk_address(&thunk_base, &thunk_count);
-    for (ULONG i = 0; i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
-        ULONG ordinal;
-
-        if (thunk_base && i < thunk_count && xbox_GetMemoryBase()) {
-            uint32_t entry = *(volatile uint32_t *)
-                ((uintptr_t)(thunk_base + i * 4) + g_xbox_mem_offset);
-            if (entry == 0) {
-                break;  /* rest of the table is empty */
-            }
-            ordinal = entry & 0x7FFFFFFF;
-        } else {
-            ordinal = g_thunk_ordinals[i];
-        }
-
-        ULONG_PTR ptr = xbox_resolve_ordinal(ordinal);
-
-        if (ptr) {
-            xbox_kernel_thunk_table[i] = ptr;
-            resolved++;
-        } else {
-            /* Point unresolved thunks to our error handler */
-            xbox_kernel_thunk_table[i] = (ULONG_PTR)xbox_unresolved_thunk;
-            unresolved++;
-        }
-    }
-
-    xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
-        "Thunk table: %u/%u resolved, %u unresolved",
-        resolved, XBOX_KERNEL_THUNK_TABLE_SIZE, unresolved);
-
-    if (unresolved > 0) {
-        xbox_log(XBOX_LOG_WARN, XBOX_LOG_THUNK,
-            "WARNING: %u kernel imports are unresolved - game may crash!", unresolved);
-    }
-
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_THUNK,
         "=== Xbox Kernel Replacement Layer ready ===");
 }
@@ -503,7 +398,4 @@ void xbox_kernel_shutdown(void)
         DeleteCriticalSection(&g_log_cs);
         g_log_cs_init = FALSE;
     }
-
-    /* Zero thunk table */
-    memset(xbox_kernel_thunk_table, 0, sizeof(xbox_kernel_thunk_table));
 }

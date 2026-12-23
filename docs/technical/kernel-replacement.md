@@ -2,14 +2,14 @@
 
 > Part of the [Documentation Index](../INDEX.md)
 
-Mapping 147 Xbox kernel imports to Windows equivalents for recompiled game code.
+How a title's Xbox kernel imports reach the host implementations in `src/kernel/`.
 
 ## How Xbox Kernel Imports Work
 
 The Xbox kernel exposes functions through ordinal-based imports. Unlike Windows DLLs which export by name, the Xbox kernel export table uses only ordinal numbers. The game's XBE file contains a kernel thunk table -- an array of entries where each entry stores `0x80000000 | ordinal`:
 
 ```
-Thunk table at VA 0x0036B7C0:
+Thunk table of one title (address and order differ from title to title):
   [0] = 0x80000001  → ordinal 1  (AvGetSavedDataAddress)
   [1] = 0x80000002  → ordinal 2  (AvSendTVEncoderOption)
   [2] = 0x80000003  → ordinal 3  (AvSetDisplayMode)
@@ -37,8 +37,8 @@ During initialization, the ordinal entries in Xbox memory are replaced with thes
 
 ```c
 void xbox_kernel_bridge_init(void) {
-    for (int i = 0; i < XBOX_KERNEL_THUNK_TABLE_SIZE; i++) {
-        uint32_t thunk_va = XBOX_THUNK_TABLE_VA + i * 4;
+    for (int i = 0; i < g_thunk_table_count; i++) {
+        uint32_t thunk_va = g_thunk_table_base + i * 4;   // from the XBE header
         uint32_t entry = BRIDGE_MEM32(thunk_va);
 
         if (entry & 0x80000000) {
@@ -58,7 +58,7 @@ void xbox_kernel_bridge_init(void) {
 }
 ```
 
-When recompiled code does `call [0x0036B7C0]`, it reads the synthetic VA (e.g., 0xFE000000) and triggers RECOMP_ICALL. The kernel lookup recognizes the 0xFE000000 range and dispatches to the appropriate bridge function.
+When recompiled code does `call [thunk_va]`, it reads the synthetic VA (e.g., 0xFE000000) and triggers RECOMP_ICALL. The kernel lookup recognizes the 0xFE000000 range and dispatches to the appropriate bridge function.
 
 ## Data vs Function Exports
 

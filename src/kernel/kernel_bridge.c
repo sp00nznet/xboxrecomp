@@ -3,7 +3,7 @@
  *
  * Problem:
  *   Translated game code calls kernel functions via indirect calls through
- *   the kernel thunk table at VA 0x0036B7C0. In the XBE file, these entries
+ *   the kernel thunk table named in the XBE header. In the XBE, these entries
  *   contain unresolved ordinals (0x80000000 | ordinal). On real Xbox hardware,
  *   the kernel loader replaces these with actual function pointers before the
  *   game runs.
@@ -11112,17 +11112,13 @@ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va)
 /* ── Initialization ─────────────────────────────────────── */
 
 /*
- * Where this title's kernel thunk table lives. Defaults to the compile-time
- * constant, but every XBE puts it somewhere different (it comes from the
- * header's KernelImageThunkAddress), so xbox_MemoryLayoutInit() parses the
- * real address out of the binary and overrides it here.
- *
- * Halo build 2276 puts it at 0x00253090 against the default's 0x0036B7C0 --
- * without the override the bridge patches ordinals into whatever happens to
- * live at the wrong address and every kernel call goes somewhere arbitrary.
+ * Where this title's kernel thunk table lives; 0 until it is known. Every XBE
+ * puts it somewhere different (it comes from the header's
+ * KernelImageThunkAddress), so xbox_MemoryLayoutInit() parses the address out
+ * of the binary and sets it here.
  */
-static uint32_t g_thunk_table_base  = XBOX_KERNEL_THUNK_TABLE_BASE;
-static uint32_t g_thunk_table_count = XBOX_KERNEL_THUNK_TABLE_SIZE;
+static uint32_t g_thunk_table_base  = 0;
+static uint32_t g_thunk_table_count = 0;
 
 /**
  * Return the kernel thunk table address and entry count currently in effect.
@@ -11188,6 +11184,11 @@ void xbox_kernel_bridge_init(void)
      * other thread. */
     xbox_DpcMarkGuestThread();
     guest_cpu_join();
+    if (!g_thunk_table_base) {
+        fprintf(stderr, "  Kernel thunk bridge: no thunk table address was read"
+                        " from the XBE, so no kernel call is connected\n");
+        return;
+    }
     fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
             g_thunk_table_count, g_thunk_table_base);
 
