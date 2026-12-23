@@ -1334,6 +1334,14 @@ static int g_d3d_fill_enabled;      /* RECOMP_D3D_CAUGHT_UP_FILL=1 */
 
 extern void nv2a_pb_set_d3d_semaphore(uint32_t (*va)(void), int fill);
 
+/* Set to anything but empty or a leading '0', as RECOMP_HEADLESS is read: =0
+ * turns the switch off rather than on. */
+static int d3d_switch_on(const char *name)
+{
+    const char *e = getenv(name);
+    return e && *e && *e != '0';
+}
+
 static void d3d_device_init(void)
 {
     const char *e = getenv("RECOMP_D3D_DEVICE");
@@ -1352,14 +1360,9 @@ static void d3d_device_init(void)
         if (*end == ':')
             g_d3d_get_off = (uint32_t)strtoul(end + 1, NULL, 0);
     }
-    if (getenv("RECOMP_PB_EXEC") && !getenv("RECOMP_D3D_CAUGHT_UP")) {
+    if (getenv("RECOMP_PB_EXEC") && !d3d_switch_on("RECOMP_D3D_CAUGHT_UP")) {
         g_d3d_device_va = va;
-        /* Set to anything but empty or a leading '0', as RECOMP_HEADLESS is
-         * read: =0 turns the fill off rather than on. */
-        {
-            const char *fill = getenv("RECOMP_D3D_CAUGHT_UP_FILL");
-            g_d3d_fill_enabled = fill && *fill && *fill != '0';
-        }
+        g_d3d_fill_enabled = d3d_switch_on("RECOMP_D3D_CAUGHT_UP_FILL");
         nv2a_pb_set_d3d_semaphore(xbox_D3dSemaphoreVa, g_d3d_fill_enabled);
         fprintf(stderr, "  D3D device pointer at 0x%08X: the pushbuffer"
                         " executor writes its GPU semaphore%s\n", va,

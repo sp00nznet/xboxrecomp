@@ -155,8 +155,8 @@ is built late, or moved by a reset, is picked up when it appears:
 - With `RECOMP_PB_EXEC`, the executor writes its `0x1D70` releases into the
   word (the honest version below), and the log shows `[D3D] GPU semaphore at
   0x...`. No fence-wait replacement is needed: the title's own wait runs, kick
-  off included. Reactivating `RECOMP_D3D_CAUGHT_UP=1` still selects the fence
-  mirror instead.
+  off included. Setting `RECOMP_D3D_CAUGHT_UP=1` as well selects the fence
+  mirror above instead.
 - With `RECOMP_PB_EXEC` and the opt-in `RECOMP_D3D_CAUGHT_UP_FILL=1`, the poll
   thread also copies the write sequence into the word once the executor has
   consumed everything submitted (`GET == PUT`). It fills only when the

@@ -159,6 +159,12 @@ int main(int argc, char **argv)
     check(xbox_D3dSemaphoreVa() == 0, "RECOMP_D3D_CAUGHT_UP keeps the executor off it");
     xbox_MemoryLayoutShutdown();
 
+    setenv("RECOMP_D3D_CAUGHT_UP", "0", 1);
+    xbox_MemoryLayoutInit(xbe, n);
+    build_device();
+    check(xbox_D3dSemaphoreVa() == SEM, "RECOMP_D3D_CAUGHT_UP=0 is off");
+    xbox_MemoryLayoutShutdown();
+
     /* Opt-in fill: without the switch the executor-owned word stays honest;
      * with it the caught-up word is filled; old caught-up mode still wins. */
     unsetenv("RECOMP_D3D_CAUGHT_UP");
