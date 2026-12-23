@@ -4336,12 +4336,11 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  * it is free. XBOX_GPU_INSTANCE_DEFAULT stays carved off the top for the
  * GPU-instance bridge.
  *
- * Freed blocks are reused only under RECOMP_HEAP_RECLAIM, as before: without
- * it MmFreeContiguousMemory releases nothing and the arena fills in address
- * order. Contiguous blocks are also every texture and vertex buffer a D3D
- * title creates, and those come and go with the scene; a title that frees and
- * reallocates them as each texture pack loads runs the 64 MB window out
- * without the switch.
+ * Freed blocks are reused, unless RECOMP_CONTIG_RECLAIM=0 keeps every one
+ * (contig_reclaim, below). Contiguous blocks are also every texture and
+ * vertex buffer a D3D title creates, and those come and go with the scene; a
+ * title that frees and reallocates them as each texture pack loads runs the
+ * 64 MB window out when nothing comes back.
  *
  * Locked: textures are created from loader threads as well as the main one. */
 #define CONTIG_PAGE       4096u
@@ -4585,9 +4584,26 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
     contig_unlock();
 }
 
-/* Release a block (RECOMP_HEAP_RECLAIM only). Returns 1 if va is in the
- * window, 0 if this arena never handed it out -- the caller decides whether
- * that is someone else's. */
+/* Whether a freed block is given back: yes, as the console's free does,
+ * unless RECOMP_CONTIG_RECLAIM=0. RECOMP_HEAP_RECLAIM keeps it on either way.
+ *
+ * Titles count on it for memory they allocate and free all game long. XACT
+ * takes a buffer for every streamed cue and frees it when the stream ends;
+ * with frees ignored a racing title used up the window in ten minutes, and
+ * every later stream was refused. Only later requests see the difference:
+ * live blocks keep their addresses. */
+static int contig_reclaim(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_CONTIG_RECLAIM");
+        on = xbox_HeapReclaimEnabled() || !(e && e[0] == '0');
+    }
+    return on;
+}
+
+/* Release a block. Returns 1 if va is in the window, 0 if this arena never
+ * handed it out -- the caller decides whether that is someone else's. */
 int xbox_ContiguousFree(uint32_t va)
 {
     static int warned;
@@ -4596,9 +4612,9 @@ int xbox_ContiguousFree(uint32_t va)
     if (va < XBOX_CONTIG_BASE
             || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
         return 0;
-    /* Ours, but kept: without RECOMP_HEAP_RECLAIM contiguous memory is never
-     * reused, and 1 stops the caller handing it to the general heap. */
-    if (!xbox_HeapReclaimEnabled())
+    /* Ours, but kept (RECOMP_CONTIG_RECLAIM=0): never reused, and 1 stops
+     * the caller handing it to the general heap. */
+    if (!contig_reclaim())
         return 1;
     first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
 

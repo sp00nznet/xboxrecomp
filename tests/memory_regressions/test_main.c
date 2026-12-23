@@ -13,6 +13,8 @@
  *                 64 KB or more to spare is split on reuse (check 1).
  *   heap-split-off RECOMP_HEAP_SPLIT=0: reuse hands a freed block over whole
  *                 again, as before the split.
+ *   contig-reclaim-off RECOMP_CONTIG_RECLAIM=0: MmFreeContiguousMemory keeps
+ *                 the block, and no later request gets it.
  *   heap-reclaim  RECOMP_HEAP_RECLAIM=1. Each check fails without the fix:
  *
  *   1. A small request after a large free takes only what it needs. Reuse used
@@ -31,8 +33,8 @@
  *      VirtualFree as a pointer, which failed, so none of it ever returned.
  *   5. MEM_DECOMMIT then MEM_COMMIT on heap memory gives zeroed pages, as on
  *      the console. Both were no-ops, so the old contents came back.
- *   6. MmFreeContiguousMemory gives a contiguous block back and the next
- *      request of that size reuses it; the default never reuses one.
+ *   6. (default too) MmFreeContiguousMemory gives a contiguous block back and
+ *      the next request of that size reuses it.
  *   7. (default too) MmAllocateContiguousMemoryEx's physical range is
  *      honoured. A request limited to the low 16 MB still succeeds once
  *      unconstrained requests have filled up to it -- XDK D3D's visibility
@@ -221,13 +223,15 @@ int main(int argc, char **argv)
     int ext = ext128 || !strcmp(mode, "ext-vma");
     int avoid = !strcmp(mode, "contig-avoid-image");
     int split_off = !strcmp(mode, "heap-split-off");
+    int contig_keep = !strcmp(mode, "contig-reclaim-off");
     size_t xbe_len = 0;
     unsigned char *xbe;
     char d[160];
     int i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (!reclaim && !ext && !avoid && !split_off && strcmp(mode, "default")) {
+    if (!reclaim && !ext && !avoid && !split_off && !contig_keep &&
+            strcmp(mode, "default")) {
         printf("unknown mode '%s'\n", mode);
         return 2;
     }
@@ -239,6 +243,8 @@ int main(int argc, char **argv)
         set_env("RECOMP_CONTIG_AVOID_IMAGE", "1");
     if (split_off)
         set_env("RECOMP_HEAP_SPLIT", "0");
+    if (contig_keep)
+        set_env("RECOMP_CONTIG_RECLAIM", "0");
     if (ext128)
         xbox_SetTotalRam(XBOX_DEVKIT_RAM);
 
@@ -420,17 +426,17 @@ int main(int argc, char **argv)
 
         snprintf(d, sizeof d, "free said %d", xbox_ContiguousFree(c1));
         c2 = xbox_ContiguousAlloc(0x20000, 4096);
-        if (reclaim) {
+        if (!contig_keep) {
             char d2[160];
             snprintf(d2, sizeof d2, "%s, got 0x%08X, expected 0x%08X", d, c2, c1);
             check(c1 && c2 == c1, "a freed contiguous block is reused", d2);
         } else {
-            check(c1 && c2 != c1, "default: contiguous memory is never reused", d);
+            check(c1 && c2 != c1, "contig-reclaim-off: a freed contiguous block is kept", d);
         }
     }
 
     /* 9. A title that marks its contiguous block read-only and frees it gets
-     * the pages back writable and zeroed, by the allocator (reclaim reuses the
+     * the pages back writable and zeroed, by the allocator (which reuses the
      * block) and by a request pinned to the same physical range. Both faulted
      * zeroing the read-only pages. */
     if (!ext) {
@@ -440,7 +446,7 @@ int main(int argc, char **argv)
         *G(c1) = 0x11111111u;
         mm_contig_protect_and_free(c1, size);
         c2 = mm_contig_alloc(size, 0, 0xFFFFFFFFu);
-        if (reclaim) {
+        if (!contig_keep) {
             snprintf(d, sizeof d, "got 0x%08X, expected 0x%08X", c2, c1);
             check(c1 && c2 == c1, "a read-only freed block is reused", d);
         }
