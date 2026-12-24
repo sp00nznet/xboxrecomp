@@ -589,6 +589,361 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
     return 0;
 }
 
+/* ---- the same execution, many vertices at once (RECOMP_VSH_BATCH) -------- *
+ *
+ * Every vertex of a batch runs the same instructions, yet the loops above work
+ * out what each one says again for every vertex. Here an instruction is done
+ * for NV2A_VSH_GROUP vertices before the next one starts.
+ *
+ * group_program turns the decoded program into a list of operations on single
+ * channels. Each has a row of its own to write, a float for every vertex, and
+ * no row is written twice. So a swizzle, a write mask and a MOV only settle
+ * which row a register's channel is, "both units read before either writes"
+ * needs no care, and what no output depends on is left out. The arithmetic is
+ * run_mac's and run_ilu's, in their order: the results are the same.
+ *
+ * The one thing a program can do that this cannot is write c[], where a
+ * vertex sees what the ones before it left. Such a batch is not for here. */
+enum {
+    GR_NEG, GR_MUL, GR_ADD, GR_MAD, GR_DP3, GR_DPH, GR_DP4, GR_MIN, GR_MAX,
+    GR_SLT, GR_SGE, GR_ARL, GR_READ, GR_RCP, GR_RCC, GR_RSQ,
+    GR_EXP, GR_FRAC, GR_EXP2, GR_LOGE, GR_LOGM, GR_LOG2, GR_LITD, GR_LITS
+};
+
+typedef struct {
+    uint8_t  op, c, chan;                     /* READ: c[c + a0], its channel */
+    uint16_t out, in[8];                      /* rows */
+} GroupOp;
+
+/* Rows: the inputs, 0, 1, the constants a program reads, its results. */
+#define GR_ZERO   (NV2A_VSH_INPUTS * 4)
+#define GR_ONE    (GR_ZERO + 1)
+#define GR_CONST  (GR_ZERO + 2)
+#define GR_RESULT (GR_CONST + NV2A_VSH_CONSTANTS * 4)
+/* An instruction makes 24 at most: 4 reads through a0 (its sources share one
+ * constant index), 12 negations, 4 results of the MAC, 3 of the ILU, and a0. */
+#define GR_OPS    (NV2A_VSH_SLOTS * 24)
+#define GR_NONE   0xFFFFu
+
+typedef struct { float o[13][4]; vec4 pos; } GroupOut;      /* what vsh_finish takes */
+
+static struct {
+    float    row[GR_RESULT + GR_OPS][NV2A_VSH_GROUP];
+    GroupOut out[NV2A_VSH_GROUP];
+    GroupOp  op[GR_OPS];
+    uint32_t ops, rev, inputs;
+    int      valid, runs;                     /* runs: it has a FINAL */
+    /* By c[] * 4 + channel: its row, and the last READ (c may be 255 there). */
+    uint16_t const_row[NV2A_VSH_CONSTANTS * 4], read[256 * 4];
+    uint16_t consts[NV2A_VSH_CONSTANTS * 4];      /* those with a row */
+    uint32_t nconst;
+    struct { uint16_t row, at; } to[14 * 4];      /* where in GroupOut it goes */
+    uint32_t nto;
+} s_group;
+
+static uint16_t group_op(int op, uint32_t n, const uint16_t *in)
+{
+    GroupOp *o = &s_group.op[s_group.ops];
+    uint32_t i;
+
+    o->op = (uint8_t)op;
+    for (i = 0; i < 8; i++)
+        o->in[i] = i < n ? in[i] : GR_ZERO;
+    o->out = (uint16_t)(GR_RESULT + s_group.ops++);
+    return o->out;
+}
+
+/* The row of channel k of a source, as dec_read reads it. `first`: the
+ * instruction's first operation, to negate the same row only once. */
+static uint16_t group_src(const DecSrc *d, int k, uint16_t (*reg)[4], uint16_t a0,
+                          uint32_t first)
+{
+    uint32_t ch = d->sw[k], i;
+    uint16_t r;
+
+    if (d->mux == DEC_TEMP) {
+        r = reg[d->idx][ch];
+    } else if (d->mux == DEC_INPUT) {
+        r = (uint16_t)(d->idx * 4 + ch);
+    } else if (d->cptr) {
+        i = (uint32_t)(d->cptr - s_const[0]) + ch;
+        if (s_group.const_row[i] == GR_NONE) {
+            s_group.const_row[i] = (uint16_t)(GR_CONST + s_group.nconst);
+            s_group.consts[s_group.nconst++] = (uint16_t)i;
+        }
+        r = s_group.const_row[i];
+    } else {
+        const GroupOp *o;
+
+        i = s_group.read[d->c * 4 + ch];
+        o = &s_group.op[i];
+        if (i < s_group.ops && o->op == GR_READ && o->c == d->c && o->chan == ch
+            && o->in[0] == a0) {
+            r = o->out;                       /* read before, and a0 is the same */
+        } else {
+            s_group.read[d->c * 4 + ch] = (uint16_t)s_group.ops;
+            r = group_op(GR_READ, 1, &a0);
+            s_group.op[s_group.ops - 1].c = d->c;
+            s_group.op[s_group.ops - 1].chan = (uint8_t)ch;
+        }
+    }
+    if (!d->neg)
+        return r;
+    for (i = first; i < s_group.ops; i++)
+        if (s_group.op[i].op == GR_NEG && s_group.op[i].in[0] == r)
+            return s_group.op[i].out;
+    return group_op(GR_NEG, 1, &r);
+}
+
+static void group_program(void)
+{
+    uint16_t reg[13][4], o[13][4], a0 = GR_ZERO;
+    uint8_t used[GR_RESULT + GR_OPS];
+    uint32_t i, j, n;
+    int k;
+
+    if (!s_dec_valid || s_dec_rev != s_program_revision)
+        dec_program();
+    s_group.rev = s_program_revision;
+    s_group.valid = 1;
+    s_group.runs = s_dec_count && s_dec[s_dec_count - 1].final;
+    s_group.ops = s_group.nconst = s_group.nto = s_group.inputs = 0;
+    memset(s_group.const_row, 0xFF, sizeof s_group.const_row);
+    memset(o, 0xFF, sizeof o);                /* unwritten: vsh_init_regs' values */
+    for (i = 0; i < 13; i++)
+        for (k = 0; k < 4; k++)
+            reg[i][k] = i == 12 && k == 3 ? GR_ONE : GR_ZERO;
+
+    for (i = 0; i < s_dec_count; i++) {
+        const DecIns *d = &s_dec[i];
+        const uint32_t first = s_group.ops;
+        const uint32_t out = d->to_o && d->oaddr < 13 ? d->omask : 0;
+        const uint32_t mm = d->mac ? (d->mac_dst != DEC_NO_DST ? d->mac_mask : 0)
+                                     | (d->from_ilu ? 0 : out) : 0;
+        const uint32_t im = d->ilu ? (d->ilu_dst != DEC_NO_DST ? d->ilu_mask : 0)
+                                     | (d->from_ilu ? out : 0) : 0;
+        uint16_t m[4] = {GR_ZERO, GR_ZERO, GR_ZERO, GR_ZERO};
+        uint16_t l[4] = {GR_ZERO, GR_ZERO, GR_ZERO, GR_ZERO}, a1 = a0, in[8];
+#define SRC(s, k) group_src(&d->src[s], k, reg, a0, first)
+        if (d->mac >= 5 && d->mac <= 7 && mm) {               /* dp3, dph, dp4 */
+            static const uint8_t terms[3] = {3, 3, 4};
+            n = 0;
+            for (k = 0; k < terms[d->mac - 5]; k++) {
+                in[n++] = SRC(0, k);
+                in[n++] = SRC(1, k);
+            }
+            if (d->mac == 6)
+                in[n++] = SRC(1, 3);
+            m[0] = m[1] = m[2] = m[3] = group_op(GR_DP3 + d->mac - 5, n, in);
+        } else {
+            for (k = 0; k < 4; k++) {
+                if (!(mm & (8u >> k)))
+                    continue;
+                in[0] = d->mac == 8 && k == 0 ? GR_ONE
+                      : d->mac == 8 && k == 3 ? SRC(1, 3) : SRC(0, k);
+                switch (d->mac) {
+                case 2: in[1] = SRC(1, k); m[k] = group_op(GR_MUL, 2, in); break;
+                case 3: in[1] = SRC(2, k); m[k] = group_op(GR_ADD, 2, in); break;
+                case 4: in[1] = SRC(1, k); in[2] = SRC(2, k);
+                        m[k] = group_op(GR_MAD, 3, in); break;
+                case 8: m[k] = in[0];                         /* dst: 1, a * b, a, b */
+                        if (k == 1) {
+                            in[1] = SRC(1, 1);
+                            m[k] = group_op(GR_MUL, 2, in);
+                        }
+                        break;
+                case 9: case 10: case 11: case 12:
+                        in[1] = SRC(1, k);
+                        m[k] = group_op(GR_MIN + d->mac - 9, 2, in); break;
+                default: m[k] = in[0]; break;                 /* mov; arl hands on a */
+                }
+            }
+        }
+        if (d->mac == 13) {
+            in[0] = SRC(0, 0);
+            a1 = group_op(GR_ARL, 1, in);
+        }
+        if (im) {
+            in[0] = SRC(2, 0);
+            switch (d->ilu) {
+            case 2: case 3: case 4:
+                l[0] = l[1] = l[2] = l[3] = group_op(GR_RCP + d->ilu - 2, 1, in);
+                break;
+            case 5: case 6:
+                for (k = 0; k < 3; k++)
+                    if (im & (8u >> k))
+                        l[k] = group_op((d->ilu == 5 ? GR_EXP : GR_LOGE) + k, 1, in);
+                l[3] = GR_ONE;
+                break;
+            case 7:
+                l[0] = l[3] = GR_ONE;
+                in[1] = SRC(2, 1); in[2] = SRC(2, 3);
+                l[1] = group_op(GR_LITD, 1, in);
+                l[2] = group_op(GR_LITS, 3, in);
+                break;
+            default:
+                for (k = 0; k < 4; k++)
+                    if (im & (8u >> k))
+                        l[k] = SRC(2, k);
+            }
+        }
+#undef SRC
+        for (k = 0; k < 4; k++) {             /* only now the writes, in their order */
+            const uint32_t bit = 8u >> k;
+            if (d->mac_dst != DEC_NO_DST && (d->mac_mask & bit))
+                reg[d->mac_dst][k] = m[k];
+            if (d->ilu_dst != DEC_NO_DST && (d->ilu_mask & bit))
+                reg[d->ilu_dst][k] = l[k];
+            if (out & bit)
+                *(d->oaddr ? &o[d->oaddr][k] : &reg[12][k]) = d->from_ilu ? l[k] : m[k];
+        }
+        a0 = a1;
+    }
+
+    /* What the outputs need, from the last operation back; the rest goes. */
+    memset(used, 0, GR_RESULT + s_group.ops);
+    for (i = 1; i < 14; i++)
+        for (k = 0; k < 4; k++) {
+            const uint16_t r = i == 13 ? reg[12][k] : o[i][k];
+            if (r == GR_NONE)
+                continue;
+            used[r] = 1;
+            s_group.to[s_group.nto].row = r;
+            s_group.to[s_group.nto++].at = (uint16_t)(i * 4 + k);
+        }
+    for (i = s_group.ops; i-- > 0;)
+        if (used[s_group.op[i].out])
+            for (j = 0; j < 8; j++)
+                used[s_group.op[i].in[j]] = 1;
+    for (i = n = 0; i < s_group.ops; i++)
+        if (used[s_group.op[i].out])
+            s_group.op[n++] = s_group.op[i];
+    s_group.ops = n;
+    for (i = 0; i < NV2A_VSH_INPUTS * 4; i++)
+        if (used[i])
+            s_group.inputs |= 1u << (i / 4);
+    for (j = 0; j < NV2A_VSH_GROUP; j++) {
+        vec4 temp[12];
+        s_group.row[GR_ZERO][j] = 0.0f;
+        s_group.row[GR_ONE][j] = 1.0f;
+        vsh_init_regs(temp, &s_group.out[j].pos, s_group.out[j].o);
+    }
+}
+
+int nv2a_vsh_group_begin(uint32_t n, uint32_t *inputs)
+{
+    static uint32_t rev, seen;
+    static int off = -1;
+    uint32_t i, j;
+
+    if (off < 0) {                            /* these look at single vertices */
+        const char *d = getenv("RECOMP_VSH_DECODED"), *c = getenv("RECOMP_VSH_CHECK");
+        off = (d && d[0] == '0') || (c && c[0] == '1') || getenv("RECOMP_VSH_DUMP");
+    }
+    if (off || s_cxt_write)
+        return 0;
+    if (!s_group.valid || s_group.rev != s_program_revision) {
+        /* Reading a program costs as much as running it for a few vertices:
+         * not worth it for one that is gone after a single quad.
+         * ponytail: only the current program is kept. A title that goes back
+         * and forth between programs pays 1 to 2 us for each change; keep the
+         * last few if that ever shows. */
+        if (rev != s_program_revision) {
+            rev = s_program_revision;
+            seen = 0;
+        }
+        seen += n;
+        if (seen < NV2A_VSH_GROUP)
+            return 0;
+        group_program();
+    }
+    if (!s_group.runs)
+        return 0;
+    for (i = 0; i < s_group.nconst; i++) {
+        const float c = s_const[s_group.consts[i] / 4][s_group.consts[i] % 4];
+        for (j = 0; j < NV2A_VSH_GROUP; j++)
+            s_group.row[GR_CONST + i][j] = c;
+    }
+    *inputs = s_group.inputs;
+    return 1;
+}
+
+float (*nv2a_vsh_group_input(uint32_t input))[NV2A_VSH_GROUP]
+{
+    return &s_group.row[input * 4];
+}
+
+/* One operation for the whole group: r[i] = x, x in terms of a[i], b[i] ... */
+#define EACH(x) for (i = 0; i < NV2A_VSH_GROUP; i++) r[i] = (x); break
+
+static void group_run_op(const GroupOp *g, float *__restrict r, const float *a,
+                         const float *b, const float *c)
+{
+    const float *d = s_group.row[g->in[3]], *e = s_group.row[g->in[4]];
+    const float *f = s_group.row[g->in[5]], *p = s_group.row[g->in[6]];
+    const float *q = s_group.row[g->in[7]];
+    int i;
+
+    switch (g->op) {
+    case GR_NEG: EACH(-a[i]);
+    case GR_MUL: EACH(a[i] * b[i]);
+    case GR_ADD: EACH(a[i] + b[i]);
+    case GR_MAD: EACH(a[i] * b[i] + c[i]);
+    case GR_DP3: EACH(a[i] * b[i] + c[i] * d[i] + e[i] * f[i]);
+    case GR_DPH: EACH(a[i] * b[i] + c[i] * d[i] + e[i] * f[i] + p[i]);
+    case GR_DP4: EACH(a[i] * b[i] + c[i] * d[i] + e[i] * f[i] + p[i] * q[i]);
+    case GR_MIN: EACH(a[i] < b[i] ? a[i] : b[i]);
+    case GR_MAX: EACH(a[i] >= b[i] ? a[i] : b[i]);
+    case GR_SLT: EACH(a[i] < b[i] ? 1.0f : 0.0f);
+    case GR_SGE: EACH(a[i] >= b[i] ? 1.0f : 0.0f);
+    case GR_ARL:                              /* an int in a float's place */
+        for (i = 0; i < NV2A_VSH_GROUP; i++) {
+            const int32_t a0 = (int)floorf(a[i] + 0.001f);
+            memcpy(&r[i], &a0, 4);
+        }
+        break;
+    case GR_READ:
+        for (i = 0; i < NV2A_VSH_GROUP; i++) {
+            uint32_t ci;                      /* below 0: a large one here */
+            memcpy(&ci, &a[i], 4);
+            ci += g->c;
+            r[i] = s_const[ci < NV2A_VSH_CONSTANTS ? ci : 0][g->chan];
+        }
+        break;
+    case GR_RCP: EACH(a[i] == 0.0f ? INFINITY : 1.0f / a[i]);
+    case GR_RCC: EACH(nv2a_vsh_rcc(a[i]));
+    case GR_RSQ: EACH(1.0f / sqrtf(fabsf(a[i])));
+    case GR_EXP: EACH(exp2f(floorf(a[i])));
+    case GR_FRAC: EACH(a[i] - floorf(a[i]));
+    case GR_EXP2: EACH(exp2f(a[i]));
+    default: {
+        /* log and lit, a channel each, from run_ilu itself. */
+        static const uint8_t from[5][2] = {{6, 0}, {6, 1}, {6, 2}, {7, 1}, {7, 2}};
+        const uint8_t *w = from[g->op - GR_LOGE];
+        for (i = 0; i < NV2A_VSH_GROUP; i++) {
+            const vec4 s = {{a[i], b[i], 0.0f, c[i]}}, o = run_ilu(w[0], s);
+            r[i] = o.v[w[1]];
+        }
+    }
+    }
+}
+#undef EACH
+
+void nv2a_vsh_group_run(uint32_t n, Nv2aVshOutput *const *out)
+{
+    const GroupOp *g, *end = s_group.op + s_group.ops;
+    uint32_t i, v;
+
+    for (g = s_group.op; g < end; g++)
+        group_run_op(g, s_group.row[g->out], s_group.row[g->in[0]],
+                     s_group.row[g->in[1]], s_group.row[g->in[2]]);
+    for (i = 0; i < s_group.nto; i++)
+        for (v = 0; v < NV2A_VSH_GROUP; v++)
+            ((float *)&s_group.out[v])[s_group.to[i].at] = s_group.row[s_group.to[i].row][v];
+    for (v = 0; v < n; v++)
+        vsh_finish(out[v], &s_group.out[v].pos, s_group.out[v].o);
+}
+
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 
 int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)

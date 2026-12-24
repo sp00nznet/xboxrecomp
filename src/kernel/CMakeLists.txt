@@ -67,3 +67,9 @@ endif()
 target_link_libraries(xbox_kernel PRIVATE xbox_apu xbox_usb)
 
 target_compile_definitions(xbox_kernel PRIVATE $<$<CONFIG:Debug>:_DEBUG>)
+
+# A vertex must round the same with RECOMP_VSH_BATCH as without, on arm64 too:
+# no multiply and add in one step.
+if(NOT MSVC)
+    set_source_files_properties(nv2a_vsh_interp.c PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
