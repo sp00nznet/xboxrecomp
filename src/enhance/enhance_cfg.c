@@ -122,6 +122,7 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("touch.controls", RENV_TOUCH_CONTROLS);
     enhance_cfg_bind_env("touch.opacity", RENV_TOUCH_OPACITY);
     enhance_cfg_bind_env("touch.scale", RENV_TOUCH_SCALE);
+    enhance_cfg_bind_env("touch.active_layout", RENV_TOUCH_LAYOUT);
     enhance_cfg_bind_env("tilt.axis", RENV_TILT_AXIS);
     enhance_cfg_bind_env("tilt.enabled", RENV_TILT);
     enhance_cfg_bind_env("tilt.range", RENV_TILT_RANGE);

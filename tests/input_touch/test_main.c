@@ -5,6 +5,8 @@
  * design, D3 to D7, D11), not read back from touch.c's tables.
  */
 #include "touch.h"
+#include "touch_edit.h"
+#include "touch_layout.h"
 #include "tilt.h"
 #include "pad_map.h"
 #include "pointer.h"
@@ -16,6 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 static int g_fail, g_checks;
 
@@ -44,6 +51,26 @@ static void on_config(struct xbox_touch_config *c)
     c->tilt = 1;
 }
 
+/* The layout is a list (touch-layout-editor D2): an old target's item, or
+ * a blank one (not shown, at the origin) when the list has none, as a
+ * hidden control was before. */
+static const struct xbox_touch_item *LT(const struct xbox_touch_layout *l, int target)
+{
+    static const struct xbox_touch_item none = { 0, 0, 0, 0, 0, -1, -1, -1, 0 };
+    int i = xbox_TouchLayoutItemOf(l, target);
+    return i >= 0 ? &l->it[i] : &none;
+}
+
+/* A drawn item's old target. */
+#define DT(d) xbox_TouchInputTarget((d)->input)
+
+/* The old target under (x, y), -1 for none. */
+static int HT(const struct xbox_touch_layout *l, float x, float y)
+{
+    int i = xbox_TouchHit(l, x, y);
+    return i >= 0 ? l->it[i].target : -1;
+}
+
 /* ── 1. layout ───────────────────────────────────────────────────────── */
 
 static void test_layout_defaults(void)
@@ -55,14 +82,14 @@ static void test_layout_defaults(void)
         const float sx = 40, sy = 10, w = k_areas[a].w, h = k_areas[a].h;
         xbox_TouchLayoutResolve(&c, sx, sy, w, h, &l);
         for (int t = 0; t < XBOX_TOUCH_COUNT; t++) {
-            const struct xbox_touch_item *i = &l.t[t];
+            const struct xbox_touch_item *i = LT(&l, t);
             CHECK(i->shown, "%s: %s hidden by default", k_areas[a].name, xbox_TouchTargetName(t));
             CHECK(i->x - i->r >= sx - 0.01f && i->x + i->r <= sx + w + 0.01f
                       && i->y - i->r >= sy - 0.01f && i->y + i->r <= sy + h + 0.01f,
                   "%s: %s at (%.1f, %.1f) r %.1f leaves the safe area", k_areas[a].name,
                   xbox_TouchTargetName(t), i->x, i->y, i->r);
             for (int u = t + 1; u < XBOX_TOUCH_COUNT; u++) {
-                const struct xbox_touch_item *j = &l.t[u];
+                const struct xbox_touch_item *j = LT(&l, u);
                 float d = hypotf(i->x - j->x, i->y - j->y);
                 CHECK(d >= i->r + j->r, "%s: %s and %s overlap (%.1f apart, radii %.1f + %.1f)",
                       k_areas[a].name, xbox_TouchTargetName(t), xbox_TouchTargetName(u), d,
@@ -71,22 +98,22 @@ static void test_layout_defaults(void)
         }
         /* The face buttons sit inside their cluster and apart. */
         for (int t = XBOX_TOUCH_A; t <= XBOX_TOUCH_Y; t++) {
-            const struct xbox_touch_item *i = &l.t[t], *f = &l.t[XBOX_TOUCH_FACE];
+            const struct xbox_touch_item *i = LT(&l, t), *f = LT(&l, XBOX_TOUCH_FACE);
             CHECK(hypotf(i->x - f->x, i->y - f->y) + i->r <= f->r + 0.01f,
                   "%s: %s outside the face cluster", k_areas[a].name, xbox_TouchTargetName(t));
             for (int u = t + 1; u <= XBOX_TOUCH_Y; u++)
-                CHECK(hypotf(i->x - l.t[u].x, i->y - l.t[u].y) >= i->r + l.t[u].r,
+                CHECK(hypotf(i->x - (*LT(&l, u)).x, i->y - (*LT(&l, u)).y) >= i->r + (*LT(&l, u)).r,
                       "%s: %s and %s overlap", k_areas[a].name, xbox_TouchTargetName(t),
                       xbox_TouchTargetName(u));
         }
     }
     /* Y at the top, B right, X left, A at the bottom. */
     xbox_TouchLayoutResolve(&c, 0, 0, 1000, 700, &l);
-    CHECK(l.t[XBOX_TOUCH_Y].y < l.t[XBOX_TOUCH_A].y && l.t[XBOX_TOUCH_X].x < l.t[XBOX_TOUCH_B].x
-              && fabsf(l.t[XBOX_TOUCH_A].x - l.t[XBOX_TOUCH_FACE].x) < 0.01f,
+    CHECK((*LT(&l, XBOX_TOUCH_Y)).y < (*LT(&l, XBOX_TOUCH_A)).y && (*LT(&l, XBOX_TOUCH_X)).x < (*LT(&l, XBOX_TOUCH_B)).x
+              && fabsf((*LT(&l, XBOX_TOUCH_A)).x - (*LT(&l, XBOX_TOUCH_FACE)).x) < 0.01f,
           "face diamond");
-    CHECK(fabsf(l.t[XBOX_TOUCH_FACE].r - 85.0f) < 0.01f, "face size %.2f",
-          l.t[XBOX_TOUCH_FACE].r);
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_FACE)).r - 85.0f) < 0.01f, "face size %.2f",
+          (*LT(&l, XBOX_TOUCH_FACE)).r);
 }
 
 static void test_layout_overrides(void)
@@ -99,70 +126,77 @@ static void test_layout_overrides(void)
 
     on_config(&c);
     v[0] = 0.5; v[1] = 0.25;
-    CHECK(xbox_TouchParsePlace(&c, "face", v, 2, err, sizeof err) == 0, "move: %s", err);
+    CHECK(xbox_TouchParsePlace(&c.layout, "face", v, 2, err, sizeof err) == 0, "move: %s", err);
     v[0] = 0.2; v[1] = 0.5; v[2] = 200;
-    CHECK(xbox_TouchParsePlace(&c, "left_stick", v, 3, err, sizeof err) == 0, "resize: %s", err);
+    CHECK(xbox_TouchParsePlace(&c.layout, "left_stick", v, 3, err, sizeof err) == 0, "resize: %s", err);
     xbox_TouchLayoutResolve(&c, 0, 0, 1000, 800, &l);
-    CHECK(fabsf(l.t[XBOX_TOUCH_FACE].x - 500) < 0.01f && fabsf(l.t[XBOX_TOUCH_FACE].y - 200) < 0.01f,
-          "moved face at (%.1f, %.1f)", l.t[XBOX_TOUCH_FACE].x, l.t[XBOX_TOUCH_FACE].y);
-    CHECK(fabsf(l.t[XBOX_TOUCH_FACE].r - 85) < 0.01f, "move kept the size");
-    CHECK(fabsf(l.t[XBOX_TOUCH_LEFT_STICK].r - 100) < 0.01f
-              && fabsf(l.t[XBOX_TOUCH_LEFT_STICK].x - 200) < 0.01f,
-          "resized stick r %.1f x %.1f", l.t[XBOX_TOUCH_LEFT_STICK].r, l.t[XBOX_TOUCH_LEFT_STICK].x);
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_FACE)).x - 500) < 0.01f && fabsf((*LT(&l, XBOX_TOUCH_FACE)).y - 200) < 0.01f,
+          "moved face at (%.1f, %.1f)", (*LT(&l, XBOX_TOUCH_FACE)).x, (*LT(&l, XBOX_TOUCH_FACE)).y);
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_FACE)).r - 85) < 0.01f, "move kept the size");
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_LEFT_STICK)).r - 100) < 0.01f
+              && fabsf((*LT(&l, XBOX_TOUCH_LEFT_STICK)).x - 200) < 0.01f,
+          "resized stick r %.1f x %.1f", (*LT(&l, XBOX_TOUCH_LEFT_STICK)).r, (*LT(&l, XBOX_TOUCH_LEFT_STICK)).x);
     /* The centre is held so the control stays inside: 0,0 is a corner. */
     v[0] = 0; v[1] = 0;
-    xbox_TouchParsePlace(&c, "start", v, 2, err, sizeof err);
+    xbox_TouchParsePlace(&c.layout, "start", v, 2, err, sizeof err);
     xbox_TouchLayoutResolve(&c, 0, 0, 1000, 800, &l);
-    CHECK(fabsf(l.t[XBOX_TOUCH_START].x - 24) < 0.01f && fabsf(l.t[XBOX_TOUCH_START].y - 24) < 0.01f,
-          "corner start at (%.1f, %.1f)", l.t[XBOX_TOUCH_START].x, l.t[XBOX_TOUCH_START].y);
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_START)).x - 24) < 0.01f && fabsf((*LT(&l, XBOX_TOUCH_START)).y - 24) < 0.01f,
+          "corner start at (%.1f, %.1f)", (*LT(&l, XBOX_TOUCH_START)).x, (*LT(&l, XBOX_TOUCH_START)).y);
 
     /* Refusals: each leaves the config as it was. */
     keep = c;
     v[0] = 0.5; v[1] = 0.5; v[2] = 100;
     err[0] = 0;
-    CHECK(xbox_TouchParsePlace(&c, "left_stik", v, 2, err, sizeof err) < 0 && err[0],
+    CHECK(xbox_TouchParsePlace(&c.layout, "left_stik", v, 2, err, sizeof err) < 0 && err[0],
           "unknown control accepted");
-    CHECK(xbox_TouchParsePlace(&c, "a", v, 2, err, sizeof err) < 0, "a face button is no control to move");
-    CHECK(xbox_TouchParsePlace(&c, "dpad", v, 1, err, sizeof err) < 0, "one number accepted");
-    CHECK(xbox_TouchParsePlace(&c, "dpad", v, 4, err, sizeof err) < 0, "four numbers accepted");
+    CHECK(xbox_TouchParsePlace(&c.layout, "a", v, 2, err, sizeof err) < 0, "a face button is no control to move");
+    CHECK(xbox_TouchParsePlace(&c.layout, "dpad", v, 1, err, sizeof err) < 0, "one number accepted");
+    CHECK(xbox_TouchParsePlace(&c.layout, "dpad", v, 4, err, sizeof err) < 0, "four numbers accepted");
     v[0] = 1.5;
-    CHECK(xbox_TouchParsePlace(&c, "dpad", v, 2, err, sizeof err) < 0, "x 1.5 accepted");
+    CHECK(xbox_TouchParsePlace(&c.layout, "dpad", v, 2, err, sizeof err) < 0, "x 1.5 accepted");
     v[0] = 0.5; v[1] = -0.1;
-    CHECK(xbox_TouchParsePlace(&c, "dpad", v, 2, err, sizeof err) < 0, "y -0.1 accepted");
+    CHECK(xbox_TouchParsePlace(&c.layout, "dpad", v, 2, err, sizeof err) < 0, "y -0.1 accepted");
     v[1] = 0.5; v[2] = 10;
-    CHECK(xbox_TouchParsePlace(&c, "dpad", v, 3, err, sizeof err) < 0, "size 10 accepted");
+    CHECK(xbox_TouchParsePlace(&c.layout, "dpad", v, 3, err, sizeof err) < 0, "size 10 accepted");
     v[2] = 500;
-    CHECK(xbox_TouchParsePlace(&c, "dpad", v, 3, err, sizeof err) < 0, "size 500 accepted");
-    CHECK(xbox_TouchParseHide(&c, "turbo", err, sizeof err) < 0, "hide turbo accepted");
+    CHECK(xbox_TouchParsePlace(&c.layout, "dpad", v, 3, err, sizeof err) < 0, "size 500 accepted");
+    CHECK(xbox_TouchParseHide(&c.layout, "turbo", err, sizeof err) < 0, "hide turbo accepted");
     /* The menu button is the touch player's way into the menu. */
-    CHECK(xbox_TouchParseHide(&c, "menu", err, sizeof err) < 0, "hide menu accepted");
+    CHECK(xbox_TouchParseHide(&c.layout, "menu", err, sizeof err) < 0, "hide menu accepted");
     CHECK(!memcmp(&c, &keep, sizeof c), "a refusal changed the config");
 
     /* Hide: a control, one face button, the whole cluster. */
-    CHECK(xbox_TouchParseHide(&c, "black", err, sizeof err) == 0, "hide black");
-    CHECK(xbox_TouchParseHide(&c, "x", err, sizeof err) == 0, "hide x");
     xbox_TouchLayoutResolve(&c, 0, 0, 1000, 800, &l);
-    CHECK(!l.t[XBOX_TOUCH_BLACK].shown && l.t[XBOX_TOUCH_WHITE].shown, "black hidden alone");
-    CHECK(!l.t[XBOX_TOUCH_X].shown && l.t[XBOX_TOUCH_A].shown && l.t[XBOX_TOUCH_Y].shown,
+    {
+        float bx = LT(&l, XBOX_TOUCH_BLACK)->x, by = LT(&l, XBOX_TOUCH_BLACK)->y;
+        CHECK(HT(&l, bx, by) == XBOX_TOUCH_BLACK, "black before its hide");
+        CHECK(xbox_TouchParseHide(&c.layout, "black", err, sizeof err) == 0, "hide black");
+        xbox_TouchLayoutResolve(&c, 0, 0, 1000, 800, &l);
+        CHECK(HT(&l, bx, by) < 0, "a hidden control takes a finger");
+    }
+    CHECK(xbox_TouchParseHide(&c.layout, "x", err, sizeof err) == 0, "hide x");
+    xbox_TouchLayoutResolve(&c, 0, 0, 1000, 800, &l);
+    CHECK(!(*LT(&l, XBOX_TOUCH_BLACK)).shown && (*LT(&l, XBOX_TOUCH_WHITE)).shown, "black hidden alone");
+    CHECK(!(*LT(&l, XBOX_TOUCH_X)).shown && (*LT(&l, XBOX_TOUCH_A)).shown && (*LT(&l, XBOX_TOUCH_Y)).shown,
           "x hidden alone");
-    CHECK(xbox_TouchHit(&l, l.t[XBOX_TOUCH_BLACK].x, l.t[XBOX_TOUCH_BLACK].y) < 0,
+    CHECK(HT(&l, (*LT(&l, XBOX_TOUCH_BLACK)).x, (*LT(&l, XBOX_TOUCH_BLACK)).y) < 0,
           "a hidden control takes a finger");
-    xbox_TouchParseHide(&c, "face", err, sizeof err);
+    xbox_TouchParseHide(&c.layout, "face", err, sizeof err);
     xbox_TouchLayoutResolve(&c, 0, 0, 1000, 800, &l);
     for (int t = XBOX_TOUCH_A; t <= XBOX_TOUCH_Y; t++)
-        CHECK(!l.t[t].shown, "face hidden, %s shown", xbox_TouchTargetName(t));
+        CHECK(!(*LT(&l, t)).shown, "face hidden, %s shown", xbox_TouchTargetName(t));
 
     /* Scale, and its clamp to 0.45 of the shorter side. */
     on_config(&c);
     c.scale = 0.5f;
     xbox_TouchLayoutResolve(&c, 0, 0, 1376, 1012, &l);
-    CHECK(fabsf(l.t[XBOX_TOUCH_LEFT_STICK].r - 37.5f) < 0.01f, "scale 0.5: r %.2f",
-          l.t[XBOX_TOUCH_LEFT_STICK].r);
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_LEFT_STICK)).r - 37.5f) < 0.01f, "scale 0.5: r %.2f",
+          (*LT(&l, XBOX_TOUCH_LEFT_STICK)).r);
     c.scale = 2.0f;
     xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
     lim = 381 * 0.45f * 0.5f;
-    CHECK(fabsf(l.t[XBOX_TOUCH_LEFT_STICK].r - lim) < 0.01f, "scale clamp: r %.2f, want %.2f",
-          l.t[XBOX_TOUCH_LEFT_STICK].r, lim);
+    CHECK(fabsf((*LT(&l, XBOX_TOUCH_LEFT_STICK)).r - lim) < 0.01f, "scale clamp: r %.2f, want %.2f",
+          (*LT(&l, XBOX_TOUCH_LEFT_STICK)).r, lim);
     {
         int clamped;
         CHECK(xbox_TouchClampOpacity(5, &clamped) == 1.0f && clamped, "opacity 5");
@@ -195,31 +229,31 @@ static void test_hits(void)
     const struct xbox_touch_item *a, *b, *ls;
     on_config(&c);
     xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
-    a = &l.t[XBOX_TOUCH_A];
-    b = &l.t[XBOX_TOUCH_B];
-    ls = &l.t[XBOX_TOUCH_LEFT_STICK];
-    CHECK(xbox_TouchHit(&l, a->x, a->y) == XBOX_TOUCH_A, "A at its centre");
-    CHECK(xbox_TouchHit(&l, a->x + a->r * 1.2f, a->y + a->r * 0.3f) != XBOX_TOUCH_FACE,
+    a = LT(&l, XBOX_TOUCH_A);
+    b = LT(&l, XBOX_TOUCH_B);
+    ls = LT(&l, XBOX_TOUCH_LEFT_STICK);
+    CHECK(HT(&l, a->x, a->y) == XBOX_TOUCH_A, "A at its centre");
+    CHECK(HT(&l, a->x + a->r * 1.2f, a->y + a->r * 0.3f) != XBOX_TOUCH_FACE,
           "the cluster itself is a target");
     /* The zones: 1.25 the drawn circle, a stick's 1.5. */
-    CHECK(xbox_TouchHit(&l, ls->x + ls->r * 1.45f, ls->y) == XBOX_TOUCH_LEFT_STICK,
+    CHECK(HT(&l, ls->x + ls->r * 1.45f, ls->y) == XBOX_TOUCH_LEFT_STICK,
           "the stick's zone stops short of 1.5");
-    CHECK(xbox_TouchHit(&l, ls->x, ls->y - ls->r * 1.55f) != XBOX_TOUCH_LEFT_STICK,
+    CHECK(HT(&l, ls->x, ls->y - ls->r * 1.55f) != XBOX_TOUCH_LEFT_STICK,
           "the stick's zone reaches past 1.5");
     {
-        const struct xbox_touch_item *st = &l.t[XBOX_TOUCH_START];
-        CHECK(xbox_TouchHit(&l, st->x, st->y + st->r * 1.2f) == XBOX_TOUCH_START,
+        const struct xbox_touch_item *st = LT(&l, XBOX_TOUCH_START);
+        CHECK(HT(&l, st->x, st->y + st->r * 1.2f) == XBOX_TOUCH_START,
               "start's zone at 1.2");
-        CHECK(xbox_TouchHit(&l, st->x, st->y + st->r * 1.3f) < 0, "start's zone at 1.3");
+        CHECK(HT(&l, st->x, st->y + st->r * 1.3f) < 0, "start's zone at 1.3");
     }
     /* The nearest centre in units of its zone: just off A towards B. */
-    CHECK(xbox_TouchHit(&l, a->x + (b->x - a->x) * 0.45f, a->y + (b->y - a->y) * 0.45f)
+    CHECK(HT(&l, a->x + (b->x - a->x) * 0.45f, a->y + (b->y - a->y) * 0.45f)
               == XBOX_TOUCH_A,
           "nearer A");
-    CHECK(xbox_TouchHit(&l, a->x + (b->x - a->x) * 0.55f, a->y + (b->y - a->y) * 0.55f)
+    CHECK(HT(&l, a->x + (b->x - a->x) * 0.55f, a->y + (b->y - a->y) * 0.55f)
               == XBOX_TOUCH_B,
           "nearer B");
-    CHECK(xbox_TouchHit(&l, 375, 200) < 0, "the middle of the screen is a control");
+    CHECK(HT(&l, 375, 200) < 0, "the middle of the screen is a control");
 }
 
 static void test_math(void)
@@ -290,7 +324,7 @@ static void shown(void)
 
 static const struct xbox_touch_item *item(int t)
 {
-    return &xbox_TouchLayout()->t[t];
+    return LT(xbox_TouchLayout(), t);
 }
 
 static void test_fingers(void)
@@ -407,7 +441,7 @@ static void test_fingers(void)
         xbox_TouchFingerDown(30, a->x, a->y);
         h1 = xbox_TouchSnapshot(&s);
         for (int i = 0; i < s.n; i++)
-            if (s.it[i].target == XBOX_TOUCH_A)
+            if (s.it[i].input == XBOX_TOUCH_IN_A)
                 found = s.it[i].pressed;
         CHECK(h1 != h0 && found, "the snapshot did not see A");
         xbox_TouchFingerMove(30, a->x + 0.01f, a->y);
@@ -657,6 +691,7 @@ static void tilt_fn(void) { s_tilt_calls++; }
 
 static void test_tilt_centre(void)
 {
+    char err[160];
     struct xbox_touch_config c;
     struct xbox_touch_layout l;
     struct xbox_touch_snapshot snap;
@@ -668,13 +703,13 @@ static void test_tilt_centre(void)
     CHECK(!c.tilt, "tilt off by default");
     c.enabled = 1;
     xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
-    CHECK(!l.t[XBOX_TOUCH_TILT_CENTRE].shown, "tilt_centre drawn with tilt off");
-    CHECK(xbox_TouchHit(&l, l.t[XBOX_TOUCH_TILT_CENTRE].x, l.t[XBOX_TOUCH_TILT_CENTRE].y)
+    CHECK(!(*LT(&l, XBOX_TOUCH_TILT_CENTRE)).shown, "tilt_centre drawn with tilt off");
+    CHECK(HT(&l, (*LT(&l, XBOX_TOUCH_TILT_CENTRE)).x, (*LT(&l, XBOX_TOUCH_TILT_CENTRE)).y)
               != XBOX_TOUCH_TILT_CENTRE, "tilt_centre hit with tilt off");
     c.tilt = 1;
-    c.hidden = 1u << XBOX_TOUCH_TILT_CENTRE;
+    xbox_TouchParseHide(&c.layout, "tilt_centre", err, sizeof err);
     xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
-    CHECK(!l.t[XBOX_TOUCH_TILT_CENTRE].shown, "hide works on tilt_centre");
+    CHECK(!(*LT(&l, XBOX_TOUCH_TILT_CENTRE)).shown, "hide works on tilt_centre");
     CHECK(xbox_TouchTargetFromName("tilt_centre") == XBOX_TOUCH_TILT_CENTRE, "its name");
 
     /* On: drawn, and its lift over it re-centres. */
@@ -714,11 +749,11 @@ static void test_tilt_centre(void)
             c.tilt = 1;
             c.scale = k ? 1.25f : 1.0f;
             if (am)
-                xbox_TouchParsePlace(&c, "white", white, 3, err, sizeof err);
+                xbox_TouchParsePlace(&c.layout, "white", white, 3, err, sizeof err);
             xbox_TouchLayoutResolve(&c, 0, 0, 750, 381, &l);
-            tc = &l.t[XBOX_TOUCH_TILT_CENTRE];
+            tc = LT(&l, XBOX_TOUCH_TILT_CENTRE);
             for (unsigned i = 0; i < sizeof k_near / sizeof k_near[0]; i++) {
-                const struct xbox_touch_item *o = &l.t[k_near[i]];
+                const struct xbox_touch_item *o = LT(&l, k_near[i]);
                 float d = hypotf(o->x - tc->x, o->y - tc->y);
                 CHECK(d > 1.25f * (o->r + tc->r), "%s layout, scale %g: tilt_centre's zone meets"
                       " %s's (%g apart)", am ? "AM's" : "the default", (double)c.scale,
@@ -989,26 +1024,26 @@ static void wide_area(float w, float h, const char *name)
         XBOX_GAMEPAD g;
         CHECK(d->x - d->r >= -0.01f && d->x + d->r <= w + 0.01f && d->y - d->r >= -0.01f
                   && d->y + d->r <= h + 0.01f,
-              "%s: %s at (%.1f, %.1f) leaves the window", name, xbox_TouchTargetName(d->target),
+              "%s: %s at (%.1f, %.1f) leaves the window", name, xbox_TouchTargetName(DT(d)),
               d->x, d->y);
-        CHECK(xbox_TouchHit(l, d->x, d->y) == d->target, "%s: a finger on the drawn %s hits %d",
-              name, xbox_TouchTargetName(d->target), xbox_TouchHit(l, d->x, d->y));
-        switch (d->target) {
+        CHECK(HT(l, d->x, d->y) == DT(d), "%s: a finger on the drawn %s hits %d",
+              name, xbox_TouchTargetName(DT(d)), HT(l, d->x, d->y));
+        switch (DT(d)) {
         case XBOX_TOUCH_RIGHT_STICK: case XBOX_TOUCH_RIGHT_TRIGGER: case XBOX_TOUCH_BLACK:
         case XBOX_TOUCH_RIGHT_THUMB: case XBOX_TOUCH_A: case XBOX_TOUCH_B: case XBOX_TOUCH_X:
         case XBOX_TOUCH_Y:
             right++;
             CHECK(d->x > w * 0.5f, "%s: %s at x %.1f, not in the right half", name,
-                  xbox_TouchTargetName(d->target), d->x);
+                  xbox_TouchTargetName(DT(d)), d->x);
             break;
         }
         /* Pressed through the fingers' path, as touch_sdl.c feeds it. */
-        if (d->target == XBOX_TOUCH_A || d->target == XBOX_TOUCH_RIGHT_TRIGGER) {
+        if (DT(d) == XBOX_TOUCH_A || DT(d) == XBOX_TOUCH_RIGHT_TRIGGER) {
             xbox_TouchFingerDown(id, d->x, d->y);
             xbox_TouchGamepad(&g);
-            CHECK(d->target == XBOX_TOUCH_A ? g.bAnalogButtons[XBOX_BUTTON_A] == 255
+            CHECK(DT(d) == XBOX_TOUCH_A ? g.bAnalogButtons[XBOX_BUTTON_A] == 255
                                             : g.bAnalogButtons[XBOX_BUTTON_RTRIGGER] == 255,
-                  "%s: a finger on %s did not press it", name, xbox_TouchTargetName(d->target));
+                  "%s: a finger on %s did not press it", name, xbox_TouchTargetName(DT(d)));
             xbox_TouchFingerUp(id, d->x, d->y);
         }
     }
@@ -1039,6 +1074,1131 @@ static void test_hint(void)
           "an unchanged hint moved");
 }
 
+/* ── 8. the layout as a list (touch-layout-editor D2, D13) ──────────── */
+
+/* The fixed table the controls had before the list, from the
+ * touch-controls spec's D3 (in the order it drew them), and its rules:
+ * the size held to 0.45 of the shorter side, the centre held inside, the
+ * face buttons on a diamond of 0.38 buttons offset 0.31. */
+static const struct { int target; float x, y, size; int kind; } k_old[] = {
+    { XBOX_TOUCH_LEFT_STICK, 0.12f, 0.58f, 150, XBOX_TOUCH_KIND_STICK },
+    { XBOX_TOUCH_RIGHT_STICK, 0.70f, 0.80f, 120, XBOX_TOUCH_KIND_STICK },
+    { XBOX_TOUCH_DPAD, 0.30f, 0.80f, 120, XBOX_TOUCH_KIND_DPAD },
+    { XBOX_TOUCH_FACE, 0.88f, 0.50f, 170, XBOX_TOUCH_KIND_CLUSTER },
+    { XBOX_TOUCH_BLACK, 0.82f, 0.12f, 56, XBOX_TOUCH_KIND_PILL },
+    { XBOX_TOUCH_WHITE, 0.18f, 0.12f, 56, XBOX_TOUCH_KIND_PILL },
+    { XBOX_TOUCH_LEFT_TRIGGER, 0.06f, 0.12f, 70, XBOX_TOUCH_KIND_PILL },
+    { XBOX_TOUCH_RIGHT_TRIGGER, 0.94f, 0.12f, 70, XBOX_TOUCH_KIND_PILL },
+    { XBOX_TOUCH_BACK, 0.42f, 0.08f, 48, XBOX_TOUCH_KIND_BUTTON },
+    { XBOX_TOUCH_START, 0.58f, 0.08f, 48, XBOX_TOUCH_KIND_BUTTON },
+    { XBOX_TOUCH_LEFT_THUMB, 0.05f, 0.90f, 48, XBOX_TOUCH_KIND_BUTTON },
+    { XBOX_TOUCH_RIGHT_THUMB, 0.95f, 0.90f, 48, XBOX_TOUCH_KIND_BUTTON },
+    { XBOX_TOUCH_MENU, 0.50f, 0.08f, 44, XBOX_TOUCH_KIND_BUTTON },
+    { XBOX_TOUCH_TILT_CENTRE, 0.30f, 0.08f, 56, XBOX_TOUCH_KIND_PILL },
+};
+
+static float held_in(float v, float r, float lo, float span)
+{
+    return span < 2 * r ? lo + span * 0.5f : v < lo + r ? lo + r : v > lo + span - r ? lo + span - r : v;
+}
+
+static void test_list_builtin(void)
+{
+    struct xbox_touch_config c;
+    struct xbox_touch_layout l;
+    on_config(&c);
+    for (unsigned a = 0; a < sizeof k_areas / sizeof k_areas[0]; a++) {
+        const float sx = 40, sy = 10, w = k_areas[a].w, h = k_areas[a].h;
+        float lim = (w < h ? w : h) * 0.45f;
+        const struct xbox_touch_item *f = NULL;
+        xbox_TouchLayoutResolve(&c, sx, sy, w, h, &l);
+        CHECK(l.n == 18, "%s: %d items, want 14 controls and 4 face buttons", k_areas[a].name, l.n);
+        for (unsigned k = 0; k < sizeof k_old / sizeof k_old[0]; k++) {
+            const struct xbox_touch_item *it = &l.it[k];
+            float size = k_old[k].size > lim ? lim : k_old[k].size, r = size * 0.5f;
+            float x = held_in(sx + k_old[k].x * w, r, sx, w), y = held_in(sy + k_old[k].y * h, r, sy, h);
+            CHECK(it->target == k_old[k].target && it->kind == k_old[k].kind && it->ctl == (int)k,
+                  "%s: item %u is %d kind %d", k_areas[a].name, k, it->target, it->kind);
+            CHECK(fabsf(it->x - x) < 0.01f && fabsf(it->y - y) < 0.01f && fabsf(it->r - r) < 0.01f,
+                  "%s: %s at (%.2f, %.2f) r %.2f, want (%.2f, %.2f) r %.2f", k_areas[a].name,
+                  xbox_TouchTargetName(k_old[k].target), it->x, it->y, it->r, x, y, r);
+            if (k_old[k].target == XBOX_TOUCH_FACE)
+                f = it;
+        }
+        /* Then A, B, X, Y: the order the overlay's pinned lists drew. */
+        for (int i = 0; f && i < 4; i++) {
+            static const float dir[4][2] = { { 0, 1 }, { 1, 0 }, { -1, 0 }, { 0, -1 } };
+            const struct xbox_touch_item *it = &l.it[14 + i];
+            float side = 2 * f->r;
+            CHECK(it->target == XBOX_TOUCH_A + i && it->in_cluster && it->ctl == 3
+                      && fabsf(it->x - (f->x + dir[i][0] * 0.31f * side)) < 0.01f
+                      && fabsf(it->y - (f->y + dir[i][1] * 0.31f * side)) < 0.01f
+                      && fabsf(it->r - 0.19f * side) < 0.01f,
+                  "%s: face button %d", k_areas[a].name, i);
+        }
+    }
+}
+
+static void test_list_legacy(void)
+{
+    struct xbox_touch_layout_def d;
+    char err[160];
+    double v[3] = { 0.5, 0.25, 0 };
+    xbox_TouchLayoutDefault(&d);
+    CHECK(d.n == 14 && xbox_TouchLayoutItems(&d) == 17, "built-in: %d controls, %d items", d.n,
+          xbox_TouchLayoutItems(&d));
+    CHECK(xbox_TouchParsePlace(&d, "face", v, 2, err, sizeof err) == 0, "move face");
+    {
+        int i = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_FACE);
+        CHECK(i == 3 && d.c[i].x == 0.5f && d.c[i].y == 0.25f && d.c[i].size == 170,
+              "face moved, size kept");
+    }
+    v[0] = 0.1234; v[1] = 0.9; v[2] = 99.6;
+    xbox_TouchParsePlace(&d, "start", v, 3, err, sizeof err);
+    {
+        int i = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_START);
+        CHECK(fabsf(d.c[i].x - 0.123f) < 1e-6f && d.c[i].size == 100, "quantised: %g %g",
+              (double)d.c[i].x, (double)d.c[i].size);
+    }
+    CHECK(xbox_TouchParseHide(&d, "x", err, sizeof err) == 0
+              && d.c[xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_FACE)].face == 0xB,
+          "hide x: mask");
+    xbox_TouchParseHide(&d, "a", err, sizeof err);
+    xbox_TouchParseHide(&d, "b", err, sizeof err);
+    xbox_TouchParseHide(&d, "y", err, sizeof err);
+    CHECK(xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_FACE) < 0 && d.n == 13,
+          "the last face button took the cluster");
+    CHECK(xbox_TouchParseHide(&d, "menu", err, sizeof err) < 0
+              && xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_MENU) >= 0,
+          "hide menu");
+    CHECK(xbox_TouchParseHide(&d, "back", err, sizeof err) == 0
+              && xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_BACK) < 0 && d.n == 12,
+          "hide back");
+    /* A place for a control the hide took is a no-op, not an error. */
+    CHECK(xbox_TouchParsePlace(&d, "back", v, 2, err, sizeof err) == 0 && d.n == 12, "place hidden");
+}
+
+static void test_list_ops(void)
+{
+    struct xbox_touch_layout_def d, e;
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    int i, m;
+    xbox_TouchLayoutDefault(&d);
+    /* Duplicates, and the 32 cap. */
+    i = xbox_TouchLayoutAdd(&d, XBOX_TOUCH_IN_RIGHT_TRIGGER, NULL, NULL, 0.5f, 0.5f, &a);
+    CHECK(i == 14 && d.c[i].size == 70 && d.c[i].x == 0.5f, "a second RT");
+    i = xbox_TouchLayoutAdd(&d, XBOX_TOUCH_IN_ACTION, "freecam.toggle", "Free cam", 0.2f, 0.3f, &a);
+    CHECK(i == 15 && !strcmp(d.c[i].action, "freecam.toggle") && d.c[i].size == 56, "an action");
+    CHECK(xbox_TouchLayoutAdd(&d, XBOX_TOUCH_IN_A, NULL, NULL, 0.5f, 0.5f, &a) == 16
+              && d.c[16].size == 65,
+          "a single A at 65 pt");
+    while (d.n < XBOX_TOUCH_CTL_MAX
+           && xbox_TouchLayoutAdd(&d, XBOX_TOUCH_IN_START, NULL, NULL, 0.5f, 0.5f, &a) >= 0)
+        ;
+    CHECK(d.n == XBOX_TOUCH_CTL_MAX, "%d controls", d.n);
+    CHECK(xbox_TouchLayoutAdd(&d, XBOX_TOUCH_IN_START, NULL, NULL, 0.5f, 0.5f, &a) < 0,
+          "past 32 controls");
+    /* The 48 items: clusters count their buttons. */
+    memset(&e, 0, sizeof e);
+    for (int k = 0; k < 12; k++)
+        CHECK(xbox_TouchLayoutAdd(&e, XBOX_TOUCH_IN_FACE, NULL, NULL, 0.5f, 0.5f, &a) == k,
+              "cluster %d", k);
+    CHECK(xbox_TouchLayoutItems(&e) == 48 && xbox_TouchLayoutAdd(&e, XBOX_TOUCH_IN_A, NULL, NULL, 0.5f, 0.5f, &a) < 0,
+          "past 48 items");
+    CHECK(xbox_TouchLayoutSetFace(&e, 0, 0x1) == 0 && xbox_TouchLayoutItems(&e) == 45,
+          "SetFace to A alone");
+    CHECK(xbox_TouchLayoutAdd(&e, XBOX_TOUCH_IN_FACE, NULL, NULL, 0.5f, 0.5f, &a) < 0
+              && xbox_TouchLayoutAdd(&e, XBOX_TOUCH_IN_B, NULL, NULL, 0.5f, 0.5f, &a) == 12,
+          "a cluster needs 4 items");
+    CHECK(xbox_TouchLayoutSetFace(&e, 0, 0) == -2 && e.n == 12, "SetFace 0 removes");
+    CHECK(xbox_TouchLayoutSetFace(&e, 11, 3) == -1, "SetFace on a B");
+    /* The last menu stays; with a second one either can go. */
+    xbox_TouchLayoutDefault(&d);
+    m = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_MENU);
+    CHECK(!xbox_TouchLayoutCanRemove(&d, m) && xbox_TouchLayoutRemove(&d, m) < 0, "last menu removed");
+    i = xbox_TouchLayoutAdd(&d, XBOX_TOUCH_IN_MENU, NULL, NULL, 0.9f, 0.9f, &a);
+    CHECK(xbox_TouchLayoutRemove(&d, m) == m && xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_MENU) == i - 1
+              && !xbox_TouchLayoutCanRemove(&d, i - 1),
+          "the first of two menus removed");
+    CHECK(xbox_TouchLayoutRemove(&d, 0) == 0 && d.c[0].input == XBOX_TOUCH_IN_RIGHT_STICK,
+          "remove shifts the list");
+}
+
+static void test_list_clamps(void)
+{
+    struct xbox_touch_layout_def d;
+    struct xbox_touch_area a = { 40, 10, 800, 400, 1.0f };
+    int i;
+    xbox_TouchLayoutDefault(&d);
+    i = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_LEFT_STICK);   /* 150 pt */
+    /* Every edge: the whole control inside, the centre 75 pt in. */
+    xbox_TouchLayoutMove(&d, i, -1.0f, 0.5f, &a);
+    CHECK(fabsf(d.c[i].x - xbox_TouchQuantPos(75.0f / 800)) < 1e-6f, "left edge %g", (double)d.c[i].x);
+    xbox_TouchLayoutMove(&d, i, 2.0f, 0.5f, &a);
+    CHECK(fabsf(d.c[i].x - xbox_TouchQuantPos(725.0f / 800)) < 1e-6f, "right edge %g", (double)d.c[i].x);
+    xbox_TouchLayoutMove(&d, i, 0.5f, 0.0f, &a);
+    CHECK(fabsf(d.c[i].y - xbox_TouchQuantPos(75.0f / 400)) < 1e-6f, "top edge %g", (double)d.c[i].y);
+    xbox_TouchLayoutMove(&d, i, 0.5f, 1.0f, &a);
+    CHECK(fabsf(d.c[i].y - xbox_TouchQuantPos(325.0f / 400)) < 1e-6f, "bottom edge %g", (double)d.c[i].y);
+    /* Min, max, the 0.45 cap and the scale. */
+    xbox_TouchLayoutResize(&d, i, 3, &a);
+    CHECK(d.c[i].size == 24, "min %g", (double)d.c[i].size);
+    xbox_TouchLayoutResize(&d, i, 1000, &a);
+    CHECK(d.c[i].size == 180, "0.45 of 400: %g", (double)d.c[i].size);
+    a.sw = 2000;
+    a.sh = 1500;
+    xbox_TouchLayoutResize(&d, i, 1000, &a);
+    CHECK(d.c[i].size == 400, "max %g", (double)d.c[i].size);
+    a.scale = 2.0f;
+    xbox_TouchLayoutResize(&d, i, 1000, &a);
+    CHECK(d.c[i].size == 337, "0.45 of 1500 over scale 2: %g", (double)d.c[i].size);
+    CHECK(xbox_TouchLayoutSizeMax(&a) == 337, "size max");
+    /* Resize near an edge holds the centre inside. */
+    a.sw = 800;
+    a.sh = 400;
+    a.scale = 1.0f;
+    xbox_TouchLayoutResize(&d, i, 24, &a);
+    xbox_TouchLayoutMove(&d, i, 0.0f, 0.5f, &a);
+    xbox_TouchLayoutResize(&d, i, 160, &a);
+    CHECK(fabsf(d.c[i].x - xbox_TouchQuantPos(80.0f / 800)) < 1e-6f, "grown at the edge %g", (double)d.c[i].x);
+}
+
+static void test_list_quant(void)
+{
+    struct xbox_touch_layout_def a, b;
+    xbox_TouchLayoutDefault(&a);
+    b = a;
+    CHECK(xbox_TouchLayoutEqual(&a, &b), "equal copies");
+    b.c[2].x = 0.3004f;
+    xbox_TouchLayoutQuantise(&b);
+    CHECK(xbox_TouchLayoutEqual(&a, &b), "0.3004 quantises to 0.3");
+    b.c[2].size = 120.6f;
+    xbox_TouchLayoutQuantise(&b);
+    CHECK(b.c[2].size == 121 && !xbox_TouchLayoutEqual(&a, &b), "sizes to whole points");
+    b = a;
+    snprintf(b.c[0].label, sizeof b.c[0].label, "word");
+    CHECK(xbox_TouchLayoutEqual(&a, &b), "labels are not compared");
+    b.c[0].face = 3;
+    CHECK(!xbox_TouchLayoutEqual(&a, &b), "the mask is");
+    CHECK(xbox_TouchQuantPos(1.2f) == 1.0f && xbox_TouchQuantPos(-0.1f) == 0.0f, "0..1");
+}
+
+/* One def at 4:3, 16:9, 19.5:9 and a tiny window, in both landscape
+ * orientations (the notch's inset on the left, then the right): each
+ * control in the same place in the safe area, inside it. */
+static void test_list_orient(void)
+{
+    static const struct { float w, h, inset; } k[] = {
+        { 1024, 768, 0 }, { 1280, 720, 0 }, { 844, 390, 47 }, { 160, 90, 4 },
+    };
+    struct xbox_touch_config c;
+    struct xbox_touch_layout l1, l2;
+    struct xbox_touch_area a = { 0, 0, 800, 400, 1.0f };
+    on_config(&c);
+    xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_ACTION, "x.y", "Act", 0.4f, 0.5f, &a);
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) {
+        float sw = k[i].w - k[i].inset;
+        xbox_TouchLayoutResolve(&c, k[i].inset, 0, sw, k[i].h, &l1);
+        xbox_TouchLayoutResolve(&c, 0, 0, sw, k[i].h, &l2);
+        CHECK(l1.n == l2.n && l1.n == 19, "%gx%g: %d items", k[i].w, k[i].h, l1.n);
+        for (int t = 0; t < l1.n; t++) {
+            const struct xbox_touch_item *p = &l1.it[t], *q = &l2.it[t];
+            CHECK(fabsf(p->x - k[i].inset - q->x) < 0.01f && p->y == q->y && p->r == q->r,
+                  "%gx%g: item %d moved between orientations", k[i].w, k[i].h, t);
+            if (!p->in_cluster)
+                CHECK(p->x - p->r >= k[i].inset - 0.01f && p->x + p->r <= k[i].w + 0.01f
+                          && p->y - p->r >= -0.01f && p->y + p->r <= k[i].h + 0.01f,
+                      "%gx%g: item %d outside", k[i].w, k[i].h, t);
+        }
+    }
+}
+
+/* ── 9. playing a list: copies and action buttons (D2, D7) ──────────── */
+
+static char s_act_log[256];
+static void act_fn(const char *name, int down)
+{
+    size_t n = strlen(s_act_log);
+    snprintf(s_act_log + n, sizeof s_act_log - n, "%s%c%s", n ? "," : "", down ? '+' : '-', name);
+}
+
+static void shown_with(const struct xbox_touch_config *c)
+{
+    struct xbox_touch_inputs in = inputs();
+    xbox_TouchReset();
+    xbox_TouchSetConfig(c);
+    xbox_TouchSetMenuFn(menu_fn);
+    xbox_TouchSetActionFn(act_fn);
+    xbox_TouchSetSafeArea(0, 0, 1000, 500, 2);
+    CHECK(xbox_TouchStep(&in, 5000) == XBOX_TOUCH_VIS_SHOWN, "not shown");
+}
+
+static const struct xbox_touch_item *ctl_it(int ctl)
+{
+    const struct xbox_touch_layout *l = xbox_TouchLayout();
+    return &l->it[l->ctl_item[ctl]];
+}
+
+static void test_play_copies(void)
+{
+    struct xbox_touch_config c;
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    const struct xbox_touch_item *rt1, *rt2, *ls1, *ls2;
+    XBOX_GAMEPAD g;
+    int rt2i, ls2i, f2i, dp2i;
+    on_config(&c);
+    rt2i = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_RIGHT_TRIGGER, NULL, NULL, 0.5f, 0.3f, &a);
+    ls2i = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_LEFT_STICK, NULL, NULL, 0.45f, 0.6f, &a);
+    dp2i = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_DPAD, NULL, NULL, 0.6f, 0.45f, &a);
+    f2i = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_FACE, NULL, NULL, 0.35f, 0.3f, &a);
+    shown_with(&c);
+    rt1 = LT(xbox_TouchLayout(), XBOX_TOUCH_RIGHT_TRIGGER);
+    rt2 = ctl_it(rt2i);
+    /* Copies of a button OR. */
+    xbox_TouchFingerDown(1, rt1->x, rt1->y);
+    xbox_TouchFingerDown(2, rt2->x, rt2->y);
+    xbox_TouchFingerUp(1, rt1->x, rt1->y);
+    xbox_TouchGamepad(&g);
+    CHECK(g.bAnalogButtons[XBOX_BUTTON_RTRIGGER] == 255, "RT let go with a copy held");
+    xbox_TouchFingerUp(2, rt2->x, rt2->y);
+    xbox_TouchGamepad(&g);
+    CHECK(g.bAnalogButtons[XBOX_BUTTON_RTRIGGER] == 0, "RT held after both lifts");
+    /* Two D-pads: their arms OR. */
+    {
+        const struct xbox_touch_item *d1 = LT(xbox_TouchLayout(), XBOX_TOUCH_DPAD), *d2 = ctl_it(dp2i);
+        xbox_TouchFingerDown(3, d1->x, d1->y - d1->r * 0.8f);
+        xbox_TouchFingerDown(4, d2->x + d2->r * 0.8f, d2->y);
+        xbox_TouchGamepad(&g);
+        CHECK(g.wButtons == (XBOX_GAMEPAD_DPAD_UP | XBOX_GAMEPAD_DPAD_RIGHT), "dpads OR: 0x%x",
+              g.wButtons);
+        xbox_TouchFingerUp(3, 0, 0);
+        xbox_TouchFingerUp(4, 0, 0);
+    }
+    /* Two copies of a stick: the finger down last drives it. */
+    ls1 = LT(xbox_TouchLayout(), XBOX_TOUCH_LEFT_STICK);
+    ls2 = ctl_it(ls2i);
+    xbox_TouchFingerDown(5, ls1->x, ls1->y);
+    xbox_TouchFingerMove(5, ls1->x + ls1->r, ls1->y);
+    xbox_TouchGamepad(&g);
+    CHECK(g.sThumbLX == 32767, "first copy drives: %d", g.sThumbLX);
+    xbox_TouchFingerDown(6, ls2->x, ls2->y);
+    xbox_TouchFingerMove(6, ls2->x - ls2->r, ls2->y);
+    xbox_TouchGamepad(&g);
+    CHECK(g.sThumbLX == -32767, "the last finger drives: %d", g.sThumbLX);
+    xbox_TouchFingerUp(6, 0, 0);
+    xbox_TouchGamepad(&g);
+    CHECK(g.sThumbLX == 32767, "back to the first finger: %d", g.sThumbLX);
+    xbox_TouchFingerUp(5, 0, 0);
+    xbox_TouchGamepad(&g);
+    CHECK(g.sThumbLX == 0, "let go");
+    /* A finger slides within its cluster, never into another cluster's. */
+    {
+        const struct xbox_touch_layout *l = xbox_TouchLayout();
+        const struct xbox_touch_item *a1 = NULL, *b2 = NULL, *a2 = NULL;
+        for (int i = 0; i < l->n; i++) {
+            if (l->it[i].in_cluster && l->it[i].ctl == 3 && l->it[i].input == XBOX_TOUCH_IN_A)
+                a1 = &l->it[i];
+            if (l->it[i].in_cluster && l->it[i].ctl == f2i && l->it[i].input == XBOX_TOUCH_IN_B)
+                b2 = &l->it[i];
+            if (l->it[i].in_cluster && l->it[i].ctl == f2i && l->it[i].input == XBOX_TOUCH_IN_A)
+                a2 = &l->it[i];
+        }
+        CHECK(a1 && b2 && a2, "clusters resolved");
+        if (a1 && b2 && a2) {
+            xbox_TouchFingerDown(7, a2->x, a2->y);
+            xbox_TouchFingerMove(7, b2->x, b2->y);
+            xbox_TouchGamepad(&g);
+            CHECK(g.bAnalogButtons[XBOX_BUTTON_B] == 255 && !g.bAnalogButtons[XBOX_BUTTON_A],
+                  "slide within the copy");
+            xbox_TouchFingerMove(7, a1->x, a1->y);
+            xbox_TouchGamepad(&g);
+            CHECK(g.bAnalogButtons[XBOX_BUTTON_B] == 255 && !g.bAnalogButtons[XBOX_BUTTON_A],
+                  "slid into another cluster");
+            xbox_TouchFingerUp(7, 0, 0);
+        }
+    }
+    xbox_TouchReset();
+}
+
+static void test_play_actions(void)
+{
+    struct xbox_touch_config c;
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    struct xbox_touch_snapshot s;
+    XBOX_GAMEPAD g;
+    int a1, a2, a3, a4;
+    on_config(&c);
+    a1 = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_ACTION, "cam.toggle", "Cam", 0.4f, 0.4f, &a);
+    a2 = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_ACTION, "cam.toggle", "Cam", 0.6f, 0.4f, &a);
+    a3 = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_ACTION, "shot.take", "Shot", 0.5f, 0.6f, &a);
+    /* No label: an action this run does not have. */
+    a4 = xbox_TouchLayoutAdd(&c.layout, XBOX_TOUCH_IN_ACTION, "gone.mod", NULL, 0.5f, 0.3f, &a);
+    shown_with(&c);
+    CHECK(!ctl_it(a4)->shown, "an unknown action shown");
+    xbox_TouchSnapshot(&s);
+    {
+        int words = 0;
+        for (int i = 0; i < s.n; i++)
+            if (s.it[i].input == XBOX_TOUCH_IN_ACTION)
+                words += !strcmp(s.it[i].label, "Cam") || !strcmp(s.it[i].label, "Shot");
+        CHECK(words == 3, "%d action words drawn", words);
+    }
+    s_act_log[0] = 0;
+    xbox_TouchFingerDown(1, ctl_it(a1)->x, ctl_it(a1)->y);
+    xbox_TouchFingerDown(2, ctl_it(a2)->x, ctl_it(a2)->y);
+    xbox_TouchGamepad(&g);
+    CHECK(!memcmp(&g, &(XBOX_GAMEPAD){ 0 }, sizeof g), "an action played into the pad");
+    xbox_TouchFingerUp(1, 0, 0);
+    CHECK(!strcmp(s_act_log, "+cam.toggle"), "two copies: %s", s_act_log);
+    xbox_TouchFingerUp(2, 0, 0);
+    CHECK(!strcmp(s_act_log, "+cam.toggle,-cam.toggle"), "release: %s", s_act_log);
+    s_act_log[0] = 0;
+    xbox_TouchFingerDown(3, ctl_it(a3)->x, ctl_it(a3)->y);
+    xbox_TouchFingerDown(4, ctl_it(a1)->x, ctl_it(a1)->y);
+    xbox_TouchReleaseAll();
+    CHECK(!strcmp(s_act_log, "+shot.take,+cam.toggle,-cam.toggle,-shot.take"), "release all: %s",
+          s_act_log);
+    xbox_TouchReset();
+}
+
+/* ── 10. the editor (D5, D6) ─────────────────────────────────────────── */
+
+static void ed_open(struct xbox_touch_editor *e, const struct xbox_touch_layout_def *work,
+                    float w, float h)
+{
+    struct xbox_touch_layout_def deflt;
+    struct xbox_touch_area a = { 0, 0, w, h, 1.0f };
+    memset(e, 0, sizeof *e);
+    xbox_TouchLayoutDefault(&deflt);
+    xbox_touch_edit_set_area(e, &a, 1);
+    xbox_touch_edit_begin(e, work, work, &deflt);
+}
+
+static void tap(struct xbox_touch_editor *e, float x, float y)
+{
+    xbox_touch_edit_down(e, 1, x, y);
+    xbox_touch_edit_up(e, 1, x, y);
+}
+
+static void tap_tool(struct xbox_touch_editor *e, int b)
+{
+    struct xbox_touch_rect r = xbox_touch_edit_tool(e, b);
+    tap(e, r.x, r.y);
+}
+
+static const struct xbox_touch_item *ed_item(const struct xbox_touch_editor *e, int ctl)
+{
+    return &e->lay.it[e->lay.ctl_item[ctl]];
+}
+
+static void cmd(struct xbox_touch_editor *e, int c, int input, int dx, int dy)
+{
+    struct xbox_touch_edit_cmdv v;
+    memset(&v, 0, sizeof v);
+    v.cmd = c;
+    v.input = input;
+    v.dx = dx;
+    v.dy = dy;
+    xbox_touch_edit_command(e, &v, NULL, NULL);
+}
+
+static void test_edit_hits(void)
+{
+    static struct xbox_touch_editor e;
+    struct xbox_touch_layout_def d;
+    struct xbox_touch_rect r, t0, t5;
+    float hx, hy;
+    int ls;
+    xbox_TouchLayoutDefault(&d);
+    ed_open(&e, &d, 1000, 500);
+    /* The toolbar: six in a row, centred, in the band covering the fewest
+     * controls (the default pad leaves the middle freest). */
+    t0 = xbox_touch_edit_tool(&e, 0);
+    t5 = xbox_touch_edit_tool(&e, XBOX_TOUCH_TB_COUNT - 1);
+    CHECK(fabsf((t0.x + t5.x) * 0.5f - 500) < 0.01f && t0.y == t5.y, "toolbar centred");
+    CHECK(e.band == 1, "toolbar band %d", e.band);
+    /* A control hit as a whole selects it; empty space clears. */
+    ls = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_LEFT_STICK);
+    tap(&e, ed_item(&e, ls)->x + 10, ed_item(&e, ls)->y - 10);
+    CHECK(e.sel == ls, "select the stick: %d", e.sel);
+    tap(&e, 500, 120);
+    CHECK(e.sel == -1, "empty space kept the selection");
+    /* The cluster is one control: a tap on its corner selects it. */
+    {
+        int f = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_FACE);
+        const struct xbox_touch_item *it = ed_item(&e, f);
+        tap(&e, it->x + it->r * 0.9f, it->y + it->r * 0.9f);
+        CHECK(e.sel == f, "cluster corner: %d", e.sel);
+    }
+    /* The handle at (+r, +r), moved inward at the right and bottom edge. */
+    e.sel = ls;
+    CHECK(xbox_touch_edit_handle(&e, &hx, &hy) && hx == ed_item(&e, ls)->x + ed_item(&e, ls)->r
+              && hy == ed_item(&e, ls)->y + ed_item(&e, ls)->r,
+          "handle corner");
+    {
+        int rt = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_RIGHT_THUMB);
+        const struct xbox_touch_item *it;
+        xbox_TouchLayoutMove(&e.work, rt, 1.0f, 1.0f, &e.area);
+        xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 501, 1.0f }, 1);
+        xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 500, 1.0f }, 1);
+        it = ed_item(&e, rt);
+        e.sel = rt;
+        xbox_touch_edit_handle(&e, &hx, &hy);
+        CHECK(hx == it->x - it->r && hy == it->y - it->r, "handle moved in at the corner (%g, %g)",
+              (double)hx, (double)hy);
+    }
+    /* The Remove pill above, or below at the top edge; none for the last
+     * menu. */
+    e.sel = ls;
+    CHECK(xbox_touch_edit_remove_pill(&e, &r) && r.y < ed_item(&e, ls)->y, "remove above");
+    e.sel = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_START);
+    CHECK(xbox_touch_edit_remove_pill(&e, &r) && r.y > ed_item(&e, e.sel)->y, "remove below at the top");
+    e.sel = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_MENU);
+    CHECK(!xbox_touch_edit_remove_pill(&e, &r), "a pill for the last menu");
+    /* Hit order: the toolbar over a control under it. */
+    e.sel = -1;
+    xbox_TouchLayoutMove(&e.work, ls, t0.x / 1000, t0.y / 500, &e.area);
+    xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 501, 1.0f }, 1);
+    xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 500, 1.0f }, 1);
+    e.band = 1;
+    t0 = xbox_touch_edit_tool(&e, XBOX_TOUCH_TB_GRID);
+    tap(&e, t0.x, t0.y);
+    CHECK(e.grid && e.sel == -1, "the toolbar under a control");
+}
+
+/* A small control is moved from its body, not resized: the handle sits
+ * r*sqrt(2) from the centre and its target is 44 pt across, so on a 24 or
+ * 44 pt control it would cover most of the body. Outside the drawn disc
+ * the handle still wins. */
+static void test_edit_small_handle(void)
+{
+    static struct xbox_touch_editor e;
+    static const float k_size[] = { 24.0f, 44.0f };
+    for (unsigned i = 0; i < sizeof k_size / sizeof k_size[0]; i++) {
+        struct xbox_touch_layout_def d;
+        const struct xbox_touch_item *it;
+        float hx, hy, x, y;
+        int k;
+        xbox_TouchLayoutDefault(&d);
+        k = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_BACK);
+        d.c[k].size = k_size[i];
+        ed_open(&e, &d, 1000, 500);
+        e.sel = k;
+        it = ed_item(&e, k);
+        CHECK(xbox_touch_edit_handle(&e, &hx, &hy), "%g pt: no handle", (double)k_size[i]);
+        /* Toward the handle, 0.85 r out: inside both the body and the
+         * handle's target. */
+        x = it->x + (hx - it->x) * 0.6f;
+        y = it->y + (hy - it->y) * 0.6f;
+        CHECK(hypotf(x - hx, y - hy) <= XBOX_TOUCH_EDIT_HANDLE_HIT, "%g pt: not under the handle",
+              (double)k_size[i]);
+        xbox_touch_edit_down(&e, 1, x, y);
+        xbox_touch_edit_move(&e, 1, x + 60, y + 30);
+        xbox_touch_edit_up(&e, 1, x + 60, y + 30);
+        CHECK(e.work.c[k].size == k_size[i] && e.work.c[k].x != d.c[k].x,
+              "%g pt body: size %g, x %g", (double)k_size[i], (double)e.work.c[k].size,
+              (double)e.work.c[k].x);
+        /* On the handle itself, outside the disc: a resize. */
+        it = ed_item(&e, k);
+        e.sel = k;
+        xbox_touch_edit_handle(&e, &hx, &hy);
+        xbox_touch_edit_down(&e, 1, hx, hy);
+        xbox_touch_edit_move(&e, 1, it->x + 40, it->y + 40);
+        xbox_touch_edit_up(&e, 1, it->x + 40, it->y + 40);
+        CHECK(e.work.c[k].size == 80, "%g pt handle: size %g", (double)k_size[i],
+              (double)e.work.c[k].size);
+    }
+}
+
+static void test_edit_gestures(void)
+{
+    static struct xbox_touch_editor e;
+    struct xbox_touch_layout_def d;
+    const struct xbox_touch_item *it;
+    float hx, hy, x0, y0;
+    int ls, st;
+    xbox_TouchLayoutDefault(&d);
+    ed_open(&e, &d, 1000, 500);
+    ls = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_LEFT_STICK);
+    st = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_START);
+    it = ed_item(&e, ls);
+    x0 = it->x;
+    y0 = it->y;
+    /* Under 6 pt is a select, not a move. */
+    xbox_touch_edit_down(&e, 1, x0, y0);
+    xbox_touch_edit_move(&e, 1, x0 + 5, y0);
+    CHECK(e.work.c[ls].x == d.c[ls].x && e.sel == ls, "moved under the threshold");
+    xbox_touch_edit_move(&e, 1, x0 + 100, y0 + 50);
+    xbox_touch_edit_up(&e, 1, x0 + 100, y0 + 50);
+    CHECK(fabsf(e.work.c[ls].x - xbox_TouchQuantPos((x0 + 100) / 1000)) < 1e-6f
+              && fabsf(e.work.c[ls].y - xbox_TouchQuantPos((y0 + 50) / 500)) < 1e-6f,
+          "drag: (%g, %g)", (double)e.work.c[ls].x, (double)e.work.c[ls].y);
+    CHECK(xbox_touch_edit_unsaved(&e), "a drag left it saved");
+    /* The grid snaps to 1/40. */
+    tap_tool(&e, XBOX_TOUCH_TB_GRID);
+    CHECK(e.grid, "grid on");
+    it = ed_item(&e, ls);
+    xbox_touch_edit_down(&e, 1, it->x, it->y);
+    xbox_touch_edit_move(&e, 1, it->x + 33, it->y + 7);
+    xbox_touch_edit_up(&e, 1, it->x + 33, it->y + 7);
+    CHECK(fmodf(e.work.c[ls].x * 40.0f + 0.001f, 1.0f) < 0.01f
+              && fmodf(e.work.c[ls].y * 40.0f + 0.001f, 1.0f) < 0.01f,
+          "snapped (%g, %g)", (double)e.work.c[ls].x, (double)e.work.c[ls].y);
+    /* The handle: size = 2 max(|dx|, |dy|), 8 pt steps with the grid. */
+    e.sel = ls;
+    xbox_touch_edit_handle(&e, &hx, &hy);
+    it = ed_item(&e, ls);
+    xbox_touch_edit_down(&e, 1, hx, hy);
+    xbox_touch_edit_move(&e, 1, it->x + 61, it->y + 20);
+    xbox_touch_edit_up(&e, 1, it->x + 61, it->y + 20);
+    CHECK(e.work.c[ls].size == 120, "handle with grid: %g", (double)e.work.c[ls].size);
+    tap_tool(&e, XBOX_TOUCH_TB_GRID);
+    xbox_touch_edit_handle(&e, &hx, &hy);
+    it = ed_item(&e, ls);
+    xbox_touch_edit_down(&e, 1, hx, hy);
+    xbox_touch_edit_move(&e, 1, it->x + 10, it->y + 71);
+    xbox_touch_edit_up(&e, 1, it->x + 10, it->y + 71);
+    CHECK(e.work.c[ls].size == 142, "handle: %g", (double)e.work.c[ls].size);
+    /* Pinch: a second finger on a held control; the move stops. */
+    it = ed_item(&e, ls);
+    x0 = it->x;
+    xbox_touch_edit_down(&e, 1, it->x - 20, it->y);
+    xbox_touch_edit_down(&e, 2, it->x + 20, it->y);
+    xbox_touch_edit_move(&e, 2, it->x + 60, it->y);    /* 40 -> 80 apart */
+    /* 142 doubled, held to 0.45 of the 500 pt side. */
+    CHECK(e.work.c[ls].size == 225 && ed_item(&e, ls)->x == x0, "pinch x2: %g",
+          (double)e.work.c[ls].size);
+    xbox_touch_edit_up(&e, 1, 0, 0);
+    xbox_touch_edit_move(&e, 2, 900, 400);
+    CHECK(e.work.c[ls].size == 225 && ed_item(&e, ls)->x == x0, "the other finger moved it");
+    xbox_touch_edit_up(&e, 2, 900, 400);
+    /* A third finger is ignored. */
+    it = ed_item(&e, st);
+    xbox_touch_edit_down(&e, 1, it->x, it->y);
+    xbox_touch_edit_down(&e, 2, 10, 490);
+    xbox_touch_edit_down(&e, 3, 990, 490);
+    CHECK(e.nf == 2, "%d fingers", e.nf);
+    xbox_touch_edit_up(&e, 3, 0, 0);
+    xbox_touch_edit_up(&e, 2, 0, 0);
+    xbox_touch_edit_up(&e, 1, 0, 0);
+    /* The wheel: over a control, which it selects, 4 pt a step. */
+    it = ed_item(&e, st);
+    xbox_touch_edit_wheel(&e, it->x, it->y, 2);
+    CHECK(e.sel == st && e.work.c[st].size == 56, "wheel: %g", (double)e.work.c[st].size);
+    xbox_touch_edit_wheel(&e, it->x, it->y, -20);
+    CHECK(e.work.c[st].size == 24, "wheel to the minimum: %g", (double)e.work.c[st].size);
+    /* A rotation mid-drag ends the gesture; the work follows in 0..1. */
+    it = ed_item(&e, st);
+    xbox_touch_edit_down(&e, 1, it->x, it->y);
+    xbox_touch_edit_move(&e, 1, it->x + 50, it->y + 50);
+    x0 = e.work.c[st].x;
+    xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 500, 1000, 1.0f }, 1);
+    xbox_touch_edit_move(&e, 1, 0, 0);
+    CHECK(e.nf == 0 && e.work.c[st].x == x0, "a drag outlived the rotation");
+    xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 500, 1.0f }, 1);
+    /* The background (cancel_gesture) keeps the work. */
+    it = ed_item(&e, st);
+    xbox_touch_edit_down(&e, 1, it->x, it->y);
+    xbox_touch_edit_move(&e, 1, it->x + 50, it->y);
+    xbox_touch_edit_cancel_gesture(&e);
+    CHECK(e.nf == 0 && e.work.c[st].x != x0, "the background lost the work");
+    /* Remove: the pill, then the command; never the last menu. */
+    e.sel = st;
+    {
+        struct xbox_touch_rect r;
+        int n = e.work.n;
+        xbox_touch_edit_remove_pill(&e, &r);
+        tap(&e, r.x, r.y + 20);   /* inside its 44 pt hit height */
+        CHECK(e.work.n == n - 1 && e.sel == -1 && xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_START) < 0,
+              "remove pill");
+        e.sel = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_MENU);
+        cmd(&e, XBOX_TOUCH_EC_REMOVE, 0, 0, 0);
+        CHECK(e.work.n == n - 1, "the last menu removed");
+    }
+}
+
+static void test_edit_results(void)
+{
+    static struct xbox_touch_editor e;
+    struct xbox_touch_layout_def d, out, other;
+    int ls;
+    xbox_TouchLayoutDefault(&d);
+    ls = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_LEFT_STICK);
+    /* Done and Cancel with no change: CLOSE. */
+    ed_open(&e, &d, 1000, 500);
+    tap_tool(&e, XBOX_TOUCH_TB_DONE);
+    CHECK(xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_CLOSE, "Done unchanged");
+    tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+    CHECK(xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_CLOSE, "Cancel unchanged");
+    /* Done with a change: SAVE with the work. */
+    cmd(&e, XBOX_TOUCH_EC_RESUME, 0, 0, 0);
+    e.sel = ls;
+    cmd(&e, XBOX_TOUCH_EC_NUDGE, 0, 1, 0);
+    CHECK(fabsf(e.work.c[ls].x - (d.c[ls].x + 0.005f)) < 1e-6f, "nudge 1/200");
+    tap_tool(&e, XBOX_TOUCH_TB_DONE);
+    CHECK(xbox_touch_edit_take(&e, &out) == XBOX_TOUCH_ER_SAVE && xbox_TouchLayoutEqual(&out, &e.work),
+          "Done changed");
+    cmd(&e, XBOX_TOUCH_EC_REBASE, 0, 0, 0);
+    CHECK(!xbox_touch_edit_unsaved(&e), "rebase");
+    /* While a result waits, the toolbar ignores presses. */
+    e.sel = ls;
+    cmd(&e, XBOX_TOUCH_EC_NUDGE, 0, 0, 1);
+    tap_tool(&e, XBOX_TOUCH_TB_DONE);
+    tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+    CHECK(e.state == XBOX_TOUCH_EDIT_EDIT && xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_SAVE,
+          "a press over a waiting result");
+    e.busy = 1;
+    tap_tool(&e, XBOX_TOUCH_TB_DONE);
+    CHECK(xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_NONE, "a press over a full slot");
+    e.busy = 0;
+    /* Cancel with a change: CONFIRM; Keep editing, then Discard. */
+    tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+    CHECK(e.state == XBOX_TOUCH_EDIT_CONFIRM, "Cancel changed: state %d", e.state);
+    {
+        struct xbox_touch_rect k = xbox_touch_edit_confirm(&e, XBOX_TOUCH_CB_KEEP);
+        struct xbox_touch_rect dd = xbox_touch_edit_confirm(&e, XBOX_TOUCH_CB_DISCARD);
+        struct xbox_touch_rect t = xbox_touch_edit_tool(&e, XBOX_TOUCH_TB_DONE);
+        tap(&e, t.x, t.y);
+        CHECK(e.state == XBOX_TOUCH_EDIT_CONFIRM && xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_NONE,
+              "the toolbar under the bar");
+        tap(&e, k.x, k.y);
+        CHECK(e.state == XBOX_TOUCH_EDIT_EDIT && xbox_touch_edit_unsaved(&e), "Keep editing");
+        tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+        tap(&e, dd.x, dd.y);
+        CHECK(xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_CLOSE, "Discard");
+        /* The keys: Esc keeps editing in the bar, Enter discards. */
+        tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+        cmd(&e, XBOX_TOUCH_EC_CANCEL, 0, 0, 0);
+        CHECK(e.state == XBOX_TOUCH_EDIT_EDIT, "Esc in the bar");
+        cmd(&e, XBOX_TOUCH_EC_CANCEL, 0, 0, 0);
+        cmd(&e, XBOX_TOUCH_EC_DONE, 0, 0, 0);
+        CHECK(xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_CLOSE, "Enter in the bar");
+    }
+    /* Reset, then Cancel brings the loaded one back. */
+    other = d;
+    xbox_TouchLayoutRemove(&other, 0);
+    ed_open(&e, &other, 1000, 500);
+    tap_tool(&e, XBOX_TOUCH_TB_RESET);
+    CHECK(xbox_TouchLayoutEqual(&e.work, &d) && xbox_touch_edit_unsaved(&e), "Reset to the default");
+    tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+    CHECK(e.state == XBOX_TOUCH_EDIT_CONFIRM, "Cancel after Reset asks");
+    /* Add and Layouts go AWAY, and come back. */
+    ed_open(&e, &d, 1000, 500);
+    tap_tool(&e, XBOX_TOUCH_TB_ADD);
+    CHECK(e.state == XBOX_TOUCH_EDIT_AWAY && xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_ADD, "Add");
+    {
+        struct xbox_touch_edit_cmdv v;
+        memset(&v, 0, sizeof v);
+        v.cmd = XBOX_TOUCH_EC_ADD;
+        v.input = XBOX_TOUCH_IN_ACTION;
+        snprintf(v.action, sizeof v.action, "overlay.stats");
+        snprintf(v.label, sizeof v.label, "Stats");
+        xbox_touch_edit_command(&e, &v, NULL, NULL);
+        CHECK(e.state == XBOX_TOUCH_EDIT_EDIT && e.work.n == 15 && e.sel == 14
+                  && !strcmp(e.work.c[14].action, "overlay.stats"),
+              "ADD came back with it");
+        /* Placed where it covers nothing (the centre is free here). */
+        CHECK(e.work.c[14].x == 0.5f && e.work.c[14].y == 0.5f, "ADD at (%g, %g)",
+              (double)e.work.c[14].x, (double)e.work.c[14].y);
+        xbox_touch_edit_command(&e, &v, NULL, NULL);
+        CHECK(!xbox_touch_edit_overlapped(&e, 15), "a second ADD on the first");
+    }
+    tap_tool(&e, XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(e.state == XBOX_TOUCH_EDIT_AWAY && xbox_touch_edit_take(&e, &out) == XBOX_TOUCH_ER_LAYOUTS
+              && xbox_TouchLayoutEqual(&out, &e.work),
+          "Layouts");
+    cmd(&e, XBOX_TOUCH_EC_RESUME, 0, 0, 0);
+    CHECK(e.state == XBOX_TOUCH_EDIT_EDIT, "RESUME");
+    tap_tool(&e, XBOX_TOUCH_TB_LAYOUTS);
+    xbox_touch_edit_take(&e, NULL);
+    {
+        struct xbox_touch_edit_cmdv v;
+        memset(&v, 0, sizeof v);
+        v.cmd = XBOX_TOUCH_EC_REPLACE;
+        e.sel = 2;
+        xbox_touch_edit_command(&e, &v, &other, &other);
+        CHECK(e.state == XBOX_TOUCH_EDIT_EDIT && e.sel == -1 && xbox_TouchLayoutEqual(&e.work, &other)
+                  && !xbox_touch_edit_unsaved(&e),
+              "REPLACE");
+    }
+    /* A full layout: ADD answers FULL and stays editing. */
+    while (e.work.n < XBOX_TOUCH_CTL_MAX)
+        cmd(&e, XBOX_TOUCH_EC_ADD, XBOX_TOUCH_IN_BACK, 0, 0);
+    xbox_touch_edit_take(&e, NULL);
+    cmd(&e, XBOX_TOUCH_EC_ADD, XBOX_TOUCH_IN_BACK, 0, 0);
+    CHECK(e.state == XBOX_TOUCH_EDIT_EDIT && xbox_touch_edit_take(&e, NULL) == XBOX_TOUCH_ER_FULL,
+          "full");
+    cmd(&e, XBOX_TOUCH_EC_END, 0, 0, 0);
+    CHECK(e.state == XBOX_TOUCH_EDIT_IDLE, "END");
+}
+
+static void test_edit_draw(void)
+{
+    static struct xbox_touch_editor e;
+    struct xbox_touch_layout_def d;
+    struct xbox_touch_snapshot s;
+    int ls;
+    xbox_TouchLayoutDefault(&d);
+    ed_open(&e, &d, 1000, 500);
+    memset(&s, 0, sizeof s);
+    xbox_touch_edit_draw(&e, &s);
+    CHECK(s.edit && s.n == 17 && s.nc == XBOX_TOUCH_TB_COUNT, "no selection: %d items, %d chrome",
+          s.n, s.nc);
+    ls = xbox_TouchLayoutFind(&e.work, XBOX_TOUCH_IN_LEFT_STICK);
+    e.sel = ls;
+    xbox_TouchLayoutMove(&e.work, ls, d.c[2].x, d.c[2].y, &e.area);   /* onto the D-pad */
+    xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 499, 1.0f }, 1);
+    xbox_touch_edit_set_area(&e, &(struct xbox_touch_area){ 0, 0, 1000, 500, 1.0f }, 1);
+    tap_tool(&e, XBOX_TOUCH_TB_GRID);
+    memset(&s, 0, sizeof s);
+    xbox_touch_edit_draw(&e, &s);
+    CHECK(s.it[0].mark == 3 && s.it[2].mark == 2 && s.it[1].mark == 0, "marks %d %d %d",
+          s.it[0].mark, s.it[1].mark, s.it[2].mark);
+    /* The grid, the handle, Remove and the readout, then the toolbar. */
+    CHECK(s.nc == 4 + XBOX_TOUCH_TB_COUNT && s.c[0].kind == XBOX_TOUCH_CH_GRID
+              && s.c[1].kind == XBOX_TOUCH_CH_HANDLE && s.c[2].kind == XBOX_TOUCH_CH_TOOL
+              && !strcmp(s.c[2].text, "Remove") && s.c[3].kind == XBOX_TOUCH_CH_TEXT
+              && !strcmp(s.c[3].text, "Left stick \xC2\xB7 150 pt") && s.c[4 + 5].on,
+          "chrome: %d, readout '%s'", s.nc, s.c[3].text);
+    e.area.scale = 1.25f;
+    memset(&s, 0, sizeof s);
+    xbox_touch_edit_draw(&e, &s);
+    CHECK(!strcmp(s.c[3].text, "Left stick \xC2\xB7 150 pt \xC3\x97" "1.25"), "scaled readout '%s'",
+          s.c[3].text);
+    e.area.scale = 1.0f;
+    tap_tool(&e, XBOX_TOUCH_TB_CANCEL);
+    memset(&s, 0, sizeof s);
+    xbox_touch_edit_draw(&e, &s);
+    CHECK(s.c[s.nc - 3].kind == XBOX_TOUCH_CH_PANEL && !strcmp(s.c[s.nc - 1].text, "Keep editing"),
+          "the confirm bar last");
+    e.state = XBOX_TOUCH_EDIT_AWAY;
+    memset(&s, 0, sizeof s);
+    xbox_touch_edit_draw(&e, &s);
+    CHECK(!s.edit && !s.n && !s.nc, "AWAY drew");
+}
+
+/* The vis machine with EDIT, and the editor on the live model. */
+static void test_edit_vis(void)
+{
+    struct xbox_touch_machine m;
+    struct xbox_touch_inputs in = inputs();
+    memset(&m, 0, sizeof m);
+    in.kbd = 1;
+    xbox_touch_vis_step(&m, &in, 5000);
+    CHECK(m.state == XBOX_TOUCH_VIS_SHOWN, "shown");
+    in.edit = 1;
+    CHECK(xbox_touch_vis_step(&m, &in, 5001) == XBOX_TOUCH_VIS_EDIT, "edit");
+    in.pads = 1;
+    in.key_down = 1;
+    CHECK(xbox_touch_vis_step(&m, &in, 5002) == XBOX_TOUCH_VIS_EDIT, "a pad and a key left EDIT");
+    in.menu_open = 1;
+    CHECK(xbox_touch_vis_step(&m, &in, 5003) == XBOX_TOUCH_VIS_EDIT, "the menu left EDIT");
+    in.menu_open = 0;
+    in.edit = 0;
+    in.key_down = 0;
+    CHECK(xbox_touch_vis_step(&m, &in, 5004) == XBOX_TOUCH_VIS_HIDDEN_PAD, "end to hidden_pad");
+    in.pads = 0;
+    in.edit = 1;
+    xbox_touch_vis_step(&m, &in, 5005);
+    in.edit = 0;
+    CHECK(xbox_touch_vis_step(&m, &in, 5006) == XBOX_TOUCH_VIS_SHOWN, "end to shown");
+    in.enabled = 0;
+    in.edit = 1;
+    CHECK(xbox_touch_vis_step(&m, &in, 5007) == XBOX_TOUCH_VIS_OFF, "edit while off");
+
+    /* The live model: begin through the glue, fingers to the editor, the
+     * neutral pad, the menu's pointer while AWAY. */
+    {
+        struct xbox_touch_layout_def d;
+        struct xbox_touch_snapshot s;
+        struct xbox_touch_inputs li = inputs();
+        const struct xbox_touch_item *a;
+        XBOX_GAMEPAD g;
+        InputRaw raw;
+        DWORD pkt;
+        int ls;
+        shown();
+        a = item(XBOX_TOUCH_A);
+        xbox_TouchFingerDown(9, a->x, a->y);
+        xbox_TouchRead(&raw, &pkt);
+        CHECK(xbox_TouchLive(0), "live before the edit");
+        xbox_TouchLayoutDefault(&d);
+        CHECK(xbox_TouchEditBegin(&d, &d, &d) == 0, "begin");
+        CHECK(xbox_TouchEditBegin(&d, &d, &d) < 0, "a second begin");
+        CHECK(xbox_TouchStep(&li, 6000) == XBOX_TOUCH_VIS_EDIT && !xbox_TouchLive(0), "EDIT, not live");
+        xbox_TouchGamepad(&g);
+        CHECK(g.bAnalogButtons[XBOX_BUTTON_A] == 0, "A held into the editor");
+        xbox_TouchSnapshot(&s);
+        CHECK(s.shown && s.edit && s.nc == XBOX_TOUCH_TB_COUNT, "edit snapshot");
+        ls = xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_LEFT_STICK);
+        a = item(XBOX_TOUCH_LEFT_STICK);
+        xbox_TouchFingerDown(1, a->x, a->y);
+        xbox_TouchFingerMove(1, a->x + 40, a->y);
+        xbox_TouchFingerUp(1, a->x + 40, a->y);
+        CHECK(xbox_TouchEditor()->work.c[ls].x != d.c[ls].x, "a finger did not edit");
+        xbox_TouchGamepad(&g);
+        CHECK(g.sThumbLX == 0, "the editor's finger played the stick");
+        CHECK(xbox_TouchWheel(a->x + 40, a->y, 1) && xbox_TouchEditor()->work.c[ls].size == 154,
+              "wheel");
+        /* Layouts: AWAY, and the menu's pointer while it is open. */
+        {
+            struct xbox_touch_rect r = xbox_touch_edit_tool(xbox_TouchEditor(), XBOX_TOUCH_TB_LAYOUTS);
+            struct xbox_touch_layout_def got;
+            xbox_TouchFingerDown(2, r.x, r.y);
+            xbox_TouchFingerUp(2, r.x, r.y);
+            xbox_TouchStep(&li, 6001);
+            CHECK(xbox_TouchEditResult(&got) == XBOX_TOUCH_ER_LAYOUTS && got.c[ls].size == 154,
+                  "Layouts through the slot");
+            CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_AWAY, "state %d", xbox_TouchEditState());
+            li.menu_open = 1;
+            xbox_TouchStep(&li, 6002);
+            xbox_TouchSnapshot(&s);
+            CHECK(xbox_TouchMenuPointer() && !s.shown, "AWAY: the menu's pointer, nothing drawn");
+            li.menu_open = 0;
+        }
+        {
+            struct xbox_touch_edit_cmdv c;
+            memset(&c, 0, sizeof c);
+            c.cmd = XBOX_TOUCH_EC_RESUME;
+            xbox_TouchEditCommand(&c);
+            c.cmd = XBOX_TOUCH_EC_END;
+            xbox_TouchEditCommand(&c);
+        }
+        CHECK(xbox_TouchStep(&li, 6003) == XBOX_TOUCH_VIS_SHOWN && xbox_TouchLive(0), "back to shown");
+        CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_IDLE, "IDLE after END");
+        (void)pkt;
+    }
+    xbox_TouchReset();
+}
+
+/* The ring and the slots under two threads: a menu thread sends nudges
+ * numbered in dx and takes LAYOUTS results; the window thread syncs and
+ * taps Layouts with a numbered size each time it is editing again. No
+ * command is lost or reordered, and results come in order. */
+#define STRESS_RESULTS 300
+#define STRESS_NUDGES 20000
+static int s_obs_next, s_obs_bad;
+static void observe(const struct xbox_touch_edit_cmdv *c)
+{
+    if (!c || c->cmd != XBOX_TOUCH_EC_NUDGE)
+        return;
+    if (c->dx != s_obs_next)
+        s_obs_bad++;
+    s_obs_next = c->dx + 1;
+}
+
+static int s_stress_done;
+static int s_stress_bad_res, s_stress_res;
+
+#ifdef _WIN32
+static DWORD WINAPI stress_menu(LPVOID arg)
+#else
+static void *stress_menu(void *arg)
+#endif
+{
+    int sent = 0, expect = 0;
+    unsigned long spins = 0;
+    (void)arg;
+    while ((sent < STRESS_NUDGES || s_stress_res < STRESS_RESULTS) && spins++ < 400000000ul) {
+        struct xbox_touch_layout_def got;
+        int r;
+        if (sent < STRESS_NUDGES) {
+            struct xbox_touch_edit_cmdv c;
+            memset(&c, 0, sizeof c);
+            c.cmd = XBOX_TOUCH_EC_NUDGE;
+            c.dx = sent;
+            if (xbox_TouchEditCommand(&c) == 0)
+                sent++;
+        }
+        r = xbox_TouchEditResult(&got);
+        if (r == XBOX_TOUCH_ER_LAYOUTS) {
+            struct xbox_touch_edit_cmdv c;
+            if ((int)got.c[0].size != 24 + expect % 300)
+                s_stress_bad_res++;
+            expect++;
+            s_stress_res++;
+            memset(&c, 0, sizeof c);
+            c.cmd = XBOX_TOUCH_EC_RESUME;
+            while (xbox_TouchEditCommand(&c) < 0)
+                ;
+        } else if (r != XBOX_TOUCH_ER_NONE) {
+            s_stress_bad_res++;
+        }
+    }
+    __atomic_store_n(&s_stress_done, 1, __ATOMIC_RELEASE);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+/* The menu's Begin landing inside a Sync that read the request sequence
+ * before it: the Sync must not store its IDLE over the begin, or the menu
+ * ends an edit the next Sync starts anyway, with no one taking its
+ * results. The observe hook runs between that read and the state store. */
+static int s_race_begin;
+
+static void race_observe(const struct xbox_touch_edit_cmdv *c)
+{
+    struct xbox_touch_layout_def d;
+    (void)c;
+    if (!s_race_begin)
+        return;
+    s_race_begin = 0;
+    xbox_TouchLayoutDefault(&d);
+    CHECK(xbox_TouchEditBegin(&d, &d, &d) == 0, "the racing begin was refused");
+}
+
+static void test_edit_begin_race(void)
+{
+    struct xbox_touch_layout_def d;
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    struct xbox_touch_edit_cmdv c;
+    xbox_TouchEditReset();
+    xbox_TouchLayoutDefault(&d);
+    CHECK(xbox_TouchEditBegin(&d, &d, &d) == 0, "begin");
+    xbox_TouchEditSync(&a, 1);
+    memset(&c, 0, sizeof c);
+    c.cmd = XBOX_TOUCH_EC_END;
+    xbox_TouchEditCommand(&c);
+    xbox_TouchEditSync(&a, 1);
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_IDLE, "IDLE after END");
+    xbox_TouchEditObserveForTest(race_observe);
+    s_race_begin = 1;
+    c.cmd = XBOX_TOUCH_EC_RESUME;     /* nothing while IDLE: only the hook runs */
+    xbox_TouchEditCommand(&c);
+    xbox_TouchEditSync(&a, 1);
+    xbox_TouchEditObserveForTest(NULL);
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_EDIT, "the begin read as ended: state %d",
+          xbox_TouchEditState());
+    xbox_TouchEditSync(&a, 1);
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_EDIT
+              && xbox_TouchEditor()->state == XBOX_TOUCH_EDIT_EDIT,
+          "the begin was not taken: state %d", xbox_TouchEditState());
+    xbox_TouchEditReset();
+}
+
+/* The Begin landing after Sync's last request check, before its state
+ * store: that Sync stores IDLE over the begin's EDIT. The next Sync takes
+ * the begin, and a menu poll during its ring drain (taken == seq by then)
+ * must read EDIT, not the stale IDLE, or the menu closes an edit whose
+ * editor keeps every finger. The hook gets NULL in that gap. */
+static int s_late_begin, s_late_seen = -1;
+
+static void late_observe(const struct xbox_touch_edit_cmdv *c)
+{
+    struct xbox_touch_layout_def d;
+    if (!c) {
+        if (!s_late_begin)
+            return;
+        s_late_begin = 0;
+        xbox_TouchLayoutDefault(&d);
+        CHECK(xbox_TouchEditBegin(&d, &d, &d) == 0, "the late begin was refused");
+        return;
+    }
+    s_late_seen = xbox_TouchEditState();
+}
+
+static void test_edit_begin_late(void)
+{
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    struct xbox_touch_edit_cmdv c;
+    xbox_TouchEditReset();
+    xbox_TouchEditObserveForTest(late_observe);
+    s_late_begin = 1;
+    s_late_seen = -1;
+    xbox_TouchEditSync(&a, 1);     /* IDLE: the begin lands before its store */
+    CHECK(s_late_begin == 0, "the gap hook never ran");
+    memset(&c, 0, sizeof c);
+    c.cmd = XBOX_TOUCH_EC_RESUME;  /* EDIT stays EDIT: only the hook runs */
+    xbox_TouchEditCommand(&c);
+    xbox_TouchEditSync(&a, 1);
+    xbox_TouchEditObserveForTest(NULL);
+    CHECK(s_late_seen == XBOX_TOUCH_EDIT_EDIT, "a poll during the take read %d", s_late_seen);
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_EDIT
+              && xbox_TouchEditor()->state == XBOX_TOUCH_EDIT_EDIT,
+          "the late begin was not taken: state %d", xbox_TouchEditState());
+    xbox_TouchEditReset();
+}
+
+/* A Replace refused for a full ring leaves no sequence behind: once the
+ * window drains the ring, the next Replace goes through. */
+static void test_edit_replace_full(void)
+{
+    struct xbox_touch_layout_def d, w;
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    struct xbox_touch_edit_cmdv c;
+    int pushed = 0;
+    xbox_TouchEditReset();
+    xbox_TouchLayoutDefault(&d);
+    xbox_TouchEditBegin(&d, &d, &d);
+    xbox_TouchEditSync(&a, 1);
+    memset(&c, 0, sizeof c);
+    c.cmd = XBOX_TOUCH_EC_RESUME;
+    while (xbox_TouchEditCommand(&c) == 0 && pushed < 100)
+        pushed++;
+    w = d;
+    w.c[0].size = 100;
+    CHECK(xbox_TouchEditReplace(&w, &w) < 0, "a Replace into a full ring (%d)", pushed);
+    xbox_TouchEditSync(&a, 1);
+    CHECK(xbox_TouchEditReplace(&w, &w) == 0, "busy for good after a full ring");
+    xbox_TouchEditSync(&a, 1);
+    CHECK(xbox_TouchEditor()->work.c[0].size == 100, "the Replace did not run: %g",
+          (double)xbox_TouchEditor()->work.c[0].size);
+    xbox_TouchEditReset();
+}
+
+static void test_edit_threads(void)
+{
+    struct xbox_touch_layout_def d;
+    struct xbox_touch_area a = { 0, 0, 1000, 500, 1.0f };
+    int k = 0;
+    unsigned long loops = 0;
+#ifdef _WIN32
+    HANDLE th;
+#else
+    pthread_t th;
+#endif
+    xbox_TouchEditReset();
+    xbox_TouchEditObserveForTest(observe);
+    s_obs_next = s_obs_bad = 0;
+    xbox_TouchLayoutDefault(&d);
+    xbox_TouchEditBegin(&d, &d, &d);
+    xbox_TouchEditSync(&a, 1);
+#ifdef _WIN32
+    th = CreateThread(NULL, 0, stress_menu, NULL, 0, NULL);
+#else
+    pthread_create(&th, NULL, stress_menu, NULL);
+#endif
+    while (!__atomic_load_n(&s_stress_done, __ATOMIC_ACQUIRE) && loops++ < 400000000ul) {
+        struct xbox_touch_editor *e = xbox_TouchEditor();
+        xbox_TouchEditSync(&a, 1);
+        if (e->state == XBOX_TOUCH_EDIT_EDIT && !e->busy && e->result == XBOX_TOUCH_ER_NONE
+            && k < STRESS_RESULTS) {
+            struct xbox_touch_rect r = xbox_touch_edit_tool(e, XBOX_TOUCH_TB_LAYOUTS);
+            e->work.c[0].size = (float)(24 + k % 300);
+            k++;
+            xbox_touch_edit_down(e, 1, r.x, r.y);
+            xbox_touch_edit_up(e, 1, r.x, r.y);
+        }
+    }
+#ifdef _WIN32
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+#else
+    pthread_join(th, NULL);
+#endif
+    xbox_TouchEditSync(&a, 1);
+    CHECK(s_stress_done, "the stress timed out");
+    CHECK(s_obs_next == STRESS_NUDGES && !s_obs_bad, "commands: %d applied, %d out of order",
+          s_obs_next, s_obs_bad);
+    CHECK(s_stress_res == STRESS_RESULTS && !s_stress_bad_res, "results: %d taken, %d bad",
+          s_stress_res, s_stress_bad_res);
+    xbox_TouchEditObserveForTest(NULL);
+    xbox_TouchEditReset();
+}
+
 int main(void)
 {
     test_layout_defaults();
@@ -1054,6 +2214,24 @@ int main(void)
     test_hidden();
     test_wide_window();
     test_hint();
+    test_list_builtin();
+    test_list_legacy();
+    test_list_ops();
+    test_list_clamps();
+    test_list_quant();
+    test_list_orient();
+    test_play_copies();
+    test_play_actions();
+    test_edit_hits();
+    test_edit_gestures();
+    test_edit_results();
+    test_edit_draw();
+    test_edit_vis();
+    test_edit_small_handle();
+    test_edit_begin_race();
+    test_edit_begin_late();
+    test_edit_replace_full();
+    test_edit_threads();
     printf("input_touch: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

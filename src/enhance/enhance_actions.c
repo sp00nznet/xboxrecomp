@@ -145,6 +145,7 @@ struct action {
     int  live;              /* 0: a dropped mod's slot, never reused (ids stay) */
     int  pressed;           /* atomic: fires not yet taken */
     uint32_t down;          /* atomic: bit per binding held past its hold */
+    int  touch_down;        /* atomic: touch buttons for it held now (touch-layout-editor D7) */
     /* The menu's Controls page: bindings set live, over the files and the
      * defaults until Save writes them (enhance_action_set_bindings). */
     char ovr[ENHANCE_ACTION_BINDS][TEXT_MAX];
@@ -304,16 +305,17 @@ void enhance_actions_request_menu(const char *via)
 #endif
 }
 
-static void toolkit_fire(const struct binding *b)
+/* The toolkit's own run of a fire: b is the binding that fired, NULL for
+ * a touch button (no chord to hold back). */
+static void toolkit_fire_id(int action, const struct binding *b)
 {
 #ifdef XBOXRECOMP_ENHANCE
-    int action = b->action;
     for (int i = 0; i < 3; i++) {
         if (action != s_padrec_act[i])
             continue;
         /* A chord's buttons are the game's again only once let go: a
          * record that starts on guide+x must not record the x. */
-        if (b->kind != B_KEY && b->port < PORTS)
+        if (b && b->kind != B_KEY && b->port < PORTS)
             mask_locked(b->port, b->bits);
         if (__atomic_load_n(&s_menu_hook, __ATOMIC_ACQUIRE))
             __atomic_or_fetch(&s_padrec_req, 1 << i, __ATOMIC_ACQ_REL);
@@ -326,8 +328,14 @@ static void toolkit_fire(const struct binding *b)
     else if (action == s_menu_act)
         enhance_actions_request_menu(NULL);
 #else
+    (void)action;
     (void)b;
 #endif
+}
+
+static void toolkit_fire(const struct binding *b)
+{
+    toolkit_fire_id(b->action, b);
 }
 
 static void fire_log(const struct binding *b, uint64_t now)
@@ -716,6 +724,36 @@ int enhance_action_pad_fireable(int id)
     int n = __atomic_load_n(&s_nact, __ATOMIC_ACQUIRE);
     return id >= 0 && id < n && s_act[id].live
         && __atomic_load_n(&s_act[id].pad_fireable, __ATOMIC_ACQUIRE);
+}
+
+int enhance_action_touch(int id, int down)
+{
+    int n = __atomic_load_n(&s_nact, __ATOMIC_ACQUIRE);
+    void (*hook)(const char *) = s_fired_hook;
+    if (id < 0 || id >= n || !s_act[id].live)
+        return -1;
+    if (!down) {
+        /* A release always lands, so a press taken before the mod went
+         * off never stays held. */
+        if (__atomic_load_n(&s_act[id].touch_down, __ATOMIC_ACQUIRE) > 0)
+            __atomic_sub_fetch(&s_act[id].touch_down, 1, __ATOMIC_ACQ_REL);
+        return 0;
+    }
+    if (s_act[id].dormant)
+        return -1;
+    __atomic_add_fetch(&s_act[id].touch_down, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&s_act[id].pressed, 1, __ATOMIC_ACQ_REL);
+    fprintf(stderr, "[ACTION] %s via touch\n", s_act[id].name);
+    toolkit_fire_id(id, NULL);
+    if (hook && __atomic_load_n(&s_act[id].pad_fireable, __ATOMIC_ACQUIRE))
+        hook(s_act[id].name);
+    return 0;
+}
+
+int enhance_action_offered(int id)
+{
+    int n = __atomic_load_n(&s_nact, __ATOMIC_ACQUIRE);
+    return id >= 0 && id < n && s_act[id].live && !s_act[id].dormant;
 }
 
 int enhance_action_fire_by_pad(const char *name, char *why, size_t n)
@@ -1250,7 +1288,8 @@ int enhance_action_down(int id)
 {
     if (id < 0 || id >= ENHANCE_ACTIONS_MAX)
         return 0;
-    return __atomic_load_n(&s_act[id].down, __ATOMIC_ACQUIRE) != 0;
+    return __atomic_load_n(&s_act[id].down, __ATOMIC_ACQUIRE) != 0
+        || __atomic_load_n(&s_act[id].touch_down, __ATOMIC_ACQUIRE) > 0;
 }
 
 /* ---- building the table ------------------------------------------------ */

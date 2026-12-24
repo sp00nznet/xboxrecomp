@@ -25,11 +25,22 @@
  * quad 1.5. */
 static const uint32_t s_cap_vtx[NV2A_OVL_COUNT] = {
     [NV2A_OVL_STATS] = 2048, [NV2A_OVL_STATUS] = 4096, [NV2A_OVL_PADREC] = 2048,
-    /* Seventeen controls, each a fill and a feathered ring of up to 68
-     * points (4.5 indices a vertex, so the index room binds first). */
-    [NV2A_OVL_TOUCH] = 16384,
+    /* Up to 48 controls' items and the layout editor's chrome
+     * (touch-layout-editor D10), each a fill and feathered rings of up to
+     * 68 points: the smallest multiple of 4096 that holds the overlay
+     * ctest's worst case at 2160 lines uncut. Indices are 16-bit, so it
+     * stays at most 61440. */
+    [NV2A_OVL_TOUCH] = 61440,
     [NV2A_OVL_TOAST] = 2048,
     [NV2A_OVL_MENU] = 16384, [NV2A_OVL_CURSOR] = 64,
+};
+/* Indices a vertex the room holds: three, as a glyph quad and a fan
+ * take fewer; the touch layer's rings take 4.5, so its room is five. */
+static const uint32_t s_idx_per_vtx[NV2A_OVL_COUNT] = {
+    [NV2A_OVL_STATS] = 3, [NV2A_OVL_STATUS] = 3, [NV2A_OVL_PADREC] = 3,
+    [NV2A_OVL_TOUCH] = 5,
+    [NV2A_OVL_TOAST] = 3,
+    [NV2A_OVL_MENU] = 3, [NV2A_OVL_CURSOR] = 3,
 };
 static const uint32_t s_cap_cmd[NV2A_OVL_COUNT] = {
     [NV2A_OVL_STATS] = 16, [NV2A_OVL_STATUS] = 32, [NV2A_OVL_PADREC] = 16,
@@ -129,7 +140,7 @@ static void show(enum nv2a_overlay_layer l, int on)
 static int arm_layer(enum nv2a_overlay_layer l)
 {
     struct layer *y = &s_layer[l];
-    uint32_t nv = s_cap_vtx[l], ni = nv * 3, nc = s_cap_cmd[l];
+    uint32_t nv = s_cap_vtx[l], ni = nv * s_idx_per_vtx[l], nc = s_cap_cmd[l];
     int i;
     for (i = 0; i < 3; i++) {
         y->s[i].vtx = malloc(nv * sizeof *y->s[i].vtx);

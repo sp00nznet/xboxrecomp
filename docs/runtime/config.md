@@ -217,8 +217,9 @@ the stock settings, `present.pacing = "spin"` included.
 | `touch.scale` | number | every control's size, `0.5` to `2.0` (held to the range). Menu: Controls ("Touch size") | `1.0` | `RECOMP_TOUCH_SCALE` |
 | `prelaunch.show` | bool | the launch page ([Launch page](#launch-page-prelaunchshow)): the menu on its Start section before the game starts; Start game saves and boots. On the first launch the page turns this off for the player; turned back on, the page shows at every launch. Needs `menu.enabled`. Menu: Files ("Launch page") | `false`; `true` on Android, iOS and iPadOS | `RECOMP_PRELAUNCH` |
 | `prelaunch.seen` | bool | the launch page's first-launch marker: the page writes `true` once the player has been through it (Start game, or a Save while it shows), so a later page opens with its switch as saved. No menu row | `false` | none |
-| `touch.hide` | array of strings | controls left out: the control names of [Touch controls](#touch-controls), or `a`, `b`, `x`, `y` alone; `menu` is refused (the touch player's only way into the menu) | `[]` | none |
-| `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)) | the default layout | none |
+| `touch.hide` | array of strings | controls left out: the control names of [Touch controls](#touch-controls), or `a`, `b`, `x`, `y` alone; `menu` is refused (the touch player's only way into the menu). A game's default in `config.default.toml`; in a player's file the in-game editor replaces it ([Layouts and the editor](#layouts-and-the-editor)) | `[]` | none |
+| `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)); as `touch.hide` | the default layout | none |
+| `touch.active_layout` | string | the saved layout in force: a file's slug under `<config>/touch-layouts/` ([Layouts and the editor](#layouts-and-the-editor)); `""` is the game's layout, or the `touch.layout` keys of a player's file. Written by the menu at once, never at its Save | `""` | `RECOMP_TOUCH_LAYOUT` |
 | `tilt.axis` | string | the game's opt-in to tilt steering ([Tilt steering](#tilt-steering)): the stick axis tilt drives, `"left_x"`, `"left_y"`, `"right_x"` or `"right_y"`; `"none"` offers nothing. Set in the game's `config.default.toml` | `"none"` | `RECOMP_TILT_AXIS` |
 | `tilt.enabled` | bool | steering by tilting the phone or tablet; only on Android and iOS, for a game that set `tilt.axis`, with an accelerometer. Menu: Controls ("Tilt steering") | `false` | `RECOMP_TILT` |
 | `tilt.range` | number | degrees of tilt for full lock, `10` to `90` (held to the range, with a line). Menu: Controls ("Full lock at") | `30` | `RECOMP_TILT_RANGE` |
@@ -2199,10 +2200,103 @@ controls placed over the black bars are clipped to the game's picture;
 the default layout sits inside the safe area, not the picture, so a wide
 screen there loses their outer parts (a follow-up).
 
-Tests: `tests/input_touch` (the layout at four safe areas, overrides and
-refusals, hit tests, the stick and D-pad, the show/hide rules, slot 0
-through the input core, the menu by touch), `tests/overlay` (the layer),
-`tests/enhance_menu` (the keys and the Controls rows).
+#### Layouts and the editor
+
+The menu's Controls page has, in its Touch group, **Layout** (the layout
+in force; A opens the list) and **Edit touch layout**. The editor closes
+the menu and shows the controls with a toolbar: Done, Cancel, Reset (the
+game's layout), Add, Layouts and Grid. The game keeps running and reads a
+neutral pad meanwhile, so pause it first.
+
+- **Moving and sizing.** Tap a control to select it, drag it to move it.
+  The corner handle, a pinch on the control or the mouse wheel over it
+  resizes it (24 to 400 points, and 0.45 of the screen's shorter side
+  over `touch.scale`). Grid snaps moves to 1/40 of the screen and sizes
+  to 8 points. Controls that overlap are ringed in the warning colour.
+  The readout names the control and its size before `touch.scale`.
+- **Adding and removing.** Add opens a list of every pad input (Centre
+  only where tilt is offered) and every action (the [host
+  actions](#host-actions-inputactions), without `menu.open`; a mod's while it is off
+  is marked "(mod off)" and does nothing until it is on). Copies are
+  allowed: two right triggers press one trigger, two D-pads OR their
+  arms, and on two copies of a stick the newest finger drives it. An
+  action's button fires as a binding does and holds `enhance_action_down`
+  while held. The selected control's Remove pill takes it away; the last
+  menu button stays. A layout holds at most 32 controls and 48 buttons
+  (the face cluster counts its four).
+- **Keys and the pad.** Esc or B is Cancel, Enter or Start is Done,
+  Delete or Backspace removes the selected control, the arrows or the
+  D-pad nudge it 1/200 of the screen. The menu button's request (F10's
+  binding is quiet here; Android's Back) is Cancel too.
+- **Done** saves a saved layout in place. On the game's layout or on
+  Custom it saves a new one named "Layout N" and says so; rename it under
+  Layouts. **Cancel** asks first when there is something to lose
+  (Discard, Keep editing).
+- **Layouts** lists Default (the game's: read-only), "Custom
+  (config.toml)" while a player's file holds `touch.layout` or
+  `touch.hide` keys, then the saved layouts by name, the active one
+  marked. Each has Load, Duplicate, Rename (saved ones) and Delete
+  (saved ones, asked first; the game's layout takes over if it was in
+  force). Inside the editor the list also has Save as new (a typed name)
+  and Back to the editor, and Load asks before it drops an unsaved edit.
+  Every file action happens at once. `RECOMP_TOUCH_LAYOUT` set greys
+  Load. Under `RECOMP_CONFIG=none` there is no folder: Done applies the
+  edit for this run ("Not saved: no config folder").
+
+A saved layout is a whole list, so a game update that changes its own
+layout never moves a player's controls. One file each,
+`<config>/touch-layouts/<slug>.toml` (beside `config.toml`; names and
+slugs as the shader profiles'), written whole by the editor:
+
+```toml
+version = 1
+name = "Racing thumbs"
+
+[[control]]
+input = "left_stick"                # a control name above, a, b, x, y, or action
+at = [0.14, 0.6]                    # x, y in the safe area, 0 .. 1
+size = 170                          # points, 24 .. 400; the input's default when absent
+
+[[control]]
+input = "face"
+at = [0.87, 0.35]
+size = 140
+buttons = ["a", "b", "x"]           # face only; all four when absent
+
+[[control]]
+input = "action"
+action = "freecam.toggle"           # an action's name; its button shows its label
+at = [0.5, 0.2]
+size = 56
+```
+
+A control with an unknown input, a bad `at`, a size out of range, or
+`action` or `buttons` where they do not belong is skipped with a
+`[TOUCH] <file>:<line>:` line; past 32 controls the first 32 are taken.
+A file with no menu button gets one at its usual place. A file that
+does not parse, or whose controls all fail, is listed as broken and
+never loaded or written; one with a `version` above 1 is listed as newer
+and loads as far as it reads, but is never written over. An action the
+run does not have (its mod removed) is not drawn.
+
+**The keys it replaces.** The first Done or Save as new while Custom is
+in force writes the new file, sets `touch.active_layout`, and removes
+every `touch.layout.*` and `touch.hide` key from each player file that
+held one (`[TOUCH] migrated <n> touch.layout/hide keys from <file> into
+layout '<name>'`); a failed write keeps them. While a saved layout is
+active, such keys in a player's file are ignored with one line, and kept.
+A `touch.active_layout` whose file is gone logs `[TOUCH] layout '<slug>'
+not found` and falls back to the game's layout (or Custom); the key
+stays, so the file restored comes back.
+
+Tests: `tests/input_touch` (the layout at four safe areas, the list
+model, overrides and refusals, hit tests, the stick and D-pad, copies and
+action buttons, the editor machine and its threads, the show/hide rules,
+slot 0 through the input core, the menu by touch), `tests/touch_layout`
+(the files, the active layout, the migration), `tests/overlay` (the
+layer and the editor's drawing), `tests/input_actions` (touch buttons),
+`tests/enhance_menu` (the keys, the Controls rows, the editor and the
+Layouts views).
 
 ### Tilt steering
 

@@ -13,6 +13,8 @@ set(INPUT_SRC ${CMAKE_CURRENT_LIST_DIR}/../../src/input)
 add_executable(input_touch_test
     test_main.c
     ${INPUT_SRC}/touch.c
+    ${INPUT_SRC}/touch_layout.c
+    ${INPUT_SRC}/touch_edit.c
     ${INPUT_SRC}/pad_map.c
     ${INPUT_SRC}/input_core.c
     ${INPUT_SRC}/keyboard.c

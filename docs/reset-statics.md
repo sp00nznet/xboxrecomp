@@ -3346,7 +3346,7 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/input/touch.c | - | s_f | file_static | keep | - | host fingers on the touch controls; a reset releases none the player holds |
-| src/input/touch.c | - | s_cfg | file_static | keep | - | touch.* config, host side |
+| src/input/touch.c | - | s_cfg | file_static | keep | - | touch.* config, host side; each publish leaks its old copy (about 2.7 KB with the layout list) since readers hold no reference: one per menu change, bounded |
 | src/input/touch.c | - | s_lay | file_static | keep | - | touch layout from the window safe area |
 | src/input/touch.c | - | s_lay_cfg | file_static | keep | - | config the touch layout was built from |
 | src/input/touch.c | - | s_area | file_static | keep | - | window safe area in points |
@@ -3365,6 +3365,36 @@ change.
 | src/input/touch.c | - | s_raw | file_static | keep | - | touch pad state published from host fingers |
 | src/input/touch.c | - | s_packet | file_static | keep | - | touch pad packet counter, host side |
 | src/input/touch.c | - | s_lock | file_static | keep | - | lock over the published touch pad |
+| src/input/touch.c | - | s_seq | file_static | keep | - | host finger order: the newest finger on a stick copy drives it |
+| src/input/touch.c | - | s_action_fn | file_static | keep | - | host action-button callback (touch-layout-editor D7) |
+| src/input/touch.c | - | s_act_held | file_static | keep | - | host action names held by touch buttons, for one edge each |
+| src/input/touch.c | - | s_act_cfg | file_static | keep | - | config the held action names were built from |
+
+### src/input/touch_layout.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/touch_layout.c | xbox_TouchLayoutResolveDef | k_builtin | local_static | keep | - | the built-in layout list, built once from a constant table |
+| src/input/touch_layout.c | xbox_TouchLayoutResolveDef | k_builtin_ok | once | keep | - | no rerun: the built-in list stays valid |
+
+### src/input/touch_edit.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/touch_edit.c | - | s_ed | file_static | keep | - | host layout editor, window thread; the player's edit survives a reset |
+| src/input/touch_edit.c | - | s_state | file_static | keep | - | host editor state the menu thread reads |
+| src/input/touch_edit.c | - | s_req | file_static | keep | - | host editor begin request, menu to window |
+| src/input/touch_edit.c | - | s_req_seq | file_static | keep | - | host editor request sequence |
+| src/input/touch_edit.c | - | s_req_taken | file_static | keep | - | host editor request taken |
+| src/input/touch_edit.c | - | s_rep | file_static | keep | - | host editor REPLACE side slot |
+| src/input/touch_edit.c | - | s_rep_seq | file_static | keep | - | host editor REPLACE sequence |
+| src/input/touch_edit.c | - | s_rep_taken | file_static | keep | - | host editor REPLACE taken |
+| src/input/touch_edit.c | - | s_ring | file_static | keep | - | host editor command ring, menu to window |
+| src/input/touch_edit.c | - | s_head | file_static | keep | - | host editor ring head |
+| src/input/touch_edit.c | - | s_tail | file_static | keep | - | host editor ring tail |
+| src/input/touch_edit.c | - | s_res | file_static | keep | - | host editor result slot, window to menu |
+| src/input/touch_edit.c | - | s_res_full | file_static | keep | - | host editor result slot full flag |
+| src/input/touch_edit.c | - | s_observe | file_static | keep | - | ctest hook on applied editor commands |
 
 ### src/input/touch_sdl.c
 
@@ -3376,6 +3406,7 @@ change.
 | src/input/touch_sdl.c | - | s_offer_checked | file_static | keep | - | host touch screen list read once for the menu's rows |
 | src/input/touch_sdl.c | - | s_finger_down | file_static | keep | - | host finger since the last sync |
 | src/input/touch_sdl.c | - | s_mouse_down | file_static | keep | - | touch_test mouse finger held |
+| src/input/touch_sdl.c | - | s_wheel_acc | file_static | keep | - | editor wheel fraction not sent yet |
 | src/input/touch_sdl.c | - | s_win_w | file_static | keep | - | window width in points |
 | src/input/touch_sdl.c | - | s_win_h | file_static | keep | - | window height in points |
 | src/input/touch_sdl.c | - | s_dev | file_static | keep | - | last host touch device asked about |
@@ -3840,6 +3871,7 @@ change.
 | src/video/fb_present_sdl.c | - | s_slot | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_back | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_ready | once | keep | - | no rerun: triple-buffer slot index, not init guard |
+| src/video/fb_present_sdl.c | touch_compose | s | local_static | keep | - | scratch touch snapshot, off the stack, window thread |
 | src/video/fb_present_sdl.c | - | s_front | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_ready_seq | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_lock | file_static | keep | - | host present slots and window |
@@ -4032,6 +4064,15 @@ change.
 | src/enhance/enhance_menu.c | - | s_scroll | file_static | keep | - | per-page scroll |
 | src/enhance/enhance_menu.c | - | s_mod_sub | file_static | keep | - | mod listed on Mods page |
 | src/enhance/enhance_menu.c | - | s_joy_key | file_static | keep | - | wheel or joystick whose page Controls shows; UI state |
+| src/enhance/enhance_menu.c | - | s_touch_view | file_static | keep | - | touch layouts sub-view Controls shows; UI state |
+| src/enhance/enhance_menu.c | - | s_built_tv | file_static | keep | - | touch sub-view the rows were built for; UI state |
+| src/enhance/enhance_menu.c | - | s_touch_from_edit | file_static | keep | - | the touch views lead back to the layout editor; UI state |
+| src/enhance/enhance_menu.c | - | s_touch_pick | file_static | keep | - | touch layout whose actions show; UI state |
+| src/enhance/enhance_menu.c | - | s_touch_conf | file_static | keep | - | touch layout action awaiting its confirm; UI state |
+| src/enhance/enhance_menu.c | - | s_touch_back_sel | file_static | keep | - | Controls row to come back to from the touch views; UI state |
+| src/enhance/enhance_menu.c | - | s_touch_back_scroll | file_static | keep | - | Controls scroll to come back to; UI state |
+| src/enhance/enhance_menu.c | - | s_tl | file_static | keep | - | touch layouts listed, host files |
+| src/enhance/enhance_menu.c | - | s_ntl | file_static | keep | - | touch layouts listed count |
 | src/enhance/enhance_menu.c | - | s_joy_list_sel | file_static | keep | - | Controls selection to give back from a device page |
 | src/enhance/enhance_menu.c | - | s_joy_list_scroll | file_static | keep | - | Controls scroll to give back from a device page |
 | src/enhance/enhance_menu.c | - | s_jl | file_static | keep | - | host joysticks listed, refreshed at each build |
@@ -4278,6 +4319,28 @@ change.
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_touch.c | - | s_cfg | file_static | keep | - | touch.* config in force, menu-edited |
 | src/enhance/enhance_touch.c | - | s_have | file_static | keep | - | touch config built flag |
+| src/enhance/enhance_touch.c | - | s_deflt | file_static | keep | - | the game's touch layout, host config |
+| src/enhance/enhance_touch.c | - | s_custom | file_static | keep | - | touch.layout keys over it, host config |
+| src/enhance/enhance_touch.c | - | s_has_custom | file_static | keep | - | a user file holds touch.layout keys |
+| src/enhance/enhance_touch.c | - | s_kind | file_static | keep | - | touch layout in force: Default, Custom or saved |
+| src/enhance/enhance_touch.c | - | s_slug | file_static | keep | - | saved touch layout in force, its file |
+| src/enhance/enhance_touch.c | - | s_name | file_static | keep | - | touch layout in force, its name |
+| src/enhance/enhance_touch.c | - | s_editing | file_static | keep | - | the layout editor is open, menu thread |
+| src/enhance/enhance_touch.c | - | s_ed_base | file_static | keep | - | what the open edit compares unsaved against |
+| src/enhance/enhance_touch.c | - | s_ed_work | file_static | keep | - | the edit as the Layouts view got it |
+| src/enhance/enhance_touch.c | - | s_resume_owed | file_static | keep | - | a RESUME the full ring refused, resent by the poll |
+| src/enhance/enhance_touch.c | read_active | f | local_static | keep | - | scratch layout file, off the stack |
+| src/enhance/enhance_touch.c | enhance_touch_layouts | e | local_static | keep | - | scratch layout list, off the stack |
+| src/enhance/enhance_touch.c | row_def | f | local_static | keep | - | scratch layout file, off the stack |
+
+### src/enhance/enhance_touch_layout.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_touch_layout.c | touch_layout_save | old | local_static | keep | - | scratch layout file, off the stack |
+| src/enhance/enhance_touch_layout.c | touch_layout_list | f | local_static | keep | - | scratch layout file, off the stack |
+| src/enhance/enhance_touch_layout.c | touch_layout_free_name | e | local_static | keep | - | scratch layout list, off the stack |
+| src/enhance/enhance_touch_layout.c | touch_layout_rename | f | local_static | keep | - | scratch layout file, off the stack |
 
 ### src/enhance/hud_anchor.c
 

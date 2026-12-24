@@ -20,6 +20,12 @@
  * share of a phone core. The list is byte for byte what the direct build
  * gives (the overlay ctest pins it), and the corner tables replace the
  * per-point sinf/cosf with the same values.
+ *
+ * The layout editor (touch-layout-editor D10) adds a mark ring around a
+ * selected or overlapped control and its own chrome: toolbar pills, the
+ * corner handle, the readout, the confirm bar and the snap grid. Each is a
+ * piece like a control, keyed by its fields, so a still editor rebuilds
+ * nothing and a drag rebuilds one control's piece and its marks.
  */
 #include "nv2a_overlay_glyph.h"
 #include "nv2a_overlay_int.h"
@@ -281,6 +287,108 @@ static float clampf(float v, float lo, float hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+/* The largest em up to px at which s fits in w pixels: an action's label
+ * or an editor word in its pill. */
+static int fit_px(const char *s, int px, float w)
+{
+    while (px > 6 && (float)nv2a_ovl_text_width(OVL_FONT(OVL_FONT_SMALL, px, 0), s, -1) > w)
+        px--;
+    return px;
+}
+
+/* The mark (D10): a ring just outside the control, the accent for the
+ * selected one, the warning colour for one that overlaps another; both,
+ * the warning one outermost. */
+static void mark_rings(struct em *e, const struct nv2a_ovl_touch_item *it, float lw)
+{
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
+    float gap = lw + 2.0f, w = fmaxf(2.0f, lw);
+    for (int k = 0; k < 2; k++) {
+        float o = gap + (float)k * (w + 2.0f);
+        struct shape s;
+        if (!(it->mark & (1u << k)))
+            continue;
+        if (it->kind == NV2A_OVL_TOUCH_PILL) {
+            float h = it->r * 0.62f + o;
+            s = rrect(it->x - it->r - o, it->y - h, it->x + it->r + o, it->y + h, h);
+        } else {
+            s = circle(it->x, it->y, it->r + o + w);
+        }
+        ring(e, &s, w, tint(k ? t->warn : t->accent, 1.0f));
+    }
+}
+
+/* The editor's chrome (D10). */
+static void draw_chrome(struct em *e, const struct nv2a_ovl_touch_item *it)
+{
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
+    static const mu_Color white = { 255, 255, 255, 255 };
+    float h = it->h > 0 ? it->h : it->r;
+    float lw = fmaxf(1.5f, h * 0.08f);
+    int on = it->pressed != 0;
+
+    switch (it->kind) {
+    case NV2A_OVL_TOUCH_TOOL: {
+        struct shape s = rrect(it->x - it->r, it->y - h, it->x + it->r, it->y + h, h * 0.5f);
+        fill(e, &s, on ? tint(t->accent, 0.95f) : tint(t->surface, 0.9f));
+        ring(e, &s, lw, tint(white, on ? 1.0f : 0.75f));
+        if (it->label)
+            label(e, it->label, it->x, it->y, fit_px(it->label, (int)(h * 0.9f), 2 * it->r - 2 * h * 0.4f),
+                  tint(on ? t->on_accent : white, 1.0f));
+        break;
+    }
+    case NV2A_OVL_TOUCH_HANDLE: {
+        struct shape s = circle(it->x, it->y, it->r);
+        fill(e, &s, tint(t->accent, 0.95f));
+        ring(e, &s, fmaxf(1.5f, it->r * 0.2f), tint(white, 1.0f));
+        break;
+    }
+    case NV2A_OVL_TOUCH_TEXT: {
+        struct shape s = rrect(it->x - it->r, it->y - h, it->x + it->r, it->y + h, h);
+        fill(e, &s, tint(t->surface, 0.85f));
+        if (it->label)
+            label(e, it->label, it->x, it->y, fit_px(it->label, (int)(h * 1.1f), 2 * it->r - 2 * h),
+                  tint(t->text, 1.0f));
+        break;
+    }
+    case NV2A_OVL_TOUCH_PANEL: {
+        struct shape s = rrect(it->x - it->r, it->y - h, it->x + it->r, it->y + h,
+                               fminf(12.0f, h * 0.3f));
+        fill(e, &s, tint(t->surface, 0.95f));
+        ring(e, &s, lw, tint(white, 0.6f));
+        if (it->label)
+            label(e, it->label, it->x, it->y - h * 0.4f,
+                  fit_px(it->label, (int)(h * 0.36f), 2 * it->r - 2 * lw - 16), tint(t->text, 1.0f));
+        break;
+    }
+    case NV2A_OVL_TOUCH_GRID: {
+        /* One pixel lines at every 1/40, every tenth a little brighter, so
+         * the quarters read at a glance. */
+        float x0 = it->x - it->r, y0 = it->y - h, w = 2 * it->r, ht = 2 * h;
+        for (int k = 1; k < 40; k++) {
+            uint32_t col = tint(white, k % 10 ? 0.16f : 0.32f);
+            struct nv2a_ovl_quad q;
+            float gx = floorf(x0 + w * (float)k / 40.0f), gy = floorf(y0 + ht * (float)k / 40.0f);
+            q.u0 = q.u1 = e->wu;
+            q.v0 = q.v1 = e->wv;
+            q.x0 = gx;
+            q.x1 = gx + 1;
+            q.y0 = y0;
+            q.y1 = y0 + ht;
+            quad(e, &q, col);
+            q.x0 = x0;
+            q.x1 = x0 + w;
+            q.y0 = gy;
+            q.y1 = gy + 1;
+            quad(e, &q, col);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 /* Part 0 of an item, or a stick's knob (part 1; its part 0 is the
  * base). */
 static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float op, int part)
@@ -293,6 +401,10 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
     uint32_t edge = tint(white, pressed ? hot : op);
     uint32_t body = pressed ? tint(t->accent, hot) : tint(t->surface, op * 0.6f);
 
+    if (it->kind >= NV2A_OVL_TOUCH_TOOL) {
+        draw_chrome(e, it);
+        return;
+    }
     switch (it->kind) {
     case NV2A_OVL_TOUCH_BUTTON: {
         struct shape s = circle(it->x, it->y, it->r);
@@ -316,9 +428,11 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
         } else {
             fill(e, &s, body);
             ring(e, &s, lw, edge);
-            /* A pill with a word and no glyph (tilt_centre's CENTRE). */
+            /* A pill with a word and no glyph (tilt_centre's CENTRE, an
+             * action's label), made smaller only where it would not fit. */
             if (it->label && !it->src && !it->icon)
-                label(e, it->label, it->x, it->y, (int)(h * 0.8f), tint(white, pressed ? hot : op));
+                label(e, it->label, it->x, it->y, fit_px(it->label, (int)(h * 0.8f), 2 * it->r),
+                      tint(white, pressed ? hot : op));
             else
                 glyph(e, it, h * 1.7f, tint(white, pressed ? hot : op));
         }
@@ -368,6 +482,9 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
     default:
         break;
     }
+    /* With the control's own part: a stick's base, never its knob. */
+    if (it->mark && part == 0)
+        mark_rings(e, it, lw);
 }
 
 /* ── The pieces ──
@@ -379,12 +496,13 @@ static void draw_item(struct em *e, const struct nv2a_ovl_touch_item *it, float 
 struct touch_env {
     float op, wu, wv;
     uint64_t atlas;
-    mu_Color surface, accent;
+    mu_Color surface, accent, warn, text, on_accent;
 };
 
-/* The longest word a cached piece keeps (Black, White, CENTRE); a longer
- * one is drawn directly every time. */
-#define PIECE_LABEL 16
+/* The longest word a cached piece keeps (Black, White, CENTRE, an
+ * action's label, the editor's readout); a longer one is drawn directly
+ * every time. */
+#define PIECE_LABEL 32
 
 struct piece {
     int valid;
@@ -452,6 +570,9 @@ static void piece_key(const struct nv2a_ovl_touch_item *it, int part,
     k->x = it->x;
     k->y = it->y;
     k->r = it->r;
+    k->h = it->h;
+    /* The mark rides part 0: selecting a stick rebuilds its base only. */
+    k->mark = part == 0 ? it->mark : 0;
     if (it->kind == NV2A_OVL_TOUCH_STICK && part == 0)
         return;                     /* the base: neither pressed nor knob */
     k->pressed = it->pressed;
@@ -465,7 +586,8 @@ static int key_eq(const struct nv2a_ovl_touch_item *a, const struct nv2a_ovl_tou
 {
     if (a->kind != b->kind || a->style != b->style || a->pressed != b->pressed
         || a->src != b->src || a->icon != b->icon || a->x != b->x || a->y != b->y
-        || a->r != b->r || a->kx != b->kx || a->ky != b->ky)
+        || a->r != b->r || a->kx != b->kx || a->ky != b->ky || a->mark != b->mark
+        || a->h != b->h)
         return 0;
     if (!a->label || !b->label)
         return a->label == b->label;
@@ -614,6 +736,9 @@ uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t)
     th = nv2a_ovl_theme();
     env.surface = th->surface;
     env.accent = th->accent;
+    env.warn = th->warn;
+    env.text = th->text;
+    env.on_accent = th->on_accent;
     if (memcmp(&env, &s_tc.env, sizeof env)) {
         cache_drop();
         s_tc.env = env;

@@ -161,6 +161,7 @@ extern "C" {
     X(TOUCH_CONTROLS,    CONFIG, "RECOMP_TOUCH_CONTROLS",    NULL, "enhancements: touch.controls, the on-screen touch controls shown while no pad is connected: auto (default: on for iOS and Android, off elsewhere), on, off (iOS: the Connect a game controller banner instead)") \
     X(TOUCH_OPACITY,     CONFIG, "RECOMP_TOUCH_OPACITY",     NULL, "enhancements: touch.opacity, the idle touch controls' alpha, 0.1 to 1.0 (default 0.5)") \
     X(TOUCH_SCALE,       CONFIG, "RECOMP_TOUCH_SCALE",       NULL, "enhancements: touch.scale, the touch controls' size over their layout, 0.5 to 2.0 (default 1.0)") \
+    X(TOUCH_LAYOUT,      CONFIG, "RECOMP_TOUCH_LAYOUT",      NULL, "enhancements: touch.active_layout, the saved touch layout in force: a file's slug under <config>/touch-layouts (default empty: the game's layout, or the touch.layout keys)") \
     X(TILT_AXIS,         CONFIG, "RECOMP_TILT_AXIS",         NULL, "enhancements: tilt.axis, the stick axis tilt steering drives, the game's opt-in: none (default: tilt not offered), left_x, left_y, right_x, right_y; set in the game's config.default.toml") \
     X(TILT,              CONFIG, "RECOMP_TILT",              NULL, "enhancements: tilt.enabled, steering by tilting the phone or tablet (Android and iOS, a game with tilt.axis set, an accelerometer) (1/0, default 0)") \
     X(TILT_RANGE,        CONFIG, "RECOMP_TILT_RANGE",        NULL, "enhancements: tilt.range, degrees of tilt for full lock, 10 to 90 (default 30)") \

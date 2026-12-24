@@ -990,34 +990,37 @@ static void ovl_close(void)
  * internal) here. Composed again when the model, the placement or the
  * atlas moved. */
 
-/* What each target shows (D8): the Duke's glyphs, a word on Black and
- * White, the sliders icon on the menu button. */
-static void touch_face(int target, struct nv2a_ovl_touch_item *o)
+/* What each input shows (D8): the Duke's glyphs, a word on Black and
+ * White, the sliders icon on the menu button, an action's label as a
+ * word on its pill. */
+static void touch_face(const struct xbox_touch_draw_item *d, struct nv2a_ovl_touch_item *o)
 {
-    static const struct { int16_t src; uint8_t style; const char *label; } k[XBOX_TOUCH_TARGETS] = {
-        [XBOX_TOUCH_LEFT_STICK] = { NV2A_OVL_SRC_LSTICK, 0, NULL },
-        [XBOX_TOUCH_RIGHT_STICK] = { NV2A_OVL_SRC_RSTICK, 0, NULL },
-        [XBOX_TOUCH_BLACK] = { 0, NV2A_OVL_TOUCH_BLACK, "BLACK" },
-        [XBOX_TOUCH_WHITE] = { 0, NV2A_OVL_TOUCH_WHITE, "WHITE" },
-        [XBOX_TOUCH_TILT_CENTRE] = { 0, NV2A_OVL_TOUCH_THEME, "CENTRE" },
-        [XBOX_TOUCH_LEFT_TRIGGER] = { INPUT_SRC_LEFT_TRIGGER, 0, NULL },
-        [XBOX_TOUCH_RIGHT_TRIGGER] = { INPUT_SRC_RIGHT_TRIGGER, 0, NULL },
-        [XBOX_TOUCH_BACK] = { INPUT_SRC_BACK, 0, NULL },
-        [XBOX_TOUCH_START] = { INPUT_SRC_START, 0, NULL },
-        [XBOX_TOUCH_LEFT_THUMB] = { INPUT_SRC_LEFT_STICK_CLICK, 0, NULL },
-        [XBOX_TOUCH_RIGHT_THUMB] = { INPUT_SRC_RIGHT_STICK_CLICK, 0, NULL },
-        [XBOX_TOUCH_A] = { INPUT_SRC_SOUTH, 0, NULL },
-        [XBOX_TOUCH_B] = { INPUT_SRC_EAST, 0, NULL },
-        [XBOX_TOUCH_X] = { INPUT_SRC_WEST, 0, NULL },
-        [XBOX_TOUCH_Y] = { INPUT_SRC_NORTH, 0, NULL },
+    static const struct { int16_t src; uint8_t style; const char *label; } k[XBOX_TOUCH_IN_COUNT] = {
+        [XBOX_TOUCH_IN_LEFT_STICK] = { NV2A_OVL_SRC_LSTICK, 0, NULL },
+        [XBOX_TOUCH_IN_RIGHT_STICK] = { NV2A_OVL_SRC_RSTICK, 0, NULL },
+        [XBOX_TOUCH_IN_BLACK] = { 0, NV2A_OVL_TOUCH_BLACK, "BLACK" },
+        [XBOX_TOUCH_IN_WHITE] = { 0, NV2A_OVL_TOUCH_WHITE, "WHITE" },
+        [XBOX_TOUCH_IN_TILT_CENTRE] = { 0, NV2A_OVL_TOUCH_THEME, "CENTRE" },
+        [XBOX_TOUCH_IN_LEFT_TRIGGER] = { INPUT_SRC_LEFT_TRIGGER, 0, NULL },
+        [XBOX_TOUCH_IN_RIGHT_TRIGGER] = { INPUT_SRC_RIGHT_TRIGGER, 0, NULL },
+        [XBOX_TOUCH_IN_BACK] = { INPUT_SRC_BACK, 0, NULL },
+        [XBOX_TOUCH_IN_START] = { INPUT_SRC_START, 0, NULL },
+        [XBOX_TOUCH_IN_LEFT_THUMB] = { INPUT_SRC_LEFT_STICK_CLICK, 0, NULL },
+        [XBOX_TOUCH_IN_RIGHT_THUMB] = { INPUT_SRC_RIGHT_STICK_CLICK, 0, NULL },
+        [XBOX_TOUCH_IN_A] = { INPUT_SRC_SOUTH, 0, NULL },
+        [XBOX_TOUCH_IN_B] = { INPUT_SRC_EAST, 0, NULL },
+        [XBOX_TOUCH_IN_X] = { INPUT_SRC_WEST, 0, NULL },
+        [XBOX_TOUCH_IN_Y] = { INPUT_SRC_NORTH, 0, NULL },
     };
-    if (target < 0 || target >= XBOX_TOUCH_TARGETS)
+    if (d->input < 0 || d->input >= XBOX_TOUCH_IN_COUNT)
         return;
-    o->src = k[target].src;
-    o->style = k[target].style;
-    o->label = k[target].label;
-    if (target == XBOX_TOUCH_MENU)
+    o->src = k[d->input].src;
+    o->style = k[d->input].style;
+    o->label = k[d->input].label;
+    if (d->input == XBOX_TOUCH_IN_MENU)
         o->icon = NV2A_OVL_ICON_SLIDERS;
+    else if (d->input == XBOX_TOUCH_IN_ACTION)
+        o->label = d->label;    /* the snapshot outlives the draw */
 }
 
 /* A point of the window into the placement's output pixels. */
@@ -1032,7 +1035,8 @@ static void touch_out(float x, float y, float density, int px, int py, float *ox
 static void touch_compose(void)
 {
     static struct nv2a_ovl_touch t;
-    struct xbox_touch_snapshot s;
+    /* Static: an action's label points into it until the draw is done. */
+    static struct xbox_touch_snapshot s;
     int px, py, pw, ph;
 
     xbox_TouchSnapshot(&s);
@@ -1053,12 +1057,38 @@ static void touch_compose(void)
         o->pressed = (uint16_t)d->pressed;
         o->kx = d->kx;
         o->ky = d->ky;
-        touch_face(d->target, o);
+        o->mark = (uint8_t)d->mark;
+        touch_face(d, o);
         touch_out(d->x, d->y, s.density, px, py, &o->x, &o->y);
         /* The radius through the same map, so a scaled output keeps the
          * controls' size on the screen. */
         touch_out(d->x + d->r, d->y, s.density, px, py, &ex, &ey);
         o->r = ex - o->x > 1.0f ? ex - o->x : 1.0f;
+    }
+    /* The editor's chrome (touch-layout-editor D10), after the controls:
+     * positions and half sizes through the same map. */
+    for (int i = 0; i < s.nc && t.n < NV2A_OVL_TOUCH_MAX; i++) {
+        static const uint8_t k_kind[] = {
+            [XBOX_TOUCH_CH_TOOL] = NV2A_OVL_TOUCH_TOOL,
+            [XBOX_TOUCH_CH_HANDLE] = NV2A_OVL_TOUCH_HANDLE,
+            [XBOX_TOUCH_CH_TEXT] = NV2A_OVL_TOUCH_TEXT,
+            [XBOX_TOUCH_CH_PANEL] = NV2A_OVL_TOUCH_PANEL,
+            [XBOX_TOUCH_CH_GRID] = NV2A_OVL_TOUCH_GRID,
+        };
+        const struct xbox_touch_chrome *c = &s.c[i];
+        struct nv2a_ovl_touch_item *o = &t.it[t.n++];
+        float ex, ey;
+        if (c->kind < 0 || c->kind > XBOX_TOUCH_CH_GRID) {
+            t.n--;
+            continue;
+        }
+        o->kind = k_kind[c->kind];
+        o->pressed = (uint16_t)(c->on != 0);
+        o->label = c->text[0] ? c->text : NULL;
+        touch_out(c->x, c->y, s.density, px, py, &o->x, &o->y);
+        touch_out(c->x + c->w, c->y + c->h, s.density, px, py, &ex, &ey);
+        o->r = ex - o->x > 1.0f ? ex - o->x : 1.0f;
+        o->h = ey - o->y > 1.0f ? ey - o->y : 1.0f;
     }
     nv2a_overlay_touch_draw(&t);
 }

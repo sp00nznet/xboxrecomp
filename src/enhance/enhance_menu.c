@@ -59,6 +59,8 @@
 #include "nv2a_overlay.h"
 #include "nv2a_overlay_glyph.h"
 #include "enhance_touch.h"
+#include "enhance_touch_layout.h"
+#include "touch_edit.h"
 #include "enhance_tilt.h"
 #include "enhance_joy.h"
 #include "joy.h"
@@ -1564,7 +1566,11 @@ static void join_bindings(int id, char *out, size_t n, char *glyph, size_t gn)
 
 /* ---- state --------------------------------------------------------------- */
 
-enum { ST_CLOSED, ST_OPEN, ST_CLOSING };
+/* ST_TOUCH_EDIT: the touch layout editor is open over the game
+ * (touch-layout-editor D6). The MENU layer is hidden and the title reads
+ * the neutral pad, as while the menu is open; keys and the pad become the
+ * editor's commands. */
+enum { ST_CLOSED, ST_OPEN, ST_CLOSING, ST_TOUCH_EDIT };
 enum row_type {
     R_SLOT, R_INFO, R_HEADER, R_BIND, R_MOD, R_RESET,
     R_FILEIO,           /* Files: FIO_* (import, the exports, the folder) */
@@ -1589,6 +1595,7 @@ enum row_type {
     R_PADREC,           /* Recordings: PR_*, or PR_FILE + a file's index */
     R_JOY,              /* a wheel or joystick: ref indexes s_jl; A opens its page */
     R_JOYP,             /* a row of a device's page: ref is JR(kind, source, row) */
+    R_TOUCH,            /* the touch layouts' rows and views: ref is TR_* */
     R_START             /* the launch page's Start game: Save, then close */
 };
 enum { TINT_NONE, TINT_BAD, TINT_WARN };
@@ -2761,7 +2768,8 @@ static const char *s_pchoice[NV2A_PRESENT_PARAMS_MAX][SHADER_PARAM_CHOICES_MAX +
  * record's start point or a recording's new name; the name being edited
  * and the cursor, in bytes. An export's name may carry its extension,
  * which fb_name_check takes off. */
-enum { NAME_RENAME, NAME_EXPORT, NAME_START, NAME_PADREC, NAME_NOTE };
+enum { NAME_RENAME, NAME_EXPORT, NAME_START, NAME_PADREC, NAME_NOTE, NAME_TOUCH_NEW,
+       NAME_TOUCH_RENAME };
 static int s_name_on, s_name_for;
 static char s_name[FB_NAME_MAX + FB_EXT_MAX + 1];
 static int s_name_cur, s_name_dir;
@@ -3720,6 +3728,174 @@ static void start_rows(void)
     }
 }
 
+/* ---- the touch layouts (touch-layout-editor D11) --------------------------
+ * The Touch group's Layout and Edit rows, and the sub-views of the Controls
+ * page they open, as s_joy_key's device page: the Layouts list, one
+ * layout's actions, and the editor's Add palette. Opened from the editor
+ * (s_touch_from_edit) the views lead back to it, never through a close. */
+enum { TV_NONE, TV_LAYOUTS, TV_ONE, TV_ADD };
+enum {
+    TR_OPEN_LAYOUTS = 1, TR_EDIT, TR_BACK_EDIT, TR_SAVE_NEW, TR_LOAD, TR_DUP, TR_RENAME, TR_DEL,
+    TR_ROW = 100,                       /* + the layout's index in s_tl */
+    TR_ADD_IN = 200,                    /* + XBOX_TOUCH_IN_* */
+    TR_ADD_ACT = 1000,                  /* + an action id */
+};
+static int s_touch_view, s_built_tv, s_touch_from_edit, s_touch_pick, s_touch_conf;
+static int s_touch_back_sel, s_touch_back_scroll;
+static struct enhance_touch_layout_row s_tl[TOUCH_LAYOUT_LIST_MAX + 2];
+static int s_ntl;
+
+static void touch_relist(void)
+{
+    s_ntl = enhance_touch_layouts(s_tl, (int)(sizeof s_tl / sizeof s_tl[0]));
+    if (s_touch_pick >= s_ntl)
+        s_touch_pick = 0;
+}
+
+static void touch_group_rows(void)
+{
+    const char *why = NULL;
+    struct row *r = row_add(R_TOUCH, TR_OPEN_LAYOUTS, 1, "Layout");
+    if (r) {
+        snprintf(r->value, sizeof r->value, "%s", enhance_touch_active_name());
+        snprintf(r->help, sizeof r->help, "%s",
+                 "The touch controls' layout: load, duplicate, rename or delete a saved one");
+    }
+    r = row_add(R_TOUCH, TR_EDIT, 1, "Edit touch layout");
+    if (r) {
+        r->dim = !enhance_touch_editable(&why);
+        snprintf(r->help, sizeof r->help, "%s",
+                 why ? why
+                     : "Move, resize, add and remove controls; the game keeps running: pause "
+                       "it first");
+    }
+}
+
+/* A name being typed into a row, with its cursor. */
+static void touch_name_value(struct row *r, int what)
+{
+    if (r && s_name_on && s_name_for == what) {
+        snprintf(r->value, sizeof r->value, "%.*s|%s", s_name_cur, s_name, s_name + s_name_cur);
+        r->tint = TINT_WARN;
+    }
+}
+
+static void touch_rows(void)
+{
+    struct row *r;
+    const char *forced = enhance_touch_layout_forced() ? "RECOMP_TOUCH_LAYOUT" : NULL;
+    if (s_touch_view == TV_ADD) {
+        header("Pad inputs");
+        for (int in = 0; in < XBOX_TOUCH_IN_COUNT; in++) {
+            struct xbox_touch_ctl c;
+            if (in == XBOX_TOUCH_IN_ACTION || (in == XBOX_TOUCH_IN_TILT_CENTRE && !xbox_TiltOffered()))
+                continue;
+            memset(&c, 0, sizeof c);
+            c.input = (uint8_t)in;
+            r = row_add(R_TOUCH, TR_ADD_IN + in, 1, xbox_touch_edit_input_title(&c));
+            if (r)
+                snprintf(r->help, sizeof r->help, "Adds it near the middle of the screen");
+        }
+        header("Actions");
+        for (int id = 0; id < enhance_action_count(); id++) {
+            const char *nm = enhance_action_name(id), *lab = enhance_action_label(id);
+            /* The menu input is menu.open's button already. */
+            if (!nm || !strcmp(nm, "menu.open"))
+                continue;
+            r = row_add(R_TOUCH, TR_ADD_ACT + id, 1, lab ? lab : nm);
+            if (!r)
+                break;
+            if (!enhance_action_offered(id))
+                r->note = "(mod off)";
+            snprintf(r->help, sizeof r->help, "%s%s", nm,
+                     enhance_action_offered(id) ? "" : ": it does nothing until its mod is on");
+        }
+        return;
+    }
+    if (s_touch_view == TV_ONE && s_touch_pick < s_ntl) {
+        const struct enhance_touch_layout_row *l = &s_tl[s_touch_pick];
+        int saved = l->kind == ENHANCE_TOUCH_LAY_SAVED, broken = saved && l->state == TOUCH_LAYOUT_BROKEN;
+        char ask[96];
+        header(l->name);
+        if (s_touch_conf == TR_LOAD) {
+            snprintf(ask, sizeof ask, "Discard your changes to %s? A / Enter: yes",
+                     enhance_touch_edit_name());
+            r = row_add(R_TOUCH, TR_LOAD, 1, ask);
+            if (r)
+                snprintf(r->value, sizeof r->value, "B / Esc: no");
+        } else {
+            r = row_add(R_TOUCH, TR_LOAD, 1, s_touch_from_edit ? "Edit this one" : "Load");
+            if (r) {
+                r->dim = broken || forced;
+                snprintf(r->help, sizeof r->help, "%s",
+                         forced   ? "Set by RECOMP_TOUCH_LAYOUT"
+                         : broken ? "This file does not read: fix or delete it"
+                                  : "Makes it the layout in force");
+            }
+        }
+        r = row_add(R_TOUCH, TR_DUP, 1, "Duplicate");
+        if (r) {
+            r->dim = broken || !enhance_touch_layouts_ok();
+            snprintf(r->help, sizeof r->help, "A new saved layout named \"%s copy\"", l->name);
+        }
+        r = row_add(R_TOUCH, TR_RENAME, 1, "Rename");
+        if (r) {
+            r->dim = !saved || broken || l->state == TOUCH_LAYOUT_NEWER;
+            touch_name_value(r, NAME_TOUCH_RENAME);
+            snprintf(r->help, sizeof r->help, "%s",
+                     saved ? "A new name for this layout" : "Only saved layouts have a name to change");
+        }
+        if (s_touch_conf == TR_DEL) {
+            snprintf(ask, sizeof ask, "Delete %s? A / Enter: yes", l->name);
+            r = row_add(R_TOUCH, TR_DEL, 1, ask);
+            if (r)
+                snprintf(r->value, sizeof r->value, "B / Esc: no");
+        } else {
+            r = row_add(R_TOUCH, TR_DEL, 1, "Delete");
+            if (r) {
+                r->dim = !saved;
+                snprintf(r->help, sizeof r->help, "%s",
+                         saved ? "Removes the file at once; the game's layout takes over if it was "
+                                 "in force"
+                               : "The game's layout and the config keys stay");
+            }
+        }
+        return;
+    }
+    if (s_touch_from_edit) {
+        r = row_add(R_TOUCH, TR_BACK_EDIT, 1, "Back to the editor");
+        r = row_add(R_TOUCH, TR_SAVE_NEW, 1, "Save as new");
+        if (r) {
+            r->dim = !enhance_touch_layouts_ok();
+            touch_name_value(r, NAME_TOUCH_NEW);
+            snprintf(r->help, sizeof r->help, "%s",
+                     enhance_touch_layouts_ok() ? "Your edit as a new layout, named here"
+                                                : "Layouts need a config folder");
+        }
+    }
+    header("Touch layouts");
+    if (!enhance_touch_layouts_ok())
+        info("Saved layouts", "Layouts need a config folder");
+    for (int i = 0; i < s_ntl; i++) {
+        const struct enhance_touch_layout_row *l = &s_tl[i];
+        r = row_add(R_TOUCH, TR_ROW + i, 1, l->name);
+        if (!r)
+            break;
+        snprintf(r->value, sizeof r->value, "%s",
+                 l->state == TOUCH_LAYOUT_BROKEN  ? "broken"
+                 : l->state == TOUCH_LAYOUT_NEWER ? "newer"
+                 : l->active                      ? "active"
+                                                  : "");
+        r->tint = l->state == TOUCH_LAYOUT_BROKEN ? TINT_BAD : TINT_NONE;
+        snprintf(r->help, sizeof r->help, "%s",
+                 l->kind == ENHANCE_TOUCH_LAY_DEFAULT  ? "The game's layout: read-only"
+                 : l->kind == ENHANCE_TOUCH_LAY_CUSTOM ? "The touch.layout keys in your config file"
+                 : l->state == TOUCH_LAYOUT_BROKEN     ? "This file does not read"
+                 : l->state == TOUCH_LAYOUT_NEWER      ? "From a newer build: loads, never saved over"
+                                                       : "A saved layout");
+    }
+}
+
 static void build_rows(void)
 {
     char buf[VAL_MAX];
@@ -3731,7 +3907,7 @@ static void build_rows(void)
      * change sets its own selection. */
     int same = s_nrow > 0 && s_built_page == s_page && s_built_mod == s_mod_sub
             && s_built_sh == s_sh_sub && s_built_fb == s_fb_page
-            && !strcmp(s_built_joy, s_joy_key);
+            && !strcmp(s_built_joy, s_joy_key) && s_built_tv == s_touch_view;
     int was = s_sel[s_page], split = same && rows_split(), id_type = 0, id_ref = 0;
     char id_label[sizeof s_row[0].label] = "";
     if (same && was >= 0 && was < s_nrow) {
@@ -3746,6 +3922,7 @@ static void build_rows(void)
     s_built_sh = s_sh_sub;
     s_built_fb = s_fb_page;
     memcpy(s_built_joy, s_joy_key, sizeof s_built_joy);
+    s_built_tv = s_touch_view;
     joy_listen_sync();
     s_nrow = 0;
     s_npara = 0;
@@ -3878,6 +4055,10 @@ static void build_rows(void)
     case PAGE_CONTROLS: {
         xbox_mouse_opts mo;
         const char *rk;
+        if (s_touch_view) {
+            touch_rows();
+            break;
+        }
         if (s_joy_key[0]) {
             joy_rows();
             break;
@@ -3894,6 +4075,7 @@ static void build_rows(void)
             slot_row("touch.controls");
             slot_row("touch.opacity");
             slot_row("touch.scale");
+            touch_group_rows();
         }
         /* Only where it can steer: a game that set tilt.axis, on a phone
          * or a tablet whose accelerometer answered (tilt-steering D7). */
@@ -7388,6 +7570,323 @@ void enhance_menu_close(void)
     nv2a_overlay_hide(NV2A_OVL_MENU);
 }
 
+/* ---- the touch layout editor (touch-layout-editor D6) ---- */
+
+static void keys_latch(void);
+static int key_edge(int vk);
+
+static uint32_t held_all(void)
+{
+    uint32_t all = 0;
+    for (int p = 0; p < PORTS; p++)
+        all |= s_held[p];
+    return all;
+}
+
+/* The menu out of sight for the editor: its layer hidden, the cursor back
+ * for the mouse that edits, the bindings quiet. What is held now is no
+ * press in the editor. */
+static void touch_to_edit_state(void)
+{
+    s_dlg.on = 0;
+    cap_phase(CAP_OFF);
+    name_end();
+    s_state = ST_TOUCH_EDIT;
+    xbox_JoyListen(0);
+    xbox_InputMouseCursorHide(0);
+    snapshot_use(0);
+    stats_page_use();
+    nv2a_overlay_hide(NV2A_OVL_MENU);
+    enhance_actions_quiet(1);
+    keys_latch();
+    s_prev_held = held_all();
+}
+
+static void touch_edit_enter(void)
+{
+    const char *why = NULL;
+    if (!enhance_touch_editable(&why)) {
+        status("%s", why ? why : "The editor cannot open now");
+        return;
+    }
+    if (enhance_touch_edit_begin() < 0) {
+        status("The editor is still closing; try again");
+        return;
+    }
+    touch_to_edit_state();
+}
+
+/* The edit is over: the menu closes through ST_CLOSING, so a held press
+ * never reaches the game. */
+static void touch_edit_leave(void)
+{
+    s_state = ST_CLOSING;
+    enhance_actions_quiet(0);
+    enhance_input_menu_hold(0);
+    s_close_t = s_now;
+}
+
+/* The editor asked for the Add or Layouts view: the menu opens on it. */
+static void touch_view_open(int view, uint64_t now_ms)
+{
+    enhance_actions_quiet(0);
+    enhance_menu_open(now_ms);
+    keys_latch();
+    s_prev_held = held_all();
+    s_page = PAGE_CONTROLS;
+    s_rail_cur = s_page;
+    s_touch_view = view;
+    s_touch_from_edit = 1;
+    s_touch_conf = 0;
+    s_sel[PAGE_CONTROLS] = 0;
+    s_scroll[PAGE_CONTROLS] = 0;
+    touch_relist();
+    s_need_draw = 1;
+}
+
+/* Back from a view to the editor; cmd is sent first (RESUME, or none when
+ * an ADD or a REPLACE already brings it back). */
+static void touch_view_to_edit(int resume)
+{
+    if (resume)
+        enhance_touch_edit_resume();
+    s_touch_view = TV_NONE;
+    s_touch_from_edit = 0;
+    s_touch_conf = 0;
+    s_sel[PAGE_CONTROLS] = s_touch_back_sel;
+    s_scroll[PAGE_CONTROLS] = s_touch_back_scroll;
+    enhance_input_menu_hold(1);
+    touch_to_edit_state();
+}
+
+/* ST_TOUCH_EDIT's step: keys and the pad as commands, then the result. */
+static void touch_edit_step(uint64_t now_ms)
+{
+    static const struct { int vk, cmd, dx, dy; } k_keys[] = {
+        { 0x1B, XBOX_TOUCH_EC_CANCEL, 0, 0 }, { 0x0D, XBOX_TOUCH_EC_DONE, 0, 0 },
+        { 0x2E, XBOX_TOUCH_EC_REMOVE, 0, 0 }, { 0x08, XBOX_TOUCH_EC_REMOVE, 0, 0 },
+        { 0x25, XBOX_TOUCH_EC_NUDGE, -1, 0 }, { 0x27, XBOX_TOUCH_EC_NUDGE, 1, 0 },
+        { 0x26, XBOX_TOUCH_EC_NUDGE, 0, -1 }, { 0x28, XBOX_TOUCH_EC_NUDGE, 0, 1 },
+    };
+    static const struct { int src, cmd, dx, dy; } k_pad[] = {
+        { INPUT_SRC_EAST, XBOX_TOUCH_EC_CANCEL, 0, 0 },
+        { INPUT_SRC_START, XBOX_TOUCH_EC_DONE, 0, 0 },
+        { INPUT_SRC_DPAD_LEFT, XBOX_TOUCH_EC_NUDGE, -1, 0 },
+        { INPUT_SRC_DPAD_RIGHT, XBOX_TOUCH_EC_NUDGE, 1, 0 },
+        { INPUT_SRC_DPAD_UP, XBOX_TOUCH_EC_NUDGE, 0, -1 },
+        { INPUT_SRC_DPAD_DOWN, XBOX_TOUCH_EC_NUDGE, 0, 1 },
+    };
+    uint32_t all = held_all(), edge = all & ~s_prev_held;
+    /* menu.open (the touch button's request, Android's Back) is Cancel;
+     * its key bindings are quiet here, and Esc is Cancel anyway. */
+    if (enhance_actions_menu_request())
+        enhance_touch_edit_cancel();
+    for (unsigned i = 0; i < sizeof k_keys / sizeof k_keys[0]; i++)
+        if (key_edge(k_keys[i].vk))
+            enhance_touch_edit_command(k_keys[i].cmd, k_keys[i].dx, k_keys[i].dy);
+    for (unsigned i = 0; i < sizeof k_pad / sizeof k_pad[0]; i++)
+        if (edge & (1u << k_pad[i].src))
+            enhance_touch_edit_command(k_pad[i].cmd, k_pad[i].dx, k_pad[i].dy);
+    keys_latch();
+    s_prev_held = all;
+    switch (enhance_touch_edit_poll()) {
+    case ENHANCE_TOUCH_EDIT_END:
+        touch_edit_leave();
+        break;
+    case ENHANCE_TOUCH_EDIT_ADD:
+        touch_view_open(TV_ADD, now_ms);
+        break;
+    case ENHANCE_TOUCH_EDIT_LAYOUTS:
+        touch_view_open(TV_LAYOUTS, now_ms);
+        break;
+    default:
+        break;
+    }
+}
+
+/* B in a touch view: one level up; 1 when it was one. */
+static int touch_back(void)
+{
+    if (!s_touch_view)
+        return 0;
+    if (s_touch_conf) {
+        s_touch_conf = 0;
+    } else if (s_touch_view == TV_ONE) {
+        s_touch_view = TV_LAYOUTS;
+        s_sel[PAGE_CONTROLS] = 0;
+        s_scroll[PAGE_CONTROLS] = 0;
+    } else if (s_touch_from_edit) {
+        touch_view_to_edit(1);
+    } else {
+        s_touch_view = TV_NONE;
+        s_sel[PAGE_CONTROLS] = s_touch_back_sel;
+        s_scroll[PAGE_CONTROLS] = s_touch_back_scroll;
+    }
+    s_need_draw = 1;
+    return 1;
+}
+
+/* A typed layout name, for Save as new or Rename: 1 kept, 0 refused (the
+ * field stays open with the reason). */
+static int touch_name_keep(const char *typed)
+{
+    char msg[160], slug[TOUCH_LAYOUT_NAME_MAX + 1];
+    int self = s_name_for == NAME_TOUCH_RENAME && s_touch_pick < s_ntl ? s_touch_pick : -1;
+    if (!shader_profile_name_ok(typed) || !shader_profile_slug(typed, slug, sizeof slug)) {
+        status("Not a layout name: use letters or digits");
+        return 0;
+    }
+    for (int i = 0; i < s_ntl; i++)
+        if (i != self && s_tl[i].kind == ENHANCE_TOUCH_LAY_SAVED && !strcmp(s_tl[i].slug, slug)) {
+            status("A layout has that name: %s", s_tl[i].name);
+            return 0;
+        }
+    msg[0] = 0;
+    if (s_name_for == NAME_TOUCH_NEW) {
+        if (enhance_touch_save_as_new(typed, msg, sizeof msg) < 0) {
+            status("%s", msg);
+            return 0;
+        }
+        nv2a_overlay_toast("%s", msg);
+        /* The editor goes on with the saved layout (its REPLACE). */
+        name_end();
+        touch_view_to_edit(0);
+        return 1;
+    }
+    if (self < 0 || enhance_touch_rename(&s_tl[self], typed, msg, sizeof msg) < 0) {
+        status("%s", msg[0] ? msg : "Cannot rename that layout");
+        return 0;
+    }
+    status("%s", msg);
+    /* The list again: the renamed layout sorts to its new place. */
+    touch_relist();
+    s_touch_view = TV_LAYOUTS;
+    s_sel[PAGE_CONTROLS] = 0;
+    s_scroll[PAGE_CONTROLS] = 0;
+    s_need_draw = 1;
+    return 1;
+}
+
+static int touch_event(const struct row *r, int ok)
+{
+    char msg[160];
+    const struct enhance_touch_layout_row *l;
+    if (r->type != R_TOUCH)
+        return 0;
+    if (!ok)
+        return 1;
+    msg[0] = 0;
+    switch (r->ref) {
+    case TR_OPEN_LAYOUTS:
+        s_touch_back_sel = s_sel[PAGE_CONTROLS];
+        s_touch_back_scroll = s_scroll[PAGE_CONTROLS];
+        s_touch_view = TV_LAYOUTS;
+        s_touch_from_edit = 0;
+        s_sel[PAGE_CONTROLS] = 0;
+        s_scroll[PAGE_CONTROLS] = 0;
+        touch_relist();
+        return 1;
+    case TR_EDIT:
+        s_touch_back_sel = s_sel[PAGE_CONTROLS];
+        s_touch_back_scroll = s_scroll[PAGE_CONTROLS];
+        touch_edit_enter();
+        return 1;
+    case TR_BACK_EDIT:
+        touch_view_to_edit(1);
+        return 1;
+    case TR_SAVE_NEW:
+        if (!enhance_touch_layouts_ok())
+            status("Layouts need a config folder");
+        else
+            name_begin(NAME_TOUCH_NEW, "");
+        return 1;
+    default:
+        break;
+    }
+    if (r->ref >= TR_ADD_ACT || (r->ref >= TR_ADD_IN && r->ref < TR_ADD_IN + XBOX_TOUCH_IN_COUNT)) {
+        int ac = r->ref >= TR_ADD_ACT;
+        if (enhance_touch_edit_add(ac ? XBOX_TOUCH_IN_ACTION : r->ref - TR_ADD_IN,
+                                   ac ? enhance_action_name(r->ref - TR_ADD_ACT) : NULL) < 0) {
+            status("The editor is busy; try again");
+            return 1;
+        }
+        /* The ADD brings the editor back with the new control selected. */
+        touch_view_to_edit(0);
+        return 1;
+    }
+    if (r->ref >= TR_ROW && r->ref < TR_ADD_IN) {
+        s_touch_pick = r->ref - TR_ROW;
+        s_touch_view = TV_ONE;
+        s_touch_conf = 0;
+        s_sel[PAGE_CONTROLS] = 0;
+        s_scroll[PAGE_CONTROLS] = 0;
+        return 1;
+    }
+    if (s_touch_pick >= s_ntl)
+        return 1;
+    l = &s_tl[s_touch_pick];
+    switch (r->ref) {
+    case TR_LOAD:
+        if (r->dim) {
+            status("%s", r->help);
+            break;
+        }
+        if (s_touch_from_edit && enhance_touch_edit_unsaved() && s_touch_conf != TR_LOAD) {
+            s_touch_conf = TR_LOAD;
+            break;
+        }
+        s_touch_conf = 0;
+        if (enhance_touch_load(l, msg, sizeof msg) < 0) {
+            status("%s", msg);
+            break;
+        }
+        if (s_touch_from_edit) {
+            /* The REPLACE brings the editor back on it. */
+            nv2a_overlay_toast("%s", msg);
+            touch_view_to_edit(0);
+            return 1;
+        }
+        status("%s", msg);
+        touch_relist();
+        s_touch_view = TV_LAYOUTS;
+        break;
+    case TR_DUP:
+        if (enhance_touch_duplicate(l, msg, sizeof msg) < 0)
+            status("%s", msg);
+        else
+            status("%s", msg);
+        touch_relist();
+        s_touch_view = TV_LAYOUTS;
+        break;
+    case TR_RENAME:
+        if (r->dim)
+            status("%s", r->help);
+        else
+            name_begin(NAME_TOUCH_RENAME, l->name);
+        break;
+    case TR_DEL:
+        if (r->dim) {
+            status("%s", r->help);
+            break;
+        }
+        if (s_touch_conf != TR_DEL) {
+            s_touch_conf = TR_DEL;
+            break;
+        }
+        s_touch_conf = 0;
+        enhance_touch_delete(l, msg, sizeof msg);
+        status("%s", msg);
+        touch_relist();
+        s_touch_view = TV_LAYOUTS;
+        s_sel[PAGE_CONTROLS] = 0;
+        break;
+    default:
+        break;
+    }
+    s_need_draw = 1;
+    return 1;
+}
+
 int enhance_menu_is_open(void)
 {
     return __atomic_load_n(&s_state, __ATOMIC_RELAXED) == ST_OPEN;
@@ -7971,6 +8470,12 @@ static int dlg_buttons(void)
  * unsaved, so the menu never closes over silent pending changes. */
 static void leave_request(void)
 {
+    /* A view the editor opened closes back into the editor (D6). */
+    if (s_touch_from_edit) {
+        name_end();
+        touch_view_to_edit(1);
+        return;
+    }
     if (enhance_menu_unsaved() > 0)
         dlg_open();
     else
@@ -8169,7 +8674,7 @@ static int sub_level(void)
     return (s_page == s_fb_page && s_fb_view != FBV_OFF)
         || (s_page == PAGE_SHADERS && (s_sh_sub != SH_MAIN || s_sh_conf))
         || (s_page == PAGE_MODS && s_mod_sub >= 0)
-        || (s_page == PAGE_CONTROLS && s_joy_key[0])
+        || (s_page == PAGE_CONTROLS && (s_joy_key[0] || s_touch_view))
         || (s_page == PAGE_RECORDINGS && (s_pr_sub[0] || s_pr_del || s_pr_confirm));
 }
 
@@ -8440,6 +8945,8 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             s_sel[PAGE_MODS] = s_mods_list_sel;
             s_scroll[PAGE_MODS] = s_mods_list_scroll;
             s_mod_sub = -1;
+        } else if (s_page == PAGE_CONTROLS && touch_back()) {
+            /* A touch view one level up, or back to the editor. */
         } else if (s_page == PAGE_CONTROLS && s_joy_key[0]) {
             s_sel[PAGE_CONTROLS] = s_joy_list_sel;
             s_scroll[PAGE_CONTROLS] = s_joy_list_scroll;
@@ -8486,7 +8993,8 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
         }
         if (!r)
             break;
-        if (sh_event(r, dir, ok) || files_event(r, ok) || padrec_event(r, ok))
+        if (sh_event(r, dir, ok) || files_event(r, ok) || padrec_event(r, ok)
+            || touch_event(r, ok))
             break;
         switch (r->type) {
         case R_SLOT:
@@ -9064,7 +9572,10 @@ static uint32_t release_step(uint32_t held, uint32_t press)
 static void name_insert_utf8(const char *u)
 {
     size_t len = strlen(s_name), n = strlen(u);
-    size_t cap = s_name_for == NAME_RENAME ? SHADER_PROFILE_NAME_MAX : sizeof s_name - 1;
+    size_t cap = s_name_for == NAME_RENAME || s_name_for == NAME_TOUCH_NEW
+                         || s_name_for == NAME_TOUCH_RENAME
+                     ? SHADER_PROFILE_NAME_MAX
+                     : sizeof s_name - 1;
     if (!n || len + n > cap)
         return;
     memmove(s_name + s_name_cur + n, s_name + s_name_cur, len - (size_t)s_name_cur + 1);
@@ -9106,11 +9617,18 @@ static int files_name_keep(const char *name);
 static void padrec_start_keep(const char *text);
 static void padrec_note_keep(const char *text);
 static int padrec_rename_keep(const char *typed);
+static int touch_name_keep(const char *typed);
 
 static void name_keep(void)
 {
     char msg[SHADER_PROFILE_ERR_MAX * 2];
     msg[0] = 0;
+    if (s_name_for == NAME_TOUCH_NEW || s_name_for == NAME_TOUCH_RENAME) {
+        /* A refused name keeps the field open with the reason. */
+        if (touch_name_keep(s_name))
+            name_end();
+        return;
+    }
     if (s_name_for == NAME_START) {
         padrec_start_keep(s_name);
         name_end();
@@ -11270,6 +11788,10 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
             input_step(now_ms);
         }
         break;
+    case ST_TOUCH_EDIT:
+        xbox_InputShortcutTake('S');
+        touch_edit_step(now_ms);
+        break;
     case ST_CLOSING:
         /* A Cmd+S as the menu shuts is spent, not a Save when it reopens. */
         xbox_InputShortcutTake('S');
@@ -11280,6 +11802,14 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
         break;
     default:
         break;
+    }
+    /* A view the editor opened: the edit ended under it (the controls
+     * turned off), so the menu closes. */
+    if (s_state == ST_OPEN && s_touch_from_edit
+        && enhance_touch_edit_poll() == ENHANCE_TOUCH_EDIT_END) {
+        s_touch_view = TV_NONE;
+        s_touch_from_edit = 0;
+        enhance_menu_close();
     }
     /* The padrec.* shortcuts, on the thread a session starts from. */
     enhance_padrec_requests(s_state == ST_OPEN);
@@ -11510,6 +12040,9 @@ int enhance_menu_set_page(const char *name)
      * sub-list, the browser, a recording) is closed, as before D6. */
     s_mod_sub = -1;
     s_joy_key[0] = 0;
+    /* A view the editor opened stays: closing it goes back to the editor. */
+    if (!s_touch_from_edit)
+        s_touch_view = TV_NONE;
     sh_reset_state();
     if (s_fb_page == p)
         files_close();
@@ -11774,6 +12307,8 @@ void enhance_menu_reset_for_test(void)
     s_mods_list_sel = s_mods_list_scroll = 0;
     s_joy_key[0] = 0;
     s_joy_list_sel = s_joy_list_scroll = 0;
+    s_touch_view = s_touch_from_edit = s_touch_pick = s_touch_conf = 0;
+    s_touch_back_sel = s_touch_back_scroll = s_ntl = 0;
     s_rail_cur = 0;
     s_pane_top = s_pane_nl = s_pane_vis = 0;
     s_hb_hover = s_hb_press = -1;

@@ -17,6 +17,11 @@
  * RECOMP_DEBUG=touch_test makes the left mouse button a finger (and pads
  * and keys never hide the controls), so the layout, the drawing and the
  * menu by touch can be checked on a Mac or on the Deck's desktop.
+ *
+ * While the layout editor is open (vis EDIT, the menu shut) the mouse is a
+ * finger on every host, touch_test or not, and its wheel resizes
+ * (touch-layout-editor D5): those events are taken, so the mouse look
+ * source and the menu's pointer never see them.
  */
 #include "touch_sdl.h"
 #include "recomp_env.h"
@@ -42,6 +47,7 @@ static int s_screen_checked;
 static int s_offer_checked;     /* the screen asked about for the menu's rows */
 static int s_finger_down;       /* a finger went down since the last sync */
 static int s_mouse_down;        /* touch_test: the left button is held as a finger */
+static float s_wheel_acc;       /* the editor's wheel: the fraction of a step not sent yet */
 static float s_win_w, s_win_h;  /* the window in points */
 static SDL_TouchID s_dev;       /* the last device asked about, and its answer */
 static int s_dev_direct = -1;
@@ -114,15 +120,36 @@ static void offer_screen(const SDL_Event *ev)
 
 static int mouse_finger(const SDL_Event *ev)
 {
-    int st;
-    if (!recomp_env_on(RENV_TOUCH_TEST))
+    int st = xbox_TouchState();
+    int edit = st == XBOX_TOUCH_VIS_EDIT && !xbox_TouchMenuPointer();
+    /* A fraction left from one edit (or from before the menu took the
+     * pointer) is no part of the next swipe. Every way into the editor
+     * passes through the menu, whose pointer events land here. */
+    if (!edit)
+        s_wheel_acc = 0.0f;
+    if (!edit && !recomp_env_on(RENV_TOUCH_TEST))
         return 0;
-    st = xbox_TouchState();
-    if (st != XBOX_TOUCH_VIS_SHOWN && !xbox_TouchMenuPointer()) {
+    if (!edit && st != XBOX_TOUCH_VIS_SHOWN && !xbox_TouchMenuPointer()) {
         s_mouse_down = 0;
         return 0;
     }
     switch (ev->type) {
+    case SDL_EVENT_MOUSE_WHEEL: {
+        int steps;
+        if (!edit || ev->wheel.which == SDL_TOUCH_MOUSEID)
+            return 0;
+        /* Summed to whole steps: a trackpad sends many fractional events
+         * a swipe (0.1 and so on), and each forced up to a full step
+         * resized by dozens of steps. A mouse wheel's whole notches pass
+         * straight through. */
+        s_wheel_acc += ev->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev->wheel.y
+                                                                      : ev->wheel.y;
+        steps = (int)s_wheel_acc;
+        s_wheel_acc -= (float)steps;
+        /* Taken even at no step, so the look source never turns. */
+        xbox_TouchWheel(ev->wheel.mouse_x, ev->wheel.mouse_y, steps);
+        return 1;
+    }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
         if (ev->button.which == SDL_TOUCH_MOUSEID || ev->button.button != SDL_BUTTON_LEFT)
             return 0;
@@ -191,6 +218,7 @@ int xbox_TouchSdlEvent(const SDL_Event *ev)
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
     case SDL_EVENT_MOUSE_MOTION:
+    case SDL_EVENT_MOUSE_WHEEL:
         return mouse_finger(ev);
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_HIDDEN:

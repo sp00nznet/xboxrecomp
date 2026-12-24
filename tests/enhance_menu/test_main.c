@@ -49,6 +49,7 @@
 #include "enhance_menu.h"
 #include "enhance_touch.h"
 #include "touch.h"
+#include "touch_edit.h"
 #include "enhance_menu_input.h"
 #include "enhance_menu_layout.h"
 #include "enhance_osk.h"
@@ -2530,17 +2531,27 @@ static void test_touch(void)
     CHECK(c && c->mode == XBOX_TOUCH_MODE_ON && c->enabled);
     CHECK(c && c->opacity == 1.0f && c->scale == 1.5f);
     CHECK(strstr(out, "[TOUCH] touch.opacity=5 held to 1"));
-    CHECK(strstr(out, "[TOUCH] touch.controls=on (on): opacity 1.00, scale 1.50, 1 hidden, 1 moved"));
+    /* Black hidden from the 14 controls; the keys are Custom (D3). */
+    CHECK(strstr(out, "[TOUCH] touch.controls=on (on): opacity 1.00, scale 1.50, 13 controls"
+                      " (Custom (config.toml)), from touch.layout keys"));
     /* Refusals name the file and line. */
     CHECK(strstr(out, "[TOUCH] config error: ") && strstr(out, "config.toml:7: ")
           && strstr(out, "turbo"));
     /* The menu button stays: the touch player's way into the menu. */
     CHECK(strstr(out, "'menu' stays"));
-    CHECK(c && !(c->hidden >> XBOX_TOUCH_MENU & 1u));
+    CHECK(c && xbox_TouchLayoutFind(&c->layout, XBOX_TOUCH_IN_MENU) >= 0);
     CHECK(strstr(out, "config.toml:10: ") && strstr(out, "start"));
     CHECK(strstr(out, "config.toml:11: unknown control 'bogus'"));
-    CHECK(c && c->place[XBOX_TOUCH_FACE].set && !c->place[XBOX_TOUCH_START].set);
-    CHECK(c && (c->hidden >> XBOX_TOUCH_BLACK & 1u));
+    {
+        struct xbox_touch_layout_def d;
+        int f = c ? xbox_TouchLayoutFind(&c->layout, XBOX_TOUCH_IN_FACE) : -1;
+        int st = c ? xbox_TouchLayoutFind(&c->layout, XBOX_TOUCH_IN_START) : -1;
+        xbox_TouchLayoutDefault(&d);
+        CHECK(f >= 0 && c->layout.c[f].x == 0.5f && c->layout.c[f].y == 0.25f);
+        CHECK(st >= 0
+              && c->layout.c[st].x == d.c[xbox_TouchLayoutFind(&d, XBOX_TOUCH_IN_START)].x);
+        CHECK(c && xbox_TouchLayoutFind(&c->layout, XBOX_TOUCH_IN_BLACK) < 0);
+    }
     /* No "unknown key" warning for the layout table: it is read. */
     CHECK(!strstr(out, "touch.layout.face"));
     CHECK(nv2a_overlay_layer_armed(NV2A_OVL_TOUCH));
@@ -2564,6 +2575,249 @@ static void test_touch(void)
     CHECK(xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_AUTO);
     CHECK(row_index("Touch controls") >= 0 && row_index("Touch size") >= 0);
     open_menu();
+    xbox_TouchReset();
+    start_with(ARMED, NULL);
+}
+
+
+/* ---- the touch layout editor (touch-layout-editor D6, D11, D13) -------- */
+
+static void type_text(const char *t);
+
+/* The window's part: the touch step, which also runs the editor's sync. */
+static void touch_win(void)
+{
+    struct xbox_touch_inputs in;
+    memset(&in, 0, sizeof in);
+    in.enabled = 1;
+    in.polled_ms = 1;
+    in.menu_open = enhance_menu_is_open();
+    xbox_TouchStep(&in, f_clock() + 5000);
+}
+
+/* A poll for the menu's hook, then the window, twice: a command reaches
+ * the editor and its result comes back to the menu. */
+static void touch_round(void)
+{
+    for (int i = 0; i < 2; i++) {
+        advance(16);
+        poll0();
+        touch_win();
+    }
+    advance(16);
+    poll0();
+}
+
+static void touch_tool(int b)
+{
+    struct xbox_touch_rect r = xbox_touch_edit_tool(xbox_TouchEditor(), b);
+    xbox_TouchFingerDown(7, r.x, r.y);
+    xbox_TouchFingerUp(7, r.x, r.y);
+    touch_round();
+}
+
+static int touch_ok(const char *label)
+{
+    if (!enhance_menu_select_row(label))
+        return 0;
+    enhance_menu_event(ENHANCE_EV_OK, f_clock());
+    return 1;
+}
+
+static void touch_edit_open(void)
+{
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(touch_ok("Edit touch layout"));
+    touch_win();
+}
+
+static void test_touch_editor(void)
+{
+    const struct xbox_touch_item *ls;
+    struct xbox_touch_layout_def d;
+    XBOX_INPUT_STATE st;
+    int n;
+
+    MKDIR("config");
+    remove("config/touch-layouts/layout-1.toml");
+    remove("config/touch-layouts/layout-1-b.toml");
+    remove("config/touch-layouts/layout-1-copy.toml");
+    remove("config/touch-layouts/mine.toml");
+    remove("config/touch-layouts/acts.toml");
+    start_with(ARMED "[touch]\ncontrols = \"on\"\n", NULL);
+    xbox_TouchSetSafeArea(0, 0, 1000, 500, 1);
+    touch_win();
+
+    /* The Touch group's rows. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_value("Layout") && !strcmp(s_val, "Default"));
+    CHECK(row_index("Edit touch layout") >= 0);
+    CHECK(strstr(enhance_menu_row_help(row_index("Edit touch layout")), "pause it first") != NULL);
+
+    /* Edit: the menu hidden, the pad neutral, the controls in EDIT. */
+    CHECK(touch_ok("Edit touch layout"));
+    CHECK(!enhance_menu_is_open());
+    CHECK(!(nv2a_overlay_visible() & 1u << NV2A_OVL_MENU));
+    touch_win();
+    CHECK(xbox_TouchState() == XBOX_TOUCH_VIS_EDIT);
+    hold_a(1);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_A] == 0);
+    hold_a(0);
+    poll0();
+
+    /* Cancel with no change (Esc): closed, nothing written. */
+    tap(0x1B);
+    touch_round();
+    touch_win();
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_IDLE && !enhance_touch_editing());
+    CHECK(!read_file("config/touch-layouts/layout-1.toml")[0]);
+
+    /* A drag, then Enter: Done saves Layout 1 and makes it active; the
+     * menu's own changes are untouched. */
+    touch_edit_open();
+    ls = &xbox_TouchEditor()->lay.it[xbox_TouchEditor()->lay.ctl_item[0]];
+    xbox_TouchFingerDown(3, ls->x, ls->y);
+    xbox_TouchFingerMove(3, ls->x + 60, ls->y);
+    xbox_TouchFingerUp(3, ls->x + 60, ls->y);
+    tap(0x0D);
+    touch_round();
+    touch_win();
+    CHECK(read_file("config/touch-layouts/layout-1.toml")[0]);
+    CHECK(strstr(read_file("config/config.toml"), "layout-1") != NULL);
+    CHECK(!strcmp(enhance_touch_active_name(), "Layout 1"));
+    CHECK(enhance_menu_unsaved() == 0);
+
+    /* Add: the menu opens on the palette; an action comes back selected. */
+    touch_edit_open();
+    n = xbox_TouchEditor()->work.n;
+    touch_tool(XBOX_TOUCH_TB_ADD);
+    CHECK(enhance_menu_is_open() && row_index("Pad inputs") >= 0 && row_index("Left stick") >= 0);
+    CHECK(row_index("Menu") >= 0);
+    CHECK(touch_ok("Stats strip"));
+    CHECK(!enhance_menu_is_open());
+    touch_win();
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_EDIT && xbox_TouchEditor()->work.n == n + 1
+          && !strcmp(xbox_TouchEditor()->work.c[n].action, "overlay.stats"));
+
+    /* Layouts from the editor: Default asks first (the edit is unsaved),
+     * then the editor edits it. */
+    touch_tool(XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(enhance_menu_is_open() && row_index("Back to the editor") >= 0
+          && row_index("Save as new") >= 0);
+    CHECK(touch_ok("Default"));
+    CHECK(touch_ok("Edit this one"));
+    CHECK(row_index("Discard your changes to Layout 1? A / Enter: yes") >= 0);
+    CHECK(touch_ok("Discard your changes to Layout 1? A / Enter: yes"));
+    CHECK(!enhance_menu_is_open());
+    touch_win();
+    xbox_TouchLayoutDefault(&d);
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_EDIT
+          && xbox_TouchLayoutEqual(&xbox_TouchEditor()->work, &d));
+    CHECK(!strcmp(enhance_touch_active_name(), "Default"));
+    /* Save as new with a typed name: written, active, still editing. */
+    touch_tool(XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(touch_ok("Save as new"));
+    type_text("Mine");
+    tap(0x0D);
+    CHECK(!enhance_menu_is_open());
+    touch_win();
+    CHECK(read_file("config/touch-layouts/mine.toml")[0]
+          && !strcmp(enhance_touch_active_name(), "Mine"));
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_EDIT);
+    /* The pad: B is Cancel, with nothing changed: closed. */
+    f_pad[0].Gamepad.bAnalogButtons[XBOX_BUTTON_B] = 255;
+    advance(16);
+    poll0();
+    f_pad[0].Gamepad.bAnalogButtons[XBOX_BUTTON_B] = 0;
+    touch_round();
+    touch_win();
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_IDLE);
+    /* Closed with no change since the save: Mine (the default pad) plays,
+     * not Layout 1, which played when the editor opened. */
+    CHECK(xbox_TouchConfig() && xbox_TouchLayoutEqual(&xbox_TouchConfig()->layout, &d));
+
+    /* Edit this one on a layout with an action button: the button keeps
+     * its label in the editor (drawn, selectable), and a Cancel puts the
+     * loaded layout in force. */
+    touch_edit_open();
+    touch_tool(XBOX_TOUCH_TB_ADD);
+    CHECK(touch_ok("Stats strip"));
+    touch_win();
+    touch_tool(XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(touch_ok("Save as new"));
+    type_text("Acts");
+    tap(0x0D);
+    touch_win();
+    CHECK(read_file("config/touch-layouts/acts.toml")[0]);
+    touch_tool(XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(touch_ok("Mine"));
+    CHECK(touch_ok("Edit this one"));
+    touch_win();
+    touch_tool(XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(touch_ok("Acts"));
+    CHECK(touch_ok("Edit this one"));
+    CHECK(!enhance_menu_is_open());
+    touch_win();
+    {
+        const struct xbox_touch_editor *e = xbox_TouchEditor();
+        int k = xbox_TouchLayoutFind(&e->work, XBOX_TOUCH_IN_ACTION);
+        CHECK(k >= 0 && !strcmp(e->work.c[k].action, "overlay.stats") && e->work.c[k].label[0]
+              && e->lay.ctl_item[k] >= 0);
+    }
+    tap(0x1B);
+    touch_round();
+    touch_win();
+    CHECK(xbox_TouchEditState() == XBOX_TOUCH_EDIT_IDLE);
+    CHECK(!strcmp(enhance_touch_active_name(), "Acts"));
+    CHECK(xbox_TouchConfig()
+          && xbox_TouchLayoutFind(&xbox_TouchConfig()->layout, XBOX_TOUCH_IN_ACTION) >= 0);
+    /* And back to Mine the same way. */
+    touch_edit_open();
+    touch_tool(XBOX_TOUCH_TB_LAYOUTS);
+    CHECK(touch_ok("Mine"));
+    CHECK(touch_ok("Edit this one"));
+    touch_win();
+    tap(0x1B);
+    touch_round();
+    touch_win();
+    CHECK(!strcmp(enhance_touch_active_name(), "Mine"));
+    CHECK(xbox_TouchConfig() && xbox_TouchLayoutEqual(&xbox_TouchConfig()->layout, &d));
+
+    /* Layouts outside the editor: Load, Duplicate, Rename, Delete. */
+    advance(400);
+    poll0();
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(touch_ok("Layout"));
+    CHECK(row_value("Mine") && !strcmp(s_val, "active"));
+    CHECK(touch_ok("Layout 1"));
+    CHECK(touch_ok("Load"));
+    CHECK(!strcmp(enhance_touch_active_name(), "Layout 1"));
+    CHECK(touch_ok("Layout 1"));
+    CHECK(touch_ok("Duplicate"));
+    CHECK(read_file("config/touch-layouts/layout-1-copy.toml")[0]);
+    CHECK(touch_ok("Layout 1"));
+    CHECK(touch_ok("Rename"));
+    type_text(" b");
+    tap(0x0D);
+    CHECK(read_file("config/touch-layouts/layout-1-b.toml")[0]
+          && !read_file("config/touch-layouts/layout-1.toml")[0]);
+    CHECK(!strcmp(enhance_touch_active_name(), "Layout 1 b"));
+    CHECK(touch_ok("Layout 1 b"));
+    CHECK(touch_ok("Delete"));
+    CHECK(touch_ok("Delete Layout 1 b? A / Enter: yes"));
+    CHECK(!read_file("config/touch-layouts/layout-1-b.toml")[0]);
+    CHECK(!strcmp(enhance_touch_active_name(), "Default"));
+    enhance_menu_event(ENHANCE_EV_BACK, f_clock());
+    CHECK(row_index("Edit touch layout") >= 0);
+    open_menu();
+    remove("config/touch-layouts/layout-1-copy.toml");
+    remove("config/touch-layouts/mine.toml");
+    remove("config/touch-layouts/acts.toml");
+    remove("config/touch-layouts");
     xbox_TouchReset();
     start_with(ARMED, NULL);
 }
@@ -10416,6 +10670,7 @@ int main(int argc, char **argv)
     test_header_fit();
     test_pages();
     test_touch();
+    test_touch_editor();
     /* After the pinned pages: it moves the host options gen they show. */
     test_code_default_bool();
     test_save_deep();   /* after the pins: its Save moves the Debug page's options gen */

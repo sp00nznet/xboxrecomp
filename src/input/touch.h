@@ -5,8 +5,9 @@
  *
  * This half is pure: no SDL, no overlay and no clock (the caller passes
  * now_ms), so tests/input_touch runs it on every host. It holds
- *   - the controls, their default layout, the config's override parsers
- *     and the resolution of a layout against the window's safe area;
+ *   - the config's parsers (the layout itself, a list of controls, is
+ *     touch_layout.h's) and the resolution of a layout against the
+ *     window's safe area;
  *   - the finger table: capture, the hit tests, the stick and D-pad math
  *     and the Duke state the held fingers make;
  *   - the show/hide state machine (D6), which decides between the
@@ -32,14 +33,17 @@
 #include <stdint.h>
 #include "xinput_xbox.h"
 #include "input_map.h"   /* InputRaw */
+#include "touch_layout.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* The controls, named as [input.bindings] names them where it can. FACE
- * is one cluster holding A, B, X and Y, so its spacing does not stretch
- * with the screen's aspect. */
+/* The controls of the fixed table the layout had before it became a list
+ * (touch_layout.h), named as [input.bindings] names them where it can: the
+ * old touch.layout.<control> and touch.hide keys still name them. FACE is
+ * one cluster holding A, B, X and Y, so its spacing does not stretch with
+ * the screen's aspect. */
 enum xbox_touch_control {
     XBOX_TOUCH_LEFT_STICK, XBOX_TOUCH_RIGHT_STICK, XBOX_TOUCH_DPAD, XBOX_TOUCH_FACE,
     XBOX_TOUCH_BLACK, XBOX_TOUCH_WHITE, XBOX_TOUCH_LEFT_TRIGGER, XBOX_TOUCH_RIGHT_TRIGGER,
@@ -62,13 +66,11 @@ struct xbox_touch_config {
     int enabled;                /* the mode resolved for this host */
     float opacity;              /* 0.1 .. 1.0, idle controls */
     float scale;                /* 0.5 .. 2.0, every size */
-    uint32_t hidden;            /* 1 << target (a control, or A, B, X, Y) */
     int tilt;                   /* tilt steering is on: tilt_centre is drawn */
-    struct {
-        float x, y;             /* the centre, 0..1 of the safe area */
-        float size;             /* points; 0: the default's */
-        int set;                /* 0: the default place */
-    } place[XBOX_TOUCH_COUNT];
+    /* The controls (touch-layout-editor D2): the built-in list, or the old
+     * keys applied over it, or a saved layout. About 2.6 KB, copied on each
+     * publish. */
+    struct xbox_touch_layout_def layout;
 };
 
 #define XBOX_TOUCH_OPACITY_DEF 0.5f
@@ -84,15 +86,22 @@ const char *xbox_TouchModeName(int mode);
 /* auto is on on iOS and Android, off elsewhere. */
 int xbox_TouchModeResolve(int mode);
 
+/* The defaults, with the built-in layout. */
 void xbox_TouchConfigDefaults(struct xbox_touch_config *c);
-/* The parsers of the config's values. Each returns 0, or -1 with the
- * reason in err (the caller adds the file and line) and *c unchanged.
- * Place: v holds n numbers, [x, y] or [x, y, size]; x and y 0..1, size
- * 24..400 points. Hide: a target's name. */
-int xbox_TouchParsePlace(struct xbox_touch_config *c, const char *control, const double *v,
+/* The old keys into a layout (touch_layout.c, D3). Each returns 0, or -1
+ * with the reason in err (the caller adds the file and line) and *d
+ * unchanged. Place: v holds n numbers, [x, y] or [x, y, size]; x and y
+ * 0..1, size 24..400 points; the first control playing it moves. Hide: a
+ * target's name; that control goes (A, B, X or Y alone: out of the first
+ * cluster), and menu is refused. */
+int xbox_TouchParsePlace(struct xbox_touch_layout_def *d, const char *control, const double *v,
                          int n, char *err, size_t errlen);
-int xbox_TouchParseHide(struct xbox_touch_config *c, const char *name, char *err,
+int xbox_TouchParseHide(struct xbox_touch_layout_def *d, const char *name, char *err,
                         size_t errlen);
+/* A target's input (XBOX_TOUCH_IN_*), and an input's target (-1 for an
+ * action). */
+int xbox_TouchTargetInput(int target);
+int xbox_TouchInputTarget(int input);
 /* opacity and scale held to their range; *clamped set when v was outside
  * it (or not a number: the default). */
 float xbox_TouchClampOpacity(double v, int *clamped);
@@ -116,29 +125,47 @@ enum xbox_touch_kind {
     XBOX_TOUCH_KIND_CLUSTER,    /* FACE: only its buttons are drawn and hit */
 };
 
-/* A target resolved against a safe area, in points. */
+/* A drawn item resolved against a safe area, in points: one per control
+ * (a FACE as its CLUSTER), then each cluster's shown buttons. */
 struct xbox_touch_item {
     float x, y;                 /* centre */
     float r;                    /* drawn radius: half the size */
     int kind;                   /* XBOX_TOUCH_KIND_* */
-    int shown;                  /* not hidden, and its cluster not hidden */
+    int shown;                  /* drawn and hit (tilt_centre with tilt, a known action) */
+    int ctl;                    /* the control it came from */
+    int input;                  /* XBOX_TOUCH_IN_*; a cluster's buttons A .. Y */
+    int target;                 /* the old target (glyphs, the old keys); -1 an action */
+    int in_cluster;             /* one of a FACE's buttons */
 };
+#define XBOX_TOUCH_LAYOUT_ITEMS (XBOX_TOUCH_CTL_MAX + XBOX_TOUCH_ITEMS_MAX)
 struct xbox_touch_layout {
     float sx, sy, sw, sh;       /* the safe area it was resolved for */
-    struct xbox_touch_item t[XBOX_TOUCH_TARGETS];
+    int n;
+    struct xbox_touch_item it[XBOX_TOUCH_LAYOUT_ITEMS];
+    signed char ctl_item[XBOX_TOUCH_CTL_MAX];   /* each control's own item, -1 none */
 };
 
 /* The default place of a control (x, y in 0..1, size in points). */
 void xbox_TouchDefaultPlace(int control, float *x, float *y, float *size);
 /* Resolve c's layout in the safe area (sx, sy, sw, sh points): sizes
  * times c->scale, held to 0.45 of the area's shorter side, then each
- * centre held so the whole control stays inside the area (D3). */
+ * centre held so the whole control stays inside the area (D3). NULL c:
+ * the built-in list at the defaults. */
 void xbox_TouchLayoutResolve(const struct xbox_touch_config *c, float sx, float sy, float sw,
                              float sh, struct xbox_touch_layout *out);
-/* The target whose hit zone holds (x, y): the drawn circle times 1.25,
+/* The same for another list (the editor's), with c's scale and tilt. */
+void xbox_TouchLayoutResolveDef(const struct xbox_touch_config *c,
+                                const struct xbox_touch_layout_def *d, float sx, float sy,
+                                float sw, float sh, struct xbox_touch_layout *out);
+/* The first item drawing an old target, -1 for none. */
+int xbox_TouchLayoutItemOf(const struct xbox_touch_layout *l, int target);
+/* The item whose hit zone holds (x, y): the drawn circle times 1.25,
  * a stick's times 1.5, the nearest centre in units of its zone's radius
- * where zones overlap; -1 for none. FACE itself is never one. */
+ * where zones overlap; -1 for none. A CLUSTER is never one. */
 int xbox_TouchHit(const struct xbox_touch_layout *l, float x, float y);
+/* An item's zone radius, and whether (x, y) is in it (with the score). */
+float xbox_TouchZone(const struct xbox_touch_item *it);
+int xbox_TouchInZone(const struct xbox_touch_item *it, float x, float y, float *score);
 
 /* ── the math (D5), pure ─────────────────────────────────────────────── */
 
@@ -163,15 +190,20 @@ const struct xbox_touch_layout *xbox_TouchLayout(void);
 
 /* A finger by its host id (SDL_FingerID), at (x, y) points. While the
  * menu is open (D7) the first finger is the menu's pointer, whether the
- * controls are shown or hidden by a pad or a key; else while the controls
- * are shown a finger drives them; one on controls hidden by a key brings
+ * controls are shown or hidden by a pad or a key; else while the layout
+ * editor is open (EDIT) fingers edit; else while the controls are shown a
+ * finger drives them; one on controls hidden by a key brings
  * them back and drives the control it landed on; otherwise it is ignored.
  * An eleventh finger is ignored until one lifts. */
 void xbox_TouchFingerDown(uint64_t id, float x, float y);
 void xbox_TouchFingerMove(uint64_t id, float x, float y);
 void xbox_TouchFingerUp(uint64_t id, float x, float y);
+/* A mouse wheel at (x, y) points, steps > 0 away from the player: the
+ * layout editor resizes with it (touch-layout-editor D5). 1 when the
+ * editor took it, 0 when it is not editing (the wheel stays the host's). */
+int xbox_TouchWheel(float x, float y, int steps);
 /* Every finger let go and the neutral pad published (a cancel, focus
- * lost, the background, any hide). */
+ * lost, the background, any hide); an edit gesture ends, its work kept. */
 void xbox_TouchReleaseAll(void);
 
 /* The menu button, called on its finger's lift over it: the enhance layer
@@ -183,6 +215,11 @@ void xbox_TouchSetTiltFn(void (*fn)(void));
 /* What the menu button does, from another source (Android's Back button):
  * calls the function above. 0 when none is set (no enhancements layer). */
 int xbox_TouchMenuRequest(void);
+/* An action button (D7): called with the action's name on its press
+ * (down 1) and its release (down 0), the release of every finger
+ * included. Two copies of one action press it once. The enhance layer
+ * installs the bridge to enhance_action_touch. NULL: nothing. */
+void xbox_TouchSetActionFn(void (*fn)(const char *name, int down));
 
 /* The Duke state the held fingers make. */
 void xbox_TouchGamepad(XBOX_GAMEPAD *out);
@@ -196,6 +233,7 @@ enum xbox_touch_vis {
     XBOX_TOUCH_VIS_HIDDEN_PAD,  /* a pad is open */
     XBOX_TOUCH_VIS_HIDDEN_KEY,  /* a keyboard key was pressed */
     XBOX_TOUCH_VIS_MENU,        /* the menu is open: fingers are its pointer */
+    XBOX_TOUCH_VIS_EDIT,        /* the layout editor (touch_edit.h): fingers edit */
 };
 #define XBOX_TOUCH_GRACE_MS 1000
 
@@ -209,6 +247,10 @@ struct xbox_touch_inputs {
     int finger_down;            /* a direct finger went down this pass */
     int menu_open;              /* the menu layer is visible */
     int test;                   /* RECOMP_DEBUG=touch_test: pads and keys read 0 */
+    /* The layout editor is open (touch_edit.h). xbox_TouchStep fills it
+     * from the editor; the pure step reads it: pads and keys never leave
+     * EDIT. */
+    int edit;
 };
 
 /* The machine's state: the state and whether a key has been seen since
@@ -254,18 +296,41 @@ int xbox_TouchRead(InputRaw *raw, DWORD *packet);
 
 /* What the controls look like now, for the overlay (points). */
 struct xbox_touch_draw_item {
-    int target;                 /* the target drawn */
+    int input;                  /* XBOX_TOUCH_IN_* drawn (a cluster's: A .. Y) */
     int kind;                   /* XBOX_TOUCH_KIND_* (never CLUSTER) */
     float x, y, r;              /* points */
     int pressed;                /* held; the D-pad: its XBOX_GAMEPAD_DPAD_* */
     float kx, ky;               /* a stick's knob, -1..1 of r, Y down */
+    int mark;                   /* the editor: 1 selected, 2 overlapped, 3 both */
+    char label[XBOX_TOUCH_LABEL_LEN];   /* an action's word */
+};
+/* The editor's own pieces (touch-layout-editor D10), drawn after the
+ * controls in this order: the grid, the handle, the Remove pill and the
+ * readout, the toolbar, the confirm bar. */
+enum xbox_touch_chrome_kind {
+    XBOX_TOUCH_CH_TOOL,         /* a rounded rect with a word; on: held or toggled on */
+    XBOX_TOUCH_CH_HANDLE,       /* the corner handle: w is its radius */
+    XBOX_TOUCH_CH_TEXT,         /* the readout: a word on a panel */
+    XBOX_TOUCH_CH_PANEL,        /* the confirm bar's backing and its question */
+    XBOX_TOUCH_CH_GRID,         /* the 1/40 lines over the safe area */
+};
+#define XBOX_TOUCH_CHROME_MAX 24
+#define XBOX_TOUCH_CHROME_TEXT 32
+struct xbox_touch_chrome {
+    int kind;                   /* XBOX_TOUCH_CH_* */
+    float x, y, w, h;           /* centre, half width, half height (points) */
+    int on;
+    char text[XBOX_TOUCH_CHROME_TEXT];
 };
 struct xbox_touch_snapshot {
     int shown;                  /* draw the controls */
     int n;
     float opacity;
     float density;              /* pixels per point */
-    struct xbox_touch_draw_item it[XBOX_TOUCH_TARGETS];
+    struct xbox_touch_draw_item it[XBOX_TOUCH_ITEMS_MAX];
+    int edit;                   /* the editor's: the controls are its working copy */
+    int nc;
+    struct xbox_touch_chrome c[XBOX_TOUCH_CHROME_MAX];
 };
 /* Fills s; returns a value that moves whenever what it would draw moves
  * (knob positions quantised to 1/64 of the radius, so a still finger

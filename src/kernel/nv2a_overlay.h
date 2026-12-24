@@ -316,12 +316,20 @@ void nv2a_overlay_toast_for(unsigned ms, const char *fmt, ...)
  * of the placement out_w x out_h (0, 0: the placement's own size). */
 enum {
     NV2A_OVL_TOUCH_BUTTON,      /* a round button */
-    NV2A_OVL_TOUCH_PILL,        /* a trigger, Black or White */
+    NV2A_OVL_TOUCH_PILL,        /* a trigger, Black or White, an action's word */
     NV2A_OVL_TOUCH_STICK,       /* a ring and a knob */
     NV2A_OVL_TOUCH_DPAD,        /* a cross of four arms */
+    /* The layout editor's chrome (touch-layout-editor D10); r is the half
+     * width, h the half height: */
+    NV2A_OVL_TOUCH_TOOL,        /* a rounded rect with a word; pressed: held or on */
+    NV2A_OVL_TOUCH_HANDLE,      /* a small filled circle with a ring (r) */
+    NV2A_OVL_TOUCH_TEXT,        /* a word on a panel: the readout */
+    NV2A_OVL_TOUCH_PANEL,       /* the confirm bar's backing, its word near the top */
+    NV2A_OVL_TOUCH_GRID,        /* 1/40 lines over the rect, as thin quads */
 };
 enum { NV2A_OVL_TOUCH_THEME, NV2A_OVL_TOUCH_BLACK, NV2A_OVL_TOUCH_WHITE };
-#define NV2A_OVL_TOUCH_MAX 20
+/* 48 controls' items and 24 of the editor's chrome. */
+#define NV2A_OVL_TOUCH_MAX 72
 struct nv2a_ovl_touch_item {
     uint8_t kind;               /* NV2A_OVL_TOUCH_* */
     uint8_t style;              /* NV2A_OVL_TOUCH_THEME, _BLACK, _WHITE */
@@ -332,6 +340,10 @@ struct nv2a_ovl_touch_item {
     const char *label;          /* or a word (Black, White), NULL none */
     float x, y, r;              /* centre and radius (a pill: half its width) */
     float kx, ky;               /* a stick's knob, -1..1 of its travel, y down */
+    /* The editor: a ring outside the control, 1 selected (the accent), 2
+     * overlapped (the warning colour), 3 both; 0 none. */
+    uint8_t mark;
+    float h;                    /* the chrome's half height; 0: the kind's own */
 };
 struct nv2a_ovl_touch {
     int n;

@@ -81,12 +81,15 @@ add_executable(enhance_menu_test
     ${XR_SRC}/enhance/enhance_padrec.c
     # The touch controls' keys, model and layer (the Controls page rows).
     ${XR_SRC}/enhance/enhance_touch.c
+    ${XR_SRC}/enhance/enhance_touch_layout.c
     ${XR_SRC}/enhance/enhance_tilt.c
     ${XR_SRC}/enhance/enhance_joy.c
     # The launch page (enhance_prelaunch.h): xbox_enhance_init reads its key.
     ${XR_SRC}/enhance/enhance_prelaunch.c
     ${XR_SRC}/enhance/enhance_prelaunch_rows.c
     ${XR_SRC}/input/touch.c
+    ${XR_SRC}/input/touch_layout.c
+    ${XR_SRC}/input/touch_edit.c
     ${XR_SRC}/kernel/nv2a_overlay_touch.c
     # The pad session's menu side, without a pad (mod.c asks padrec_playing).
     ${XR_ROOT}/tests/pad_session/padrec_stub.c

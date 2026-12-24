@@ -18,8 +18,11 @@
 #   host_open.c     the menu's "Open exports folder": ShellExecuteW on
 #                   Windows, a request for the window's thread elsewhere
 #   host_open_sdl.c that request through SDL_OpenURL (POSIX)
-#   touch.c         the on-screen touch controls: layout, fingers, the
-#                   show/hide machine and the pad they publish (every host)
+#   touch.c         the on-screen touch controls: fingers, the show/hide
+#                   machine and the pad they publish (every host)
+#   touch_layout.c  their layout as a list of controls, the old keys turned
+#                   into one, and its resolution against the safe area
+#   touch_edit.c    the on-screen layout editor and its threads' slots
 #   touch_sdl.c     SDL's finger events and the safe area into it (POSIX)
 #   tilt.c          tilt steering: the sensor filter, the centre, the axis
 #                   maths and the arbiter against the pad (every host)
@@ -42,6 +45,8 @@ add_library(xbox_input STATIC
     pointer.c
     host_open.c
     touch.c
+    touch_layout.c
+    touch_edit.c
     tilt.c
     joy.c
 )
@@ -109,9 +114,10 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_text
 # seqlock against a writer thread (every host, no SDL, no window).
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_pointer
                  ${CMAKE_CURRENT_BINARY_DIR}/input_pointer)
-# The touch controls: the layout and its overrides, the hit tests, the
+# The touch controls: the layout list and its overrides, the hit tests, the
 # stick and D-pad math, the show/hide machine, slot 0 through the input
-# core against a fake backend, and the menu by touch (every host, no SDL).
+# core against a fake backend, the menu by touch, and the layout editor's
+# machine and threads (every host, no SDL).
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_touch
                  ${CMAKE_CURRENT_BINARY_DIR}/input_touch)
 # Tilt steering: the angle, the filter, the centre, the axis maths and the

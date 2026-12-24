@@ -22,6 +22,8 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | `text_input.h`, `text_input.c` | Typed text for the menu's fields: the lock-free ring and the Begin/End request, every host; its `_WIN32` half reads `WM_CHAR` |
 | `text_input_sdl.c` | `SDL_EVENT_TEXT_INPUT` into the ring, and the request as SDL's text input and its area (POSIX) |
 | `touch.h`, `touch.c` | The on-screen touch controls' model: layout, fingers, the Duke state, the show/hide machine and the pad published as slot 0, every host |
+| `touch_layout.h`, `touch_layout.c` | The touch layout as a list of controls: the built-in list, the legacy keys, add, remove, move, resize, quantising, and its resolution to drawn items in the safe area |
+| `touch_edit.h`, `touch_edit.c` | The touch layout editor: a pure state machine (selection, drag, handle, pinch, wheel, grid, toolbar, confirm bar, its chrome) and the request slot, command ring and result slot between the menu and window threads |
 | `touch_sdl.h`, `touch_sdl.c` | SDL3 finger, safe-area and focus events into that model, and the `touch_test` mouse finger (POSIX) |
 | `tilt.h`, `tilt.c` | Tilt steering's model: the gravity filter, the steering angle, the centre, the axis maths and the arbiter against the pad, every host |
 | `tilt_sdl.h`, `tilt_sdl.c` | SDL3's device accelerometer and gyroscope into that model (Android and iOS; a stub elsewhere) |
@@ -412,8 +414,26 @@ show/hide machine each pass; the overlay draws it (the TOUCH layer).
   `xbox_TouchSetMenuFn` when its finger lifts. While the menu is open the
   first finger drives the menu's pointer (`pointer.h`): a tap clicks at the
   lift, a vertical drag gives wheel steps.
+- **The layout is a list** (`touch_layout.c`): up to 32 controls, each an
+  input at a centre in 0..1 of the safe area with a size in points.
+  Resolution emits one item per control in list order (a face cluster as
+  a CLUSTER item never hit in play), then each cluster's shown buttons,
+  so the built-in list draws exactly as the fixed table did. Copies OR
+  (buttons, the D-pad), the newest finger drives a stick copy, and a
+  finger slides only within its own cluster. An action control calls the
+  function set with `xbox_TouchSetActionFn` on one edge per action name;
+  one with no label (the run lacks the action) is not shown.
+- **The editor** (`touch_edit.c`). The menu thread starts it with
+  `xbox_TouchEditBegin` and sends commands through a 16-entry SPSC ring;
+  the window thread applies them in `xbox_TouchStep`
+  (`xbox_TouchEditSync`), feeds it fingers and the mouse (any host, the
+  wheel too) and posts Done, Cancel, Add and Layouts to a one-entry
+  result slot that the menu empties. The show/hide machine has an EDIT
+  state: drawn, not live (the game reads the neutral pad), and pads and
+  keys never leave it; the end goes to shown, or hidden behind a pad.
 
-Tests: `tests/input_touch`.
+Tests: `tests/input_touch`, `tests/touch_layout` (the files, with
+`src/enhance/enhance_touch_layout.c`).
 
 ## Tilt steering
 

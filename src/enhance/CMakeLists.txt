@@ -60,6 +60,8 @@
 #   enhance_touch.c the [touch] keys into the on-screen touch controls
 #                  (src/input/touch.h), their overlay layer and menu rows
 #                  (enhance_touch.h)
+#   enhance_touch_layout.c the saved touch layouts' files: parse, write,
+#                  list, rename (enhance_touch_layout.h)
 #   enhance_tilt.c the [tilt] keys into tilt steering (src/input/tilt.h),
 #                  the touch button's re-centre and the menu rows
 #                  (enhance_tilt.h)
@@ -102,7 +104,8 @@ if(XBOXRECOMP_OVERLAY_THEME)
         COMPILE_DEFINITIONS "XBOXRECOMP_OVERLAY_THEME=\"${_xr_theme}\"")
 endif()
 target_sources(xbox_enhance PRIVATE enhance_padrec.c)
-target_sources(xbox_enhance PRIVATE enhance_touch.c enhance_tilt.c enhance_joy.c)
+target_sources(xbox_enhance PRIVATE enhance_touch.c enhance_touch_layout.c enhance_tilt.c
+                                    enhance_joy.c)
 target_sources(xbox_enhance PRIVATE enhance_prelaunch.c enhance_prelaunch_rows.c)
 # audio.volume sets the APU's master gain (apu_gain.h).
 target_link_libraries(xbox_enhance PUBLIC xbox_apu)

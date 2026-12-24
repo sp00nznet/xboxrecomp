@@ -103,6 +103,17 @@ int enhance_action_pressed(int id);
 /* Whether one of the action's bindings is held now, past its hold. A
  * binding inside a longer one fires at its release and is never down. */
 int enhance_action_down(int id);
+/* A touch button for the action went down (1) or up (0) (openspec
+ * touch-layout-editor D7), any thread. The press fires as a binding does:
+ * pressed counts one, the toolkit's own actions run, and a pad-fireable
+ * one reaches the fired hook (a running record writes !<name>). While
+ * held, enhance_action_down answers 1. Two buttons for one action are one
+ * press (the touch side sends one edge per name). -1 for a bad, dropped
+ * or (on a press) dormant id. */
+int enhance_action_touch(int id, int down);
+/* 1 when the action can be put on a touch button and fire: live, and its
+ * mod on. */
+int enhance_action_offered(int id);
 /* The id of a name, -1 when none; the name of an id, NULL. */
 int enhance_action_find(const char *name);
 const char *enhance_action_name(int id);

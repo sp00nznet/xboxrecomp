@@ -24,7 +24,9 @@
  *             holds with the panel over a white frame and a black one
  *   touch     the touch controls' layer (touch-controls D8): a full pad at
  *             720 and 2160 lines, list and raster checksums, inside the
- *             output and its room; disarmed draws and allocates nothing
+ *             output and its room; the layout editor's frame (marks,
+ *             handle, toolbar, readout, confirm bar, grid) pinned the same
+ *             way; disarmed draws and allocates nothing
  *   touch_cache  the layer's pieces: each list the same bytes
  *             as the direct build through a stick sweep, presses, moves,
  *             opacity, a kind change and a resize; a knob move builds one
@@ -1755,11 +1757,62 @@ static void touch_frame(struct nv2a_ovl_touch *t, float k)
     }
 }
 
+/* The layout editor over the same pad (touch-layout-editor D10): the left
+ * stick selected with its handle and readout, the right stick marked as
+ * overlapping, the grid, a toolbar row with Layouts held, and the confirm
+ * bar. Places scale with the output, as touch_frame's. */
+static void touch_edit_frame(struct nv2a_ovl_touch *t, float k)
+{
+    static const char *const k_tools[] = { "Add", "Grid", "Reset", "Layouts", "Cancel",
+                                           "Done" };
+    struct nv2a_ovl_touch_item *c;
+    touch_frame(t, k);
+    t->it[2].mark = 1;
+    t->it[14].mark = 2;
+    c = &t->it[t->n];
+    memset(c, 0, 10 * sizeof *c);
+    c[0].kind = NV2A_OVL_TOUCH_GRID;
+    c[0].x = t->out_w * 0.5f;
+    c[0].y = t->out_h * 0.5f;
+    c[0].r = t->out_w * 0.5f;
+    c[0].h = t->out_h * 0.5f;
+    c[1].kind = NV2A_OVL_TOUCH_HANDLE;
+    c[1].x = (154 + 75) * k;
+    c[1].y = (418 + 75) * k;
+    c[1].r = 10 * k;
+    for (int i = 0; i < 6; i++) {
+        c[2 + i].kind = NV2A_OVL_TOUCH_TOOL;
+        c[2 + i].label = k_tools[i];
+        c[2 + i].x = (640 + (i - 2.5f) * 96) * k;
+        c[2 + i].y = 220 * k;
+        c[2 + i].r = 44 * k;
+        c[2 + i].h = 20 * k;
+        c[2 + i].pressed = i == 3;
+    }
+    c[8].kind = NV2A_OVL_TOUCH_TEXT;
+    c[8].label = "Left stick \xC2\xB7 150 pt \xC3\x97" "1.25";
+    c[8].x = 640 * k;
+    c[8].y = 260 * k;
+    c[8].r = 120 * k;
+    c[8].h = 13 * k;
+    c[9].kind = NV2A_OVL_TOUCH_PANEL;
+    c[9].label = "Discard your changes?";
+    c[9].x = 640 * k;
+    c[9].y = 400 * k;
+    c[9].r = 200 * k;
+    c[9].h = 64 * k;
+    t->n += 10;
+}
+
 static void test_touch(void)
 {
     static const struct { float k; uint32_t list, ras; } k_sum[] = {
         { 1.0f, 0xDB4CB5C3, 0x2BA497D6 },     /* 720 lines */
         { 3.0f, 0x3C64B6BB, 0x540C2B49 },     /* 2160 lines */
+    };
+    static const struct { float k; uint32_t list, ras; } k_edit[] = {
+        { 1.0f, 0x0120A690, 0xC2404524 },     /* 720 lines */
+        { 3.0f, 0xA8158A1A, 0xF962FA0F },     /* 2160 lines */
     };
     struct nv2a_ovl_touch t;
     const struct nv2a_ovl_list *l;
@@ -1807,6 +1860,33 @@ static void test_touch(void)
             pin(what, r, k_sum[i].ras);
         }
         CHECK(nv2a_overlay_visible() & 1u << NV2A_OVL_TOUCH, "touch not visible");
+    }
+    /* The editor's frame pinned the same way, at both sizes: its marks and
+     * chrome, well formed, inside the output and the vertex room. */
+    for (unsigned i = 0; i < sizeof k_edit / sizeof k_edit[0]; i++) {
+        char what[64];
+        float b[4];
+        uint32_t sum, r;
+        touch_edit_frame(&t, k_edit[i].k);
+        nv2a_overlay_set_placement(0, 0, (int)t.out_w, (int)t.out_h);
+        nv2a_overlay_touch_draw(&t);
+        l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
+        CHECK(l != NULL, "editor list at %.0fx", k_edit[i].k);
+        if (!l)
+            continue;
+        CHECK(well_formed(l), "editor list malformed");
+        bounds(l, b);
+        CHECK(b[0] >= 0 && b[1] >= 0 && b[2] <= (float)t.out_w && b[3] <= (float)t.out_h,
+              "editor outside the output: %.1f %.1f %.1f %.1f", b[0], b[1], b[2], b[3]);
+        CHECK(l->nvtx <= 61440 && l->nidx <= 5 * 61440, "editor: %u vertices, %u indices",
+              l->nvtx, l->nidx);
+        sum = sum_of(l);
+        snprintf(what, sizeof what, "touch editor list %u", t.out_h);
+        pin(what, sum, k_edit[i].list);
+        snprintf(what, sizeof what, "touch_edit_%u", t.out_h);
+        r = raster(what, l, (int)t.out_w, (int)t.out_h);
+        snprintf(what, sizeof what, "touch editor raster %u", t.out_h);
+        pin(what, r, k_edit[i].ras);
     }
     /* Opacity reaches the alpha: the idle fill is lighter at 0.2. */
     {
@@ -2035,6 +2115,64 @@ static void test_touch_cache(void)
         t.it[1].label = "WHITE";
     }
 
+    /* The layout editor (touch-layout-editor D10): marks on controls and
+     * its chrome, cached the same as direct; a still editor builds
+     * nothing, a selection change rebuilds the marked pieces only. */
+    {
+        struct nv2a_ovl_touch e = t;
+        struct nv2a_ovl_touch_item *c;
+        uint64_t b0;
+        e.it[0].mark = 1;
+        e.it[stick].mark = 3;
+        c = &e.it[e.n];
+        memset(c, 0, 5 * sizeof *c);
+        c[0].kind = NV2A_OVL_TOUCH_GRID;
+        c[0].x = t.out_w * 0.5f;
+        c[0].y = t.out_h * 0.5f;
+        c[0].r = t.out_w * 0.5f;
+        c[0].h = t.out_h * 0.5f;
+        c[1].kind = NV2A_OVL_TOUCH_HANDLE;
+        c[1].x = 300;
+        c[1].y = 300;
+        c[1].r = 10;
+        c[2].kind = NV2A_OVL_TOUCH_TOOL;
+        c[2].label = "Layouts";
+        c[2].x = 640;
+        c[2].y = 360;
+        c[2].r = 44;
+        c[2].h = 20;
+        c[2].pressed = 1;
+        c[3].kind = NV2A_OVL_TOUCH_TEXT;
+        c[3].label = "Left stick \xC2\xB7 150 pt";
+        c[3].x = 640;
+        c[3].y = 300;
+        c[3].r = 60;
+        c[3].h = 6.5f;
+        c[4].kind = NV2A_OVL_TOUCH_PANEL;
+        c[4].label = "Discard changes?";
+        c[4].x = 640;
+        c[4].y = 400;
+        c[4].r = 100;
+        c[4].h = 32;
+        e.n += 5;
+        touch_both(&e, &ref, "editor");
+        nv2a_ovl_touch_stats(&a);
+        b0 = a.builds;
+        nv2a_overlay_touch_draw(&e);
+        nv2a_ovl_touch_stats(&z);
+        CHECK(z.builds == b0, "a still editor built %llu pieces", (unsigned long long)(z.builds - b0));
+        e.it[0].mark = 0;
+        e.it[1].mark = 1;
+        nv2a_overlay_touch_draw(&e);
+        nv2a_ovl_touch_stats(&a);
+        CHECK(a.builds - z.builds == 2, "a selection change built %llu pieces",
+              (unsigned long long)(a.builds - z.builds));
+        touch_both(&e, &ref, "editor, selection moved");
+        c[2].pressed = 0;
+        touch_both(&e, &ref, "editor, tool let go");
+        touch_both(&t, &ref, "out of the editor");
+    }
+
     /* A piece too big for the build room takes the direct path; so does
      * one that no longer fits the list (piece_emit), which the direct
      * build then cuts shape by shape. */
@@ -2056,10 +2194,12 @@ static void test_touch_cache(void)
         }
         touch_both(&full, &ref, "full list");
         l = nv2a_overlay_acquire(NV2A_OVL_TOUCH);
-        /* 20 sticks need about 16,400 vertices and 74,000 indices: the
-         * index room (3 a vertex) binds first and the list is cut. */
-        CHECK(l && l->nidx > 3 * 16384 - 2000 && l->nidx <= 3 * 16384,
-              "full list: %u indices, not cut", l ? l->nidx : 0);
+        /* 72 sticks at 190 px need about 59,000 vertices and 265,000
+         * indices: under the room the layout editor's worst case sized
+         * (61440 vertices, five indices a vertex), so the list is whole. */
+        CHECK(l && l->nvtx > 72 * 800 && l->nvtx <= 61440 && l->nidx > 72 * 3600
+                  && l->nidx <= 5 * 61440,
+              "full list: %u vertices, %u indices, cut", l ? l->nvtx : 0, l ? l->nidx : 0);
         full.it[0].kx = -0.25f;
         touch_both(&full, &ref, "full list, a knob moved");
         touch_both(&t, &ref, "back from the full list");

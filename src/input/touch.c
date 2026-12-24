@@ -1,9 +1,12 @@
 /**
- * xbox_input touch -- the on-screen controls' model (touch.h): the layout,
- * the fingers, the show/hide machine and the published pad. No SDL, no
- * overlay, no clock: touch_sdl.c feeds it, input_core.c reads it.
+ * xbox_input touch -- the on-screen controls' model (touch.h): the
+ * fingers, the show/hide machine and the published pad. The layout is a
+ * list (touch_layout.c) and its editor runs here while the state is EDIT
+ * (touch_edit.c). No SDL, no overlay, no clock: touch_sdl.c feeds it,
+ * input_core.c reads it.
  */
 #include "touch.h"
+#include "touch_edit.h"
 #include "pad_map.h"
 #include "pointer.h"
 #include "recomp_env.h"
@@ -26,7 +29,7 @@
 #define spin_yield() sched_yield()
 #endif
 
-/* ── the controls and the default layout (D3) ─────────────────────────── */
+/* ── the controls' old names (the old keys', touch.h's targets) ─────── */
 
 static const char *const k_names[XBOX_TOUCH_TARGETS] = {
     "left_stick", "right_stick", "dpad", "face", "black", "white", "left_trigger",
@@ -34,40 +37,6 @@ static const char *const k_names[XBOX_TOUCH_TARGETS] = {
     "a", "b", "x", "y",
 };
 
-/* Landscape, normalised to the safe area, sizes in points: a starting
- * point the device tests tune (tests/input_touch checks no two overlap at
- * the reference safe areas). White sits on the left and Black on the
- * right, where the fork's map puts them (White = left shoulder, Black =
- * right, pad_map.h), so a player who knows a modern pad finds them where
- * the shoulders are. */
-static const struct { float x, y, size; int kind; } k_default[XBOX_TOUCH_COUNT] = {
-    [XBOX_TOUCH_LEFT_TRIGGER]  = { 0.06f, 0.12f, 70, XBOX_TOUCH_KIND_PILL },
-    [XBOX_TOUCH_WHITE]         = { 0.18f, 0.12f, 56, XBOX_TOUCH_KIND_PILL },
-    [XBOX_TOUCH_LEFT_STICK]    = { 0.12f, 0.58f, 150, XBOX_TOUCH_KIND_STICK },
-    [XBOX_TOUCH_DPAD]          = { 0.30f, 0.80f, 120, XBOX_TOUCH_KIND_DPAD },
-    [XBOX_TOUCH_LEFT_THUMB]    = { 0.05f, 0.90f, 48, XBOX_TOUCH_KIND_BUTTON },
-    [XBOX_TOUCH_BACK]          = { 0.42f, 0.08f, 48, XBOX_TOUCH_KIND_BUTTON },
-    [XBOX_TOUCH_MENU]          = { 0.50f, 0.08f, 44, XBOX_TOUCH_KIND_BUTTON },
-    /* Only while tilt steering is on (openspec tilt-steering D9):
-     * between White and Back, clear of both at the reference areas. */
-    [XBOX_TOUCH_TILT_CENTRE]   = { 0.30f, 0.08f, 56, XBOX_TOUCH_KIND_PILL },
-    [XBOX_TOUCH_START]         = { 0.58f, 0.08f, 48, XBOX_TOUCH_KIND_BUTTON },
-    [XBOX_TOUCH_RIGHT_TRIGGER] = { 0.94f, 0.12f, 70, XBOX_TOUCH_KIND_PILL },
-    [XBOX_TOUCH_BLACK]         = { 0.82f, 0.12f, 56, XBOX_TOUCH_KIND_PILL },
-    [XBOX_TOUCH_FACE]          = { 0.88f, 0.50f, 170, XBOX_TOUCH_KIND_CLUSTER },
-    [XBOX_TOUCH_RIGHT_STICK]   = { 0.70f, 0.80f, 120, XBOX_TOUCH_KIND_STICK },
-    [XBOX_TOUCH_RIGHT_THUMB]   = { 0.95f, 0.90f, 48, XBOX_TOUCH_KIND_BUTTON },
-};
-
-/* A face button's diameter and its centre's offset, in the cluster's side:
- * a diamond of four 0.38 buttons whose outer edges touch the side. */
-#define FACE_BTN 0.38f
-#define FACE_OFF 0.31f
-#define PLACE_MIN 24.0f
-#define PLACE_MAX 400.0f
-#define PLACE_AREA 0.45f         /* of the safe area's shorter side, at most */
-#define ZONE 1.25f              /* the hit zone over the drawn circle */
-#define ZONE_STICK 1.5f
 #define STICK_REACH 0.85f
 #define STICK_DEAD 0.08f
 #define DPAD_DEAD 0.25f
@@ -124,64 +93,7 @@ void xbox_TouchConfigDefaults(struct xbox_touch_config *c)
     c->enabled = xbox_TouchModeResolve(c->mode);
     c->opacity = XBOX_TOUCH_OPACITY_DEF;
     c->scale = XBOX_TOUCH_SCALE_DEF;
-}
-
-void xbox_TouchDefaultPlace(int control, float *x, float *y, float *size)
-{
-    if (control < 0 || control >= XBOX_TOUCH_COUNT) {
-        *x = *y = 0.5f;
-        *size = 48;
-        return;
-    }
-    *x = k_default[control].x;
-    *y = k_default[control].y;
-    *size = k_default[control].size;
-}
-
-int xbox_TouchParsePlace(struct xbox_touch_config *c, const char *control, const double *v,
-                         int n, char *err, size_t errlen)
-{
-    int t = xbox_TouchTargetFromName(control);
-    if (t < 0 || t >= XBOX_TOUCH_COUNT) {
-        snprintf(err, errlen, "unknown control '%s'", control ? control : "");
-        return -1;
-    }
-    if (n != 2 && n != 3) {
-        snprintf(err, errlen, "%s: want [x, y] or [x, y, size], got %d number%s", control, n,
-                 n == 1 ? "" : "s");
-        return -1;
-    }
-    if (!(v[0] >= 0.0 && v[0] <= 1.0) || !(v[1] >= 0.0 && v[1] <= 1.0)) {
-        snprintf(err, errlen, "%s: x and y must be 0..1 (of the safe area)", control);
-        return -1;
-    }
-    if (n == 3 && !(v[2] >= PLACE_MIN && v[2] <= PLACE_MAX)) {
-        snprintf(err, errlen, "%s: size must be %d..%d points", control, (int)PLACE_MIN,
-                 (int)PLACE_MAX);
-        return -1;
-    }
-    c->place[t].x = (float)v[0];
-    c->place[t].y = (float)v[1];
-    c->place[t].size = n == 3 ? (float)v[2] : 0.0f;
-    c->place[t].set = 1;
-    return 0;
-}
-
-int xbox_TouchParseHide(struct xbox_touch_config *c, const char *name, char *err, size_t errlen)
-{
-    int t = xbox_TouchTargetFromName(name);
-    if (t < 0) {
-        snprintf(err, errlen, "hide: unknown control '%s'", name ? name : "");
-        return -1;
-    }
-    /* With no pad and no keyboard the button is the one way into the
-     * menu a player can find (Back+L3 held is the other). */
-    if (t == XBOX_TOUCH_MENU) {
-        snprintf(err, errlen, "hide: 'menu' stays, the touch player's only way into the menu");
-        return -1;
-    }
-    c->hidden |= 1u << t;
-    return 0;
+    xbox_TouchLayoutDefault(&c->layout);
 }
 
 static float clamp_to(double v, float lo, float hi, float def, int *clamped)
@@ -210,90 +122,6 @@ float xbox_TouchClampOpacity(double v, int *clamped)
 float xbox_TouchClampScale(double v, int *clamped)
 {
     return clamp_to(v, 0.5f, 2.0f, XBOX_TOUCH_SCALE_DEF, clamped);
-}
-
-/* ── the layout ──────────────────────────────────────────────────────── */
-
-void xbox_TouchLayoutResolve(const struct xbox_touch_config *c, float sx, float sy, float sw,
-                             float sh, struct xbox_touch_layout *out)
-{
-    float lim = (sw < sh ? sw : sh) * PLACE_AREA;
-    float scale = c ? c->scale : XBOX_TOUCH_SCALE_DEF;
-    uint32_t hidden = c ? c->hidden : 0;
-
-    memset(out, 0, sizeof *out);
-    out->sx = sx;
-    out->sy = sy;
-    out->sw = sw;
-    out->sh = sh;
-    for (int t = 0; t < XBOX_TOUCH_COUNT; t++) {
-        struct xbox_touch_item *it = &out->t[t];
-        float x = k_default[t].x, y = k_default[t].y, size = k_default[t].size, r;
-        if (c && c->place[t].set) {
-            x = c->place[t].x;
-            y = c->place[t].y;
-            if (c->place[t].size > 0)
-                size = c->place[t].size;
-        }
-        size *= scale;
-        if (size > lim)
-            size = lim;
-        r = size * 0.5f;
-        it->x = sx + x * sw;
-        it->y = sy + y * sh;
-        /* The whole control inside the area; one larger than the area
-         * (a tiny window) sits at its middle. */
-        it->x = sw < 2 * r ? sx + sw * 0.5f : it->x < sx + r ? sx + r
-              : it->x > sx + sw - r ? sx + sw - r : it->x;
-        it->y = sh < 2 * r ? sy + sh * 0.5f : it->y < sy + r ? sy + r
-              : it->y > sy + sh - r ? sy + sh - r : it->y;
-        it->r = r;
-        it->kind = k_default[t].kind;
-        it->shown = !(hidden & (1u << t));
-        if (t == XBOX_TOUCH_TILT_CENTRE && !(c && c->tilt))
-            it->shown = 0;
-    }
-    /* The face buttons: Y at the top, B right, X left, A at the bottom. */
-    {
-        const struct xbox_touch_item *f = &out->t[XBOX_TOUCH_FACE];
-        static const float k_dir[4][2] = { { 0, 1 }, { 1, 0 }, { -1, 0 }, { 0, -1 } };
-        float side = 2 * f->r;
-        for (int i = 0; i < 4; i++) {
-            struct xbox_touch_item *it = &out->t[XBOX_TOUCH_A + i];
-            it->x = f->x + k_dir[i][0] * FACE_OFF * side;
-            it->y = f->y + k_dir[i][1] * FACE_OFF * side;
-            it->r = FACE_BTN * side * 0.5f;
-            it->kind = XBOX_TOUCH_KIND_BUTTON;
-            it->shown = f->shown && !(hidden & (1u << (XBOX_TOUCH_A + i)));
-        }
-    }
-}
-
-static float zone_of(const struct xbox_touch_item *it)
-{
-    return it->r * (it->kind == XBOX_TOUCH_KIND_STICK ? ZONE_STICK : ZONE);
-}
-
-static int in_zone(const struct xbox_touch_item *it, float x, float y, float *score)
-{
-    float dx = x - it->x, dy = y - it->y, z = zone_of(it);
-    float d = sqrtf(dx * dx + dy * dy);
-    if (!it->shown || it->kind == XBOX_TOUCH_KIND_CLUSTER || z <= 0 || d > z)
-        return 0;
-    *score = d / z;
-    return 1;
-}
-
-int xbox_TouchHit(const struct xbox_touch_layout *l, float x, float y)
-{
-    int best = -1;
-    float best_s = 2.0f, s;
-    for (int t = 0; t < XBOX_TOUCH_TARGETS; t++)
-        if (in_zone(&l->t[t], x, y, &s) && s < best_s) {
-            best = t;
-            best_s = s;
-        }
-    return best;
 }
 
 /* ── the math (D5) ───────────────────────────────────────────────────── */
@@ -359,14 +187,17 @@ uint16_t xbox_TouchDpad(float dx, float dy, float r)
 struct finger {
     uint64_t id;
     int used;
-    int target;                 /* -1: down outside every zone */
+    int target;                 /* an item of s_lay; -1: down outside every zone */
     int pointer;                /* the menu's pointer (D7) */
+    int editor;                 /* the layout editor's (touch_edit.h) */
     int dragged;                /* the menu: moved past a tap */
+    unsigned seq;               /* the order it went down: the last one drives a stick */
     float x0, y0, x, y;
     float wheel_y;              /* the menu: where the last wheel step was sent */
 };
 
 static struct finger s_f[XBOX_TOUCH_FINGERS];
+static unsigned s_seq;
 static const struct xbox_touch_config *s_cfg;     /* atomic; never freed */
 static struct xbox_touch_layout s_lay;
 static const struct xbox_touch_config *s_lay_cfg; /* the config s_lay was resolved with */
@@ -375,6 +206,12 @@ static int s_lay_ok;
 static struct xbox_touch_machine s_m;
 static void (*s_menu_fn)(void);
 static void (*s_tilt_fn)(void);
+static void (*s_action_fn)(const char *name, int down);
+/* The action buttons held (D7): a bit per control, the first of each name,
+ * in s_act_cfg's layout. A config never freed keeps the names readable for
+ * the releases after it changed. */
+static uint32_t s_act_held;
+static const struct xbox_touch_config *s_act_cfg;
 static int s_live;                                /* atomic */
 static int s_sticks;                              /* atomic: XBOX_TOUCH_SRC_LEFT/RIGHT held */
 static int s_menu_ptr;      /* the menu is open: fingers are its pointer (D7) */
@@ -465,6 +302,11 @@ void xbox_TouchSetTiltFn(void (*fn)(void))
     __atomic_store_n(&s_tilt_fn, fn, __ATOMIC_RELEASE);
 }
 
+void xbox_TouchSetActionFn(void (*fn)(const char *name, int down))
+{
+    __atomic_store_n(&s_action_fn, fn, __ATOMIC_RELEASE);
+}
+
 int xbox_TouchMenuRequest(void)
 {
     void (*menu)(void) = __atomic_load_n(&s_menu_fn, __ATOMIC_ACQUIRE);
@@ -474,14 +316,29 @@ int xbox_TouchMenuRequest(void)
     return 1;
 }
 
+static void publish(void);
+
 static void resolve(void)
 {
-    const struct xbox_touch_config *c = xbox_TouchConfig();
+    const struct xbox_touch_config *c = xbox_TouchConfig(), *was = s_lay_cfg;
     if (s_lay_ok && s_lay_cfg == c)
         return;
     xbox_TouchLayoutResolve(c, s_area[0], s_area[1], s_area[2], s_area[3], &s_lay);
     s_lay_cfg = c;
     s_lay_ok = 1;
+    /* A finger holds an item by its index, which another list gives to
+     * another control: it lets go rather than press something else. Only
+     * when the list itself changed (tilt or opacity leave it as it was). */
+    if (was && c && !xbox_TouchLayoutEqual(&was->layout, &c->layout)) {
+        int held = 0;
+        for (int i = 0; i < XBOX_TOUCH_FINGERS; i++)
+            if (s_f[i].used && !s_f[i].pointer && !s_f[i].editor) {
+                s_f[i].used = 0;
+                held = 1;
+            }
+        if (held)
+            publish();
+    }
 }
 
 void xbox_TouchSetSafeArea(float sx, float sy, float sw, float sh, float density)
@@ -498,7 +355,8 @@ void xbox_TouchSetSafeArea(float sx, float sy, float sw, float sh, float density
         s_area[3] = sh;
         s_lay_ok = 0;
         /* A rotation moves the controls under a held finger: its stick
-         * would jump to the new centre's offset. Let go instead. */
+         * would jump to the new centre's offset. Let go instead; an edit
+         * gesture ends too, its working copy kept (touch_edit.c). */
         if (held)
             xbox_TouchReleaseAll();
     }
@@ -512,40 +370,112 @@ const struct xbox_touch_layout *xbox_TouchLayout(void)
     return &s_lay;
 }
 
+static int playing(const struct finger *f)
+{
+    return f->used && !f->pointer && !f->editor && f->target >= 0 && f->target < s_lay.n;
+}
+
+/* The finger that drives a stick input: of the fingers on its copies, the
+ * one that went down last (the tilt arbiter's last-input-wins rule), so
+ * two copies never sum past the gate. -1 for none. */
+static int stick_driver(int input)
+{
+    int best = -1;
+    for (int i = 0; i < XBOX_TOUCH_FINGERS; i++)
+        if (playing(&s_f[i]) && s_lay.it[s_f[i].target].input == input
+            && (best < 0 || s_f[i].seq - s_f[best].seq < 0x80000000u))
+            best = i;
+    return best;
+}
+
 void xbox_TouchGamepad(XBOX_GAMEPAD *g)
 {
+    int ls = stick_driver(XBOX_TOUCH_IN_LEFT_STICK), rs = stick_driver(XBOX_TOUCH_IN_RIGHT_STICK);
     memset(g, 0, sizeof *g);
     for (int i = 0; i < XBOX_TOUCH_FINGERS; i++) {
         const struct finger *f = &s_f[i];
         const struct xbox_touch_item *it;
-        if (!f->used || f->pointer || f->target < 0)
+        if (!playing(f))
             continue;
-        it = &s_lay.t[f->target];
-        switch (f->target) {
-        case XBOX_TOUCH_LEFT_STICK:
-            xbox_TouchStick(f->x - it->x, f->y - it->y, it->r, &g->sThumbLX, &g->sThumbLY);
+        it = &s_lay.it[f->target];
+        /* Copies of a button OR together, and so do the D-pad's arms. */
+        switch (it->input) {
+        case XBOX_TOUCH_IN_LEFT_STICK:
+            if (i == ls)
+                xbox_TouchStick(f->x - it->x, f->y - it->y, it->r, &g->sThumbLX, &g->sThumbLY);
             break;
-        case XBOX_TOUCH_RIGHT_STICK:
-            xbox_TouchStick(f->x - it->x, f->y - it->y, it->r, &g->sThumbRX, &g->sThumbRY);
+        case XBOX_TOUCH_IN_RIGHT_STICK:
+            if (i == rs)
+                xbox_TouchStick(f->x - it->x, f->y - it->y, it->r, &g->sThumbRX, &g->sThumbRY);
             break;
-        case XBOX_TOUCH_DPAD:
+        case XBOX_TOUCH_IN_DPAD:
             g->wButtons |= xbox_TouchDpad(f->x - it->x, f->y - it->y, it->r);
             break;
-        case XBOX_TOUCH_A: g->bAnalogButtons[XBOX_BUTTON_A] = 255; break;
-        case XBOX_TOUCH_B: g->bAnalogButtons[XBOX_BUTTON_B] = 255; break;
-        case XBOX_TOUCH_X: g->bAnalogButtons[XBOX_BUTTON_X] = 255; break;
-        case XBOX_TOUCH_Y: g->bAnalogButtons[XBOX_BUTTON_Y] = 255; break;
-        case XBOX_TOUCH_BLACK: g->bAnalogButtons[XBOX_BUTTON_BLACK] = 255; break;
-        case XBOX_TOUCH_WHITE: g->bAnalogButtons[XBOX_BUTTON_WHITE] = 255; break;
+        case XBOX_TOUCH_IN_A: g->bAnalogButtons[XBOX_BUTTON_A] = 255; break;
+        case XBOX_TOUCH_IN_B: g->bAnalogButtons[XBOX_BUTTON_B] = 255; break;
+        case XBOX_TOUCH_IN_X: g->bAnalogButtons[XBOX_BUTTON_X] = 255; break;
+        case XBOX_TOUCH_IN_Y: g->bAnalogButtons[XBOX_BUTTON_Y] = 255; break;
+        case XBOX_TOUCH_IN_BLACK: g->bAnalogButtons[XBOX_BUTTON_BLACK] = 255; break;
+        case XBOX_TOUCH_IN_WHITE: g->bAnalogButtons[XBOX_BUTTON_WHITE] = 255; break;
         /* A press is full travel: a finger has no pressure to give. */
-        case XBOX_TOUCH_LEFT_TRIGGER: g->bAnalogButtons[XBOX_BUTTON_LTRIGGER] = 255; break;
-        case XBOX_TOUCH_RIGHT_TRIGGER: g->bAnalogButtons[XBOX_BUTTON_RTRIGGER] = 255; break;
-        case XBOX_TOUCH_BACK: g->wButtons |= XBOX_GAMEPAD_BACK; break;
-        case XBOX_TOUCH_START: g->wButtons |= XBOX_GAMEPAD_START; break;
-        case XBOX_TOUCH_LEFT_THUMB: g->wButtons |= XBOX_GAMEPAD_LEFT_THUMB; break;
-        case XBOX_TOUCH_RIGHT_THUMB: g->wButtons |= XBOX_GAMEPAD_RIGHT_THUMB; break;
-        default: break;   /* the menu and tilt_centre buttons: their callbacks */
+        case XBOX_TOUCH_IN_LEFT_TRIGGER: g->bAnalogButtons[XBOX_BUTTON_LTRIGGER] = 255; break;
+        case XBOX_TOUCH_IN_RIGHT_TRIGGER: g->bAnalogButtons[XBOX_BUTTON_RTRIGGER] = 255; break;
+        case XBOX_TOUCH_IN_BACK: g->wButtons |= XBOX_GAMEPAD_BACK; break;
+        case XBOX_TOUCH_IN_START: g->wButtons |= XBOX_GAMEPAD_START; break;
+        case XBOX_TOUCH_IN_LEFT_THUMB: g->wButtons |= XBOX_GAMEPAD_LEFT_THUMB; break;
+        case XBOX_TOUCH_IN_RIGHT_THUMB: g->wButtons |= XBOX_GAMEPAD_RIGHT_THUMB; break;
+        /* The menu and tilt_centre buttons: their callbacks; an action:
+         * the bridge (publish). None plays into the pad. */
+        default: break;
         }
+    }
+}
+
+/* The first control of c's layout naming the same action as control k:
+ * two copies of one action press it once. */
+static int action_rep(const struct xbox_touch_config *c, int k)
+{
+    const struct xbox_touch_layout_def *d = &c->layout;
+    for (int i = 0; i < k; i++)
+        if (d->c[i].input == XBOX_TOUCH_IN_ACTION && !strcmp(d->c[i].action, d->c[k].action))
+            return i;
+    return k;
+}
+
+/* The action buttons' edges into the bridge (D7): a press when the first
+ * finger lands on one, the release when the last one leaves. */
+static void actions_step(void)
+{
+    void (*fn)(const char *, int) = __atomic_load_n(&s_action_fn, __ATOMIC_ACQUIRE);
+    const struct xbox_touch_config *c = s_lay_cfg;
+    uint32_t held = 0, gone, came;
+    for (int i = 0; c && i < XBOX_TOUCH_FINGERS; i++) {
+        const struct xbox_touch_item *it;
+        if (!playing(&s_f[i]))
+            continue;
+        it = &s_lay.it[s_f[i].target];
+        if (it->input == XBOX_TOUCH_IN_ACTION && it->ctl >= 0 && it->ctl < c->layout.n)
+            held |= 1u << action_rep(c, it->ctl);
+    }
+    if (s_act_cfg != c) {
+        /* Another list: every press of the last one ends by its name. */
+        for (int k = 0; s_act_cfg && k < XBOX_TOUCH_CTL_MAX; k++)
+            if (s_act_held & (1u << k) && fn)
+                fn(s_act_cfg->layout.c[k].action, 0);
+        s_act_held = 0;
+        s_act_cfg = c;
+    }
+    gone = s_act_held & ~held;
+    came = held & ~s_act_held;
+    s_act_held = held;
+    for (int k = 0; c && (gone | came) && k < XBOX_TOUCH_CTL_MAX; k++) {
+        const char *name = c->layout.c[k].action;
+        if (!((gone | came) & (1u << k)))
+            continue;
+        if (trace_on())
+            fprintf(stderr, "[TOUCH] action %s %s\n", name, came & (1u << k) ? "down" : "up");
+        if (fn)
+            fn(name, (came >> k) & 1u);
     }
 }
 
@@ -558,12 +488,16 @@ static void publish(void)
     int sticks = 0;
     for (int i = 0; i < XBOX_TOUCH_FINGERS; i++) {
         const struct finger *f = &s_f[i];
-        if (f->used && !f->pointer && f->target == XBOX_TOUCH_LEFT_STICK)
+        if (!playing(f))
+            continue;
+        /* Any copy held: tilt steering yields to a finger on it. */
+        if (s_lay.it[f->target].input == XBOX_TOUCH_IN_LEFT_STICK)
             sticks |= XBOX_TOUCH_SRC_LEFT;
-        else if (f->used && !f->pointer && f->target == XBOX_TOUCH_RIGHT_STICK)
+        else if (s_lay.it[f->target].input == XBOX_TOUCH_IN_RIGHT_STICK)
             sticks |= XBOX_TOUCH_SRC_RIGHT;
     }
     __atomic_store_n(&s_sticks, sticks, __ATOMIC_RELEASE);
+    actions_step();
     xbox_TouchGamepad(&g);
     xbox_PadRawFromGamepad(&g, 0, &raw);
     if (!memcmp(&raw, &s_raw, sizeof raw))
@@ -598,10 +532,27 @@ static int pointer_taken(void)
 
 /* A face button, Black or White: a finger slides between these (A to B),
  * never onto a stick or the D-pad. */
-static int slides(int t)
+static int slides(int item)
 {
-    return t == XBOX_TOUCH_A || t == XBOX_TOUCH_B || t == XBOX_TOUCH_X || t == XBOX_TOUCH_Y
-        || t == XBOX_TOUCH_BLACK || t == XBOX_TOUCH_WHITE;
+    int in = s_lay.it[item].input;
+    return in == XBOX_TOUCH_IN_A || in == XBOX_TOUCH_IN_B || in == XBOX_TOUCH_IN_X
+        || in == XBOX_TOUCH_IN_Y || in == XBOX_TOUCH_IN_BLACK || in == XBOX_TOUCH_IN_WHITE;
+}
+
+/* From item a to item b: both slide, and not between two clusters (a
+ * duplicate cluster keeps its finger in its own diamond). */
+static int slides_to(int a, int b)
+{
+    const struct xbox_touch_item *p = &s_lay.it[a], *q = &s_lay.it[b];
+    if (!slides(a) || !slides(b))
+        return 0;
+    return !(p->in_cluster && q->in_cluster && p->ctl != q->ctl);
+}
+
+/* The editor has the fingers: EDIT, with the menu shut. */
+static int editing(void)
+{
+    return s_m.state == XBOX_TOUCH_VIS_EDIT && !s_menu_ptr;
 }
 
 void xbox_TouchFingerDown(uint64_t id, float x, float y)
@@ -617,7 +568,7 @@ void xbox_TouchFingerDown(uint64_t id, float x, float y)
         in.key_down = 0;
         st = xbox_TouchStep(&in, s_in_ms);
     }
-    if (st != XBOX_TOUCH_VIS_SHOWN && !s_menu_ptr)
+    if (st != XBOX_TOUCH_VIS_SHOWN && !s_menu_ptr && !editing())
         return;
     if (!f)
         for (int i = 0; i < XBOX_TOUCH_FINGERS && !f; i++)
@@ -629,6 +580,7 @@ void xbox_TouchFingerDown(uint64_t id, float x, float y)
     memset(f, 0, sizeof *f);
     f->used = 1;
     f->id = id;
+    f->seq = ++s_seq;
     f->x0 = f->x = x;
     f->y0 = f->y = y;
     f->target = -1;
@@ -644,11 +596,16 @@ void xbox_TouchFingerDown(uint64_t id, float x, float y)
         }
         return;
     }
+    if (editing()) {
+        f->editor = 1;
+        xbox_touch_edit_down(xbox_TouchEditor(), id, x, y);
+        return;
+    }
     f->target = xbox_TouchHit(&s_lay, x, y);
     if (trace_on())
         fprintf(stderr, "[TOUCH] finger %llu down at (%.0f, %.0f): %s\n",
                 (unsigned long long)id, x, y,
-                f->target >= 0 ? xbox_TouchTargetName(f->target) : "nothing");
+                f->target >= 0 ? xbox_TouchInputName(s_lay.it[f->target].input) : "nothing");
     publish();
 }
 
@@ -675,15 +632,19 @@ void xbox_TouchFingerMove(uint64_t id, float x, float y)
         }
         return;
     }
+    if (f->editor) {
+        xbox_touch_edit_move(xbox_TouchEditor(), id, x, y);
+        return;
+    }
     if (f->target < 0)
         return;
     if (slides(f->target)) {
         int t = xbox_TouchHit(&s_lay, x, y);
-        if (t >= 0 && t != f->target && slides(t)) {
+        if (t >= 0 && t != f->target && slides_to(f->target, t)) {
             if (trace_on())
                 fprintf(stderr, "[TOUCH] finger %llu slides %s -> %s\n",
-                        (unsigned long long)id, xbox_TouchTargetName(f->target),
-                        xbox_TouchTargetName(t));
+                        (unsigned long long)id, xbox_TouchInputName(s_lay.it[f->target].input),
+                        xbox_TouchInputName(s_lay.it[t].input));
             f->target = t;
         }
     }
@@ -693,7 +654,6 @@ void xbox_TouchFingerMove(uint64_t id, float x, float y)
 void xbox_TouchFingerUp(uint64_t id, float x, float y)
 {
     struct finger *f = find(id);
-    void (*menu)(void);
     if (!f)
         return;
     f->x = x;
@@ -709,39 +669,56 @@ void xbox_TouchFingerUp(uint64_t id, float x, float y)
         f->used = 0;
         return;
     }
+    if (f->editor) {
+        f->used = 0;
+        xbox_touch_edit_up(xbox_TouchEditor(), id, x, y);
+        return;
+    }
     if (trace_on())
         fprintf(stderr, "[TOUCH] finger %llu up at (%.0f, %.0f): %s\n", (unsigned long long)id,
-                x, y, f->target >= 0 ? xbox_TouchTargetName(f->target) : "nothing");
+                x, y, playing(f) ? xbox_TouchInputName(s_lay.it[f->target].input) : "nothing");
     /* The menu acts on the lift, so the menu, which opens at its next
      * step, never sees this finger as a press of its own (D7). */
-    if (f->target == XBOX_TOUCH_MENU) {
+    if (playing(f)) {
+        const struct xbox_touch_item *it = &s_lay.it[f->target];
         float s;
-        menu = __atomic_load_n(&s_menu_fn, __ATOMIC_ACQUIRE);
-        if (menu && in_zone(&s_lay.t[XBOX_TOUCH_MENU], x, y, &s))
-            menu();
-    } else if (f->target == XBOX_TOUCH_TILT_CENTRE) {
-        float s;
-        void (*tilt)(void) = __atomic_load_n(&s_tilt_fn, __ATOMIC_ACQUIRE);
-        if (tilt && in_zone(&s_lay.t[XBOX_TOUCH_TILT_CENTRE], x, y, &s))
-            tilt();
+        if (it->input == XBOX_TOUCH_IN_MENU) {
+            void (*menu)(void) = __atomic_load_n(&s_menu_fn, __ATOMIC_ACQUIRE);
+            if (menu && xbox_TouchInZone(it, x, y, &s))
+                menu();
+        } else if (it->input == XBOX_TOUCH_IN_TILT_CENTRE) {
+            void (*tilt)(void) = __atomic_load_n(&s_tilt_fn, __ATOMIC_ACQUIRE);
+            if (tilt && xbox_TouchInZone(it, x, y, &s))
+                tilt();
+        }
     }
     f->used = 0;
     publish();
 }
 
+int xbox_TouchWheel(float x, float y, int steps)
+{
+    if (!editing())
+        return 0;
+    xbox_touch_edit_wheel(xbox_TouchEditor(), x, y, steps);
+    return 1;
+}
+
 void xbox_TouchReleaseAll(void)
 {
     memset(s_f, 0, sizeof s_f);
+    xbox_touch_edit_cancel_gesture(xbox_TouchEditor());
     publish();
 }
 
 /* ── show and hide (D6) ──────────────────────────────────────────────── */
 
-static const char *const k_vis[] = { "off", "wait", "shown", "hidden_pad", "hidden_key", "menu" };
+static const char *const k_vis[] = { "off", "wait", "shown", "hidden_pad", "hidden_key", "menu",
+                                     "edit" };
 
 const char *xbox_TouchVisName(int state)
 {
-    return state >= 0 && state <= XBOX_TOUCH_VIS_MENU ? k_vis[state] : "?";
+    return state >= 0 && state <= XBOX_TOUCH_VIS_EDIT ? k_vis[state] : "?";
 }
 
 int xbox_touch_vis_step(struct xbox_touch_machine *m, const struct xbox_touch_inputs *in,
@@ -751,10 +728,19 @@ int xbox_touch_vis_step(struct xbox_touch_machine *m, const struct xbox_touch_in
     int kbd = in->test ? 0 : in->kbd;
     int st = m->state, shown;
 
+    /* The state is stored atomically: the menu thread reads it through
+     * xbox_TouchState (the editor's "Turn Touch controls on" check). */
     if (!in->enabled) {
-        m->state = XBOX_TOUCH_VIS_OFF;
+        __atomic_store_n(&m->state, XBOX_TOUCH_VIS_OFF, __ATOMIC_RELAXED);
         m->key_seen = 0;
-        return m->state;
+        return XBOX_TOUCH_VIS_OFF;
+    }
+    /* The editor holds the screen: a pad or a key is its command (the
+     * menu turns them into nudges and Done), never a reason to hide what
+     * is being edited. */
+    if (in->edit) {
+        __atomic_store_n(&m->state, XBOX_TOUCH_VIS_EDIT, __ATOMIC_RELAXED);
+        return XBOX_TOUCH_VIS_EDIT;
     }
     /* A keyboard counts once it has sent a key (the banner's rule): one
      * listed on iPadOS may be a folio folded away. */
@@ -784,6 +770,7 @@ int xbox_touch_vis_step(struct xbox_touch_machine *m, const struct xbox_touch_in
                 st = shown;
             break;
         case XBOX_TOUCH_VIS_HIDDEN_PAD:
+        case XBOX_TOUCH_VIS_EDIT:
             /* No grace: the player needs control now. */
             st = m->key_seen ? XBOX_TOUCH_VIS_HIDDEN_KEY : shown;
             break;
@@ -799,13 +786,13 @@ int xbox_touch_vis_step(struct xbox_touch_machine *m, const struct xbox_touch_in
             break;
         }
     }
-    m->state = st;
+    __atomic_store_n(&m->state, st, __ATOMIC_RELAXED);
     return st;
 }
 
 int xbox_TouchState(void)
 {
-    return s_m.state;
+    return __atomic_load_n(&s_m.state, __ATOMIC_RELAXED);
 }
 
 int xbox_TouchMenuPointer(void)
@@ -853,6 +840,8 @@ static void log_change(int old, int st, const struct xbox_touch_inputs *in)
     case XBOX_TOUCH_VIS_SHOWN:
         if (old == XBOX_TOUCH_VIS_MENU)
             fprintf(stderr, "[TOUCH] shown (the menu closed)\n");
+        else if (old == XBOX_TOUCH_VIS_EDIT)
+            fprintf(stderr, "[TOUCH] shown (the editor closed)\n");
         else
             fprintf(stderr, "[TOUCH] shown (no pad, no keyboard in use%s)\n",
                     in->test ? "; touch_test" : "");
@@ -866,6 +855,9 @@ static void log_change(int old, int st, const struct xbox_touch_inputs *in)
     case XBOX_TOUCH_VIS_MENU:
         fprintf(stderr, "[TOUCH] menu: touches drive the pointer\n");
         break;
+    case XBOX_TOUCH_VIS_EDIT:
+        fprintf(stderr, "[TOUCH] editing the layout\n");
+        break;
     case XBOX_TOUCH_VIS_OFF:
         if (old != XBOX_TOUCH_VIS_WAIT)
             fprintf(stderr, "[TOUCH] off\n");
@@ -877,15 +869,45 @@ static void log_change(int old, int st, const struct xbox_touch_inputs *in)
     }
 }
 
-int xbox_TouchStep(const struct xbox_touch_inputs *in, uint64_t now_ms)
+static void edit_sync(void)
 {
-    int old = s_m.state, st = xbox_touch_vis_step(&s_m, in, now_ms);
-    int ptr = st != XBOX_TOUCH_VIS_OFF && in->menu_open;
+    const struct xbox_touch_config *c = xbox_TouchConfig();
+    struct xbox_touch_area a;
+    a.sx = s_area[0];
+    a.sy = s_area[1];
+    a.sw = s_area[2];
+    a.sh = s_area[3];
+    a.scale = c ? c->scale : XBOX_TOUCH_SCALE_DEF;
+    xbox_TouchEditSync(&a, c && c->tilt);
+}
 
-    s_in = *in;
+int xbox_TouchStep(const struct xbox_touch_inputs *in_, uint64_t now_ms)
+{
+    struct xbox_touch_inputs in = *in_;
+    int old = s_m.state, st, ptr;
+
+    edit_sync();
+    in.edit = xbox_TouchEditor()->state != XBOX_TOUCH_EDIT_IDLE;
+    st = xbox_touch_vis_step(&s_m, &in, now_ms);
+    if (in.edit && st == XBOX_TOUCH_VIS_OFF) {
+        /* The controls went off under the editor (the layer gone, the key
+         * turned off elsewhere): nothing to edit on. The menu takes the
+         * close and ends it. */
+        struct xbox_touch_editor *e = xbox_TouchEditor();
+        if (e->state != XBOX_TOUCH_EDIT_AWAY && e->result == XBOX_TOUCH_ER_NONE) {
+            struct xbox_touch_edit_cmdv c;
+            memset(&c, 0, sizeof c);
+            e->work = e->base;
+            c.cmd = XBOX_TOUCH_EC_CANCEL;
+            xbox_touch_edit_command(e, &c, NULL, NULL);
+            edit_sync();
+        }
+    }
+    ptr = st != XBOX_TOUCH_VIS_OFF && in.menu_open;
+    s_in = in;
     s_in_ms = now_ms;
     /* The menu closed under hidden controls: its pointer finger goes, so
-     * its lift clicks nothing in the next menu. */
+     * its lift clicks nothing in the next menu (or in the editor). */
     if (s_menu_ptr && !ptr)
         xbox_TouchReleaseAll();
     s_menu_ptr = ptr;
@@ -893,15 +915,17 @@ int xbox_TouchStep(const struct xbox_touch_inputs *in, uint64_t now_ms)
         return st;
     /* Every hide lets go of every finger and publishes the neutral pad
      * while slot 0 is still live, so the title reads the release before
-     * the pad goes away and no press stays held. */
-    if (old == XBOX_TOUCH_VIS_SHOWN || old == XBOX_TOUCH_VIS_MENU)
+     * the pad goes away and no press stays held. The editor's fingers end
+     * with it too. */
+    if (old == XBOX_TOUCH_VIS_SHOWN || old == XBOX_TOUCH_VIS_MENU || old == XBOX_TOUCH_VIS_EDIT
+        || st == XBOX_TOUCH_VIS_EDIT)
         xbox_TouchReleaseAll();
     __atomic_store_n(&s_live, st == XBOX_TOUCH_VIS_SHOWN, __ATOMIC_RELEASE);
     /* The slot's connection is cached a second when it is away
      * (input_core.c): asked again at the next read either way. */
     if ((old == XBOX_TOUCH_VIS_SHOWN) != (st == XBOX_TOUCH_VIS_SHOWN))
         xbox_InputTouchChanged();
-    log_change(old, st, in);
+    log_change(old, st, &in);
     return st;
 }
 
@@ -927,26 +951,36 @@ uint64_t xbox_TouchSnapshot(struct xbox_touch_snapshot *s)
     s->shown = s_m.state == XBOX_TOUCH_VIS_SHOWN;
     s->opacity = c ? c->opacity : XBOX_TOUCH_OPACITY_DEF;
     s->density = s_density;
-    if (s->shown)
-        for (int t = 0; t < XBOX_TOUCH_TARGETS; t++) {
-            const struct xbox_touch_item *it = &s_lay.t[t];
+    if (s_m.state == XBOX_TOUCH_VIS_EDIT && !s_menu_ptr) {
+        /* The working copy, its marks and the chrome; nothing while the
+         * menu covers it (AWAY). */
+        xbox_touch_edit_draw(xbox_TouchEditor(), s);
+        s->shown = s->edit;
+    } else if (s->shown) {
+        for (int t = 0; t < s_lay.n && s->n < XBOX_TOUCH_ITEMS_MAX; t++) {
+            const struct xbox_touch_item *it = &s_lay.it[t];
             struct xbox_touch_draw_item *d;
             if (!it->shown || it->kind == XBOX_TOUCH_KIND_CLUSTER)
                 continue;
             d = &s->it[s->n++];
-            d->target = t;
+            d->input = it->input;
             d->kind = it->kind;
             d->x = it->x;
             d->y = it->y;
             d->r = it->r;
+            if (it->input == XBOX_TOUCH_IN_ACTION && c && it->ctl < c->layout.n)
+                memcpy(d->label, c->layout.c[it->ctl].label, sizeof d->label);
             for (int i = 0; i < XBOX_TOUCH_FINGERS; i++) {
                 const struct finger *f = &s_f[i];
-                if (!f->used || f->pointer || f->target != t)
+                if (!playing(f) || f->target != t)
                     continue;
                 if (it->kind == XBOX_TOUCH_KIND_DPAD) {
                     d->pressed |= xbox_TouchDpad(f->x - it->x, f->y - it->y, it->r);
                 } else if (it->kind == XBOX_TOUCH_KIND_STICK) {
                     int16_t sx, sy;
+                    /* The copy that drives the stick shows the knob. */
+                    if (stick_driver(it->input) != i)
+                        continue;
                     xbox_TouchStick(f->x - it->x, f->y - it->y, it->r, &sx, &sy);
                     /* Quantised to 1/64 of the radius: a still finger's
                      * jitter does not redraw. */
@@ -958,22 +992,30 @@ uint64_t xbox_TouchSnapshot(struct xbox_touch_snapshot *s)
                 }
             }
         }
+    }
     h = fnv(h, &s->shown, sizeof s->shown);
     h = fnv(h, &s->opacity, sizeof s->opacity);
     h = fnv(h, &s->density, sizeof s->density);
     h = fnv(h, &s->n, sizeof s->n);
     for (int i = 0; i < s->n; i++)
         h = fnv(h, &s->it[i], sizeof s->it[i]);
+    h = fnv(h, &s->edit, sizeof s->edit);
+    h = fnv(h, &s->nc, sizeof s->nc);
+    for (int i = 0; i < s->nc; i++)
+        h = fnv(h, &s->c[i], sizeof s->c[i]);
     return h;
 }
 
 void xbox_TouchReset(void)
 {
     memset(s_f, 0, sizeof s_f);
+    s_seq = 0;
     memset(&s_m, 0, sizeof s_m);
     memset(&s_in, 0, sizeof s_in);
     s_in_ms = 0;
     s_menu_ptr = 0;
+    s_act_held = 0;
+    s_act_cfg = NULL;
     __atomic_store_n(&s_screen_seen, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s_offered, 0, __ATOMIC_RELAXED);
     memset(&s_lay, 0, sizeof s_lay);
@@ -981,11 +1023,13 @@ void xbox_TouchReset(void)
     s_density = 1.0f;
     s_lay_ok = 0;
     s_lay_cfg = NULL;
+    xbox_TouchEditReset();
     __atomic_store_n(&s_live, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s_sticks, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s_cfg, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s_menu_fn, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s_tilt_fn, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_action_fn, NULL, __ATOMIC_RELEASE);
     xbox_InputSetTouchSource(NULL);
     spin_lock(&s_lock);
     memset(&s_raw, 0, sizeof s_raw);

@@ -2781,6 +2781,61 @@ static void test_default_sources(void)
     CHECK(s_ovl_stats == 0);
 }
 
+/* ---- touch buttons for actions (touch-layout-editor D7) -------------- */
+
+static char s_touch_fired[64];
+static void touch_fired(const char *name)
+{
+    snprintf(s_touch_fired, sizeof s_touch_fired, "%s", name);
+}
+
+static void test_touch(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_pfa, &k_fly, NULL };
+    int pfa, fly, stats;
+
+    printf("touch\n");
+    s_ovl_stats = 0;
+    start_with(ARMED, &k_fake, mods);
+    poll0();
+    pfa = enhance_action_find("pfa.go");
+    fly = enhance_action_find("fly.toggle");
+    stats = enhance_action_find("overlay.stats");
+    CHECK(pfa >= 0 && fly >= 0 && stats >= 0);
+    /* A press fires once and holds down until the release. */
+    enhance_actions_set_fired_hook(touch_fired);
+    s_touch_fired[0] = 0;
+    CHECK(enhance_action_touch(pfa, 1) == 0);
+    CHECK(enhance_action_pressed(pfa) == 1 && enhance_action_pressed(pfa) == 0);
+    CHECK(enhance_action_down(pfa));
+    /* pad-fireable: the fired hook hears it. */
+    CHECK(!strcmp(s_touch_fired, "pfa.go"));
+    CHECK(enhance_action_touch(pfa, 0) == 0 && !enhance_action_down(pfa));
+    CHECK(enhance_action_pressed(pfa) == 0);
+    /* A release with nothing held changes nothing. */
+    CHECK(enhance_action_touch(pfa, 0) == 0 && !enhance_action_down(pfa));
+    /* The toolkit's own runs: the stats strip flips. */
+    s_touch_fired[0] = 0;
+    CHECK(enhance_action_touch(stats, 1) == 0 && s_ovl_stats == 1);
+    CHECK(!s_touch_fired[0]);   /* overlay.* is never pad-fireable */
+    enhance_action_touch(stats, 0);
+    enhance_action_touch(stats, 1);
+    enhance_action_touch(stats, 0);
+    CHECK(s_ovl_stats == 0);
+    /* A dormant action refuses, and is not offered; a bad id neither. */
+    /* fly.free is off by default, so fly.toggle is dormant. */
+    CHECK(enhance_action_dormant(fly));
+    CHECK(enhance_action_touch(fly, 1) == -1 && enhance_action_pressed(fly) == 0
+          && !enhance_action_down(fly));
+    CHECK(!enhance_action_offered(fly));
+    CHECK(enhance_action_offered(pfa) && !enhance_action_offered(-1)
+          && !enhance_action_offered(9999));
+    CHECK(enhance_action_touch(-1, 1) == -1 && enhance_action_touch(9999, 1) == -1);
+    enhance_actions_set_fired_hook(NULL);
+    s_ovl_stats = 0;
+    xbox_mod_shutdown();
+}
+
 int main(void)
 {
     MKDIR("config");
@@ -2815,6 +2870,7 @@ int main(void)
     test_quiet();
     test_dormant();
     test_pad_fireable_owner();
+    test_touch();
 #ifndef _WIN32
     test_live_arm();
 #endif
