@@ -6504,6 +6504,41 @@ static void bridge_RtlRip(void)
     g_eax = 0;
 }
 
+/* ── ANSI <-> Unicode, the part all seven conversions share ──────────────
+ *
+ * One byte is one character. The console has no code page tables, and the
+ * host's own ANSI code page must not decide what a title reads: the same bytes
+ * came out differently on a Japanese PC, a Western PC and Linux. A character
+ * above 0xFF has no byte and becomes '?'. Both stop at the shorter of source
+ * and destination, never write a terminator, and return the characters done. */
+static uint32_t bridge_widen(uint32_t dst_va, uint32_t dst_chars,
+                             uint32_t src_va, uint32_t src_chars)
+{
+    uint32_t i, n = src_chars < dst_chars ? src_chars : dst_chars;
+
+    if (!dst_va || !src_va)
+        return 0;
+    for (i = 0; i < n; i++)
+        BRIDGE_MEM16(dst_va + i * 2) = BRIDGE_MEM8(src_va + i);
+    return n;
+}
+
+static uint32_t bridge_narrow(uint32_t dst_va, uint32_t dst_chars,
+                              uint32_t src_va, uint32_t src_chars, int upcase)
+{
+    uint32_t i, n = src_chars < dst_chars ? src_chars : dst_chars;
+
+    if (!dst_va || !src_va)
+        return 0;
+    for (i = 0; i < n; i++) {
+        uint32_t c = BRIDGE_MEM16(src_va + i * 2);
+        if (upcase)
+            c = (uint32_t)towupper((wint_t)c);
+        BRIDGE_MEM8(dst_va + i) = (uint8_t)(c > 0xFF ? '?' : c);
+    }
+    return n;
+}
+
 /* ── RtlAnsiStringToUnicodeString (ordinal 260, 3 args) ──────────────────
  *
  * NOT a call into xbox_RtlAnsiStringToUnicodeString. That one HeapAllocs on
@@ -6522,9 +6557,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
     uint32_t dst_va  = STACK_ARG(0);
     uint32_t src_va  = STACK_ARG(1);
     uint32_t do_alloc = STACK_ARG(2);
-    uint32_t s_len, s_buf_va, d_max, d_buf_va = 0;
+    uint32_t s_len, s_buf_va, d_buf_va = 0;
     uint32_t unicode_bytes;
-    int result;
 
     if (!dst_va || !src_va) {
         g_eax = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
@@ -6532,13 +6566,12 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
     }
     s_len   = BRIDGE_MEM16(src_va + 0);
     s_buf_va = BRIDGE_MEM32(src_va + 4);
-    if (!s_buf_va) {
+    if (s_len && !s_buf_va) {
         g_eax = 0xC000000Du;
         return;
     }
     unicode_bytes = (uint32_t)(s_len + 1) * sizeof(WCHAR);
 
-    d_max = BRIDGE_MEM16(dst_va + 2);
     if (do_alloc) {
         d_buf_va = xbox_HeapAlloc(unicode_bytes, 16);
         if (!d_buf_va) {
@@ -6548,8 +6581,8 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
         BRIDGE_MEM16(dst_va + 2) = (uint16_t)unicode_bytes;
         BRIDGE_MEM32(dst_va + 4) = d_buf_va;
     } else {
-        if (d_max < unicode_bytes) {
-            g_eax = 0xC0000205u;   /* STATUS_BUFFER_OVERFLOW */
+        if (BRIDGE_MEM16(dst_va + 2) < unicode_bytes) {
+            g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW;
             return;
         }
         d_buf_va = BRIDGE_MEM32(dst_va + 4);
@@ -6559,16 +6592,10 @@ static void bridge_RtlAnsiStringToUnicodeString(void)
         }
     }
 
-    result = MultiByteToWideChar(CP_ACP, 0,
-        (const char*)XBOX_TO_NATIVE(s_buf_va), (int)s_len,
-        (WCHAR*)XBOX_TO_NATIVE(d_buf_va), (int)(unicode_bytes / sizeof(WCHAR)));
-    if (result > 0) {
-        BRIDGE_MEM16(dst_va + 0) = (uint16_t)(result * sizeof(WCHAR));
-        ((WCHAR*)XBOX_TO_NATIVE(d_buf_va))[result] = 0;
-        g_eax = 0;
-    } else {
-        g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
-    }
+    bridge_widen(d_buf_va, s_len, s_buf_va, s_len);
+    BRIDGE_MEM16(d_buf_va + s_len * 2) = 0;
+    BRIDGE_MEM16(dst_va + 0) = (uint16_t)(s_len * sizeof(WCHAR));
+    g_eax = 0;
 }
 
 /* ── RtlUnicodeStringToAnsiString (ordinal 308, 3 args)
@@ -6578,54 +6605,49 @@ static void bridge_RtlUnicodeStringToAnsiString(void)
     uint32_t dst_va  = STACK_ARG(0);
     uint32_t src_va  = STACK_ARG(1);
     uint32_t do_alloc = STACK_ARG(2);
-    uint32_t s_len, s_buf_va, d_max, d_buf_va = 0;
-    uint32_t ansi_bytes;
-    int result;
+    uint32_t chars, s_buf_va, d_max, d_buf_va = 0;
 
     if (!dst_va || !src_va) {
         g_eax = 0xC000000Du;
         return;
     }
-    s_len   = BRIDGE_MEM16(src_va + 0);
+    chars    = BRIDGE_MEM16(src_va + 0) / sizeof(WCHAR);
     s_buf_va = BRIDGE_MEM32(src_va + 4);
-    if (!s_buf_va) {
+    if (chars && !s_buf_va) {
         g_eax = 0xC000000Du;
         return;
     }
-    ansi_bytes = s_len / sizeof(WCHAR) + 1;
 
-    d_max = BRIDGE_MEM16(dst_va + 2);
     if (do_alloc) {
-        d_buf_va = xbox_HeapAlloc(ansi_bytes, 16);
+        d_max = chars + 1;
+        d_buf_va = xbox_HeapAlloc(d_max, 16);
         if (!d_buf_va) {
             g_eax = 0xC0000017u;
             return;
         }
-        BRIDGE_MEM16(dst_va + 2) = (uint16_t)ansi_bytes;
+        BRIDGE_MEM16(dst_va + 2) = (uint16_t)d_max;
         BRIDGE_MEM32(dst_va + 4) = d_buf_va;
     } else {
-        if (d_max < ansi_bytes) {
-            g_eax = 0xC0000205u;
-            return;
-        }
+        d_max = BRIDGE_MEM16(dst_va + 2);
         d_buf_va = BRIDGE_MEM32(dst_va + 4);
-        if (!d_buf_va) {
+        if (d_max && !d_buf_va) {
             g_eax = 0xC000000Du;
             return;
         }
     }
 
-    result = WideCharToMultiByte(CP_ACP, 0,
-        (const WCHAR*)XBOX_TO_NATIVE(s_buf_va), (int)(s_len / sizeof(WCHAR)),
-        (char*)XBOX_TO_NATIVE(d_buf_va), (int)ansi_bytes, NULL, NULL);
-    if (result > 0) {
-        BRIDGE_MEM16(dst_va + 0) = (uint16_t)result;
-        if ((uint16_t)result < d_max)
-            ((char*)XBOX_TO_NATIVE(d_buf_va))[result] = 0;
-        g_eax = 0;
-    } else {
-        g_eax = 0xC0000001u;
+    /* Too small a buffer still gets the part that fits, and the caller hears
+     * about it from the status. */
+    g_eax = 0;
+    if (chars >= d_max) {
+        g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW;
+        if (!d_max)
+            return;
+        chars = d_max - 1;
     }
+    bridge_narrow(d_buf_va, chars, s_buf_va, chars, 0);
+    BRIDGE_MEM8(d_buf_va + chars) = 0;
+    BRIDGE_MEM16(dst_va + 0) = (uint16_t)chars;
 }
 
 /* ── NtDuplicateObject (ordinal 197, 3 args)
@@ -6740,11 +6762,22 @@ static void bridge_RtlAppendStringToString(void)
     d_buf = BRIDGE_MEM32(dst_va + 4);
     s_len = BRIDGE_MEM16(src_va + 0);
     s_buf = BRIDGE_MEM32(src_va + 4);
+    if (!s_len) { g_eax = 0; return; }   /* nothing to add, buffers unused */
     if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
     if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
     memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
     BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + s_len);
     g_eax = 0;   /* STATUS_SUCCESS */
+}
+
+/* NT ends the Buffer of a UNICODE_STRING it appended or copied to with a NUL
+ * when there is room, and titles do read Buffer as a plain C string. */
+static void bridge_unicode_terminate(uint32_t str_va)
+{
+    uint32_t len = BRIDGE_MEM16(str_va + 0), buf = BRIDGE_MEM32(str_va + 4);
+
+    if (buf && len + 2 <= BRIDGE_MEM16(str_va + 2))
+        BRIDGE_MEM16(buf + len) = 0;
 }
 
 /* 262: NTSTATUS RtlAppendUnicodeStringToString(PXBOX_UNICODE_STRING, PXBOX_UNICODE_STRING) */
@@ -6761,10 +6794,12 @@ static void bridge_RtlAppendUnicodeStringToString(void)
     d_buf = BRIDGE_MEM32(dst_va + 4);
     s_len = BRIDGE_MEM16(src_va + 0);
     s_buf = BRIDGE_MEM32(src_va + 4);
+    if (!s_len) { g_eax = 0; return; }   /* nothing to add, buffers unused */
     if (!d_buf || !s_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
     if ((uint32_t)d_len + s_len > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
     memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(s_buf), s_len);
     BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + s_len);
+    bridge_unicode_terminate(dst_va);
     g_eax = 0;   /* STATUS_SUCCESS */
 }
 
@@ -6785,12 +6820,15 @@ static void bridge_RtlAppendUnicodeToString(void)
     if ((uint32_t)d_len + add_bytes > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
     memcpy((char *)XBOX_TO_NATIVE(d_buf) + d_len, XBOX_TO_NATIVE(src_va), add_bytes);
     BRIDGE_MEM16(dst_va + 0) = (uint16_t)(d_len + add_bytes);
+    bridge_unicode_terminate(dst_va);
     g_eax = 0;   /* STATUS_SUCCESS */
 }
 
 /* ── Rtl Compare (ordinals 270, 271, 280) ───────────────────
  * <0 / 0 / >0 against the string bodies (not just the prefix), matching the
- * NT RtlCompare* contract: compare up to the common length, then lengths. */
+ * NT RtlCompare* contract: compare up to the common length, then lengths.
+ * Ignoring case means upcasing, which decides the order: '_' sorts after 'Z'
+ * but before 'a', and a sorted table was sorted by that rule. */
 
 /* 270: LONG RtlCompareString(PXBOX_ANSI_STRING, PXBOX_ANSI_STRING, BOOLEAN) */
 static void bridge_RtlCompareString(void)
@@ -6807,13 +6845,14 @@ static void bridge_RtlCompareString(void)
     l2 = BRIDGE_MEM16(s2_va + 0);
     p1 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
     p2 = (const uint8_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
-    if (!p1 || !p2) { g_eax = 0; return; }
+    if (!p1) l1 = 0;   /* no buffer is an empty string, not an equal one */
+    if (!p2) l2 = 0;
 
     common = l1 < l2 ? l1 : l2;
     diff = 0;
     for (i = 0; i < common; i++) {
         int a = p1[i], b = p2[i];
-        if (nocase) { a = tolower(a); b = tolower(b); }
+        if (nocase) { a = toupper(a); b = toupper(b); }
         if (a != b) { diff = a - b; break; }
     }
     if (!diff)
@@ -6836,13 +6875,14 @@ static void bridge_RtlCompareUnicodeString(void)
     b2 = BRIDGE_MEM16(s2_va + 0);
     p1 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s1_va + 4));
     p2 = (const uint16_t *)XBOX_TO_NATIVE(BRIDGE_MEM32(s2_va + 4));
-    if (!p1 || !p2) { g_eax = 0; return; }
+    if (!p1) b1 = 0;   /* no buffer is an empty string, not an equal one */
+    if (!p2) b2 = 0;
 
     common = b1 < b2 ? b1 : b2;
     diff = 0;
     for (i = 0; i < common / 2; i++) {
         int a = p1[i], b = p2[i];
-        if (nocase) { a = towlower((wint_t)a); b = towlower((wint_t)b); }
+        if (nocase) { a = towupper((wint_t)a); b = towupper((wint_t)b); }
         if (a != b) { diff = a - b; break; }
     }
     if (!diff)
@@ -6917,6 +6957,7 @@ static void bridge_RtlCopyUnicodeString(void)
     if (copy && d_buf && s_buf)
         memcpy(XBOX_TO_NATIVE(d_buf), XBOX_TO_NATIVE(s_buf), copy);
     BRIDGE_MEM16(dst_va + 0) = (uint16_t)copy;
+    bridge_unicode_terminate(dst_va);
     g_eax = 0;
 }
 
@@ -7045,7 +7086,7 @@ static void bridge_RtlDowncaseUnicodeString(void)
     } else {
         d_max = BRIDGE_MEM16(dst_va + 2);
         d_buf = BRIDGE_MEM32(dst_va + 4);
-        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
+        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
         if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
     }
 
@@ -7053,7 +7094,8 @@ static void bridge_RtlDowncaseUnicodeString(void)
     dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
     for (i = 0; i < (uint32_t)(s_len / 2); i++)
         dp[i] = (uint16_t)towlower((wint_t)sp[i]);
-    dp[(uint32_t)(s_len / 2)] = 0;
+    if (do_alloc || d_max >= s_len + 2u)   /* never past the caller's buffer */
+        dp[(uint32_t)(s_len / 2)] = 0;
     BRIDGE_MEM16(dst_va + 0) = s_len;
     g_eax = 0;   /* STATUS_SUCCESS */
 }
@@ -7082,7 +7124,7 @@ static void bridge_RtlUpcaseUnicodeString(void)
     } else {
         d_max = BRIDGE_MEM16(dst_va + 2);
         d_buf = BRIDGE_MEM32(dst_va + 4);
-        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
+        if (d_max < s_len) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
         if (s_len && !d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
     }
 
@@ -7090,105 +7132,75 @@ static void bridge_RtlUpcaseUnicodeString(void)
     dp = (uint16_t *)XBOX_TO_NATIVE(d_buf);
     for (i = 0; i < (uint32_t)(s_len / 2); i++)
         dp[i] = (uint16_t)towupper((wint_t)sp[i]);
-    dp[(uint32_t)(s_len / 2)] = 0;
+    if (do_alloc || d_max >= s_len + 2u)   /* never past the caller's buffer */
+        dp[(uint32_t)(s_len / 2)] = 0;
     BRIDGE_MEM16(dst_va + 0) = s_len;
     g_eax = 0;   /* STATUS_SUCCESS */
 }
 
 /* ── Rtl Integer conversion (ordinals 292, 293) ─────────────
- * NT pads RtlIntegerToChar's output to Length with leading zeros and expects
- * Length+1 bytes of buffer (the NUL goes at [Length]). */
+ * The value is unsigned and the base is 2, 8, 10 or 16, with 0 for 10. The
+ * terminator is written only when the buffer has room for it. */
 
-/* 292: NTSTATUS RtlIntegerToChar(ULONG Value, ULONG Base, ULONG Length, PCHAR String) */
+/* The digits of value, right-aligned in out. Returns how many, 0 for a base
+ * NT does not take. */
+static uint32_t bridge_int_digits(uint32_t value, uint32_t base, char out[32])
+{
+    uint32_t n = 0;
+
+    if (base == 0)
+        base = 10;
+    if (base != 2 && base != 8 && base != 10 && base != 16)
+        return 0;
+    do {
+        out[31 - n++] = "0123456789ABCDEF"[value % base];
+        value /= base;
+    } while (value);
+    return n;
+}
+
+/* 292: NTSTATUS RtlIntegerToChar(ULONG Value, ULONG Base, LONG Length, PCHAR String)
+ * A negative Length asks for that many digits, filled up with zeros. */
 static void bridge_RtlIntegerToChar(void)
 {
-    static const char digs[] = "0123456789ABCDEF";
-    uint32_t value = STACK_ARG(0);
-    uint32_t base  = STACK_ARG(1);
-    uint32_t len   = STACK_ARG(2);
+    int32_t  len    = (int32_t)STACK_ARG(2);
     uint32_t str_va = STACK_ARG(3);
-    char tmp[40];
-    uint32_t i, n;
+    uint32_t room   = len < 0 ? 0u - (uint32_t)len : (uint32_t)len;
+    uint32_t i, n, zeros;
+    char digits[32];
 
-    if (!str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
-    if (base < 2 || base > 16) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+    n = bridge_int_digits(STACK_ARG(0), STACK_ARG(1), digits);
+    if (!n || !str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+    if (n > room) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
 
-    n = 0;
-    {
-        uint32_t v = value;
-        if (v == 0)
-            tmp[n++] = '0';
-        while (v) {
-            tmp[n++] = digs[v % base];
-            v /= base;
-        }
-        for (i = 0; i < n / 2; i++) {
-            char t = tmp[i];
-            tmp[i] = tmp[n - 1 - i];
-            tmp[n - 1 - i] = t;
-        }
-    }
-    if (n > len) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
-
-    for (i = 0; i < len - n; i++)
-        BRIDGE_MEM8(str_va + i) = (uint8_t)'0';
-    for (i = 0; i < n; i++)
-        BRIDGE_MEM8(str_va + (len - n + i)) = (uint8_t)tmp[i];
-    BRIDGE_MEM8(str_va + len) = 0;
+    zeros = len < 0 ? room - n : 0;
+    for (i = 0; i < zeros; i++)
+        BRIDGE_MEM8(str_va + i) = '0';
+    memcpy(XBOX_TO_NATIVE(str_va + zeros), digits + 32 - n, n);
+    if (zeros + n < room)
+        BRIDGE_MEM8(str_va + n) = 0;
     g_eax = 0;   /* STATUS_SUCCESS */
 }
 
 /* 293: NTSTATUS RtlIntegerToUnicodeString(ULONG Value, ULONG Base, PXBOX_UNICODE_STRING String) */
 static void bridge_RtlIntegerToUnicodeString(void)
 {
-    static const uint16_t digs[] = { '0','1','2','3','4','5','6','7','8','9',
-                                     'A','B','C','D','E','F' };
-    uint32_t value = STACK_ARG(0);
-    uint32_t base  = STACK_ARG(1);
     uint32_t str_va = STACK_ARG(2);
-    uint16_t body[32], d_max;
-    uint32_t d_buf, i, n_body = 0, total;
-    uint32_t v;
-    int neg = 0;
-    uint16_t *dst;
+    uint32_t d_max, d_buf, i, n;
+    char digits[32];
 
-    if (!str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
-    if (base < 2 || base > 16) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+    n = bridge_int_digits(STACK_ARG(0), STACK_ARG(1), digits);
+    if (!n || !str_va) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
     d_max = BRIDGE_MEM16(str_va + 2);
     d_buf = BRIDGE_MEM32(str_va + 4);
     if (!d_buf) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
+    if (n * 2 > d_max) { g_eax = (uint32_t)STATUS_BUFFER_OVERFLOW; return; }
 
-    if (base == 10 && (LONG)value < 0) {
-        neg = 1;
-        v = (uint32_t)(0u - value);
-    } else {
-        v = value;
-    }
-    if (v == 0)
-        body[n_body++] = digs[0];
-    while (v) {
-        body[n_body++] = digs[v % base];
-        v /= base;
-    }
-    for (i = 0; i < n_body / 2; i++) {
-        uint16_t t = body[i];
-        body[i] = body[n_body - 1 - i];
-        body[n_body - 1 - i] = t;
-    }
-
-    total = n_body + (uint32_t)neg;
-    if (total * 2 > d_max) { g_eax = (uint32_t)STATUS_BUFFER_TOO_SMALL; return; }
-
-    dst = (uint16_t *)XBOX_TO_NATIVE(d_buf);
-    {
-        uint32_t k = 0;
-        if (neg)
-            dst[k++] = (uint16_t)L'-';
-        for (i = 0; i < n_body; i++)
-            dst[k++] = body[i];
-        dst[k] = 0;
-    }
-    BRIDGE_MEM16(str_va + 0) = (uint16_t)(total * 2);
+    for (i = 0; i < n; i++)
+        BRIDGE_MEM16(d_buf + i * 2) = (uint16_t)digits[32 - n + i];
+    if ((n + 1) * 2 <= d_max)
+        BRIDGE_MEM16(d_buf + n * 2) = 0;
+    BRIDGE_MEM16(str_va + 0) = (uint16_t)(n * 2);
     g_eax = 0;   /* STATUS_SUCCESS */
 }
 
@@ -7230,28 +7242,21 @@ static void bridge_RtlZeroMemory(void)
 }
 
 /* ── Rtl MultiByte <-> Unicode (ordinals 299, 300, 310, 311, 315) ──
- * All buffers are guest VAs.  MultiByteToWideChar / WideCharToMultiByte are
- * available on both host platforms.  UNICODE_STRING lengths are byte counts. */
+ * All buffers are guest VAs and all lengths are byte counts. NT has no failure
+ * here: a destination that is too small takes what fits and an empty source
+ * gives an empty result, both with STATUS_SUCCESS. */
 
 /* 299: NTSTATUS RtlMultiByteToUnicodeN(PWCH UnicodeString, ULONG MaxBytesInUnicodeString,
  *       PULONG BytesInUnicodeString, PCCH MultiByteString, ULONG BytesInMultiByteString) */
 static void bridge_RtlMultiByteToUnicodeN(void)
 {
-    uint32_t uni_va    = STACK_ARG(0);
-    uint32_t max_bytes = STACK_ARG(1);
-    uint32_t bytes_va  = STACK_ARG(2);
-    uint32_t mb_va     = STACK_ARG(3);
-    uint32_t mb_bytes  = STACK_ARG(4);
-    int chars, result;
+    uint32_t bytes_va = STACK_ARG(2);
+    uint32_t n = bridge_widen(STACK_ARG(0), STACK_ARG(1) / sizeof(WCHAR),
+                              STACK_ARG(3), STACK_ARG(4));
 
-    if (!uni_va && max_bytes) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
-    chars = (int)(max_bytes / sizeof(WCHAR));
-    result = MultiByteToWideChar(CP_ACP, 0,
-        (const char *)XBOX_TO_NATIVE(mb_va), (int)mb_bytes,
-        uni_va ? (WCHAR *)XBOX_TO_NATIVE(uni_va) : NULL, chars);
     if (bytes_va)
-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)(result * sizeof(WCHAR)) : 0;
-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
+        BRIDGE_MEM32(bytes_va) = n * sizeof(WCHAR);
+    g_eax = 0;
 }
 
 /* 300: NTSTATUS RtlMultiByteToUnicodeSize(PULONG BytesInUnicodeString,
@@ -7259,97 +7264,44 @@ static void bridge_RtlMultiByteToUnicodeN(void)
 static void bridge_RtlMultiByteToUnicodeSize(void)
 {
     uint32_t bytes_va = STACK_ARG(0);
-    uint32_t mb_va    = STACK_ARG(1);
-    uint32_t mb_bytes = STACK_ARG(2);
-    int result;
 
-    result = MultiByteToWideChar(CP_ACP, 0,
-        (const char *)XBOX_TO_NATIVE(mb_va), (int)mb_bytes, NULL, 0);
     if (bytes_va)
-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)(result * sizeof(WCHAR)) : 0;
-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
+        BRIDGE_MEM32(bytes_va) = STACK_ARG(2) * sizeof(WCHAR);
+    g_eax = 0;
 }
 
 /* 310: NTSTATUS RtlUnicodeToMultiByteN(PCHAR MultiByteString, ULONG MaxBytesInMultiByteString,
- *       PULONG BytesInMultiByteString, PCWCH UnicodeString, ULONG BytesInUnicodeString) */
-static void bridge_RtlUnicodeToMultiByteN(void)
+ *       PULONG BytesInMultiByteString, PCWCH UnicodeString, ULONG BytesInUnicodeString)
+ * 315: RtlUpcaseUnicodeToMultiByteN, the same with the text upcased. */
+static void bridge_unicode_to_multibyte(int upcase)
 {
-    uint32_t mb_va    = STACK_ARG(0);
-    uint32_t max_bytes = STACK_ARG(1);
     uint32_t bytes_va = STACK_ARG(2);
-    uint32_t uni_va   = STACK_ARG(3);
-    uint32_t uni_bytes = STACK_ARG(4);
-    int result;
+    uint32_t n = bridge_narrow(STACK_ARG(0), STACK_ARG(1), STACK_ARG(3),
+                               STACK_ARG(4) / sizeof(WCHAR), upcase);
 
-    if (!mb_va && max_bytes) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
-    result = WideCharToMultiByte(CP_ACP, 0,
-        (const WCHAR *)XBOX_TO_NATIVE(uni_va), (int)(uni_bytes / sizeof(WCHAR)),
-        mb_va ? (char *)XBOX_TO_NATIVE(mb_va) : NULL, (int)max_bytes,
-        NULL, NULL);
     if (bytes_va)
-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)result : 0;
-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
+        BRIDGE_MEM32(bytes_va) = n;
+    g_eax = 0;
 }
+static void bridge_RtlUnicodeToMultiByteN(void)       { bridge_unicode_to_multibyte(0); }
+static void bridge_RtlUpcaseUnicodeToMultiByteN(void) { bridge_unicode_to_multibyte(1); }
 
 /* 311: NTSTATUS RtlUnicodeToMultiByteSize(PULONG BytesInMultiByteString,
  *       PCWCH UnicodeString, ULONG BytesInUnicodeString) */
 static void bridge_RtlUnicodeToMultiByteSize(void)
 {
     uint32_t bytes_va = STACK_ARG(0);
-    uint32_t uni_va   = STACK_ARG(1);
-    uint32_t uni_bytes = STACK_ARG(2);
-    int result;
 
-    result = WideCharToMultiByte(CP_ACP, 0,
-        (const WCHAR *)XBOX_TO_NATIVE(uni_va), (int)(uni_bytes / sizeof(WCHAR)),
-        NULL, 0, NULL, NULL);
     if (bytes_va)
-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)result : 0;
-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
-}
-
-/* 315: NTSTATUS RtlUpcaseUnicodeToMultiByteN(PCHAR MultiByteString,
- *       ULONG MaxBytesInUnicodeString, PULONG BytesInMultiByteString,
- *       PCWCH UnicodeString, ULONG BytesInUnicodeString)
- * WideCharToMultiByte has no case flag, so the source is upcased into a
- * temporary host buffer first. */
-static void bridge_RtlUpcaseUnicodeToMultiByteN(void)
-{
-    uint32_t mb_va     = STACK_ARG(0);
-    uint32_t max_bytes = STACK_ARG(1);
-    uint32_t bytes_va  = STACK_ARG(2);
-    uint32_t uni_va    = STACK_ARG(3);
-    uint32_t uni_bytes = STACK_ARG(4);
-    uint32_t wc = uni_bytes / sizeof(WCHAR);
-    uint16_t *tmp = NULL;
-    int result;
-    uint32_t i;
-
-    if (!mb_va && max_bytes) { g_eax = (uint32_t)STATUS_INVALID_PARAMETER; return; }
-    if (wc) {
-        tmp = (uint16_t *)malloc(((size_t)wc + 1) * sizeof(uint16_t));
-        if (!tmp) { g_eax = (uint32_t)STATUS_NO_MEMORY; return; }
-        {
-            const uint16_t *sp = (const uint16_t *)XBOX_TO_NATIVE(uni_va);
-            for (i = 0; i < wc; i++)
-                tmp[i] = (uint16_t)towupper((wint_t)sp[i]);
-            tmp[wc] = 0;
-        }
-    }
-    result = WideCharToMultiByte(CP_ACP, 0,
-        tmp, (int)wc,
-        mb_va ? (char *)XBOX_TO_NATIVE(mb_va) : NULL, (int)max_bytes,
-        NULL, NULL);
-    free(tmp);
-    if (bytes_va)
-        BRIDGE_MEM32(bytes_va) = result > 0 ? (uint32_t)result : 0;
-    g_eax = result > 0 ? 0 : (uint32_t)STATUS_UNSUCCESSFUL;
+        BRIDGE_MEM32(bytes_va) = STACK_ARG(2) / sizeof(WCHAR);
+    g_eax = 0;
 }
 
 /* ── Rtl String -> Integer (ordinals 267, 309) ────────────── */
 
 /* 267: NTSTATUS RtlCharToInteger(PCSTR Str, ULONG Base, PULONG Value)
- * Base 0 autodetects (0x -> 16, 0 -> 8, else 10), mirroring strtoul. */
+ * Base 0 autodetects by NT's rule, not strtoul's: 0x -> 16, 0o -> 8, 0b -> 2,
+ * else 10, so "010" is ten. */
 static void bridge_RtlCharToInteger(void)
 {
     uint32_t str_va = STACK_ARG(0);
@@ -7373,9 +7325,11 @@ static void bridge_RtlCharToInteger(void)
     else if (*p == '+') p++;
 
     if (base_ == 0) {
-        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base_ = 16; p += 2; }
-        else if (p[0] == '0') { base_ = 8; }
-        else base_ = 10;
+        base_ = 10;
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) base_ = 16;
+        else if (p[0] == '0' && p[1] == 'o') base_ = 8;
+        else if (p[0] == '0' && p[1] == 'b') base_ = 2;
+        if (base_ != 10) p += 2;
     }
 
     for (; *p; p++) {
@@ -7429,15 +7383,10 @@ static void bridge_RtlUnicodeStringToInteger(void)
     else if (i < nch && wp[i] == (uint16_t)'+') i++;
 
     if (base_ == 0) {
-        if (i + 1 < nch && wp[i] == (uint16_t)'0' &&
-            (wp[i + 1] == (uint16_t)'x' || wp[i + 1] == (uint16_t)'X')) {
-            base_ = 16;
+        uint16_t c = i + 1 < nch && wp[i] == '0' ? wp[i + 1] : 0;
+        base_ = c == 'x' || c == 'X' ? 16 : c == 'o' ? 8 : c == 'b' ? 2 : 10;
+        if (base_ != 10)
             i += 2;
-        } else if (i < nch && wp[i] == (uint16_t)'0') {
-            base_ = 8;
-        } else {
-            base_ = 10;
-        }
     }
 
     for (; i < nch; i++) {
@@ -9543,8 +9492,8 @@ static void bridge_RtlRaiseStatus(void)
  * read the wrong fixed arguments for the two non-counted variants: RtlSprintf's
  * "count" was the format pointer, and the vararg list started one slot early.
  * This walks the format itself and formats each conversion with the host CRT,
- * reading 32-bit argument slots from guest memory (64-bit args 8-aligned, as
- * on x86).
+ * reading 32-bit argument slots from guest memory (a 64-bit argument is two
+ * slots with no alignment, as x86 pushes them).
  */
 
 /* Guest cursor over the variadic argument slots. */
@@ -9557,23 +9506,20 @@ static uint32_t bridge_va_next32(uint32_t *pos)
 
 static uint64_t bridge_va_next64(uint32_t *pos)
 {
-    uint32_t p = (*pos + 7) & ~7u;
-    uint32_t lo = BRIDGE_MEM32(p);
-    uint32_t hi = BRIDGE_MEM32(p + 4);
-    *pos = p + 8;
+    uint32_t lo = bridge_va_next32(pos);
+    uint32_t hi = bridge_va_next32(pos);
     return (uint64_t)lo | ((uint64_t)hi << 32);
 }
 
 /* Format fmt, pulling varargs from guest memory at `pos`, into out (at most
- * cap-1 chars, NUL-terminated). Returns the number of characters written. */
-static int bridge_format_printf(char *out, size_t cap, const char *fmt,
-                                uint32_t pos)
+ * cap-1 chars, NUL-terminated; cap is not 0). Returns the number of characters
+ * written and sets *cut when the text did not fit. */
+static size_t bridge_format_printf(char *out, size_t cap, const char *fmt,
+                                   uint32_t pos, int *cut)
 {
     size_t used = 0;
     size_t i = 0;
-
-    if (!out || cap == 0)
-        return 0;
+    int n = 0;   /* length of the last conversion */
 
     while (fmt[i] && used + 1 < cap) {
         if (fmt[i] != '%') {
@@ -9590,14 +9536,12 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
         {
             char flags[8];
             int  nflags = 0;
-            char conv[32];
+            char conv[48];         /* longest: 36 with two 11 digit counts */
             char *cp = conv;
             int  width = 0, have_width = 0, width_star = 0;
             int  prec  = 0, have_prec  = 0, prec_star  = 0;
             char len = 0;          /* 0 none, 1 h, 2 hh, 3 l, 4 ll */
             char spec;
-            char tmp[512];
-            size_t tlen;
 
             while (fmt[i] && strchr("-+ 0#", fmt[i]) && nflags < 7)
                 flags[nflags++] = fmt[i++];
@@ -9665,11 +9609,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                 if (len == 4) {
                     long long v = (long long)bridge_va_next64(&pos);
                     *cp++ = 'd'; *cp = 0;
-                    snprintf(tmp, sizeof tmp, conv, v);
+                    n = snprintf(out + used, cap - used, conv, v);
                 } else {
                     int v = (int)(int32_t)bridge_va_next32(&pos);
                     *cp++ = 'd'; *cp = 0;
-                    snprintf(tmp, sizeof tmp, conv, v);
+                    n = snprintf(out + used, cap - used, conv, v);
                 }
                 break;
             }
@@ -9677,11 +9621,11 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                 if (len == 4) {
                     unsigned long long v = bridge_va_next64(&pos);
                     *cp++ = 'u'; *cp = 0;
-                    snprintf(tmp, sizeof tmp, conv, v);
+                    n = snprintf(out + used, cap - used, conv, v);
                 } else {
                     unsigned int v = bridge_va_next32(&pos);
                     *cp++ = 'u'; *cp = 0;
-                    snprintf(tmp, sizeof tmp, conv, v);
+                    n = snprintf(out + used, cap - used, conv, v);
                 }
                 break;
             }
@@ -9689,18 +9633,18 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                 if (len == 4) {
                     unsigned long long v = bridge_va_next64(&pos);
                     *cp++ = spec; *cp = 0;
-                    snprintf(tmp, sizeof tmp, conv, v);
+                    n = snprintf(out + used, cap - used, conv, v);
                 } else {
                     unsigned int v = bridge_va_next32(&pos);
                     *cp++ = spec; *cp = 0;
-                    snprintf(tmp, sizeof tmp, conv, v);
+                    n = snprintf(out + used, cap - used, conv, v);
                 }
                 break;
             }
             case 'c': {
                 int v = (int)bridge_va_next32(&pos);
                 *cp++ = 'c'; *cp = 0;
-                snprintf(tmp, sizeof tmp, conv, v);
+                n = snprintf(out + used, cap - used, conv, v);
                 break;
             }
             case 's': {
@@ -9708,107 +9652,98 @@ static int bridge_format_printf(char *out, size_t cap, const char *fmt,
                 const char *gs = sva ? (const char *)XBOX_TO_NATIVE(sva)
                                      : "(null)";
                 *cp++ = 's'; *cp = 0;
-                snprintf(tmp, sizeof tmp, conv, gs);
+                n = snprintf(out + used, cap - used, conv, gs);
                 break;
             }
             case 'p': {
-                /* 32-bit pointer as padded lower-case hex, like the x86 CRT */
+                /* 32-bit pointer as eight upper-case digits, like the x86 CRT */
                 unsigned int v = bridge_va_next32(&pos);
-                const char *pfx = strchr(flags, '#') ? "%#08x" : "%08x";
-                snprintf(tmp, sizeof tmp, pfx, v);
+                const char *pfx = strchr(flags, '#') ? "0X%08X" : "%08X";
+                n = snprintf(out + used, cap - used, pfx, v);
                 break;
             }
             case 'n': {
                 uint32_t tva = bridge_va_next32(&pos);
                 if (tva)
                     BRIDGE_MEM32(tva) = (uint32_t)used;   /* int written */
-                tlen = 0;
+                n = 0;
                 break;
             }
             case 'f': case 'e': case 'g': case 'E': case 'G': {
-                double v = (double)bridge_va_next64(&pos);
+                uint64_t bits = bridge_va_next64(&pos);
+                double v;
+                memcpy(&v, &bits, sizeof v);
                 *cp++ = spec; *cp = 0;
-                snprintf(tmp, sizeof tmp, conv, v);
+                n = snprintf(out + used, cap - used, conv, v);
                 break;
             }
             default:
                 /* Unsupported conversion: keep '%' and the specifier */
-                out[used++] = '%';
-                out[used++] = spec;
-                continue;
+                n = snprintf(out + used, cap - used, "%%%c", spec);
+                break;
             }
 
-            tlen = (spec == 'n') ? 0 : strlen(tmp);
-            {
-                size_t k;
-                for (k = 0; k < tlen && used + 1 < cap; k++)
-                    out[used++] = tmp[k];
+            if (n < 0 || (size_t)n >= cap - used) {
+                *cut = 1;
+                if (n > 0)
+                    used = cap - 1;
+                break;
             }
+            used += (size_t)n;
         }
     }
 
-    if (used + 1 >= cap)
-        used = cap - 1;
+    if (fmt[i])
+        *cut = 1;
     out[used] = 0;
-    return (int)used;
+    return used;
 }
 
-/* --- RtlSnprintf (ordinal 361, __cdecl, caller cleans) --- */
+/* The four exports, all __cdecl: the caller cleans. The text is built in host
+ * memory first, because an argument may be the destination itself, as in
+ * sprintf(buf, "%s!", buf). A text that did not fit is cut, terminated and
+ * answered with -1, as _snprintf does. */
+static void bridge_printf(uint32_t dst_va, uint32_t count, uint32_t fmt_va,
+                          uint32_t args)
+{
+    /* sprintf has no count: a wide cap prevents a wild write. */
+    const size_t cap = count < 65536 ? count : 65536;
+    size_t used;
+    int cut = 0;
+    char *text;
+
+    g_eax = 0;
+    if (!dst_va || !fmt_va || !args)
+        return;
+    g_eax = (uint32_t)-1;
+    if (!cap || !(text = (char *)malloc(cap)))
+        return;
+    used = bridge_format_printf(text, cap, (const char *)XBOX_TO_NATIVE(fmt_va),
+                                args, &cut);
+    memcpy(XBOX_TO_NATIVE(dst_va), text, used + 1);
+    free(text);
+    if (!cut)
+        g_eax = (uint32_t)used;
+}
+
+/* 361 (buffer, count, format, ...), 362 (buffer, format, ...),
+ * 363 (buffer, count, format, va_list), 364 (buffer, format, va_list).
+ * An x86 va_list is a guest pointer to the arguments. */
 static void bridge_RtlSnprintf(void)
 {
-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
-    uint32_t  count = STACK_ARG(1);
-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(2));
-
-    if (!dst || !fmt) {
-        g_eax = 0;
-        return;
-    }
-    /* Varargs start after buffer/count/format on the guest stack. */
-    g_eax = bridge_format_printf(dst, count, fmt, g_esp + 12);
+    bridge_printf(STACK_ARG(0), STACK_ARG(1), STACK_ARG(2), g_esp + 12);
 }
-
-/* --- RtlSprintf (ordinal 362, __cdecl, caller cleans) --- */
 static void bridge_RtlSprintf(void)
 {
-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(1));
-
-    if (!dst || !fmt) {
-        g_eax = 0;
-        return;
-    }
-    /* Unbounded like the CRT's vsprintf; a wide cap prevents a wild write. */
-    g_eax = bridge_format_printf(dst, 65536, fmt, g_esp + 8);
+    bridge_printf(STACK_ARG(0), UINT32_MAX, STACK_ARG(1), g_esp + 8);
 }
-
-/* --- RtlVsnprintf (ordinal 363, __cdecl, caller cleans) --- */
 static void bridge_RtlVsnprintf(void)
 {
-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
-    uint32_t  count = STACK_ARG(1);
-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(2));
-    uint32_t  list = STACK_ARG(3);   /* x86 va_list = guest pointer to args */
-
-    if (!dst || !fmt || !list) {
-        g_eax = 0;
-        return;
-    }
-    g_eax = bridge_format_printf(dst, count, fmt, list);
+    bridge_printf(STACK_ARG(0), STACK_ARG(1), STACK_ARG(2), STACK_ARG(3));
 }
-
-/* --- RtlVsprintf (ordinal 364, __cdecl, caller cleans) --- */
 static void bridge_RtlVsprintf(void)
 {
-    char     *dst  = (char *)XBOX_TO_NATIVE(STACK_ARG(0));
-    const char *fmt = (const char *)XBOX_TO_NATIVE(STACK_ARG(1));
-    uint32_t  list = STACK_ARG(2);   /* x86 va_list = guest pointer to args */
-
-    if (!dst || !fmt || !list) {
-        g_eax = 0;
-        return;
-    }
-    g_eax = bridge_format_printf(dst, 65536, fmt, list);
+    bridge_printf(STACK_ARG(0), UINT32_MAX, STACK_ARG(1), STACK_ARG(2));
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

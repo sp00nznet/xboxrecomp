@@ -78,7 +78,7 @@ NTSTATUS __stdcall xbox_RtlAnsiStringToUnicodeString(
         SourceString->Buffer, SourceString->Length,
         DestinationString->Buffer, DestinationString->MaximumLength / sizeof(WCHAR));
 
-    if (result > 0) {
+    if (result > 0 || !SourceString->Length) {   /* 0 also means empty */
         DestinationString->Length = (USHORT)(result * sizeof(WCHAR));
         DestinationString->Buffer[result] = L'\0';
         return STATUS_SUCCESS;
