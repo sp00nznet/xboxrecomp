@@ -1133,6 +1133,8 @@ extern PVOID            xbox_IdexChannelObject;
 /* EEPROM / Non-Volatile Settings */
 NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength);
 NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, PVOID Value, ULONG ValueLength);
+/* The XC_VIDEO setting (XC_VIDEO_FLAGS_*), for the AV pack answer that repeats it. */
+ULONG xbox_EepromVideoFlags(void);
 
 /* ---- AV Pack types (returned by AvSendTVEncoderOption) ---- */
 #define AV_PACK_NONE            0x00

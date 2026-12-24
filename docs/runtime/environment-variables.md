@@ -122,6 +122,8 @@ The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer.
 
 ## Video output
 
+`RECOMP_VIDEO_WIDESCREEN` and `RECOMP_VIDEO_480P` set their flag in both places a title reads it: the `XC_VIDEO` setting (`kernel_xbox.c`) and the AV pack answer of `AvSendTVEncoderOption` (`kernel_hal.c`).
+
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_FB_WINDOW` | off | Opens a window showing the frame buffer. | `fb_present.c`, `fb_present_sdl.c` |
