@@ -338,6 +338,12 @@ CASES = [
          ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pxor mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
     Case("mmx_pavgb", "unsigned byte average rounds up",
          ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pavgb mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
+    Case("mmx_pminub", "unsigned byte minimum, not signed",
+         ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pminub mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
+    Case("mmx_pmaxub", "unsigned byte maximum, not signed",
+         ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pmaxub mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
+    Case("mmx_pmulhuw", "packed unsigned word multiply, high half",
+         ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pmulhuw mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
     Case("mmx_pshufw", "word shuffle by immediate",
          ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pshufw mm0, mm1, 0x1B', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
     Case("mmx_paddw_hi", "the high lane too, not just lane 0",
@@ -570,6 +576,7 @@ for _op in (
         "psubsb mm0, mm1", "psubsw mm0, mm1", "psubusb mm0, mm1",
         "pavgb mm0, mm1", "pavgw mm0, mm1", "pminsw mm0, mm1",
         "pmaxsw mm0, mm1", "psadbw mm0, mm1",
+        "pminub mm0, mm1", "pmaxub mm0, mm1", "pmulhuw mm0, mm1",
         "cvtps2pi mm0, xmm0", "cvttps2pi mm0, xmm0",
         "pinsrw mm0, ecx, 0", "pextrw edx, mm0, 0"):
     for _consumer, _before, _after in (
@@ -596,3 +603,56 @@ for _name, _setup, _count, _copy, _result in (
         ("rep_copy_zero", ["mov esi, eax", "lea edi, [eax+16]"], 0, "rep movsd", "mov eax, [edi]")):
     CASES.append(Case(_name, "REP copy preserves element order, direction and count",
         ["cld"] + _setup + ["mov ecx, %d" % _count, _copy, "cld", _result], _SSE, "sse"))
+
+# Found by the conformance fuzzer. Narrow div/idiv divided edx:eax at 32 bits,
+# cwd and register-form xadd lifted to recomp_unimpl, and rol/ror never wrote
+# CF. Divisors are kept off 0 and -1 and dividends small, so no vector raises
+# a divide error on the real CPU.
+CASES.extend([
+    Case("div_r8", "div cl: al quotient, ah remainder of ax, upper eax kept",
+         ["and eax, 0xFFFF3FFF", "or ecx, 0x40", "div cl"], _PAIRS),
+    Case("div_r16", "div cx: ax quotient, dx remainder of dx:ax",
+         ["mov edx, eax", "shr edx, 18", "or ecx, 0x4000", "div cx",
+          "shl edx, 16", "mov dx, ax", "mov eax, edx"], _PAIRS),
+    Case("idiv_r8", "idiv cl: signed al quotient, ah remainder of ax",
+         ["movsx eax, al", "or ecx, 2", "and ecx, 0xFFFFFFFE", "idiv cl"], _PAIRS),
+    Case("idiv_r16", "idiv cx: signed ax quotient, dx remainder of dx:ax",
+         ["movsx eax, ax", "mov edx, eax", "sar edx, 16",
+          "or ecx, 2", "and ecx, 0xFFFFFFFE", "idiv cx",
+          "shl edx, 16", "mov dx, ax", "mov eax, edx"], _PAIRS),
+    Case("rol_adc", "the bit a rotate wrapped round, read by adc",
+         ["rol ax, 3", "mov ax, cx", "adc al, cl"], _PAIRS),
+    Case("rol_setc", "CF after rol is bit 0 of the result",
+         ["rol eax, 1", "setc dl", "movzx eax, dl"], _PAIRS),
+    Case("ror_setc_r8", "CF after ror is the top bit of the narrow result",
+         ["ror al, 1", "setc dl", "movzx eax, dl"], _PAIRS),
+    Case("cwd", "dx = sign of ax, upper edx kept",
+         ["mov edx, ecx", "cwd", "mov eax, edx"], _PAIRS),
+    Case("xadd_reg", "xadd eax, ecx: eax = sum, ecx = old eax",
+         ["xadd eax, ecx", "sub eax, ecx"], _PAIRS),
+    Case("xadd_reg_old", "xadd eax, ecx: ecx receives the old eax",
+         ["xadd eax, ecx", "mov eax, ecx"], _PAIRS),
+    Case("xadd_same", "xadd eax, eax ends with the sum", ["xadd eax, eax"], _PAIRS),
+    Case("xadd_r8", "xadd al, cl at byte width",
+         ["xadd al, cl", "movzx ecx, cl", "shl ecx, 16", "xor eax, ecx"], _PAIRS),
+    Case("xadd_setz", "ZF after register xadd", ["xadd eax, ecx", "setz dl",
+                                                  "movzx eax, dl"], _PAIRS),
+    Case("xadd_sets_r8", "SF after byte xadd is the byte's sign",
+         ["xadd al, cl", "sets dl", "movzx eax, dl"], _PAIRS),
+])
+
+# cmpxchg8b: compare edx:eax with the qword; on a match ZF=1 and ecx:ebx is
+# stored, else ZF=0 and the qword is loaded into edx:eax. The qword on the
+# stack is ecx:0 (or ecx:1), against edx:eax = 0:eax, so the equal pairs take
+# the store and the rest the reload; the result folds the qword after, ZF and
+# (second case) the reloaded edx into eax. ebx is saved because the GCC
+# harness does not list it as clobbered.
+for _name, _hi, _fold in (
+        ("cmpxchg8b_lo", "0", []),
+        ("cmpxchg8b_hi_mismatch", "1", ["shl edx, 4", "add eax, edx"])):
+    CASES.append(Case(_name, "cmpxchg8b stores ecx:ebx or reloads edx:eax, ZF says which",
+        ["push ebx", "push " + _hi, "push ecx", "xor edx, edx",
+         "mov ebx, 0xA5A5A5A5", "mov ecx, 0x5A5A5A5A",
+         "lock cmpxchg8b qword ptr [esp]", "setz cl", "movzx ecx, cl",
+         "xor eax, dword ptr [esp]", "add eax, dword ptr [esp+4]",
+         "add eax, ecx"] + _fold + ["add esp, 8", "pop ebx"], _PAIRS))

@@ -31,6 +31,10 @@
 #include "apu_lockstat.h"                    /* RECOMP_TRACE=apu_lock */
 #include "../kernel/guest_det_device.h"      /* RECOMP_DEBUG=deterministic */
 #include "../kernel/kernel_guest_unwind.h"
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 /* ============================================================
  * Globals
@@ -54,6 +58,12 @@ uint64_t g_dbg_muted_voices[4] = { 0 };
 
 /* Global audio mute — disables all AWD/mixer sound playback */
 volatile int g_audio_muted = 0;  /* 0 = audio enabled */
+static volatile int s_device_muted;  /* RECOMP_MUTE: silence at the device only */
+
+void mcpx_apu_set_device_muted(int on)
+{
+    s_device_muted = on != 0;
+}
 
 /* ============================================================
  * Debug frame markers (minimal stubs)
@@ -563,6 +573,10 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
                                 " (SECTL=%08X FECTL=%08X)\n", sectl, fectl);
             }
         }
+        /* Methods the title sent while the front end was trapped run now
+         * (apu_vp.c mcpx_apu_vp_write). */
+        if (addr == NV_PAPU_FECTL)
+            mcpx_apu_fe_resumed(d);
         qemu_cond_broadcast(&d->cond);
         break;
     case NV_PAPU_FEMEMDATA:
@@ -1033,6 +1047,13 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
      * so it stays out of the dump too. */
     if (!(xa2_is_active() && d->pace_stalled))
         apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
+
+    /* RECOMP_MUTE=1: the device gets silence. Everything up to here runs
+     * as usual -- the mix, its pacing and the WAV tap above -- so a muted
+     * run (a scripted test on a machine someone is using) can still be
+     * checked for sound with RECOMP_AUDIO_WAV. */
+    if (s_device_muted)
+        memset(period, 0, sizeof(period));
 
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
@@ -1528,6 +1549,17 @@ extern void xbox_log_thread_role(const char *role, uint32_t routine);
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+#if defined(__APPLE__)
+    /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms
+     * pace wait came back after up to 73 ms while the game loaded its title
+     * movie, and the device queue (64 ms) ran dry. The vblank thread has a
+     * time-constraint policy and held 16.7 ms meanwhile. User-interactive
+     * gets the smallest timer leeway short of a real-time policy, which a
+     * thread running guest ISRs could overrun. */
+    if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) != 0)
+        fprintf(stderr, "[APU] frame thread: user-interactive QoS refused;"
+                        " pace waits may run late\n");
+#endif
     ApuFrameGap gap = { 0 };
 
     /* Its own name and placement: on Linux a new thread inherits its
@@ -1854,6 +1886,12 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
         warn_reportf_err(local_err, "mcpx_apu_monitor_init failed: ");
     }
 
+    {
+        const char *m = recomp_env(RENV_MUTE);
+        mcpx_apu_set_device_muted(m && *m && *m != '0');
+        if (s_device_muted)
+            fprintf(stderr, "[APU] RECOMP_MUTE: the audio device gets silence\n");
+    }
     {
         const char *pf = recomp_env(RENV_APU_PACE_FRAMES);
         d->pace_frames = !pf || !*pf || *pf != '0';

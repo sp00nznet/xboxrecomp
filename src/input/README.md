@@ -277,8 +277,17 @@ v0.14.0's resolver.
 - Face buttons, shoulders and triggers read 255 held, 0 released; stick keys
   give full deflection (unless `stick_ramp_ms` is set), and opposite keys
   cancel.
+- Every key a binding can name is recorded, not only the map's (Space,
+  F-keys, the keypad, punctuation, Alt), and so are the mouse buttons the
+  window receives. A left or right Shift, Ctrl or Alt is recorded both as
+  its side's code (`VK_LSHIFT` ...) and as the either-side one (`VK_SHIFT`
+  ...), which, as before, goes up when either side does. None of these
+  extra keys is in the map, so the pad does not change.
 - `RECOMP_TRACE=key` logs every key and mouse edge by its binding name
   (`[KEY] down enter`), the first 200 and then one in 50.
+- `xbox_FramebufferKeyPresses(vk)` counts a key's presses since the last
+  call (auto-repeat not included) and resets the count: a port's hotkeys,
+  polled once a frame, still see a tap shorter than a frame.
 
 <!-- keyboard_map:begin (generated from src/input/keyboard.c; tests/input_keyboard checks it) -->
 | Key | Guest control |

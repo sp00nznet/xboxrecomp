@@ -19,9 +19,21 @@
  * RECOMP_AUDIO_BUF_SAMPLES and RECOMP_AUDIO_BUF_COUNT. 512 x 4 is 10.7 ms a
  * buffer and 43 ms queued at the high mark. Under Wine the APU frame thread
  * can be preempted past that while other threads are busy (a scene load),
- * and the voice runs dry: the default there is deeper. */
+ * and the voice runs dry: the default there is deeper.
+ *
+ * XAudio2 (Windows) takes six as well (upstream 2728b92e). In borderless
+ * fullscreen each Present blocks until the display's vblank, and with 4 x 512
+ * that jitter took the queue to the low mark; the pacer then rendered ahead
+ * to refill it, the voices' play cursors ran ahead of a title's own
+ * DirectSound stream writes and read its buffer before it was written (Def
+ * Jam: Fight for NY crackled through its opening scene). At 6 x 512 the queue
+ * stays between the marks. */
 #define XA2_BUF_SAMPLES_DEFAULT 512
+#if defined(_WIN32)
+#define XA2_NUM_BUFS_DEFAULT    6
+#else
 #define XA2_NUM_BUFS_DEFAULT    4
+#endif
 #define XA2_NUM_BUFS_WINE       6
 
 static inline int xa2_default_buf_count(int under_wine)

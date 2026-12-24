@@ -12,6 +12,7 @@ Produces compilable C code using recomp_types.h macros.
 """
 
 import bisect
+import collections
 import json
 import glob
 import os
@@ -25,7 +26,8 @@ from .config import va_to_file_offset, is_code_address
 from . import config as _config
 from .disasm import Disassembler
 from .flag_fallbacks import FlagFallbacks
-from .lifter import (Lifter, lift_basic_block, publish_flags, detect_seh_helpers,
+from .function_split import split_function
+from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
                      detect_setjmp_helpers, _func_ident, _operand_width,
                      publish_flags)
@@ -562,7 +564,7 @@ _FLAG_READERS = frozenset({
 _FLAG_WRITERS = frozenset({
     "add", "sub", "cmp", "test", "and", "or", "xor", "inc", "dec", "neg",
     "shl", "sal", "shr", "sar", "mul", "imul", "bsf", "bsr", "bt", "bts",
-    "btr", "btc", "cmpxchg", "xadd", "popf", "popfd", "sahf", "comiss",
+    "btr", "btc", "cmpxchg", "cmpxchg8b", "xadd", "popf", "popfd", "sahf", "comiss",
     "ucomiss", "comisd", "ucomisd", "fcomi", "fcomip", "fucomi", "fucomip",
 })
 
@@ -726,6 +728,24 @@ class FunctionTranslator:
         self.spin_waits = None
         # Every `_flags` fallback emitted, with why (flag_fallbacks.py).
         self.flag_fallbacks = FlagFallbacks()
+        # --split-functions: functions over this many lines of C become
+        # chunks (function_split.py); 0 leaves every function whole.
+        self.split_lines = 0
+        self.split_report = collections.Counter()
+
+    def _split(self, code):
+        """Apply --split-functions to one translated function and count it."""
+        if not code or not self.split_lines:
+            return code
+        code, outcome = split_function(code, self.split_lines)
+        kind, *rest = outcome.split(":")
+        if kind == "split":
+            self.split_report["split"] += 1
+            self.split_report["chunks"] += int(rest[0])
+            self.split_report["cross_jumps"] += int(rest[1])
+        elif kind == "whole":
+            self.split_report[f"whole ({rest[0]})"] += 1
+        return code
 
     def discover_static_indirect_targets(self, *, coalescing=False):
         """Recover callbacks and the gap entries their bodies reference."""
@@ -817,7 +837,7 @@ class FunctionTranslator:
                 if not raw_bytes:
                     continue
                 instructions = self.disasm.disassemble_function(
-                    raw_bytes, caller, end)
+                    raw_bytes, caller, end, cache=True)
             # Linear decoding runs on through inline data and past exits;
             # only reachable code names constants, and a callback accepted for
             # its linear ret also takes its tables and callees from it.
@@ -1577,7 +1597,8 @@ class FunctionTranslator:
                 end = info.get("end", start)
                 raw_bytes = self._read_func_bytes(start, end)
                 instructions = (
-                    self.disasm.disassemble_function(raw_bytes, start, end)
+                    self.disasm.disassemble_function(
+                        raw_bytes, start, end, cache=True)
                     if raw_bytes else [])
                 known = {}
             for insn in instructions:
@@ -1656,6 +1677,14 @@ class FunctionTranslator:
 
         A tail_jump_alias entry is a second entry into another body, so it
         does not bound the gap.
+
+        A compiled switch is laid out the other way: the arms follow the
+        dispatch, a ret often ends the listed function before them, and the
+        table comes last, dword-aligned with filler (mov edi, edi). The
+        function list can take that filler for a weak entry of its own, which
+        ends the gap just short of the table. A weak entry less than four
+        bytes before one of the function's tables is the table's padding, so
+        it does not bound the gap either.
         """
         bounds = sorted(
             addr for addr, info in self.func_db.items()
@@ -1692,21 +1721,32 @@ class FunctionTranslator:
         following = bisect.bisect_right(bounds, start)
         if following >= len(bounds) or bounds[following] <= end:
             return None
+        raw_bytes = self._read_func_bytes(start, end)
+        if not raw_bytes:
+            return None
+        tables = [
+            insn.operands[0].mem_disp
+            for insn in self.disasm.disassemble_function(raw_bytes, start, end)
+            if insn.mnemonic == "jmp" and insn.jump_target is None
+            and insn.operands and insn.operands[0].type == "mem"
+            and insn.operands[0].mem_index
+            and not insn.operands[0].mem_base
+        ]
+        # Step over weak entries that are only a table's alignment filler.
+        while (following < len(bounds)
+               and any(0 <= table - bounds[following] < 4 for table in tables)
+               and not self._is_strong_entry(
+                   self.func_db[bounds[following]], bounds[following])):
+            following += 1
+        if following >= len(bounds):
+            return None
         upper = bounds[following]
         # The next start can be in the next section (Spartan's last D3D
         # function before D3DX); the arms and tables never are.
         section = _config.section_at(start)
         if section is not None and section.is_code:
             upper = min(upper, _config.readable_end(section))
-        raw_bytes = self._read_func_bytes(start, end)
-        if not raw_bytes or not any(
-                insn.mnemonic == "jmp" and insn.jump_target is None
-                and insn.operands and insn.operands[0].type == "mem"
-                and insn.operands[0].mem_index
-                and not insn.operands[0].mem_base
-                and start <= insn.operands[0].mem_disp < upper
-                for insn in self.disasm.disassemble_function(
-                    raw_bytes, start, end)):
+        if not any(start <= table < upper for table in tables):
             return None
         recovered = self._recover_cfg(start, upper, set(), set())
         if recovered is None or not recovered[1]:
@@ -2049,7 +2089,7 @@ class FunctionTranslator:
                 cc = "b"
             if (cc in FunctionTranslator._CARRY_CC
                     and (last_setter in CF_TRACKED
-                         or last_setter in ("inc", "dec")
+                         or last_setter in ("inc", "dec", "rol", "ror")
                          or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
                 return True
@@ -2902,7 +2942,8 @@ class FunctionTranslator:
 
         # Disassemble
         instructions = (recovered["instructions"] if recovered else
-                        self.disasm.disassemble_function(raw_bytes, start, end))
+                        self.disasm.disassemble_function(
+                            raw_bytes, start, end, cache=True))
         if not instructions:
             return [], []
         authoritative_jump_tables = self._authoritative_jump_tables(
@@ -2931,7 +2972,7 @@ class FunctionTranslator:
                         break
                     resync.update(new_missing)
                     instructions = self.disasm.disassemble_function(
-                        raw_bytes, start, end, resync=resync)
+                        raw_bytes, start, end, resync=resync, cache=True)
                     if not instructions:
                         return [], []
                     (imm_refs, computed_jump_edges, debug_slide_int3s,
@@ -3005,7 +3046,7 @@ class FunctionTranslator:
                 break
             resync.update(new_missing)
             instructions = self.disasm.disassemble_function(
-                raw_bytes, start, end, resync=resync)
+                raw_bytes, start, end, resync=resync, cache=True)
             if not instructions:
                 return [], []
             (imm_refs, computed_jump_edges, debug_slide_int3s,
@@ -3065,7 +3106,7 @@ class FunctionTranslator:
         frame = "    ebp = g_seh_ebp;\n" if "uint32_t ebp" in code[:first] else ""
         entry = (f"\n    /* entered at 0x{addr:08X}, inside 0x{fstart:08X} */\n"
                  f"{frame}    goto loc_{addr:08X};\n")
-        return code[:first] + entry + code[first:]
+        return self._split(code[:first] + entry + code[first:])
 
     def translate_function(self, func_addr, func_info):
         """
@@ -3368,7 +3409,8 @@ class FunctionTranslator:
         # because eax may be replaced before the branch reads the result.
         # sahf snapshots the AH image it loads, for the same reason.
         if any(insn.mnemonic in ("cmp", "test", "bsf", "bsr", "cmpxchg",
-                                 "lock cmpxchg", "inc", "dec", "imul", "mul", "sahf", "fcomi",
+                                 "lock cmpxchg", "cmpxchg8b",
+                                 "lock cmpxchg8b", "inc", "dec", "imul", "mul", "sahf", "fcomi",
                                  "fcomip", "fcompi", "fucomi", "fucomip", "fucompi")
                or insn.mnemonic.removeprefix("lock ") in _RESULT_SNAPSHOT_SETTERS
                for insn in instructions):
@@ -3810,7 +3852,11 @@ class FunctionTranslator:
         lines.append(f"}}")
         lines.append(f"")
 
-        return "\n".join(lines)
+        code = "\n".join(lines)
+        # An entry variant is split once entry_stub has added its entry jump.
+        if getattr(self, "_forced_leaders", None):
+            return code
+        return self._split(code)
 
     def _find_used_registers(self, instructions):
         """Find which 32-bit registers are referenced by any instruction."""
@@ -3860,19 +3906,23 @@ class BatchTranslator:
                  coalesce_json_paths=None, protected_function_starts=None,
                  icall_sites_json_path=None, spin_waits=None,
                  back_edge_yield=False, entry_stubs=False,
-                 trace_stores=None, trace_stores_functions=None):
+                 trace_stores=None, trace_stores_functions=None,
+                 split_functions=0):
         """spin_waits: a spin_waits.SpinWaitConfig (--spin-waits), or None.
         back_edge_yield: RECOMP_BACK_EDGE at every loop back edge
         (--back-edge-yield; off by default). entry_stubs: an unresolved
         target inside a function enters a copy of it (--entry-stubs).
         trace_stores: the default ranges of --trace-stores ("" for none), or
-        None when off; trace_stores_functions limits it to those starts."""
+        None when off; trace_stores_functions limits it to those starts.
+        split_functions: functions over this many lines of C are emitted as
+        chunks (--split-functions; 0, the default, leaves them whole)."""
         self.xbe_path = xbe_path
         self.back_edge_yield = back_edge_yield
         # Starts of the seeds a run saw (--seeds, `"observed": true`): the
         # flag-fallback report names its sites in these functions.
         self.observed_seeds = set()
         self.entry_stubs = entry_stubs
+        self.split_functions = split_functions
         # Per-site indirect-call targets. A saturated site reached more
         # targets than the runtime records, so it is never guarded.
         self.icall_sites = {}
@@ -3943,6 +3993,7 @@ class BatchTranslator:
         self.translator.trace_stores_functions = (
             set(trace_stores_functions)
             if trace_stores_functions is not None else None)
+        self.translator.split_lines = self.split_functions
         self.translator.protected_function_starts = set(
             protected_function_starts or ())
         for explicit_helper in (seh_prolog, seh_epilog):
@@ -4131,6 +4182,7 @@ class BatchTranslator:
 
         stats["output_file"] = output_file
         stats["output_size"] = len(output_text)
+        stats["function_split"] = dict(getattr(self.translator, "split_report", {}))
 
         return stats
 
@@ -4542,6 +4594,7 @@ class BatchTranslator:
         stats["files"] = generated_files
         stats["num_chunks"] = len(chunks)
         stats["chunk_size"] = chunk_size
+        stats["function_split"] = dict(getattr(self.translator, "split_report", {}))
         return stats
 
     def _write_dispatch_table(self, translations, output_path, header_name):

@@ -602,6 +602,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
 void mcpx_apu_vp_reset(MCPXAPUState *d);
 /* Write the VP's buffered trace lines; frame thread, after it drops d->lock. */
 void mcpx_apu_vp_trace_flush(void);
+/* FECTL was written: runs the methods queued while the front end was trapped. */
+void mcpx_apu_fe_resumed(MCPXAPUState *d);
 
 /* DSP functions (stubbed) */
 void mcpx_apu_dsp_init(MCPXAPUState *d);

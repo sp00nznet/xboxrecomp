@@ -66,7 +66,7 @@ See the [README](README.md) for the detailed directory tree and architecture dia
 
 The most valuable contribution is trying the toolkit on a new game. Follow the Quick Start in the README, and report what works and what breaks. Even partial results (e.g., "disassembly finds 2,000 functions but the lifter chokes on SSE2 code in function X") help improve the toolkit.
 
-To get started with a new game project, copy the template from `templates/new-game/` and customize it. See the template files for detailed comments.
+To get started with a new game project, copy the template from `templates/new-game/` and customize it. See the template files for detailed comments. To also emit a `game.toml` for the optional [xboxrecomp-cli](https://github.com/apexJCL/xboxrecomp-cli) front end, run `py -3 -m tools.new_game DIR --toml` from this toolkit's root.
 
 ### Add New Kernel Imports
 
@@ -146,6 +146,12 @@ differential suite: it needs an assembler and a CPU to compare against, and it
 will not reach for the containers on its own, because building and running them
 is far too heavy a side effect for a unit-test pass. That check is not going
 unrun — `py -3 -m tools.conformance` is where it lives off Windows.
+
+On a 64-bit Linux whose gcc can build 32-bit programs (`gcc-multilib` on
+Debian and Ubuntu), the snippet phase and `tools.conformance.fuzz` need no
+containers: the host runs the native side itself, when neither MSVC nor the
+`xboxrecomp-gcc-i386` image is there. The corpus phase still needs MSVC and
+says so when it skips.
 
 To run it from pytest anyway, opt in explicitly:
 

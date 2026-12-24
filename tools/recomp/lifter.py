@@ -242,6 +242,25 @@ def _fmt_fpu_operand(op):
     return None
 
 
+_LEGACY_PREFIXES = frozenset({0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26,
+                              0x64, 0x65, 0x66, 0x67})
+
+
+def _legacy_prefixes(insn):
+    """The legacy prefix bytes in front of the opcode, for instructions whose
+    implicit memory operand capstone does not hand over as an operand."""
+    try:
+        raw = bytes.fromhex(insn.bytes_hex or "")
+    except (AttributeError, ValueError):
+        return frozenset()
+    out = set()
+    for b in raw:
+        if b not in _LEGACY_PREFIXES:
+            break
+        out.add(b)
+    return frozenset(out)
+
+
 def _fmt_mem(op):
     """Format a memory operand as a C expression (the address computation).
 
@@ -491,6 +510,7 @@ _EFLAGS_SETTERS = frozenset({
     "bsf", "bsr",       # Bit scan sets ZF
     "bt", "bts", "btr", "btc",  # Bit test sets CF
     "cmpxchg",           # Compare-and-exchange sets ZF
+    "cmpxchg8b",         # 64-bit compare-and-exchange sets ZF (only)
     "xadd",              # Exchange-and-add sets flags
 })
 
@@ -567,7 +587,9 @@ _EFLAGS_PRESERVE = frozenset({
     "psubb", "psubw", "psubd",
     "paddsb", "paddsw", "paddusb", "psubsb", "psubsw", "psubusb",
     "pavgb", "pavgw", "pminsw", "pmaxsw", "psadbw",
+    "pminub", "pmaxub",
     "pmullw", "pmulhw", "pmulhuw", "pmaddwd",
+    "maskmovq",
     "pand", "pandn", "por", "pxor",
     "pcmpeqb", "pcmpeqw", "pcmpeqd",
     "pcmpgtb", "pcmpgtw", "pcmpgtd",
@@ -1164,7 +1186,9 @@ def _make_condition(jcc, flag_setter, flag_ops):
     if flag_setter in ("rol", "ror", "rcl", "rcr"):
         # rcl/rcr leave their carry-out in _cf (RC_ROT writes it back), and
         # _function_needs_cf declares _cf for any function containing them.
-        if flag_setter in ("rcl", "rcr"):
+        # rol/ror write it too, when the function declares it for a carry
+        # condition after one.
+        if flag_setter in ("rcl", "rcr", "rol", "ror"):
             if jcc in ("jb", "jnae", "jc"):
                 return "_cf", desc
             if jcc in ("jae", "jnb", "jnc"):
@@ -1221,10 +1245,13 @@ def _make_condition(jcc, flag_setter, flag_ops):
         return None
 
     # ── cmpxchg: compares accumulator with dest, sets ZF on match ──
-    if flag_setter == "cmpxchg":
+    if flag_setter in ("cmpxchg", "cmpxchg8b"):
         # ZF comes from the compare the instruction already did, and the lift
         # snapshots it into _fa/_fb. Re-reading eax here would test a value
-        # cmpxchg may have just replaced.
+        # cmpxchg may have just replaced. cmpxchg8b compares 64 bits, which
+        # do not fit the pair, so its lift stores the outcome instead --
+        # _fa = (mismatch), _fb = 0 -- and the same test reads it. It writes
+        # no other flag, so everything but ZF stays unanswered here.
         if jcc in ("je", "jz"):
             return "(_fa == _fb)", desc
         if jcc in ("jne", "jnz"):
@@ -1767,6 +1794,11 @@ class Lifter:
         # ── Misc ──
         if m == "cdq":
             return ["edx = ((int32_t)eax < 0) ? 0xFFFFFFFF : 0; /* cdq */"]
+        if m == "cwd":
+            # dx:ax = ax sign-extended; the top half of edx is untouched.
+            # Unhandled until the conformance fuzzer reached it, so it went
+            # to recomp_unimpl: a silent no-op in a title.
+            return ["SET_LO16(edx, (LO16(eax) & 0x8000u) ? 0xFFFFu : 0u); /* cwd */"]
         if m == "cwde":
             return ["eax = SX16(eax); /* cwde */"]
         if m == "cbw":
@@ -2136,6 +2168,48 @@ class Lifter:
                     "  if (_old != _cmp) eax = _old; }"
                     f"  /* {m} */",
                 ]
+
+        # xadd on a register, or on narrower memory: no other thread shares a
+        # register, so a plain sequence in Intel's order -- TEMP = SRC + DEST;
+        # SRC = DEST; DEST = TEMP -- which leaves `xadd eax, eax` with the sum.
+        # The sum is snapshotted like the atomic form's. These lifted to
+        # recomp_unimpl until the conformance fuzzer reached them.
+        if atomic_m == "xadd" and len(ops) >= 2:
+            dst = _fmt_operand_read(ops[0])
+            src = _fmt_operand_read(ops[1])
+            return [
+                f"{{ uint32_t _xd = {dst}, _xs = {src};",
+                "  " + _fmt_operand_write(ops[1], "_xd"),
+                "  " + _fmt_operand_write(ops[0], "_xd + _xs") + " }"
+                f"  /* {m} */",
+                self._result_snapshot(ops, m),
+            ]
+
+        # cmpxchg8b m64: compare edx:eax with the qword; on a match store
+        # ecx:ebx, else load the qword into edx:eax. This is
+        # InterlockedCompareExchange64, and the SList push/pop that pair a
+        # pointer with a sequence count, so it has to be one 64-bit CAS --
+        # two 32-bit ones would let the halves tear between threads.
+        #
+        # Only ZF is defined. It is snapshotted as the comparison's outcome
+        # (_fa = mismatch, _fb = 0) rather than as the operands, which are 64
+        # bits wide and do not fit the 32-bit pair; the condition for a
+        # "cmpxchg8b" setter tests _fa == _fb either way. edx:eax is only
+        # written on a mismatch, as on hardware.
+        if (atomic_m == "cmpxchg8b" and len(ops) == 1
+                and ops[0].type == "mem"):
+            addr = _fmt_mem(ops[0])
+            return [
+                "{ uint64_t _cmp8 = ((uint64_t)edx << 32) | eax;",
+                "  uint64_t _new8 = ((uint64_t)ecx << 32) | ebx;",
+                "  uint64_t _old8 = RECOMP_ATOMIC_CAS64("
+                f"XBOX_PTR({addr}), _cmp8, _new8);",
+                "  _fa = (uint32_t)(_old8 != _cmp8); _fb = 0;",
+                "  _fas = (int32_t)_fa; _fbs = 0;",
+                "  if (_old8 != _cmp8) {"
+                " eax = (uint32_t)_old8; edx = (uint32_t)(_old8 >> 32); } }"
+                f"  /* {m} */",
+            ]
 
         # ── Unhandled ──
         #
@@ -2594,43 +2668,6 @@ class Lifter:
                     _fmt_operand_write(ops[0], f"(uint32_t)((int32_t){a} * (int32_t){b})")]
         return ["/* imul: unexpected form */"]
 
-    def _lift_narrow_muldiv(self, ops, m):
-        """The 8- and 16-bit one-operand DIV/IDIV (MUL/IMUL: _lift_product).
-
-        These do not touch EDX:EAX as a pair. The byte forms work on AX
-        alone: AL = AX / r/m8 with the remainder in AH, and EDX is left as it
-        was. The word forms use DX:AX and keep the upper halves of both
-        registers. Upstream reverted its narrow div (1ce3d64b) and took the
-        mul half (_lift_product), so this lifts DIV and IDIV only. Lifting
-        the narrow forms as the 32-bit one wrote over EDX. The case that found
-        it is a multiply, now _lift_product's: code that loads DL before an
-        "imul bl" and reads it after lost the value. Auto Modellista's menu
-        auto-repeat (sub_00109670) computes "dl = delay - al * bl" that way;
-        the threshold came out as zero, and every unheld button fired a repeat
-        on every frame, so the menu scrolled and selected by itself.
-
-        The operand is read once, before any write, since it may be AL or AH.
-        """
-        src = _fmt_operand_read(ops[0])
-        signed = m == "idiv"
-        if _operand_width(ops[0]) == 1:
-            if signed:
-                return [f"{{ int32_t _d = (int32_t)(int8_t)({src}), _n = (int32_t)(int16_t)LO16(eax);",
-                        "  int32_t _q = _n / _d, _m = _n % _d;",
-                        f"  SET_LO8(eax, (uint32_t)_q); SET_HI8(eax, (uint32_t)_m); }}  /* {m} r/m8 */"]
-            return [f"{{ uint32_t _d = (uint32_t)(uint8_t)({src}), _n = (uint32_t)LO16(eax);",
-                    "  uint32_t _q = _n / _d, _m = _n % _d;",
-                    f"  SET_LO8(eax, _q); SET_HI8(eax, _m); }}  /* {m} r/m8 */"]
-        if signed:
-            return [f"{{ int32_t _d = (int32_t)(int16_t)({src});",
-                    "  int32_t _n = (int32_t)(((uint32_t)LO16(edx) << 16) | LO16(eax));",
-                    "  int32_t _q = _n / _d, _m = _n % _d;",
-                    f"  SET_LO16(eax, (uint32_t)_q); SET_LO16(edx, (uint32_t)_m); }}  /* {m} r/m16 */"]
-        return [f"{{ uint32_t _d = (uint32_t)(uint16_t)({src});",
-                "  uint32_t _n = ((uint32_t)LO16(edx) << 16) | LO16(eax);",
-                "  uint32_t _q = _n / _d, _m = _n % _d;",
-                f"  SET_LO16(eax, _q); SET_LO16(edx, _m); }}  /* {m} r/m16 */"]
-
     def _lift_product(self, ops, signed):
         width = (_operand_width(ops[0]) or 4) * 8
         src = _fmt_operand_read(ops[0])
@@ -2651,29 +2688,44 @@ class Lifter:
     def _lift_muldiv(self, insn, ops, m):
         if len(ops) < 1:
             return [f"/* {m}: no operand */"]
+        src = _fmt_operand_read(ops[0])
+        w = _operand_width(ops[0]) or 4
         if m == "mul":
             # Every width: the narrow forms write AX or DX:AX only.
             return self._lift_product(ops, signed=False)
-        if (_operand_width(ops[0]) or 4) < 4:
-            return self._lift_narrow_muldiv(ops, m)
-        # The divisor is read once, before eax is written. Read per use, a
-        # memory divisor was two volatile loads that another thread could
-        # split, and `div eax` took the remainder against the quotient it
-        # had just stored in eax instead of against the divisor.
-        src = _fmt_operand_read(ops[0])
-        if m == "div":
+        # A narrow divisor divides a narrow dividend: ax by an 8-bit operand
+        # (al quotient, ah remainder), dx:ax by a 16-bit one. Both used to
+        # divide edx:eax at 32 bits, so `div cl` wrote the whole quotient to
+        # eax and the remainder to edx (conformance fuzzer).
+        elif m == "div":
+            if w == 1:
+                return [f"{{ uint32_t _n = LO16(eax), _d = (uint8_t)({src});",
+                        "  SET_LO8(eax, _n / _d); SET_HI8(eax, _n % _d); } /* div r/m8 */"]
+            if w == 2:
+                return [f"{{ uint32_t _n = ((uint32_t)LO16(edx) << 16) | LO16(eax),"
+                        f" _d = (uint16_t)({src});",
+                        "  SET_LO16(eax, _n / _d); SET_LO16(edx, _n % _d); } /* div r/m16 */"]
             return [
                 f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;"
-                f" uint32_t _dv = (uint32_t)({src});",
-                "  eax = (uint32_t)(_dividend / _dv);",
-                "  edx = (uint32_t)(_dividend % _dv); }"
+                f" uint32_t _d = (uint32_t)({src});",
+                "  eax = (uint32_t)(_dividend / _d);",
+                "  edx = (uint32_t)(_dividend % _d); }"
             ]
         elif m == "idiv":
+            if w == 1:
+                return [f"{{ int32_t _n = (int16_t)LO16(eax), _d = (int8_t)({src});",
+                        "  SET_LO8(eax, (uint32_t)(_n / _d));"
+                        " SET_HI8(eax, (uint32_t)(_n % _d)); } /* idiv r/m8 */"]
+            if w == 2:
+                return [f"{{ int32_t _n = (int32_t)(((uint32_t)LO16(edx) << 16) | LO16(eax)),"
+                        f" _d = (int16_t)({src});",
+                        "  SET_LO16(eax, (uint32_t)(_n / _d));"
+                        " SET_LO16(edx, (uint32_t)(_n % _d)); } /* idiv r/m16 */"]
             return [
                 f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;"
-                f" int32_t _dv = (int32_t)({src});",
-                "  eax = (uint32_t)((int32_t)(_dividend / _dv));",
-                "  edx = (uint32_t)((int32_t)(_dividend % _dv)); }"
+                f" int32_t _d = (int32_t)({src});",
+                "  eax = (uint32_t)((int32_t)(_dividend / _d));",
+                "  edx = (uint32_t)((int32_t)(_dividend % _d)); }"
             ]
         return [f"/* {m}: unhandled */"]
 
@@ -2843,7 +2895,17 @@ class Lifter:
         bits = (_operand_width(ops[0]) or 4) * 8
         suffix = {8: "8", 16: "16"}.get(bits, "32")
         func = ("ROL" if m == "rol" else "ROR") + suffix
-        return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        out = [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        if self.needs_cf:
+            # CF is the bit that wrapped round -- bit 0 of the result after
+            # rol, the top bit after ror -- unless the masked count is zero,
+            # which leaves every flag alone. It was never written, so an adc
+            # after a rotate added whatever carry came before (fuzz).
+            res = _fmt_operand_read(ops[0])
+            take = (f"(({res}) & 1u)" if m == "rol"
+                    else f"((({res}) >> {bits - 1}) & 1u)")
+            out.append(f"if (({cnt}) & 31u) _cf = (int){take};")
+        return out
 
     # ── Compare / Test (standalone) ──
 
@@ -3151,7 +3213,15 @@ class Lifter:
     def _read_jump_table(self, table_va, max_entries=256):
         """Read 32-bit jump table entries from the XBE at a given VA.
         Returns list of target addresses. Stops when an entry is not a
-        valid code address or max_entries is reached."""
+        valid code address or max_entries is reached.
+
+        Zero slots are holes, not the end of the table: a dispatcher can
+        route some indices away from this table before a second table entry
+        that shares the remaining arms. DOA2U's online lobby settings
+        dispatch (0x002B3233) has two such holes, and stopping at the first
+        one dropped the live arms 0x002B3260 and 0x002B3253. The emitted
+        switch compares the loaded word against its arms, so a hole never
+        becomes a target and the scan only needs to keep going."""
         if not self.xbe_data:
             return []
         offset = va_to_file_offset(table_va)
@@ -3163,6 +3233,8 @@ class Lifter:
             if o + 4 > len(self.xbe_data):
                 break
             val = struct.unpack_from('<I', self.xbe_data, o)[0]
+            if val == 0:
+                continue
             if not is_code_address(val):
                 break
             targets.append(val)
@@ -3206,7 +3278,8 @@ class Lifter:
         # dispatches through a byte index table into [0x002929B2, 0]; lifted
         # as an indirect tail jump, its one live arm was unreachable.
         if len(inside) >= 2 or (
-                len(inside) == 1 and len(targets) == 1 and
+                len(inside) == 1 and
+                self._table_word(table_va) == inside[0] and
                 self._table_word(table_va + 4) == 0):
             return inside
         if table_va in self.jump_table_targets:
@@ -3622,6 +3695,8 @@ class Lifter:
         "pmaddwd": "MMX_PMADDWD",
         "pavgb": "MMX_PAVGB", "pavgw": "MMX_PAVGW",
         "pminsw": "MMX_PMINSW", "pmaxsw": "MMX_PMAXSW",
+        "pminub": "MMX_PMINUB", "pmaxub": "MMX_PMAXUB",
+        "pmulhuw": "MMX_PMULHUW",
         "pcmpeqb": "MMX_PCMPEQB", "pcmpeqw": "MMX_PCMPEQW",
         "pcmpeqd": "MMX_PCMPEQD",
         "pcmpgtb": "MMX_PCMPGTB", "pcmpgtw": "MMX_PCMPGTW",
@@ -3744,6 +3819,23 @@ class Lifter:
 
         if m == "pmovmskb" and len(ops) >= 2 and is_mm(ops[1]):
             return [f"{dst.reg} = MMX_PMOVMSKB({ops[1].reg}); /* pmovmskb */"]
+
+        # maskmovq mmA, mmB: store the bytes of mmA whose byte in mmB has its
+        # top bit set, to DS:[EDI] -- an implicit operand capstone does not
+        # list, so the address is built here rather than by _fmt_mem. DS is
+        # flat; an fs override is offset the way _fmt_mem offsets it. A 67
+        # prefix would make the address DI and a gs override has no base in
+        # this model: neither is something MSVC emits, so both stay loud.
+        if m == "maskmovq" and len(ops) >= 2 and is_mm(dst) and is_mm(ops[1]):
+            prefixes = _legacy_prefixes(insn)
+            if 0x67 in prefixes:
+                return self._unimplemented(insn, m, " (16-bit address)")
+            if 0x65 in prefixes:
+                return self._unimplemented(insn, m, " (gs override)")
+            addr = _fmt_reg("edi")
+            if 0x64 in prefixes:
+                addr = f"XBOX_FS_BASE + {addr}"
+            return [f"MMX_MASKMOVQ({addr}, {dst.reg}, {ops[1].reg}); /* maskmovq */"]
 
         # movq / movd between mm, memory and GPRs.
         if m in ("movq", "movd") and len(ops) >= 2:
@@ -4233,11 +4325,34 @@ class Lifter:
         # FPU is complex. We translate common patterns to double operations.
         # Full accuracy would require an x87 stack emulator.
 
-        if m in ("fnsave", "frstor") and ops and ops[0].type == "mem":
-            # Capstone reports this aggregate operand as a dword. The 66
-            # prefix, not mem_size, selects the 14-byte environment.
-            short_env = int(bytes.fromhex(insn.bytes_hex).split(b"\xdd", 1)[0].find(b"\x66") >= 0)
-            return [f"recomp_{m}({_fmt_mem(ops[0])}, {short_env});"]
+        # State save and restore, built from the state the model tracks; the
+        # runtime helpers spell out what is derived (the tag word) and what
+        # is stored as zero (exception flags, pointers). FNINIT is the reset
+        # FNSAVE ends with. Capstone splits a waiting form (9B) into `wait`
+        # and the no-wait mnemonic; the waiting names are accepted anyway.
+        if m in ("fninit", "finit"):
+            return [f"recomp_fninit(); /* {m} */"]
+        if m in ("fnsave", "fsave", "frstor", "fnstenv", "fstenv", "fldenv") \
+                and ops and ops[0].type == "mem":
+            # Capstone reports these aggregate operands as a dword (the
+            # saves) or 28 bytes (the environments) either way. The 66
+            # prefix, not mem_size, selects the 16-bit layout: a 14-byte
+            # environment and a 94-byte save.
+            opcode = b"\xdd" if m in ("fnsave", "fsave", "frstor") else b"\xd9"
+            prefixes = bytes.fromhex(insn.bytes_hex or "").split(opcode, 1)[0]
+            short_env = int(b"\x66" in prefixes)
+            helper = {"fsave": "fnsave", "fstenv": "fnstenv"}.get(m, m)
+            return [f"recomp_{helper}({_fmt_mem(ops[0])}, {short_env});"
+                    f" /* {m} {insn.op_str} */"]
+        if m in ("fxsave", "fxrstor") and ops and ops[0].type == "mem":
+            return [f"recomp_{m}({_fmt_mem(ops[0])}); /* {m} {insn.op_str} */"]
+        if m == "fxtract":
+            # st0 becomes the exponent and the significand is pushed above
+            # it. C1 is cleared (it is set only on a stack fault, which the
+            # model does not have); C0, C2 and C3 are undefined and kept.
+            return ["{ double _sig; fp_top() = recomp_fxtract(fp_top(), &_sig);"
+                    " fp_push(_sig); g_fp_cc = (uint16_t)(g_fp_cc & ~0x0200u); }"
+                    " /* fxtract */"]
 
         if m == "fld":
             if len(ops) >= 1:
@@ -5043,7 +5158,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
             # Flags are undefined after these - clear tracking
             last_flag_setter = None
             last_flag_ops = []
-        elif curr.mnemonic in ("lock xadd", "lock cmpxchg"):
+        elif curr.mnemonic in ("lock xadd", "lock cmpxchg",
+                               "lock cmpxchg8b"):
             # Capstone keeps the lock prefix in the mnemonic; the flags are
             # those of the bare instruction, which the lowering snapshots.
             last_flag_setter = curr.mnemonic[5:]

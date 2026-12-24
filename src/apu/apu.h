@@ -47,6 +47,10 @@ void apu_hook_direct_wr(uint32_t off, uint32_t v, int size);
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);
+/* Silence at the device only: the mix, its pacing and the RECOMP_AUDIO_WAV
+ * tap go on as usual. RECOMP_MUTE=1 sets it at start; a port can also use
+ * it (say, while its window is in the background). */
+void mcpx_apu_set_device_muted(int on);
 
 /* ============================================================
  * Software mixer - DirectSound buffer bridge

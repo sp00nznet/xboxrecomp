@@ -123,15 +123,23 @@ uploaded and a fixed-function mode, `ffp_vertex()` transforms attribute 0,
 divides by w and adds the offset, and hands the result on in the shape a vertex
 program produces. So a fixed-function batch shares everything after the
 transform with a program batch: near-plane clipping, the four texture stages,
-the combiners and the depth buffer. The 16 floats apply as
+the combiners and the depth buffer. The divide is done as D3D's programs end,
+the interpreter's `RCC` of w and then a multiply-add with the offset, so a
+program pass over a fixed-function pass's vertices gets the same depths
+(a title may draw its lights so, with a depth test of `EQUAL`). The 16 floats apply as
 `clip[i] = Σ M[4i+j] · pos[j]` (translation in `M[3]`, `M[7]`, `M[11]`),
 **not** as a row vector times the matrix; the other order puts every vertex
 near `(0, 0)`. `RECOMP_FFP_TRACE` prints the matrix and a few raw and
 transformed vertices, which is how the order was found.
 
-Texture coordinates are taken from the attribute streams as they are, with no
-texture-coordinate generation or texture matrix; there is no fog coordinate,
-specular, or point sprite.
+Texture coordinates are taken from the attribute streams, through the stage's
+texture matrix where `SET_TEXTURE_MATRIX_ENABLE` says so (laid out as the
+composite matrix). Before that, `SET_TEXGEN_S`, `T` and `R` may replace one by the
+eye-space normal, the view direction reflected about it, or a sphere map's
+coordinate, as OpenGL defines them, always from a local viewer; the normal goes
+through the inverse model-view matrix. There are no linear modes of it, no fog
+coordinate, specular, or point sprite. Reflection is checked against Splinter
+Cell's windows by eye, the other two by the test alone.
 
 ### Lighting
 
@@ -170,6 +178,24 @@ vertex and not per face. It is a compatibility option, not hardware behaviour:
 a game project sets it for a mesh it has seen need it, so it cannot change how
 another title is lit. Check against xemu or hardware if a surface ever looks
 lit from the wrong side.
+
+## Shadow Maps
+
+A title draws a light's shadow map into a depth buffer with no colour surface,
+then samples that buffer as a depth texture (`D24S8`, `D16`, swizzled or
+linear) in a projective stage, comparing the coordinate's r/q with the depth
+there as `SET_SHADOW_COMPARE_FUNC` says. The CPU rasteriser keeps its depth
+buffers on the host, so a depth texture at a depth buffer's address is read
+from that buffer; any other is read from guest memory. A stage with a linear
+magnification filter weights the four texels' results as a bilinear tap. The
+result is 0 or 1 for each texel, in all four channels. Before this the stage
+had no format to read and sampled white, so every light lit everything.
+A title may also copy its map, reading the depth buffer as a linear 32-bit
+colour texture (`LIN_A8R8G8B8`, `LIN_X8R8G8B8`) and sampling the copy as a
+depth texture later. Read so, a host `D24S8` buffer gives the hardware's word,
+depth in the top 24 bits and 0 for the stencil, which is not kept. Float depths (`F24S8`, `F16`) are not read, and the host buffer holds z, so a
+map drawn into a w-buffer (`SET_CONTROL0`'s `Z_PERSPECTIVE_ENABLE`) holds
+other numbers than the hardware's. `tests/nv2a_shadow_map` checks it.
 
 ## Anti-Aliased Surfaces
 

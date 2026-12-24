@@ -284,6 +284,9 @@ direction.
 *v0.18.0*
 - **Pinnable x87 transcendentals (#335)** for netplay and rollback, **jumps past inline tables resynced (#275)** — Dead or Alive 3's character select — and **a decode cache (#336)** that cuts the recomp stage by a third.
 
+*v0.19.0*
+- **Jump tables read past a null slot (#397)** — DOA2U's lobby settings.
+
 ### DarthSidious666 — [@DarthSidious666](https://github.com/DarthSidious666)
 - **Implemented the missing `tools/abi_analysis` (#6)** — the pipeline had a
   hole in it: `tools.recomp` looked for `abi_functions.json`, warned when it
@@ -890,6 +893,10 @@ fails on the old code and a real-CPU conformance case where one applies.
 *v0.18.0*
 - **Heap pages named by their RAM-mirror alias (#286)** — the Def Jam music crackle — reworked with cross-title testing from rtaranu and maxiumpro.
 
+*v0.19.0*
+- **XAudio2 at 6 × 512 by default (#344)**, closing their own #259: the
+  fullscreen crackle measured as about 400 holes in 330 s, now 5.
+
 ### Leonardo Valdes Arteaga — [@eolandro](https://github.com/eolandro)
 - **The runtime did not build with GCC on Linux (#172)** — the VEH code
   needed real `EXCEPTION_POINTERS`/`CONTEXT` shapes and `EXCEPTION_SINGLE_STEP`,
@@ -1028,6 +1035,9 @@ Found while bringing up *SSX 3* (PAL); see
 - **Rumble from the XID output report (#213).**
 - **Entry stubs (#207)**, opt-in: an unresolved target inside a function
   enters a copy of it.
+- **`RECOMP_MUTE` (#383)** silences the device and nothing else, and
+  **`xbox_FramebufferKeyPresses` (#384)** counts a hotkey's presses between
+  polls (v0.19.0).
 
 ### Matt Graham — [@MattSG](https://github.com/MattSG)
 - **PVIDEO overlay scanout (#220).** Bink's Xbox player draws movies through
@@ -1115,6 +1125,84 @@ Found bringing up *SSX On Tour* on Linux.
 - **A guest `isatty` replaced libc's (#281)**, crashing Linux startup.
 - **`RECOMP_FULLSCREEN` in the SDL presenter (#282).**
 
+### rtaranu — [@rtaranu](https://github.com/rtaranu)
+Found across *Splinter Cell*, *Dead or Alive Xtreme Beach Volleyball*, *MechAssault*, *Halo*, *Fable* and *Burnout 3*, and a regular tester of other people's PRs on the same titles.
+
+*v0.18.0* — twelve PRs:
+
+- **Memory at the console's grain (#331, #330, #337)** — 64 KB-aligned virtual addresses (Splinter Cell's level table freed into the wrong Unreal pool), heap slots that keep their address (DOAX's movie hiss), and reused contiguous pages that come back writable.
+- **The voice processor (#341, #340, #334, #342)** — one 32-sample frame at a time, idle-voice traps that take turns (MechAssault's mission-load hang), an atomic `voice_set_mask`, and `RECOMP_APU_SSL_ADVANCE`.
+- **NV2A (#343, #332)** — 2D quads with RHW 0, and a colour clear that counts as drawing, which brought back Splinter Cell's Bink intro.
+- **Disassembler (#338, #339, #333)** — jump tables indexed from slot 1, `not_function` seeds, and observed seeds in the cache key.
+- **Found the OHCI break in #286** before it merged, with the four-line fold that fixed it, and measured #336 and #275 for regressions.
+
+*v0.19.0* — thirty-one PRs, most of them D3D's fixed-function pipeline taught
+to the executor, found on *Splinter Cell*, *Halo*, *Fable* and *Burnout 3*:
+- **The fixed function**: inline batches transformed (#359), emission and
+  ambient from the vertex (#362), texture matrices and texgen (#363, #364),
+  w divided as D3D's programs do (#372), perspective-correct colour and fog
+  (#376), and a near clip that keeps a far corner's weight (#394).
+- **Shadow maps (#373, #374, #375)** — depth textures with the shadow compare,
+  depth buffers read back as colour, and polygon offset; Splinter Cell's lamps
+  cast shadows.
+- **The pushbuffer**: a ring wrap that follows the title's JUMP (#369), a scan
+  that stays inside the window (#368), indices in runs (#365), and software
+  methods trapped to the title's graphics interrupt (#377).
+- **Kernel**: TryEnter on Enter's lock (#379), a lost critical-section wakeup
+  (#382), a new thread's own IRQL (#396), 32 worker stacks (#378), cached
+  read-only opens (#366), async read positions (#393), `RECOMP_ETH_LINK` (#381).
+- **The pipeline**: `--split-functions` (#392), one decode per function
+  (#391), cheaper disassembler probes (#390) and fpdiff (#385), and tests
+  that run in parallel (#386, #395). AY8 textures, oPos.w and the APU's
+  `FEDECMETH` (#360, #361, #367) round it out.
+- **Reviewed others' work with captures**: the strip-winding fault in #222's
+  culling, and #231 measured on three titles.
+
+### Daniel Freitas — [@danfreitas97](https://github.com/danfreitas97)
+- **The utility drive's cluster size (#321)** — XAPI formats the cache partition with the size the XBE's init flags ask for and then checks it, so *Turok: Evolution*, which asks for 64 KB, exited at boot.
+
+### Jaws — [@Jawschamp](https://github.com/Jawschamp)
+- **`cmpxchg8b` as one 64-bit compare-and-swap (#351)** — it lifted to
+  nothing, so `InterlockedCompareExchange64` and SList retry loops spun or
+  believed they had won.
+- **FPU state save and restore (#353)** — `fninit`, `fnstenv`/`fldenv`,
+  `fxsave`/`fxrstor` and `fxtract`, checked against the CPU, plus the `fnsave`
+  tag word and reserved bits.
+- **`pminub`, `pmaxub`, `pmulhuw` and `maskmovq` (#350)** on MMX registers.
+- **`-lm` after the sources (#345)**, and math macros that expand to
+  builtins caught, so the compiled tests pass on Debian and Ubuntu.
+- **`tools.new_game --toml` (#352)** — a starter `game.toml` for
+  xboxrecomp-cli, from the #223 proposal.
+
+### WNB — [@WNBDEV](https://github.com/WNBDEV)
+Found with the conformance fuzzer.
+- **Narrow `div`/`idiv`, `cwd`, register `xadd`, and CF after `rol`/`ror`
+  (#348)** — 8- and 16-bit divides wrote all of EAX and EDX; the others were
+  silent no-ops or a stale carry. The fix for most of #318.
+- **`mov edi, edi` filler before a switch table (#347)** no longer cuts the
+  function short; *Alter Echo* froze loading a save.
+- **Conformance on a 64-bit Linux host (#349)** with gcc multilib, no Docker
+  image needed.
+
+### Eric Moffett — [@moff3tt](https://github.com/moff3tt)
+- **APU methods held while the front end is trapped (#387)**, and a
+  self-linked idle voice cut out of its list — *JSRF*'s level music dropped out
+  and the game froze after a few minutes; *Halo* hits it too.
+- **Pad movies (#389)** — frame-keyed record and replay with checkpoints, so
+  a played session becomes a regression test.
+- **Cheaper vblank-ack checks and Ke shadow scans (#388).**
+
+### Nicholas — [@Mr-NET247](https://github.com/Mr-NET247)
+- **Far-plane depth rounding (#355)** — Burnout 3's movies streaked where
+  pixels at z = 0xFFFFFF rounded past the far plane.
+- **Boot audio on macOS (#356)** — an empty device at open and coalesced
+  waits on the APU thread.
+
+### Toys0125 — [@Toys0125](https://github.com/Toys0125)
+- **Register-combiner fast paths (#354)** for the three most common
+  programs, proven bit for bit against the interpreter over 329,760 cases;
+  about 30% more frames in *Crash Tag Team Racing*.
+
 ---
 
 ## Issue reports and testing
@@ -1188,17 +1276,23 @@ Found bringing up *SSX On Tour* on Linux.
   All three are fixed in v0.15.0 (#235 and its follow-up). The report kept
   its one unproven workaround clearly apart from the fixes.
 
-### rtaranu — [@rtaranu](https://github.com/rtaranu)
-Twelve PRs in one release, found across *Splinter Cell*, *Dead or Alive Xtreme Beach Volleyball*, *MechAssault* and *Burnout 3*, and a regular tester of other people's PRs on the same four titles.
+### Dean K Pearce — [@dean-k-pearce](https://github.com/dean-k-pearce)
+- **Found that `div` and `idiv` lifted as 32-bit at every width (#318)** by
+  running 5,775 mul/imul/div/idiv cases on a real CPU against the lifted C.
+  The report also caught a second bug, which #348 did not cover: the 32-bit
+  form read its divisor again after the quotient replaced EAX, so `div eax` gave
+  the wrong remainder and `div [eax+8]` crashed. It explained why random
+  testing misses narrow divides (they nearly always fault), which is why the
+  fix's tests pick their inputs.
 
-- **Memory at the console's grain (#331, #330, #337)** — 64 KB-aligned virtual addresses (Splinter Cell's level table freed into the wrong Unreal pool), heap slots that keep their address (DOAX's movie hiss), and reused contiguous pages that come back writable.
-- **The voice processor (#341, #340, #334, #342)** — one 32-sample frame at a time, idle-voice traps that take turns (MechAssault's mission-load hang), an atomic `voice_set_mask`, and `RECOMP_APU_SSL_ADVANCE`.
-- **NV2A (#343, #332)** — 2D quads with RHW 0, and a colour clear that counts as drawing, which brought back Splinter Cell's Bink intro.
-- **Disassembler (#338, #339, #333)** — jump tables indexed from slot 1, `not_function` seeds, and observed seeds in the cache key.
-- **Found the OHCI break in #286** before it merged, with the four-line fold that fixed it, and measured #336 and #275 for regressions.
-
-### Daniel Freitas — [@danfreitas97](https://github.com/danfreitas97)
-- **The utility drive's cluster size (#321)** — XAPI formats the cache partition with the size the XBE's init flags ask for and then checks it, so *Turok: Evolution*, which asks for 64 KB, exited at boot.
+### Endlesscorpse — [@Endlesscorpse](https://github.com/Endlesscorpse)
+- **Traced *Black*'s constant crackle and slow movies to DirectSound's DSP
+  watchdog (#127)**. Nothing loads the DSPs' P memory on reset, so the check
+  of EP P:6 against `0xCCCCCC` failed on every pass and reset both DSPs about
+  60 times a second, each reset stalling 10 ms. The report also found the
+  unlocked APU register path and a hardware renderer's stale readback
+  corrupting DirectSound, and measured readback cost for the backend contract
+  (#380).
 
 ---
 

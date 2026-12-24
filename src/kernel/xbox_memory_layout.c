@@ -5730,9 +5730,19 @@ static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
 #define XBOX_THREAD_STACK_SIZE  (512 * 1024)
-#define XBOX_MAX_THREAD_STACKS  8
+/* Live workers at once. The console has no such limit, only memory; this one
+ * catches runaway thread creation, and a title past it stops with a message
+ * (kernel_bridge.c). Eight was too few for an engine with a pool of I/O and
+ * streaming workers (ten alive at boot). */
+#define XBOX_MAX_THREAD_STACKS  32
 
 static int g_thread_stacks_used = 0;
+
+void xbox_ThreadStackCounts(int *live, int *cap)
+{
+    *live = g_thread_stacks_used;
+    *cap = XBOX_MAX_THREAD_STACKS;
+}
 
 /* A TIB and TLS block for a newly spawned guest thread.
  *
@@ -5783,7 +5793,7 @@ uint32_t xbox_AllocThreadTib(void)
     thread_data = block + total;
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
-     * in are inherited, then the two that must not be. */
+     * in are inherited, then the three that must not be. */
     memcpy(TIB_VA(tib), TIB_VA(XBOX_TIB_MAIN), tib_size);
     memcpy(TIB_VA(block), TIB_VA(g_tls_template_va), total);
     memset(TIB_VA(thread_data), 0, g_tls_thread_size);
@@ -5794,6 +5804,10 @@ uint32_t xbox_AllocThreadTib(void)
     /* NtTib.Self: code that reaches the TIB through fs:[0x18] must find this
      * thread's, not the main thread's SEH head and thread object. */
     *(uint32_t *)TIB_VA(tib + 0x18) = tib;
+    /* KPCR.Irql is this thread's level, not the main thread's at the copy:
+     * it is only rewritten when the level changes, so a thread that never
+     * raises kept a raised level and CRT checks at fs:[0x24] bug-checked. */
+    *(uint8_t  *)TIB_VA(tib + 0x24) = (uint8_t)xbox_IrqlCurrent();
 
     return tib;
     #undef TIB_VA

@@ -35,11 +35,25 @@ static volatile unsigned char s_key_down[256];
 /* Which Return is held: the main key and keypad Enter both hold VK_RETURN,
  * as Win32 reports them, and either alone must keep it held. */
 static volatile unsigned char s_return_main, s_return_kp;
+static volatile long s_key_presses[256];       /* xbox_FramebufferKeyPresses */
 
 void xbox_InputKeySet(int vk, int down)
 {
-    if ((unsigned)vk < 256)
+    if ((unsigned)vk < 256) {
+        if (down && !s_key_down[vk])
+            s_key_presses[vk]++;
         s_key_down[vk] = down ? 1 : 0;
+    }
+}
+
+int xbox_FramebufferKeyPresses(int vk)
+{
+    long n;
+    if ((unsigned)vk > 255)
+        return 0;
+    n = s_key_presses[vk];
+    s_key_presses[vk] -= n;
+    return (int)n;
 }
 
 void xbox_InputKeysClear(void)
@@ -241,6 +255,8 @@ void xbox_InputKeyEvent(int code, int down)
     }
     if (was == down)
         return;                          /* auto-repeat */
+    if (down)
+        s_key_presses[code]++;           /* xbox_FramebufferKeyPresses */
     xbox_InputMouseKey(code, down);
     name = xbox_InputCodeName(code, 0);
     if (name)

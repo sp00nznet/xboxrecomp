@@ -207,6 +207,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | - | g_ke_shadow | file_static | reset | kernel | guest Ke object VAs to host handles; close them |
 | src/kernel/kernel_bridge.c | - | g_ke_shadow_cs | file_static | keep | - | host lock for the Ke shadow table |
 | src/kernel/kernel_bridge.c | - | g_ke_shadow_init | once | keep | - | no rerun: host lock init only |
+| src/kernel/kernel_bridge.c | - | g_ke_shadow_top | file_static | reset | kernel | one past the highest Ke shadow slot used; zero with g_ke_shadow |
 | src/kernel/kernel_bridge.c | ke_guest_event | enabled | local_static | keep | - | Ke event trace env cache and log guard |
 | src/kernel/kernel_bridge.c | ke_guest_event | shown | local_static | keep | - | Ke event trace env cache and log guard |
 | src/kernel/kernel_bridge.c | - | g_slot_bridges | file_static | constant | - | per-slot bridge functions and arg sizes from XBE ordinals |
@@ -600,8 +601,8 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_rtl.c | - | g_crt_lock_count | file_static | constant | - | fixed CRT lock table VA the game declares |
 | src/kernel/kernel_rtl.c | crt_lock_trace | enabled | local_static | keep | - | CRT lock trace env cache |
 | src/kernel/kernel_rtl.c | crt_lock_trace | all | local_static | keep | - | CRT lock trace env cache |
-| src/kernel/kernel_rtl.c | crt_lock_trace | watch | local_static | keep | - | CRT lock trace env cache |
-| src/kernel/kernel_rtl.c | crt_lock_trace | watch_va | local_static | keep | - | CRT lock trace env cache |
+| src/kernel/kernel_rtl.c | cs_watch | watch | local_static | keep | - | CS watch env cache |
+| src/kernel/kernel_rtl.c | cs_watch | watch_va | local_static | keep | - | CS watch env cache |
 | src/kernel/kernel_rtl.c | - | g_cs_sem_memo | file_static | reset | kernel | guest CS address to host semaphore memo |
 | src/kernel/kernel_rtl.c | - | g_cs_sem_lock | file_static | keep | - | host lock guarding module state |
 | src/kernel/kernel_rtl.c | - | g_cs_sem_once | once | keep | - | no rerun: host lock init only |
@@ -2918,6 +2919,7 @@ change.
 | src/apu/apu_core.c | - | apu_irq_stats | global | keep | - | stats |
 | src/apu/apu_core.c | - | s_irq_trace | file_static | keep | - | env trace flag |
 | src/apu/apu_core.c | - | s_irq_next_ns | file_static | reset | apu | deadline on APU clock; apu_diag_reset zeroes it |
+| src/apu/apu_core.c | - | s_device_muted | file_static | keep | - | RECOMP_MUTE env cache |
 | src/apu/apu_core.c | apu_call_isr | n | local_static | keep | - | host log guard or debug state |
 | src/apu/apu_core.c | apu_deliver_irq | tib_ready | once | reset | apu | rerun: TLS flag for a guest-memory TIB |
 | src/apu/apu_core.c | apu_deliver_irq | held_off | local_static | reset | apu | held IRQ the guest has not seen |
@@ -3043,6 +3045,13 @@ change.
 | src/apu/apu_vp.c | - | s_vstat | file_static | reset | apu | per-voice stats keyed by guest buffer address |
 | src/apu/apu_vp.c | - | s_vstat_on | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_ssl_on | file_static | keep | - | trace or dump state, env gated |
+| src/apu/apu_vp.c | - | s_fe_lock | file_static | keep | - | host lock for the trapped front end queue, never held at a stop point |
+| src/apu/apu_vp.c | - | s_feq | file_static | reset | apu | front-end methods queued while trapped |
+| src/apu/apu_vp.c | - | s_feq_n | file_static | reset | apu | front-end methods queued while trapped |
+| src/apu/apu_vp.c | - | s_feq_total | file_static | keep | - | stats totals |
+| src/apu/apu_vp.c | - | s_feq_peak | file_static | keep | - | stats totals |
+| src/apu/apu_vp.c | mcpx_apu_vp_write | warned | local_static | keep | - | log-once guard |
+| src/apu/apu_vp.c | mcpx_apu_vp_frame | healed | local_static | keep | - | log count guard |
 | src/apu/apu_vp.c | - | s_ssl_done_at | file_static | reset | apu | frame stamps of the running boot's stream lists |
 | src/apu/apu_vp.c | - | s_ssl_dry_at | file_static | reset | apu | frame stamps of the running boot's stream lists |
 | src/apu/apu_vp.c | - | s_vdump_voice | file_static | keep | - | trace or dump state, env gated |
@@ -3163,6 +3172,7 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/input/keyboard.c | - | s_key_down | file_static | keep | - | host keyboard state and bindings |
+| src/input/keyboard.c | - | s_key_presses | file_static | keep | - | host keyboard press counts (xbox_FramebufferKeyPresses) |
 | src/input/keyboard.c | - | s_return_main | file_static | keep | - | host keyboard state and bindings |
 | src/input/keyboard.c | - | s_return_kp | file_static | keep | - | host keyboard state and bindings |
 | src/input/keyboard.c | - | s_shortcut | file_static | keep | - | host keyboard state and bindings |

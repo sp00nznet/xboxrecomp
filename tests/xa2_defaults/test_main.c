@@ -11,7 +11,7 @@ static int failures;
 
 static void test_counts(void)
 {
-    CHECK("native count 4", xa2_default_buf_count(0) == 4);
+    CHECK("native count", xa2_default_buf_count(0) == XA2_NUM_BUFS_DEFAULT);
     CHECK("wine count", xa2_default_buf_count(1) == XA2_NUM_BUFS_WINE);
     /* 4 stays legal: the A/B may pick the priority route over depth. */
     CHECK("wine count within 4..8 storage",
