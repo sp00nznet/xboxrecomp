@@ -32,6 +32,9 @@ add_executable(mod_demo_test
     ${XR_SRC}/enhance/mod.c
     # mod.c gives mods tilt steering's re-centre (api->tilt_recentre).
     ${XR_SRC}/input/tilt.c
+    # mod.c gives mods the wheel (api->wheel_read, ffb_set: v17).
+    ${XR_SRC}/input/joy.c
+    ${XR_SRC}/input/ffb.c
     # The pad session's menu side, without a pad (mod.c asks padrec_playing).
     ${XR_ROOT}/tests/pad_session/padrec_stub.c
     ${XR_SRC}/enhance/hud_anchor.c

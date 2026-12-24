@@ -1158,6 +1158,28 @@ void xbox_TiltRecentre(void);
 void xbox_TiltRecentre(void) {}
 void xbox_TiltGate(int open);
 void xbox_TiltGate(int open) { (void)open; }
+/* mod.c's wheel entries (v17); joy.c and ffb.c need the input core. */
+#include "joy.h"
+int xbox_JoyWheelRead(uint32_t player, struct xbox_joy_wheel *out)
+{
+    (void)player;
+    memset(out, 0, sizeof *out);
+    return 0;
+}
+uint32_t xbox_FfbCanMask(uint32_t player) { (void)player; return 0; }
+int xbox_FfbClaim(void) { return 0; }
+void xbox_FfbUnclaim(void) {}
+uint64_t xbox_FfbNow(void) { return 0; }
+int xbox_FfbModFrame(uint32_t player, const struct xbox_ffb_frame *f, uint64_t now)
+{
+    (void)player; (void)f; (void)now;
+    return 0;
+}
+int xbox_FfbJolt(uint32_t player, float force, uint32_t ms, uint64_t now)
+{
+    (void)player; (void)force; (void)ms; (void)now;
+    return 0;
+}
 void enhance_prelaunch_start(void);
 void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */

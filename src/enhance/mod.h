@@ -56,9 +56,56 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 16u
+#define XBOX_MOD_API_VERSION 17u
 
 struct xbox_mod_api;
+
+/* wheel_read's answer (version 17, wheel-page-ffb D9). size is the
+ * caller's sizeof; the toolkit fills up to it, so the struct can grow. */
+struct xbox_wheel_state {
+    uint32_t size;
+    int32_t  present;           /* a bound wheel feeds this player */
+    int32_t  direct;            /* the steering mode in force is direct */
+    float    angle_deg;         /* physical angle from the calibrated centre,
+                                   right +; always the wheel's own */
+    float    steer;             /* -1..1: the angle over half the steering
+                                   lock, after the dead zone; 0 while the
+                                   title's port reads neutral (the menu, a
+                                   capture, a playback) */
+    float    lock_deg;          /* the steering lock, lock to lock */
+    float    wheel_deg;         /* the wheel's rotation, lock to lock */
+    float    rate_dps;          /* angular speed, degrees a second, smoothed
+                                   over 50 ms */
+    uint32_t ffb;               /* XBOX_FFB_CAN_*: what forces reach the hands
+                                   now (0 when muted, off or none) */
+    uint32_t seq;               /* moves with each new reading */
+};
+
+/* ffb_set's frame (version 17, D10). The units are the device's maximum,
+ * not newtons: a wheel is about 2 N m (DFGT) to 20 and more (direct
+ * drive), and the player's Strength says how much of it full is. The
+ * toolkit's input layer declares the same struct (src/input/ffb.h). */
+#ifndef XBOX_FFB_FRAME_DEFINED
+#define XBOX_FFB_FRAME_DEFINED
+struct xbox_ffb_frame {
+    uint32_t size;              /* the caller's sizeof */
+    float    force;             /* -1..1 of the device's maximum torque, +
+                                   turns the rim clockwise (to the right);
+                                   self-aligning torque is usually -k*slip */
+    float    spring;            /* 0..1 stiffness toward spring_centre */
+    float    spring_centre;     /* -1..1, in steer units */
+    float    damper;            /* 0..1 */
+    float    vibrate;           /* 0..1: road texture, kerbs, engine */
+    float    vibrate_hz;        /* 0: the default, 12 Hz */
+    uint32_t flags;             /* XBOX_FFB_PASS_PAD_RUMBLE */
+};
+/* The title's pad rumble reaches the wheel too (scaled by Rumble). */
+#define XBOX_FFB_PASS_PAD_RUMBLE 0x1u
+#define XBOX_FFB_CAN_FORCE   0x1u   /* a directional pull (constant) */
+#define XBOX_FFB_CAN_SPRING  0x2u   /* hardware or emulated */
+#define XBOX_FFB_CAN_DAMPER  0x4u
+#define XBOX_FFB_CAN_VIBRATE 0x8u
+#endif
 
 /* draw3d's vertex: a world-space point and its colour, 0xAARRGGBB
  * (straight alpha). */
@@ -657,6 +704,42 @@ struct xbox_mod_api {
     /* ---- version 16 ----------------------------------------------------
      * No new entry here: struct xbox_mod gains flags and XBOX_MOD_HIDDEN
      * (above), a mod that runs but is never listed or switched. */
+
+    /* ---- version 17 (check size before using these) --------------------
+     * Wheels (openspec change wheel-page-ffb D9, D10). player is 0..3,
+     * the pad slot a bound wheel feeds ([input.joy.<key>] player - 1).
+     * With no wheel on a player every call returns 0 and does nothing, so
+     * a mod need not check. A hidden mod (XBOX_MOD_HIDDEN) may call them. */
+
+    /* Init only: m steers the game from wheel_read when the mode is
+     * direct, and the Wheel page offers Pad / Direct. 0, or -1 (not in
+     * init, unknown mod). One registration covers every player. */
+    int (*wheel_direct)(const struct xbox_mod *m);
+    /* Any thread. 0 with *out filled up to out->size, or -1 for a player
+     * out of range or a size under the v17 struct's. With no wheel on
+     * player, 0 with present = 0 and the rest 0. The numbers are the
+     * title's last poll of that slot (a snapshot the poll publishes), so a
+     * steering hook on the guest's thread sees what the title just read. */
+    int (*wheel_read)(uint32_t player, struct xbox_wheel_state *out);
+    /* Init only: m drives the forces of every player's wheel. From then
+     * on the pad rumble reaches a wheel only through frames flagged
+     * XBOX_FFB_PASS_PAD_RUMBLE, and the base centring spring applies only
+     * while m's frames are stale (200 ms without one; its forces then
+     * fade over 250 ms). 0, or -1 (not in init, unknown mod, or another
+     * mod claimed first: one driver, so a player's Strength means one
+     * thing). */
+    int (*ffb_claim)(const struct xbox_mod *m);
+    /* Any thread, once per guest frame (on_frame or a hook). The frame is
+     * copied; fields are clamped to their ranges; the player's Strength,
+     * Spring, Damper and Rumble rows scale it. 0, or -1 (no claim, player
+     * out of range, size under v17's). To pause forces, stop calling: they
+     * fade. To hold a paused car, send force 0 with a gentle spring. */
+    int (*ffb_set)(uint32_t player, const struct xbox_ffb_frame *f);
+    /* Any thread: a one-shot pull on top of the frame, force -1..1
+     * decaying linearly to 0 over ms (20..1000): a collision, a kerb
+     * strike, a landing. Up to 4 overlap; the oldest is dropped. 0, or -1
+     * as ffb_set. */
+    int (*ffb_jolt)(uint32_t player, float force, uint32_t ms);
 };
 
 /* glyph_name's flags: one of the two. */
@@ -763,6 +846,10 @@ int xbox_mod_has_on_enable(int i);
 int xbox_mod_enabled(int i);                /* the key's value as set now */
 /* 1 for a third-party entry (xbox_mod_register_origins), else 0. */
 int xbox_mod_third_party(int i);
+/* The Wheel page's Steering mode row (v17): 1 when a mod that is on
+ * registered wheel_direct. */
+int xbox_mod_wheel_direct_offered(void);
+
 /* 1 for a mod XBOX_MOD_HIDDEN keeps out of every listing (v16): a loop
  * over the table for the player (a page, a panel, the dump) skips it. 0
  * for one whose flag was refused (a descriptor, a third-party entry): it

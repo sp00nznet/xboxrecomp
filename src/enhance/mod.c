@@ -38,6 +38,8 @@
 #include "keyboard.h"           /* xbox_FramebufferKeyDown: a host key binding */
 #include "mouse.h"              /* xbox_InputMouseHeld: a mouse button binding */
 #include "tilt.h"               /* api->tilt_recentre, tilt_gate */
+#include "ffb.h"                /* api->ffb_claim, ffb_set, ffb_jolt (v17) */
+#include "joy.h"                /* api->wheel_read (v17) */
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -273,6 +275,94 @@ static int api_actions_arm(const char *key)
         }
     }
     return enhance_actions_arm_owned(key, i);
+}
+
+/* ---- wheels (version 17, wheel-page-ffb D9, D10) ---------------------- */
+
+/* The mods that registered direct steering, and the one force driver:
+ * table indices, -1 for none. Set in init, read on any thread. */
+static uint64_t s_wheel_direct;     /* a bit per table index */
+static int s_ffb_owner = -1;
+static int hook_owner_on(int i);
+
+static int api_wheel_direct(const struct xbox_mod *m)
+{
+    int i = s_init_owner;
+    if (i < 0 || !m || i >= MOD_MAX || s_table[i] != m)
+        return -1;
+    __atomic_or_fetch(&s_wheel_direct, 1ull << i, __ATOMIC_RELEASE);
+    if (recomp_env(RENV_FFB_TRACE))
+        fprintf(stderr, "[FFB] %s steers directly from wheel_read\n", xbox_mod_name(i));
+    return 0;
+}
+
+int xbox_mod_wheel_direct_offered(void)
+{
+    uint64_t m = __atomic_load_n(&s_wheel_direct, __ATOMIC_ACQUIRE);
+    for (int i = 0; m && i < MOD_MAX && i < 64; i++)
+        if ((m >> i & 1) && hook_owner_on(i))
+            return 1;
+    return 0;
+}
+
+static int api_wheel_read(uint32_t player, struct xbox_wheel_state *out)
+{
+    struct xbox_joy_wheel w;
+    struct xbox_wheel_state st;
+    uint32_t n;
+
+    if (!out || out->size < sizeof st || player >= 4 || xbox_JoyWheelRead(player, &w) != 0)
+        return -1;
+    n = out->size;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    if (w.present) {
+        st.present = 1;
+        /* auto is direct when a mod that is on offers it (D5). */
+        st.direct = w.steer_mode != XBOX_JOY_STEER_PAD && xbox_mod_wheel_direct_offered();
+        st.angle_deg = w.angle_deg;
+        st.steer = w.steer;
+        st.lock_deg = w.lock_deg;
+        st.wheel_deg = w.wheel_deg;
+        st.rate_dps = w.rate_dps;
+        st.ffb = xbox_FfbCanMask(player);
+        st.seq = w.seq;
+    }
+    memset(out, 0, n);
+    memcpy(out, &st, sizeof st);
+    out->size = n;
+    return 0;
+}
+
+static int api_ffb_claim(const struct xbox_mod *m)
+{
+    int i = s_init_owner;
+    if (i < 0 || !m || i >= MOD_MAX || s_table[i] != m)
+        return -1;
+    if (xbox_FfbClaim() != 0) {
+        fprintf(stderr, LOGP "%s: ffb_claim refused: %s drives the forces (one driver)\n",
+                xbox_mod_name(i), s_ffb_owner >= 0 ? xbox_mod_name(s_ffb_owner) : "another mod");
+        return -1;
+    }
+    __atomic_store_n(&s_ffb_owner, i, __ATOMIC_RELEASE);
+    if (recomp_env(RENV_FFB_TRACE))
+        fprintf(stderr, "[FFB] %s drives the forces\n", xbox_mod_name(i));
+    return 0;
+}
+
+static int api_ffb_set(uint32_t player, const struct xbox_ffb_frame *f)
+{
+    if (!f || f->size < sizeof *f || player >= 4
+        || __atomic_load_n(&s_ffb_owner, __ATOMIC_ACQUIRE) < 0)
+        return -1;
+    return xbox_FfbModFrame(player, f, xbox_FfbNow());
+}
+
+static int api_ffb_jolt(uint32_t player, float force, uint32_t ms)
+{
+    if (player >= 4 || __atomic_load_n(&s_ffb_owner, __ATOMIC_ACQUIRE) < 0)
+        return -1;
+    return xbox_FfbJolt(player, force, ms, xbox_FfbNow());
 }
 
 static int api_on_frame(xbox_mod_frame_fn fn, void *user)
@@ -1074,6 +1164,13 @@ static void drop_owner(int owner)
     enhance_actions_drop_owner(owner);
     if (owner >= 0 && owner < MOD_MAX)
         recomp_hook_drop_owner(&s_mod[owner]);
+    /* A failed init's wheel registrations go with it (v17). */
+    if (owner >= 0 && owner < 64)
+        __atomic_and_fetch(&s_wheel_direct, ~(1ull << owner), __ATOMIC_RELEASE);
+    if (owner >= 0 && __atomic_load_n(&s_ffb_owner, __ATOMIC_ACQUIRE) == owner) {
+        __atomic_store_n(&s_ffb_owner, -1, __ATOMIC_RELEASE);
+        xbox_FfbUnclaim();
+    }
     status_drop(owner);
     watch_drop(owner);
     media_drop(owner);
@@ -2377,6 +2474,10 @@ static int mod_init(int describe)
     media_reset();
     s_hud_owner = -1;
     s_hud_owner_on = 0;
+    /* A re-init (tests) starts with no wheel registrations (v17). */
+    __atomic_store_n(&s_wheel_direct, 0, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&s_ffb_owner, -1, __ATOMIC_ACQ_REL) >= 0)
+        xbox_FfbUnclaim();
     /* A re-init (tests) starts with no panels and no version 7 use. */
     status_lock();
     memset(s_status, 0, sizeof s_status);
@@ -2453,6 +2554,11 @@ static int mod_init(int describe)
     s_api.file_read = api_file_read;
     s_api.tilt_recentre = xbox_TiltRecentre;
     s_api.tilt_gate = xbox_TiltGate;
+    s_api.wheel_direct = api_wheel_direct;
+    s_api.wheel_read = api_wheel_read;
+    s_api.ffb_claim = api_ffb_claim;
+    s_api.ffb_set = api_ffb_set;
+    s_api.ffb_jolt = api_ffb_jolt;
     hud_layer_set_mem(&s_api.mem);
     s_menu_on = enhance_cfg_bool("menu.enabled", 0);
 

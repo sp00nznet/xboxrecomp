@@ -453,7 +453,8 @@ static DWORD f_get_raw(DWORD p, InputRaw *raw, DWORD *packet, int extras)
     *packet = f_packet[p];
     return ERROR_SUCCESS;
 }
-static DWORD f_set(DWORD p, const XBOX_VIBRATION *v) { (void)p; (void)v; return ERROR_SUCCESS; }
+static DWORD f_set_rc = ERROR_SUCCESS;
+static DWORD f_set(DWORD p, const XBOX_VIBRATION *v) { (void)p; (void)v; return f_set_rc; }
 static int f_kb(XBOX_INPUT_STATE *s) { (void)s; return 0; }
 static uint64_t f_clock(void) { return f_now; }
 static DWORD f_joy_read(int dev, struct xbox_joy_raw *raw)
@@ -580,6 +581,350 @@ static void test_core(void)
     xbox_InputSetBackend(NULL);
 }
 
+/* ── wheels (openspec change wheel-page-ffb D1 to D5, D9) ────────── */
+
+static void test_wheel_maths(void)
+{
+    struct xbox_joy_bind b = bind(XBOX_JOY_T_LEFT_X, XBOX_JOY_MODE_FULL, 0, 1, 0, 0);
+    struct xbox_joy_config c;
+    struct xbox_joy_dev_cfg *d;
+    float ang, st;
+
+    /* Centre 0 is phase 1 bit for bit. */
+    for (int v = -32768; v <= 32767; v += 97) {
+        struct xbox_joy_bind z = b;
+        float x = v <= -32767 ? -1.0f : (float)v / 32767.0f;
+        CHECK(xbox_JoyAxisOut((int16_t)v, &z, NULL) == x, "centre 0 at %d", v);
+    }
+    /* A centre of +1000: each side to its own end, full lock still 1. */
+    b.centre = 1000;
+    CHECK(xbox_JoyAxisOut(1000, &b, NULL) == 0.0f, "the centre reads 0");
+    CHECK(NEAR(xbox_JoyAxisOut(32767, &b, NULL), 1.0f), "right end 1");
+    CHECK(NEAR(xbox_JoyAxisOut(-32768, &b, NULL), -1.0f), "left end -1");
+    CHECK(NEAR(xbox_JoyAxisOut(1000 + (32767 - 1000) / 2, &b, NULL), 0.5f), "half right: %f",
+          (double)xbox_JoyAxisOut(1000 + (32767 - 1000) / 2, &b, NULL));
+    CHECK(NEAR(xbox_JoyAxisOut((int16_t)(1000 - 33768 / 2), &b, NULL), -0.5f), "half left");
+    b.centre = -2000;
+    CHECK(NEAR(xbox_JoyAxisOut(-2000, &b, NULL), 0.0f) && NEAR(xbox_JoyAxisOut(32767, &b, NULL), 1)
+          && NEAR(xbox_JoyAxisOut(-32768, &b, NULL), -1), "a negative centre");
+    b.mode = XBOX_JOY_MODE_PEDAL;
+    b.dead_zone = 0;
+    CHECK(NEAR(xbox_JoyAxisOut(0, &b, NULL), 0.5f), "a centre is for full mode only");
+
+    /* The degrees table (D2). */
+    CHECK(xbox_JoyWheelDegreesDefault(0x046d, 0xc29a) == 900, "DFGT 900");
+    CHECK(xbox_JoyWheelDegreesDefault(0x046d, 0xc294) == 270, "DF / compat 270");
+    CHECK(xbox_JoyWheelDegreesDefault(0x046d, 0xc24f) == 900, "G29 900");
+    CHECK(xbox_JoyWheelDegreesDefault(0x1234, 0x0001) == 900, "anything else 900");
+    {
+        uint16_t v, pp;
+        CHECK(xbox_JoyKeyVidPid("046d_c29a", &v, &pp) && v == 0x046d && pp == 0xc29a, "key ids");
+        CHECK(!xbox_JoyKeyVidPid("guid_00112233445566778899aabbccddeeff", &v, &pp),
+              "a guid key has no ids");
+    }
+
+    xbox_JoyConfigDefaults(&c);
+    CHECK(c.ffb == 1 && c.steer_lock == 0, "global defaults");
+    d = xbox_JoyConfigAdd(&c, "046d_c294");
+    CHECK(d->steer_mode == XBOX_JOY_STEER_AUTO && d->ffb.on && d->ffb.strength == 75
+          && d->ffb.centring == 30 && d->ffb.rumble == 60, "device defaults");
+    CHECK(xbox_JoyDevDegrees(d) == 270, "the table by key");
+    d->wheel_degrees = 540;
+    CHECK(xbox_JoyDevDegrees(d) == 540, "the key wins");
+    d->wheel_degrees = 900;
+
+    /* The steering axis (D1): full on left_x, else right_x. */
+    CHECK(xbox_JoySteerAxis(d) == -1 && !xbox_JoyQualifies(NULL, d), "nothing bound");
+    d->src[3] = bind(XBOX_JOY_T_RIGHT_X, XBOX_JOY_MODE_FULL, 0, 1, 0, 0);
+    CHECK(xbox_JoySteerAxis(d) == 3, "right_x");
+    d->src[1] = bind(XBOX_JOY_T_LEFT_X, XBOX_JOY_MODE_PEDAL, 0, 1, 0, 0);
+    CHECK(xbox_JoySteerAxis(d) == 3, "a pedal on left_x does not steer");
+    d->src[2] = bind(XBOX_JOY_T_LEFT_X, XBOX_JOY_MODE_FULL, 0, 1, 0, 0);
+    CHECK(xbox_JoySteerAxis(d) == 2 && xbox_JoyQualifies(NULL, d), "left_x first");
+    {
+        struct xbox_joy_info in;
+        memset(&in, 0, sizeof in);
+        in.type = XBOX_JOY_TYPE_WHEEL;
+        CHECK(xbox_JoyQualifies(&in, NULL), "SDL's wheel type, unbound");
+        in.type = XBOX_JOY_TYPE_FLIGHT_STICK;
+        CHECK(!xbox_JoyQualifies(&in, NULL), "a flight stick, unbound");
+        /* A typed non-wheel stays a joystick bound on Left X (no forces,
+         * no Wheel page); an untyped device is a wheel by its binding. */
+        CHECK(!xbox_JoyQualifies(&in, d), "a flight stick bound on Left X");
+        in.type = XBOX_JOY_TYPE_GAMEPAD;
+        CHECK(!xbox_JoyQualifies(&in, d), "a gamepad moved across, on Left X");
+        in.type = XBOX_JOY_TYPE_OTHER;
+        CHECK(xbox_JoyQualifies(&in, d), "an untyped device steering");
+        /* Forces wanted: both switches, each on when absent. */
+        CHECK(xbox_JoyFfbWanted(&c, &in, d) && xbox_JoyFfbWanted(NULL, &in, NULL) == 0,
+              "wanted: bound; an untyped unbound device is no wheel");
+        c.ffb = 0;
+        CHECK(!xbox_JoyFfbWanted(&c, &in, d), "input.ffb = false");
+        c.ffb = 1;
+        d->ffb.on = 0;
+        CHECK(!xbox_JoyFfbWanted(&c, &in, d), "the device's ffb = false");
+        d->ffb.on = 1;
+        in.type = XBOX_JOY_TYPE_WHEEL;
+        CHECK(xbox_JoyFfbWanted(&c, &in, NULL), "an unbound wheel, listened to");
+    }
+    d->src[1].target = 0;
+    d->src[3].target = 0;
+
+    /* Degrees (D2): the angle and steer at range 1 and 900 degrees. */
+    xbox_JoyWheelAngle(&c, d, 32767, &ang, &st);
+    CHECK(NEAR(ang, 32767.0f / 65535.0f * 900.0f) && NEAR(st, 1.0f), "right end: %f %f",
+          (double)ang, (double)st);
+    xbox_JoyWheelAngle(&c, d, 0, &ang, &st);
+    CHECK(ang == 0.0f && st == 0.0f, "centre");
+    CHECK(NEAR(xbox_JoyLockDeg(&c, d), 900.0f), "lock 900 at range 1");
+    /* A lock of 360: 90 degrees is half of a side. */
+    d->src[2].range = xbox_JoyRangeForLock(360.0f, 900, 0.0f);
+    d->src[2].range_set = 1;
+    CHECK(NEAR(d->src[2].range, 0.4f) && NEAR(xbox_JoyLockDeg(&c, d), 360.0f), "lock 360");
+    xbox_JoyWheelAngle(&c, d, (int16_t)lroundf(90.0f / 900.0f * 65535.0f), &ang, &st);
+    CHECK(fabsf(ang - 90.0f) < 0.02f && fabsf(st - 0.5f) < 0.001f, "90 degrees: %f %f",
+          (double)ang, (double)st);
+    d->src[2].invert = 1;
+    xbox_JoyWheelAngle(&c, d, (int16_t)lroundf(90.0f / 900.0f * 65535.0f), &ang, &st);
+    CHECK(ang < -89.9f && st < -0.49f, "invert turns both");
+    d->src[2].invert = 0;
+    /* The dead zone in degrees: 0.02 of a side of 900 is 9 degrees. */
+    d->src[2].dead_zone = 0.02f;
+    xbox_JoyWheelAngle(&c, d, (int16_t)lroundf(8.0f / 900.0f * 65535.0f), &ang, &st);
+    CHECK(st == 0.0f, "inside the dead zone");
+    xbox_JoyWheelAngle(&c, d, (int16_t)lroundf(180.0f / 900.0f * 65535.0f), &ang, &st);
+    CHECK(NEAR(st, 1.0f), "full at half the lock");
+    d->src[2].dead_zone = 0.0f;
+    /* The centre moves the angle's zero. */
+    d->src[2].centre = 655;
+    xbox_JoyWheelAngle(&c, d, 655, &ang, &st);
+    CHECK(ang == 0.0f, "the centre is straight ahead");
+    d->src[2].centre = 0;
+    /* Steer back to the axis, for a firmware spring (wheel-page-ffb D6):
+     * a 900 degree rim with a 540 lock, a dead zone, a centre and the
+     * bind's invert, each undone; the round trip lands where it began. */
+    {
+        struct xbox_joy_bind keep = d->src[2];
+        float ax, gain;
+        d->src[2].range = xbox_JoyRangeForLock(540.0f, 900, 0.0f);
+        d->src[2].range_set = 1;
+        xbox_JoySteerToAxis(&c, d, 0.5f, &ax, &gain);
+        CHECK(NEAR(ax, 135.0f / 450.0f) && NEAR(gain, 450.0f / 270.0f),
+              "540 of 900: half right is 135 degrees, 0.3 of the axis (%f), gain %f",
+              (double)ax, (double)gain);
+        for (int inv = 0; inv < 2; inv++)
+            for (int dz = 0; dz < 2; dz++) {
+                d->src[2].invert = inv;
+                d->src[2].dead_zone = dz ? 0.02f : 0.0f;
+                d->src[2].centre = 1500;
+                d->src[2].range = xbox_JoyRangeForLock(540.0f, 900, d->src[2].dead_zone);
+                for (float s0 = -1.0f; s0 <= 1.0f; s0 += 0.25f) {
+                    float back = 9.0f;
+                    if (s0 == 0.0f)
+                        continue;
+                    xbox_JoySteerToAxis(&c, d, s0, &ax, &gain);
+                    xbox_JoyWheelAngle(&c, d, (int16_t)lroundf(ax * 32767.0f), &ang, &back);
+                    CHECK(fabsf(back - s0) < 0.002f, "round trip inv %d dz %d: %f -> %f -> %f",
+                          inv, dz, (double)s0, (double)ax, (double)back);
+                }
+                xbox_JoySteerToAxis(&c, d, 0.0f, &ax, &gain);
+                CHECK(NEAR(ax * 32767.0f, 1500.0f), "steer 0 is the centre, not the axis' 0");
+            }
+        d->src[2].invert = 1;
+        d->src[2].dead_zone = 0.0f;
+        d->src[2].centre = 0;
+        xbox_JoySteerToAxis(&c, d, 0.5f, &ax, &gain);
+        CHECK(ax < -0.29f, "an inverted bind's spring centre is on the axis' other side");
+        d->src[2] = keep;
+        xbox_JoySteerToAxis(&c, NULL, 0.25f, &ax, &gain);
+        CHECK(ax == 0.25f && gain == 1.0f, "no steering axis: as it is");
+    }
+    CHECK(xbox_JoyRangeForLock(10.0f, 900, 0.0f) >= 0.05f, "a lock under 40 is held");
+    CHECK(NEAR(xbox_JoyRangeForLock(2000.0f, 900, 0.0f), 1.0f), "a lock past the wheel is 1");
+
+    /* input.steer_lock stands in for an unset range only. */
+    d->src[2].range_set = 0;
+    d->src[2].range = 1.0f;
+    c.steer_lock = 360;
+    CHECK(NEAR(xbox_JoyRangeInForce(&c, d, 2), 0.4f), "steer_lock / degrees");
+    CHECK(NEAR(xbox_JoyLockDeg(&c, d), 360.0f), "the lock follows it");
+    d->src[2].range_set = 1;
+    CHECK(NEAR(xbox_JoyRangeInForce(&c, d, 2), 1.0f), "a set range wins");
+    d->src[2].range_set = 0;
+    d->src[5] = bind(XBOX_JOY_T_LEFT_Y, XBOX_JOY_MODE_FULL, 0, 1, 0, 0);
+    CHECK(NEAR(xbox_JoyRangeInForce(&c, d, 5), 1.0f), "only the steering axis");
+    c.steer_lock = 5000;
+    CHECK(NEAR(xbox_JoyRangeInForce(&c, d, 2), 1.0f), "clamped as range is");
+
+    for (int m = 0; m < XBOX_JOY_STEER_COUNT; m++)
+        CHECK(xbox_JoySteerModeFromName(xbox_JoySteerModeName(m)) == m, "steer mode %d", m);
+    CHECK(xbox_JoySteerModeFromName("wheel") == -1, "unknown steer mode");
+}
+
+static void test_pedal_cal(void)
+{
+    struct xbox_joy_config c;
+    struct xbox_joy_dev_cfg *d;
+    struct xbox_joy_pcal p;
+    struct xbox_joy_pcal_out o[2];
+    struct xbox_joy_raw r;
+    int axes[2] = { 1, 2 };
+    uint64_t t = 1000;
+
+    xbox_JoyConfigDefaults(&c);
+    d = xbox_JoyConfigAdd(&c, "046d_c29a");
+    d->src[1] = bind(XBOX_JOY_T_CONTROL + INPUT_RIGHT_TRIGGER, XBOX_JOY_MODE_PEDAL, 1, 1, 0.02f, 0);
+    d->src[2] = bind(XBOX_JOY_T_CONTROL + INPUT_LEFT_TRIGGER, XBOX_JOY_MODE_PEDAL, 1, 1, 0.02f, 0);
+    CHECK(xbox_JoyPedalAxis(d, XBOX_JOY_T_CONTROL + INPUT_RIGHT_TRIGGER) == 1
+          && xbox_JoyPedalAxis(d, XBOX_JOY_T_CONTROL + INPUT_LEFT_TRIGGER) == 2, "pedal axes");
+    memset(&r, 0, sizeof r);
+    r.naxes = 3;
+    xbox_JoyPedalCalStart(&p, axes, 2, t);
+    /* Rest at +32767 with 200 counts of noise, the first 100 ms. */
+    for (int i = 0; i < 10; i++, t += 10) {
+        r.axis[1] = (int16_t)(32767 - (i & 1) * 200);
+        r.axis[2] = 32767;
+        CHECK(!xbox_JoyPedalCalStep(&p, d, &r, t), "running");
+    }
+    /* The throttle to 95% of its travel; the brake barely touched. */
+    for (int i = 0; i < 100; i++, t += 10) {
+        r.axis[1] = (int16_t)(32767 - (int)(65535 * 0.95 * (i < 50 ? i / 50.0 : 1.0)));
+        r.axis[2] = 30000;
+        xbox_JoyPedalCalStep(&p, d, &r, t);
+    }
+    CHECK(xbox_JoyPedalCalEnd(&p, o) == 2, "two pedals");
+    CHECK(o[0].ok && o[0].axis == 1, "the throttle calibrated");
+    CHECK(o[0].dead_zone > 0.01f && o[0].dead_zone < 0.02f, "dead zone from the noise: %f",
+          (double)o[0].dead_zone);
+    CHECK(fabsf(o[0].range - 0.98f * 0.95f) < 0.01f, "range 0.98 of the furthest: %f",
+          (double)o[0].range);
+    CHECK(!o[1].ok, "the brake was not pressed past a quarter");
+    CHECK(xbox_JoyPedalCalStep(&p, d, &r, 1000 + XBOX_JOY_PCAL_MS), "ends after 8 s");
+}
+
+static int f_neutral_on;
+
+static void test_wheel_snapshot(void)
+{
+    struct xbox_joy_config c;
+    struct xbox_joy_dev_cfg *d;
+    struct xbox_joy_wheel w;
+    XBOX_INPUT_STATE st[2];
+    DWORD rc[2];
+    uint32_t seq;
+
+    (void)f_neutral_on;
+    xbox_InputSetBackend(&k_fake);
+    xbox_JoyReset();
+    memset(f_dev, 0, sizeof f_dev);
+    memset(f_plugged, 0, sizeof f_plugged);
+    snprintf(f_dev[0].key, sizeof f_dev[0].key, "046d_c29a");
+    f_dev[0].naxes = 3;
+    f_dev_on[0] = 1;
+    f_dev_on[1] = 0;
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && !w.present, "no wheel: present 0");
+    CHECK(xbox_JoyWheelRead(4, &w) == -1, "player out of range");
+    xbox_JoyConfigDefaults(&c);
+    d = xbox_JoyConfigAdd(&c, "046d_c29a");
+    d->src[0] = bind(XBOX_JOY_T_LEFT_X, XBOX_JOY_MODE_FULL, 0, 0.4f, 0, 0);
+    d->src[0].range_set = 1;
+    d->steer_mode = XBOX_JOY_STEER_DIRECT;
+    xbox_JoySetConfig(&c);
+    f_dev[0].axis[0] = (int16_t)lroundf(90.0f / 900.0f * 65535.0f);
+    read_both(st, rc);
+    CHECK(rc[0] == ERROR_SUCCESS, "the wheel feeds slot 0");
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && w.present && fabsf(w.angle_deg - 90.0f) < 0.05f
+          && fabsf(w.steer - 0.5f) < 0.002f && NEAR(w.lock_deg, 360.0f) && NEAR(w.wheel_deg, 900)
+          && w.steer_mode == XBOX_JOY_STEER_DIRECT && !strcmp(w.key, "046d_c29a"),
+          "snapshot: %d %f %f %f", w.present, (double)w.angle_deg, (double)w.steer,
+          (double)w.lock_deg);
+    seq = w.seq;
+    /* 9 degrees in 10 ms is 900 a second; smoothed over 50 ms. */
+    for (int i = 0; i < 10; i++) {
+        f_now += 10;
+        f_dev[0].axis[0] = (int16_t)lroundf((90.0f + 9.0f * (float)(i + 1)) / 900.0f * 65535.0f);
+        read_both(st, rc);
+    }
+    xbox_JoyWheelRead(0, &w);
+    CHECK(w.seq != seq && w.rate_dps > 700.0f && w.rate_dps < 1000.0f, "rate %f",
+          (double)w.rate_dps);
+    CHECK(xbox_JoyWheelRead(1, &w) == 0 && !w.present, "nothing on player 2");
+    /* Unbound: the snapshot clears. */
+    d->src[0].target = XBOX_JOY_T_NONE;
+    d->src[1] = bind(XBOX_JOY_T_CONTROL + INPUT_A, XBOX_JOY_MODE_FULL, 0, 1, 0, 0);
+    xbox_JoySetConfig(&c);
+    f_now += XBOX_INPUT_PROBE_MS;
+    read_both(st, rc);
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && !w.present, "no steering axis: present 0");
+    /* The hook taken away with the rim turned (joysticks off, the last
+     * binding removed): no feed runs to clear it, so the swap does, and a
+     * mod no longer steers from a frozen angle. */
+    d->src[0] = bind(XBOX_JOY_T_LEFT_X, XBOX_JOY_MODE_FULL, 0, 0.4f, 0, 0);
+    d->src[0].range_set = 1;
+    d->src[1].target = XBOX_JOY_T_NONE;
+    xbox_JoySetConfig(&c);
+    f_now += XBOX_INPUT_PROBE_MS;
+    read_both(st, rc);
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && w.present && w.steer > 0.4f, "steering again");
+    c.enabled = 0;
+    xbox_JoySetConfig(&c);
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && !w.present && w.steer == 0.0f,
+          "input.joysticks off: cleared at once");
+    c.enabled = 1;
+    xbox_JoySetConfig(&c);
+    f_now += XBOX_INPUT_PROBE_MS;
+    read_both(st, rc);
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && w.present, "on again");
+    d->src[0].target = XBOX_JOY_T_NONE;
+    xbox_JoySetConfig(&c);
+    CHECK(xbox_JoyWheelRead(0, &w) == 0 && !w.present, "the last binding gone: cleared");
+    xbox_JoyReset();
+    xbox_InputSetBackend(NULL);
+}
+
+static int f_ffb_took;
+static int f_ffb_hook(uint32_t port, uint16_t lo, uint16_t hi)
+{
+    (void)lo; (void)hi;
+    return port == 1 && f_ffb_took;
+}
+
+static void test_wheel_rumble(void)
+{
+    struct xbox_joy_config c;
+    struct xbox_joy_dev_cfg *d;
+    XBOX_INPUT_STATE st[2];
+    DWORD rc[2];
+    XBOX_VIBRATION v = { 1000, 2000 };
+
+    xbox_InputSetBackend(&k_fake);
+    xbox_JoyReset();
+    memset(f_plugged, 0, sizeof f_plugged);
+    memset(f_dev, 0, sizeof f_dev);
+    snprintf(f_dev[0].key, sizeof f_dev[0].key, "046d_c29a");
+    f_dev[0].naxes = 3;
+    f_dev_on[0] = 1;
+    xbox_JoyConfigDefaults(&c);
+    d = xbox_JoyConfigAdd(&c, "046d_c29a");
+    d->player = 2;
+    d->src[0] = bind(XBOX_JOY_T_LEFT_X, XBOX_JOY_MODE_FULL, 0, 1, 0, 0);
+    xbox_JoySetConfig(&c);
+    read_both(st, rc);
+    CHECK(rc[1] == ERROR_SUCCESS, "slot 1 by the wheel");
+    /* Today a wheel-only slot has no pad to rumble. */
+    f_set_rc = ERROR_DEVICE_NOT_CONNECTED;
+    CHECK(xbox_InputSetState(1, &v) == ERROR_DEVICE_NOT_CONNECTED, "no hook: not connected");
+    xbox_InputSetFfbRumbleHook(f_ffb_hook);
+    f_ffb_took = 1;
+    CHECK(xbox_InputSetState(1, &v) == ERROR_SUCCESS, "the force device took it (D10)");
+    f_ffb_took = 0;
+    CHECK(xbox_InputSetState(1, &v) == ERROR_DEVICE_NOT_CONNECTED, "not taken");
+    xbox_InputSetFfbRumbleHook(NULL);
+    f_set_rc = ERROR_SUCCESS;
+    xbox_JoyReset();
+    xbox_InputSetBackend(NULL);
+}
+
 int main(void)
 {
     test_names();
@@ -588,6 +933,10 @@ int main(void)
     test_capture();
     test_dinput();
     test_core();
+    test_wheel_maths();
+    test_pedal_cal();
+    test_wheel_snapshot();
+    test_wheel_rumble();
     printf("input_joy: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

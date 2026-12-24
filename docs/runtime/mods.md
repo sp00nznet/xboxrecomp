@@ -135,6 +135,7 @@ thread.
 | (no member) | 14 | | The title's side gains `xbox_mod_register_origins`: [origins](#origins-v14). Nothing changes for a mod. |
 | [`tilt_recentre`, `tilt_gate`](config.md#tilt-steering) | 15 | Any | Tilt steering: take the phone's pose as straight ahead now (a race starting); shut tilt while the player is not driving (a game whose menus read that stick). Both do nothing while tilt is off. |
 | `struct xbox_mod.flags`, `XBOX_MOD_HIDDEN` | 16 | | A mod that runs but is never listed or switched; `mods."<id>"` is ignored. No descriptor, not third-party. |
+| [`wheel_direct`, `wheel_read`, `ffb_claim`, `ffb_set`, `ffb_jolt`](config.md#wheels-and-force-feedback-v17) | 17 | Init, any | A racing wheel: steer the car from its angle (direct steering), and drive its forces. Every call is a no-op with no wheel bound. |
 
 `mod.h` heads each version's members "check size before using these", and
 `config.md` asks it of `glyph_name` and `status`. At or below a mod's guard

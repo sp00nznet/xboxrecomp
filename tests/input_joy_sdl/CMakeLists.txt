@@ -5,7 +5,12 @@
 # once bound, its steering, pedal and button on the slot, detach and
 # re-attach, beside a virtual gamepad that reads as before while the wheel
 # is idle, player 2, as = "joystick" moving a gamepad across, the menu's
-# listen and capture, and the kill switch. POSIX only; no window, no sound,
+# listen and capture, and the kill switch; force feedback off (input.ffb,
+# or the device's ffb) opening no force device and starting no thread, and
+# a close with the wheel still plugged in (forces turned off, the menu's
+# listen over) giving it its centring back (openspec change
+# wheel-page-ffb D7; the recording device stands in for a haptic). POSIX
+# only; no window, no sound,
 # no real device (skips when a host joystick shows or SDL has no virtual
 # joystick driver):
 #   cmake --build <build> --target input_joy_sdl_test && ctest -R input_joy_sdl
@@ -16,6 +21,12 @@ add_executable(input_joy_sdl_test
     test_main.c
     ${INPUT_SRC}/xinput_device.c
     ${INPUT_SRC}/joy.c
+    ${INPUT_SRC}/ffb.c
+    ${INPUT_SRC}/ffb_rec.c
+    ${INPUT_SRC}/ffb_host.c
+    ${INPUT_SRC}/ffb_sdl.c
+    ${INPUT_SRC}/joy_vwheel.c
+    ${INPUT_SRC}/joy_virtual_sdl.c
     ${INPUT_SRC}/input_core.c
     ${INPUT_SRC}/pad_map.c
     ${INPUT_SRC}/keyboard.c

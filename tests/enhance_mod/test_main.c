@@ -16,6 +16,7 @@
 #include "pad_map.h"
 #include "keyboard.h"
 #include "mod.h"
+#include "ffb.h"
 #include "mouse.h"
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
@@ -607,6 +608,79 @@ static void test_off_keys(void)
     enhance_cfg_shutdown();
 }
 
+/* ---- 9. wheels (v17): direct steering, one force driver ------------- */
+
+static const struct xbox_mod_api *s_wapi;
+static int s_wclaim, s_wdirect, s_wsecond, s_wbad;
+static int wheel_init(const struct xbox_mod_api *api);
+static int second_init(const struct xbox_mod_api *api);
+static int wbad_init(const struct xbox_mod_api *api);
+static const struct xbox_mod k_wheel = { "wheel", wheel_init, NULL, NULL };
+static const struct xbox_mod k_second = { "second", second_init, NULL, NULL };
+static const struct xbox_mod k_wbad = { "wbad", wbad_init, NULL, NULL };
+static int wbad_init(const struct xbox_mod_api *api)
+{
+    /* Claims, then fails: the claim goes with it. */
+    s_wbad = api->ffb_claim(&k_wbad);
+    api->wheel_direct(&k_wbad);
+    return -1;
+}
+static int wheel_init(const struct xbox_mod_api *api)
+{
+    s_wapi = api;
+    s_wdirect = api->wheel_direct(&k_wheel);
+    s_wclaim = api->ffb_claim(&k_wheel);
+    return 0;
+}
+static int second_init(const struct xbox_mod_api *api)
+{
+    s_wsecond = api->ffb_claim(&k_second);
+    return 0;
+}
+
+static void test_wheel(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_wbad, &k_wheel, &k_second, NULL };
+    struct xbox_wheel_state w;
+    struct xbox_ffb_frame f;
+
+    xbox_mod_register_table(mods);
+    CHECK(xbox_mod_init() == 2);
+    CHECK(s_wapi && s_wapi->version == 17u && s_wapi->size >= sizeof *s_wapi);
+    CHECK(s_wbad == 0);                     /* first: it had the claim */
+    CHECK(s_wclaim == 0 && s_wdirect == 0); /* the failed init let it go */
+    CHECK(s_wsecond == -1);                 /* one driver */
+    CHECK(xbox_FfbClaimed());
+    CHECK(xbox_mod_wheel_direct_offered());
+    /* Outside init: refused. */
+    CHECK(s_wapi->ffb_claim(&k_wheel) == -1 && s_wapi->wheel_direct(&k_wheel) == -1);
+    /* No wheel bound: present 0, the rest 0, and the size kept. */
+    memset(&w, 0xAB, sizeof w);
+    w.size = sizeof w;
+    CHECK(s_wapi->wheel_read(0, &w) == 0 && w.size == sizeof w && !w.present && !w.direct
+          && w.steer == 0.0f && w.ffb == 0);
+    CHECK(s_wapi->wheel_read(4, &w) == -1);
+    w.size = 8;
+    CHECK(s_wapi->wheel_read(0, &w) == -1);
+    memset(&f, 0, sizeof f);
+    f.size = sizeof f;
+    f.force = 0.5f;
+    CHECK(s_wapi->ffb_set(0, &f) == 0 && s_wapi->ffb_set(4, &f) == -1);
+    CHECK(s_wapi->ffb_jolt(1, 0.5f, 100) == 0 && s_wapi->ffb_jolt(9, 0.5f, 100) == -1);
+    f.size = 4;
+    CHECK(s_wapi->ffb_set(0, &f) == -1);
+    xbox_mod_shutdown();
+    /* A re-init with no wheel mods: the claim and the offer are gone. */
+    {
+        static const struct xbox_mod *const none[] = { &k_quiet, NULL };
+        xbox_mod_register_table(none);
+        xbox_mod_init();
+        CHECK(!xbox_FfbClaimed() && !xbox_mod_wheel_direct_offered());
+        CHECK(s_wapi->ffb_set(0, &f) == -1);
+        xbox_mod_shutdown();
+    }
+}
+
 int main(void)
 {
     test_table();
@@ -617,6 +691,7 @@ int main(void)
     test_shutdown_once();
     test_exit_hooks();
     test_off_keys();
+    test_wheel();
     printf("enhance_mod: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

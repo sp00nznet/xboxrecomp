@@ -1064,6 +1064,8 @@ table of `src/input/README.md` and no mouse.
 | `[input.actions]` | table | an action name to a binding or a list of them; `[]` unbinds (below) | the actions' defaults | none |
 | `[input.pad]` | table | a Duke control to the host pad sources that drive it (below) | the identity: the game sees what it sees with no file | none |
 | `input.joysticks` | bool | wheels, pedals and other joysticks that are not gamepads drive a Duke pad once `[input.joy.<device>]` binds them; `false` lists and opens none (a kill switch: a device with no binding does nothing anyway) | `true` | `RECOMP_INPUT_JOYSTICKS` |
+| `input.ffb` | bool | force feedback on bound wheels; `false` sends none, stops every effect and leaves each wheel's own autocentre at its Centring ([The Wheel page and force feedback](#the-wheel-page-and-force-feedback)) | `true` | `RECOMP_INPUT_FFB` |
+| `input.steer_lock` | int | `0` to `2520`: the game's steering lock in degrees, lock to lock, for a wheel whose steering range the player has not set; `0`: the wheel's whole rotation | `0` | none |
 | `[input.joy.<device>]` | table | a wheel's or joystick's bindings and their tuning (below, "Input: wheels and joysticks") | none | none |
 | `input.pad_deadzone_left` | int | `0` .. `95`: percent of full deflection; the stick is rescaled so it still reaches full. `0` keeps the raw stick | `0` | none (`RECOMP_PAD_DEADZONE` below) |
 | `input.pad_deadzone_right` | int | as above, for the right stick | `0` | none |
@@ -2443,6 +2445,80 @@ axis with a live `in % -> out %` readout, and the device's type, key and
 counts. Changes apply at once; Save writes only what differs from
 `config.default.toml`, and "Reset this device" removes its keys.
 
+#### The Wheel page and force feedback
+
+A device that SDL types a wheel, or whose table binds an axis in `full`
+mode to `left_x` (or `right_x`), is a wheel (openspec change
+wheel-page-ffb). While one is listed the menu shows a **Wheel** page
+after Controls. Its keys sit in the device's own table:
+
+```toml
+[input]
+ffb = true                       # the kill switch (RECOMP_INPUT_FFB)
+steer_lock = 540                 # a game's default lock, for an unset range
+
+[input.joy.046d_c29a]
+wheel_degrees = 900              # the rim's rotation, 90..2520; unset: the table's
+axis0_centre = 120               # the raw reading that is straight ahead
+steer_mode = "auto"              # "auto", "pad" or "direct" (a game mod's)
+ffb = true
+ffb_strength = 75                # 0..100, every force at once
+ffb_centring = 30                # the base spring, and the wheel's own at exit
+ffb_spring = 100                 # how much of a mod's spring
+ffb_damper = 100
+ffb_rumble = 60                  # the title's pad rumble on the wheel
+ffb_invert = false
+```
+
+- **Degrees.** The steering lock is `axisN_range * wheel_degrees`, so the
+  page shows and sets degrees: a 900 degree wheel with a 540 degree lock
+  is a range of 0.6. A range the player never set takes
+  `input.steer_lock / wheel_degrees` when the game sets a lock. An unset
+  `wheel_degrees` reads 900, the old Logitech Driving Force's id
+  (`046d_c294`, also a DFGT left in compatibility mode) 270; set it for a
+  wheel whose software sets another rotation.
+- **The page.** Device (two wheels: pick one), Wheel rotation, Steering
+  lock, Set centre (A takes the live reading, X clears it), a live
+  angle, Steering mode (only while a game mod offers direct steering,
+  mod API v17), then the forces: Force feedback, Strength, Centring,
+  Spring, Damper, Rumble, Invert force, Test left, Test right and Test
+  rumble (a second each, on this wheel only), with a line naming what the
+  wheel does natively and what is emulated. With forces off (Force
+  feedback, or `input.ffb`) only the switch shows: the wheel then has no
+  force device and keeps its own centring.
+- **What the wheel gets.** With no game mod driving forces: the title's
+  pad rumble (a vibration, or the wheel's rumble motor) and a gentle
+  centring spring. With one (mod API v17, `ffb_claim`): its frames, its
+  jolts, and the pad rumble only when it passes it on. A wheel without a
+  spring or a damper effect gets them made from the constant force
+  (spring at most 0.6, damper at most 0.5, so the 100 Hz loop stays
+  stable); a wheel with only a rumble motor gets the vibrations.
+- **Mutes.** Forces stop while the menu is open (the tests still play),
+  while the window is out of focus, while the app is in the background,
+  and 200 ms after a driving mod's last frame (fading over 250 ms). At
+  exit, when forces are turned off, and whenever the wheel is closed
+  while still plugged in (unbound, its player changed, the menu's listen
+  over), the effects stop and the wheel's own autocentre returns at the
+  Centring value.
+- **Direction.** Drivers disagree on which way a positive force turns
+  the rim, so a wheel that pulls the wrong way wants Invert force (Test
+  left must pull left). On a wheel whose spring and damper are made from
+  the constant force, a reversed force would push the rim to the lock:
+  when the rim runs to the lock against its spring, the made spring and
+  damper turn off, the log says so and the page shows a Check line until
+  Invert force changes. A wheel's own spring takes its centre on the
+  axis, so Invert force never moves it.
+- **Hosts.** SDL hosts (macOS, Linux, the Deck, Android) through SDL's
+  haptics. The Windows build lists XInput pads only for now.
+- **With no wheel.** `RECOMP_DEBUG=joy_virtual=dfgt` (or `g29`, or
+  `@script`) adds a virtual wheel through SDL with its preset bindings in
+  memory; `RECOMP_DEBUG=ffb_fake=<path.csv>[;caps=...][;phantom]` records
+  the forces to a CSV instead of a haptic, the recorded torque turning
+  the virtual wheel. `phantom` adds a wheel that follows the title's own
+  left stick, on every host, so a game mod's forces are recorded with
+  nothing plugged in. `RECOMP_TRACE=ffb` logs the devices, effects,
+  mutes and claims.
+
 ### Naming rule
 
 - Tables group keys by feature: `[render]`, `[present]`, `[display]`, and a title's own.
@@ -2628,7 +2704,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 16, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 17, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -2708,9 +2784,85 @@ must stay the player's to turn on) fails, `hidden with a descriptor` or
 `hidden from a third-party package`, and is listed with that reason.
 `xbox_mod_hidden(i)` tells a listing which entries to skip.
 
+v17 adds a racing wheel's five members ([Wheels and force
+feedback](#wheels-and-force-feedback-v17)): `wheel_direct`, `wheel_read`,
+`ffb_claim`, `ffb_set` and `ffb_jolt`. Check `api->size` before calling
+them.
+
 Tables written for v1 to v4, or before v16, compile unchanged: the new
 fields are zero. `struct xbox_mod` has no size field, so it is a source
 contract for mods linked into the title, not a plugin ABI.
+
+### Wheels and force feedback (v17)
+
+A mod that knows the game's car can do two things a pad's stick cannot:
+steer from the wheel's real angle, and send the forces the car feels.
+Both are no-ops with no wheel bound, so a mod calls them without
+checking. `player` is 0..3, the pad slot a wheel feeds.
+
+```c
+int (*wheel_direct)(const struct xbox_mod *m);                 /* init */
+int (*wheel_read)(uint32_t player, struct xbox_wheel_state *out);
+int (*ffb_claim)(const struct xbox_mod *m);                    /* init */
+int (*ffb_set)(uint32_t player, const struct xbox_ffb_frame *f);
+int (*ffb_jolt)(uint32_t player, float force, uint32_t ms);
+```
+
+- **Direct steering.** `wheel_direct` in init says the mod writes the
+  car's steering from `wheel_read`. The Wheel page then offers Steering
+  mode Pad or Direct (`steer_mode`, `auto` being Direct while such a mod
+  is on). `wheel_read` fills `struct xbox_wheel_state` up to its `size`:
+  `present`, `direct` (the mode in force), `angle_deg` (from the
+  calibrated centre, right +), `steer` (-1..1 over half the steering
+  lock, after the dead zone; 0 while the title's port reads neutral, the
+  menu or a capture), `lock_deg`, `wheel_deg`, `rate_dps`, `ffb`
+  (`XBOX_FFB_CAN_*` reaching the hands now) and `seq`. The numbers are the
+  snapshot the title's last poll of that slot published, so a hook on the
+  guest's steering code sees what the title just read. The stick the
+  wheel drives keeps working: the mod writes over the title's
+  steering only while `direct` is set.
+- **Forces.** `ffb_claim` in init makes the mod the one force driver: a
+  second claim is refused (-1 and a `[MOD]` line). From then the pad
+  rumble reaches a wheel only through frames flagged
+  `XBOX_FFB_PASS_PAD_RUMBLE`. `ffb_set` sends `struct xbox_ffb_frame`
+  once a guest frame: `force` (-1..1 of the device's maximum torque,
+  + clockwise), `spring` and `spring_centre`, `damper`, `vibrate` and
+  `vibrate_hz` (0 for 12 Hz). Values are clamped and the player's
+  Strength, Spring, Damper and Rumble rows scale them. Stop calling to
+  pause: after 200 ms without a frame the forces fade over 250 ms and
+  the base centring spring returns. `ffb_jolt(player, force, ms)` adds a
+  one-shot pull decaying to 0 over `ms` (20..1000), up to 4 at once.
+- A failed init drops both registrations. Forces are muted while the
+  menu is open, the window is out of focus, the game is suspended or
+  `input.ffb = false`.
+
+```c
+static int my_init(const struct xbox_mod_api *api)
+{
+#if XBOX_MOD_API_VERSION >= 17
+    if (api->size >= offsetof(struct xbox_mod_api, ffb_jolt) + sizeof api->ffb_jolt) {
+        api->wheel_direct(&my_mod);
+        api->ffb_claim(&my_mod);
+    }
+#endif
+    api->on_frame(my_frame, (void *)api);
+    return 0;
+}
+
+static void my_frame(void *u)
+{
+    const struct xbox_mod_api *api = u;
+    struct xbox_wheel_state w = { .size = sizeof w };
+    struct xbox_ffb_frame f = { .size = sizeof f };
+
+    if (api->wheel_read(0, &w) == 0 && w.direct)
+        car_set_steer(w.steer);                 /* the game's own field */
+    f.force = -0.8f * car_front_slip();         /* self-aligning torque */
+    f.spring = 0.2f;
+    f.damper = 0.1f;
+    api->ffb_set(0, &f);
+}
+```
 
 ### Host images and file reads (v13)
 

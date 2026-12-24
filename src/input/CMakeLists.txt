@@ -31,7 +31,17 @@
 #   joy.c           wheels and joysticks: the binding model, the axis
 #                   maths, the merge onto a slot's pad and the menu's
 #                   capture (every host; xinput_device.c lists and reads
-#                   the devices)
+#                   the devices); the wheel's degrees, its snapshot and
+#                   pedal calibration (wheel-page-ffb)
+#   ffb.c           force feedback's model: the sources, the mutes, the
+#                   mapping onto a device's effects and the diffing (every
+#                   host, pure)
+#   ffb_rec.c       the recording force device, RECOMP_FFB_FAKE (every host)
+#   ffb_host.c      the force thread, the phantom, the attach and the exit
+#                   stop (every host)
+#   ffb_sdl.c       SDL haptics as a force device, the focus mute (POSIX)
+#   joy_vwheel.c    the virtual wheel's script and physics (every host, pure)
+#   joy_virtual_sdl.c the virtual wheel as an SDL virtual joystick (POSIX)
 
 add_library(xbox_input STATIC
     pad_map.c
@@ -49,6 +59,10 @@ add_library(xbox_input STATIC
     touch_edit.c
     tilt.c
     joy.c
+    ffb.c
+    ffb_rec.c
+    ffb_host.c
+    joy_vwheel.c
 )
 
 target_include_directories(xbox_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -72,7 +86,7 @@ if(WIN32)
 else()
     find_package(SDL3 3.2 CONFIG REQUIRED)
     target_sources(xbox_input PRIVATE keyboard_sdl.c mouse_sdl.c text_input_sdl.c
-        host_open_sdl.c touch_sdl.c tilt_sdl.c)
+        host_open_sdl.c touch_sdl.c tilt_sdl.c ffb_sdl.c joy_virtual_sdl.c)
     target_link_libraries(xbox_input PUBLIC platform SDL3::SDL3 m)
 endif()
 
@@ -138,10 +152,17 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_joy
 # texts: the layering per source, the errors and the menu's Save.
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/enhance_joy
                  ${CMAKE_CURRENT_BINARY_DIR}/enhance_joy)
-# The SDL side with a virtual wheel (POSIX).
+# Force feedback: the model, the recording device and the virtual wheel's
+# script and physics in closed loop (every host, no SDL).
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_ffb
+                 ${CMAKE_CURRENT_BINARY_DIR}/input_ffb)
+# The SDL side with a virtual wheel (POSIX), and its forces through the
+# recording device with the virtual wheel's physics.
 if(NOT WIN32)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_joy_sdl
                      ${CMAKE_CURRENT_BINARY_DIR}/input_joy_sdl)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/input_ffb_sdl
+                     ${CMAKE_CURRENT_BINARY_DIR}/input_ffb_sdl)
 endif()
 # The XInput DLL a game's exe imports must ship with Windows (Windows builds
 # with an objdump to read the import table).

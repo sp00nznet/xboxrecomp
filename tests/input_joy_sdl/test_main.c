@@ -12,6 +12,7 @@
 #include "input_map.h"
 #include "joy.h"
 #include "pad_map.h"
+#include "recomp_env.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -135,6 +136,71 @@ static void bind_wheel(int player)
     d->src[2].invert = 1;
     d->src[XBOX_JOY_SRC_BUTTON(0)].target = XBOX_JOY_T_CONTROL + INPUT_A;
     xbox_JoySetConfig(&g_cfg);
+}
+
+/* Forces off open no force device and start no thread, and every close
+ * of a wheel still plugged in gives it its own centring back
+ * (wheel-page-ffb D7). The recording device stands in for the haptic the
+ * virtual wheel lacks (RECOMP_FFB_FAKE, set in main). Runs first, before
+ * anything has started the force thread. */
+static void test_ffb_off(void)
+{
+    XBOX_INPUT_STATE st[XBOX_MAX_CONTROLLERS];
+    struct xbox_ffb_rec_counts rc;
+    struct xbox_joy_dev_cfg *d;
+    SDL_Joystick *wj;
+    SDL_JoystickID w;
+
+    w = attach_wheel(&wj);
+    bind_wheel(1);
+    g_cfg.ffb = 0;
+    xbox_JoySetConfig(&g_cfg);
+    step(st);
+    step(st);
+    CHECK(listed(WHEEL_KEY, NULL) == 1 && xbox_FfbCount() == 0 && !xbox_FfbHostRunning(),
+          "input.ffb = false: the wheel open, no force device (%d), no thread (%d)",
+          xbox_FfbCount(), xbox_FfbHostRunning());
+    g_cfg.ffb = 1;
+    d = &g_cfg.dev[0];
+    d->ffb.on = 0;
+    xbox_JoySetConfig(&g_cfg);
+    step(st);
+    step(st);
+    CHECK(xbox_FfbCount() == 0 && !xbox_FfbHostRunning(), "the device's ffb = false: none");
+    d->ffb.on = 1;
+    d->ffb.centring = 45;
+    xbox_JoySetConfig(&g_cfg);
+    xbox_FfbSetConfig(WHEEL_KEY, &d->ffb);      /* as enhance_joy publishes it */
+    step(st);
+    CHECK(xbox_FfbCount() == 1 && xbox_FfbHostRunning(), "turned on: attached at the scan");
+    d->ffb.on = 0;
+    xbox_JoySetConfig(&g_cfg);
+    step(st);
+    xbox_FfbRecLastClosed(&rc);
+    CHECK(xbox_FfbCount() == 0 && listed(WHEEL_KEY, NULL) == 1 && rc.last_autocentre == 45,
+          "turned off: detached, the wheel's centring back at 45 (%d)", rc.last_autocentre);
+    step(st);
+    CHECK(xbox_FfbCount() == 0, "and not attached again at the next scan");
+
+    /* Unbound, opened only for the menu's listen: closing it as listen
+     * ends gives the centring back too (the model keeps the player's 45
+     * by key). */
+    xbox_JoySetConfig(NULL);
+    step(st);
+    CHECK(listed(WHEEL_KEY, NULL) == 0, "unbound: closed");
+    xbox_JoyListen(1);
+    step(st);
+    CHECK(listed(WHEEL_KEY, NULL) == 1 && xbox_FfbCount() == 1, "listened to: open, attached");
+    xbox_JoyListen(0);
+    step(st);
+    xbox_FfbRecLastClosed(&rc);
+    CHECK(listed(WHEEL_KEY, NULL) == 0 && xbox_FfbCount() == 0
+          && rc.last_autocentre == 45,
+          "listen over: closed, autocentre %d, not 0", rc.last_autocentre);
+    SDL_CloseJoystick(wj);
+    SDL_DetachVirtualJoystick(w);
+    step(st);
+    step(st);
 }
 
 static void test_wheel(void)
@@ -288,6 +354,7 @@ int main(void)
     int v = SDL_GetVersion(), n = 0;
     SDL_JoystickID *host;
 
+    recomp_env_set(RENV_FFB_FAKE, "joy_sdl_ffb.csv;caps=constant+autocentre");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         printf("FAIL SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -304,6 +371,7 @@ int main(void)
     g_be.now_ms = f_clock;
     xbox_InputSetBackend(&g_be);
     xbox_InputSetMainPump(0);
+    test_ffb_off();
     test_wheel();
     printf("input_joy_sdl (SDL %d.%d.%d): %d checks, %d failed\n", SDL_VERSIONNUM_MAJOR(v),
            SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v), g_checks, g_fail);

@@ -64,6 +64,7 @@
 #include "enhance_tilt.h"
 #include "enhance_joy.h"
 #include "joy.h"
+#include "ffb.h"
 #include "tilt.h"
 #include "nv2a_overlay_int.h"
 #include "nv2a_present_chain.h"
@@ -104,11 +105,20 @@ enum page {
     PAGE_CONTROLS, PAGE_DEBUG, PAGE_SAVES, PAGE_RECORDINGS, PAGE_FILES,
     /* The launch page's (enhance_prelaunch.h): shown only while it runs.
      * Last, so the sections before keep their numbers. */
-    PAGE_START, PAGE_COUNT
+    PAGE_START,
+    /* A wheel's own page (wheel-page-ffb D4): shown while a wheel is
+     * listed. After Start in number, after Controls on the rail
+     * (k_rail). */
+    PAGE_WHEEL, PAGE_COUNT
+};
+/* The rail's order: the numbers above stay, the rail reads this. */
+static const int k_rail[PAGE_COUNT] = {
+    PAGE_RENDER, PAGE_SHADERS, PAGE_PACK, PAGE_AUDIO, PAGE_GAME, PAGE_MODS, PAGE_STATS,
+    PAGE_CONTROLS, PAGE_WHEEL, PAGE_DEBUG, PAGE_SAVES, PAGE_RECORDINGS, PAGE_FILES, PAGE_START,
 };
 static const char *const s_page_name[PAGE_COUNT] = {
     "Render", "Shaders", "Pack", "Audio", "Game", "Mods", "Stats", "Controls", "Debug", "Saves",
-    "Recordings", "Files", "Start"
+    "Recordings", "Files", "Start", "Wheel"
 };
 /* Each section's intro line (A.8): the toolkit's below, a title's through
  * enhance_menu_page_intro. Held for the section header to draw. */
@@ -127,6 +137,7 @@ static const char *const k_page_intro[PAGE_COUNT] = {
     "Record what the pad does and play it back, to show a bug or repeat a run.",
     "Where the settings are saved, and the way back to the defaults.",
     "Before you play: the settings most players change first. Start game saves them.",
+    "Your wheel: its rotation, the steering lock, its centre and the forces you feel.",
 };
 
 /* ---- the toolkit's items ------------------------------------------------ */
@@ -1596,6 +1607,7 @@ enum row_type {
     R_JOY,              /* a wheel or joystick: ref indexes s_jl; A opens its page */
     R_JOYP,             /* a row of a device's page: ref is JR(kind, source, row) */
     R_TOUCH,            /* the touch layouts' rows and views: ref is TR_* */
+    R_WHEEL,            /* a row of the Wheel page: ref is WR(kind, arg) */
     R_START             /* the launch page's Start game: Save, then close */
 };
 enum { TINT_NONE, TINT_BAD, TINT_WARN };
@@ -1646,10 +1658,14 @@ static int s_prelaunch, s_pl_saved, s_pl_started;
  * shows expanded, -1 once the player picked one there. */
 static int s_pl_size = -1;
 
+static int wheel_page_shown(void);
+
 static int page_shown(int p)
 {
     if (p == PAGE_START)
         return s_prelaunch;
+    if (p == PAGE_WHEEL)
+        return wheel_page_shown();
     /* Before the game: no live numbers, renderer state or pad to record. */
     if (s_prelaunch && (p == PAGE_STATS || p == PAGE_DEBUG || p == PAGE_RECORDINGS))
         return 0;
@@ -1958,7 +1974,7 @@ static const uint32_t k_page_icon[PAGE_COUNT] = {
     NV2A_OVL_ICON_SLIDERS, NV2A_OVL_ICON_SPARKLES, NV2A_OVL_ICON_PACKAGE, NV2A_OVL_ICON_VOLUME,
     NV2A_OVL_ICON_GAMEPAD, NV2A_OVL_ICON_PUZZLE, NV2A_OVL_ICON_ACTIVITY, NV2A_OVL_ICON_KEYBOARD,
     NV2A_OVL_ICON_BUG, NV2A_OVL_ICON_DOWNLOAD, NV2A_OVL_ICON_RESET, NV2A_OVL_ICON_FOLDER,
-    NV2A_OVL_ICON_CHECK
+    NV2A_OVL_ICON_CHECK, NV2A_OVL_ICON_GAMEPAD
 };
 
 /* Q11: the footer's buttons carry the shortcut that presses them. */
@@ -2027,8 +2043,8 @@ static void layout_base(struct menu_layout_in *in, int pages[PAGE_COUNT])
     fs = role_font(OVL_ROLE_SMALL, in->s);
     in->sec_sel = -1;
     in->first_sel = -1;
-    for (int p = 0; p < PAGE_COUNT; p++) {
-        int lw;
+    for (int k = 0; k < PAGE_COUNT; k++) {
+        int lw, p = k_rail[k];
         if (!page_shown(p))
             continue;
         lw = nv2a_ovl_text_width(fb, s_page_name[p], -1);
@@ -3336,7 +3352,8 @@ static int joy_nbound(const struct xbox_joy_dev_cfg *d)
  * counts, the rest and the Now row are there before anything is bound. */
 static void joy_listen_sync(void)
 {
-    int want = s_state == ST_OPEN && s_page == PAGE_CONTROLS && s_joy_key[0];
+    int want = s_state == ST_OPEN
+            && ((s_page == PAGE_CONTROLS && s_joy_key[0]) || s_page == PAGE_WHEEL);
     if (want != xbox_JoyListening())
         xbox_JoyListen(want);
     s_njl = xbox_InputJoyList(s_jl, XBOX_JOY_MAX);
@@ -3896,6 +3913,298 @@ static void touch_rows(void)
     }
 }
 
+/* ---- the Wheel page (wheel-page-ffb D1, D4) ------------------------------
+ *
+ * A wheel's own settings, apart from its bindings (the Controls page's
+ * device page): its rotation and the steering lock in degrees, its
+ * centre, the steering mode a game mod offers, and the forces. Shown
+ * while a listed device qualifies as a wheel (D1). With two wheels the
+ * Device row picks one. */
+static char s_wheel_key[XBOX_JOY_KEY_LEN];
+
+enum { WK_DEVICE = 1, WK_DEGREES, WK_LOCK, WK_MODE, WK_CENTRE, WK_FFB, WK_STRENGTH,
+       WK_CENTRING, WK_SPRING, WK_DAMPER, WK_RUMBLE, WK_INVERT, WK_TEST, WK_SCOPE };
+#define WR(kind, a) ((kind) << 12 | (a))
+#define WR_KIND(ref) ((ref) >> 12)
+#define WR_ARG(ref) ((ref) & 0xfff)
+
+/* The listed wheels' keys, s_jl refreshed (the page shows before its
+ * rows are built). */
+static int wheel_keys(char keys[][XBOX_JOY_KEY_LEN], int max)
+{
+    const struct xbox_joy_config *c = enhance_joy_config();
+    int n = 0;
+
+    s_njl = xbox_InputJoyList(s_jl, XBOX_JOY_MAX);
+    for (int i = 0; i < s_njl && n < max; i++) {
+        int dup = 0;
+        for (int k = 0; k < n; k++)
+            dup |= !strcmp(keys[k], s_jl[i].key);
+        if (!dup && xbox_JoyQualifies(&s_jl[i], xbox_JoyConfigFindConst(c, s_jl[i].key)))
+            snprintf(keys[n++], XBOX_JOY_KEY_LEN, "%s", s_jl[i].key);
+    }
+    return n;
+}
+
+static int wheel_page_shown(void)
+{
+    char keys[XBOX_JOY_MAX][XBOX_JOY_KEY_LEN];
+    int n = wheel_keys(keys, XBOX_JOY_MAX), have = 0;
+
+    for (int i = 0; i < n; i++)
+        have |= !strcmp(keys[i], s_wheel_key);
+    /* The first wheel until the Device row picks another; one unplugged
+     * hands the page to the next. */
+    if (!have)
+        snprintf(s_wheel_key, sizeof s_wheel_key, "%s", n ? keys[0] : "");
+    return n > 0;
+}
+
+static int wheel_player(const struct xbox_joy_dev_cfg *d)
+{
+    return d->player - 1;
+}
+
+static void wheel_rows(void)
+{
+    static const char *const k_mode[] = { "Auto", "Pad", "Direct" };
+    char keys[XBOX_JOY_MAX][XBOX_JOY_KEY_LEN];
+    int n = wheel_keys(keys, XBOX_JOY_MAX), axis, player;
+    const struct xbox_joy_info *in;
+    const struct xbox_joy_dev_cfg *d;
+    const struct xbox_joy_config *c = enhance_joy_config();
+    struct xbox_ffb_cfg f;
+    struct xbox_joy_raw raw;
+    struct row *r;
+    uint32_t caps;
+    char desc[160];
+
+    if (!n || !s_wheel_key[0])
+        return;
+    in = joy_info(s_wheel_key);
+    d = joy_dev(s_wheel_key);
+    axis = xbox_JoySteerAxis(d);
+    player = wheel_player(d);
+    header("Steering");
+    if ((r = row_add(R_WHEEL, WR(WK_DEVICE, 0), n > 1, "Device"))) {
+        snprintf(r->value, sizeof r->value, "%s", in ? in->name : s_wheel_key);
+        snprintf(r->help, sizeof r->help, n > 1 ? "The wheel these rows set: left and right "
+                 "pick another" : "The wheel these rows set (player %d)", d->player);
+    }
+    if ((r = row_add(R_WHEEL, WR(WK_DEGREES, 0), 1, "Wheel rotation"))) {
+        snprintf(r->value, sizeof r->value, "%d deg%s", xbox_JoyDevDegrees(d),
+                 d->wheel_degrees ? "" : " (its own)");
+        snprintf(r->help, sizeof r->help,
+                 "How far the rim turns lock to lock, as the wheel is set (its software "
+                 "or its own switch): 900 for most, 270 to 1080 for some. The lock below is "
+                 "measured against it");
+    }
+    if (axis < 0) {
+        info("Steering lock", "bind Left stick X on Controls first");
+    } else {
+        if ((r = row_add(R_WHEEL, WR(WK_LOCK, 0), 1, "Steering lock"))) {
+            snprintf(r->value, sizeof r->value, "%d deg", (int)lroundf(xbox_JoyLockDeg(c, d)));
+            snprintf(r->help, sizeof r->help,
+                     "The turn that gives full steering, lock to lock. Small for a kart, "
+                     "around 540 for a road car%s", c->steer_lock && !d->src[axis].range_set
+                     ? "; the game's default until you move it" : "");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_CENTRE, 0), 1, "Set centre"))) {
+            snprintf(r->value, sizeof r->value, "%d", d->src[axis].centre);
+            snprintf(r->help, sizeof r->help,
+                     "Hold the wheel straight and press A: that reading becomes straight "
+                     "ahead. X clears it");
+        }
+        if (in && joy_peek(in->dev, &raw)) {
+            float ang = 0, st = 0;
+            xbox_JoyWheelAngle(c, d, raw.axis[axis], &ang, &st);
+            info("Now", "%+.0f deg, steer %+d%%", (double)ang, (int)lroundf(st * 100));
+        }
+    }
+    if (xbox_mod_wheel_direct_offered()
+        && (r = row_add(R_WHEEL, WR(WK_MODE, 0), 1, "Steering mode"))) {
+        snprintf(r->value, sizeof r->value, "%s", k_mode[d->steer_mode % 3]);
+        snprintf(r->help, sizeof r->help,
+                 "Direct: a mod of this game steers the car from the wheel's angle, one to "
+                 "one. Pad: the wheel moves the stick, as the game expects. Auto is Direct");
+    }
+    header("Force feedback");
+    caps = in ? xbox_FfbCaps((uint32_t)player) : 0;
+    f = d->ffb;
+    /* Forces off open no force device (wheel-page-ffb D7), so the switch
+     * shows without one: turned back on, the device attaches at the next
+     * scan and the rest of the rows come back. */
+    if (in && xbox_JoyConfig() && !xbox_JoyConfig()->ffb) {
+        info("Forces", "off for every wheel (input.ffb)");
+    } else if (in && !f.on) {
+        if ((r = row_add(R_WHEEL, WR(WK_FFB, 0), 1, "Force feedback")))
+            snprintf(r->value, sizeof r->value, "Off");
+    } else if (!caps || xbox_FfbHandleOf(player) < 0) {
+        info("Forces", "%s", in ? "none on this wheel (no force output found)" : "unplugged");
+    } else {
+        if ((r = row_add(R_WHEEL, WR(WK_FFB, 0), 1, "Force feedback")))
+            snprintf(r->value, sizeof r->value, "%s", f.on ? "On" : "Off");
+        if ((r = row_add(R_WHEEL, WR(WK_STRENGTH, 0), 1, "Strength"))) {
+            snprintf(r->value, sizeof r->value, "%d%%", f.strength);
+            snprintf(r->help, sizeof r->help, "Every force at once: 100%% is the wheel's "
+                     "strongest pull. A strong wheel wants less");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_CENTRING, 0), 1, "Centring"))) {
+            snprintf(r->value, sizeof r->value, "%d%%", f.centring);
+            snprintf(r->help, sizeof r->help, "The spring back to straight when the game sends "
+                     "no force of its own, and the wheel's own centring at exit");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_SPRING, 0), 1, "Spring"))) {
+            snprintf(r->value, sizeof r->value, "%d%%", f.spring);
+            snprintf(r->help, sizeof r->help, "How much of a game mod's spring you feel%s",
+                     caps & XBOX_FFB_HW_SPRING ? "" : " (made from the constant force here)");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_DAMPER, 0), 1, "Damper"))) {
+            snprintf(r->value, sizeof r->value, "%d%%", f.damper);
+            snprintf(r->help, sizeof r->help, "How much of a game mod's damping you feel%s",
+                     caps & XBOX_FFB_HW_DAMPER ? "" : " (made from the constant force here)");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_RUMBLE, 0), 1, "Rumble"))) {
+            snprintf(r->value, sizeof r->value, "%d%%", f.rumble);
+            snprintf(r->help, sizeof r->help, "The game's pad rumble on the wheel");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_INVERT, 0), 1, "Invert force"))) {
+            snprintf(r->value, sizeof r->value, "%s", f.invert ? "On" : "Off");
+            snprintf(r->help, sizeof r->help, "If Test left pulls right, turn this on");
+        }
+        if ((r = row_add(R_WHEEL, WR(WK_TEST, XBOX_FFB_TEST_LEFT), 1, "Test left")))
+            snprintf(r->help, sizeof r->help, "A pulls the rim left for a second");
+        if ((r = row_add(R_WHEEL, WR(WK_TEST, XBOX_FFB_TEST_RIGHT), 1, "Test right")))
+            snprintf(r->help, sizeof r->help, "A pulls the rim right for a second");
+        if ((r = row_add(R_WHEEL, WR(WK_TEST, XBOX_FFB_TEST_RUMBLE), 1, "Test rumble")))
+            snprintf(r->help, sizeof r->help, "A shakes it for a second");
+        /* No Force scope row until the scope draws (tasks 9.4, 9.6): a
+         * switch that changes nothing on screen is worse than none. */
+        xbox_FfbDescribe((uint32_t)player, desc, sizeof desc);
+        info("Device", "%s", desc[0] ? desc : "-");
+        if (xbox_FfbEmuHeld((uint32_t)player))
+            info("Check", "the rim ran to the lock against its spring: try Invert force");
+    }
+}
+
+static int wheel_row_steps(int ref)
+{
+    int k = WR_KIND(ref);
+    return k != WK_CENTRE && k != WK_TEST;
+}
+
+static int clamp_i(int v, int lo, int hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* The device's name in its table, as joy_name does for the Controls
+ * page's device. */
+static void wheel_name(void)
+{
+    const struct xbox_joy_info *in = joy_info(s_wheel_key);
+    if (in)
+        enhance_joy_set_name(s_wheel_key, in->name);
+}
+
+static void wheel_row_event(int ref, int dir, int ok, uint64_t now)
+{
+    const struct xbox_joy_config *c = enhance_joy_config();
+    const struct xbox_joy_dev_cfg *d = joy_dev(s_wheel_key);
+    const struct xbox_joy_info *in = joy_info(s_wheel_key);
+    int k = WR_KIND(ref), axis = xbox_JoySteerAxis(d);
+    struct xbox_ffb_cfg f = d->ffb;
+    struct xbox_joy_bind b;
+    struct xbox_joy_raw raw;
+
+    if (!dir && !ok)
+        return;
+    if (!dir)
+        dir = 1;
+    switch (k) {
+    case WK_DEVICE: {
+        char keys[XBOX_JOY_MAX][XBOX_JOY_KEY_LEN];
+        int n = wheel_keys(keys, XBOX_JOY_MAX), at = 0;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(keys[i], s_wheel_key))
+                at = i;
+        if (n > 1)
+            snprintf(s_wheel_key, sizeof s_wheel_key, "%s", keys[(at + dir + n) % n]);
+        return;
+    }
+    case WK_DEGREES:
+        enhance_joy_set_wheel(s_wheel_key, clamp_i(xbox_JoyDevDegrees(d) + 90 * dir,
+                                                   XBOX_JOY_DEG_MIN, XBOX_JOY_DEG_MAX), -1);
+        wheel_name();
+        return;
+    case WK_MODE:
+        enhance_joy_set_wheel(s_wheel_key, -1, (d->steer_mode + dir + 3) % 3);
+        wheel_name();
+        return;
+    case WK_LOCK: {
+        int deg = xbox_JoyDevDegrees(d);
+        float lock;
+        if (axis < 0)
+            return;
+        lock = xbox_JoyLockDeg(c, d) + 10.0f * (float)dir;
+        lock = lock < XBOX_JOY_LOCK_MIN ? XBOX_JOY_LOCK_MIN : lock > deg ? (float)deg : lock;
+        b = d->src[axis];
+        b.range = xbox_JoyRangeForLock(lock, deg, b.dead_zone);
+        b.range_set = 1;
+        enhance_joy_set_bind(s_wheel_key, axis, &b);
+        wheel_name();
+        return;
+    }
+    case WK_CENTRE:
+        if (!ok || axis < 0)
+            return;
+        if (!in || !joy_peek(in->dev, &raw)) {
+            status("Plug the wheel in to set its centre");
+            return;
+        }
+        b = d->src[axis];
+        b.centre = raw.axis[axis];
+        enhance_joy_set_bind(s_wheel_key, axis, &b);
+        wheel_name();
+        status("Centre set at %d; Save keeps it", b.centre);
+        return;
+    case WK_TEST:
+        if (ok) {
+            xbox_FfbTest(WR_ARG(ref), s_wheel_key, now);
+            status(f.on ? "Testing for a second" : "Force feedback is off for this wheel");
+        }
+        return;
+    case WK_SCOPE:
+        enhance_joy_set_ffb_scope(!enhance_joy_ffb_scope());
+        return;
+    case WK_FFB:      f.on = !f.on; break;
+    case WK_INVERT:   f.invert = !f.invert; break;
+    case WK_STRENGTH: f.strength = clamp_i(f.strength + 5 * dir, 0, 100); break;
+    case WK_CENTRING: f.centring = clamp_i(f.centring + 5 * dir, 0, 100); break;
+    case WK_SPRING:   f.spring = clamp_i(f.spring + 5 * dir, 0, 100); break;
+    case WK_DAMPER:   f.damper = clamp_i(f.damper + 5 * dir, 0, 100); break;
+    case WK_RUMBLE:   f.rumble = clamp_i(f.rumble + 5 * dir, 0, 100); break;
+    default: return;
+    }
+    enhance_joy_set_ffb(s_wheel_key, &f);
+    wheel_name();
+}
+
+/* X on Set centre: back to the raw zero. */
+static void wheel_clear_row(int ref)
+{
+    const struct xbox_joy_dev_cfg *d = joy_dev(s_wheel_key);
+    int axis = xbox_JoySteerAxis(d);
+    struct xbox_joy_bind b;
+
+    if (WR_KIND(ref) != WK_CENTRE || axis < 0)
+        return;
+    b = d->src[axis];
+    b.centre = 0;
+    enhance_joy_set_bind(s_wheel_key, axis, &b);
+    status("Centre cleared; Save keeps it");
+}
+
 static void build_rows(void)
 {
     char buf[VAL_MAX];
@@ -3932,6 +4241,9 @@ static void build_rows(void)
         break;
     case PAGE_START:
         start_rows();
+        break;
+    case PAGE_WHEEL:
+        wheel_rows();
         break;
     case PAGE_PACK: {
         unsigned n = nv2a_tex_pack_count();
@@ -7495,6 +7807,9 @@ int enhance_menu_open(uint64_t now_ms)
             abase_take(id);
     s_state = ST_OPEN;
     enhance_input_menu_hold(1);
+    /* The game's forces stop while the menu is open (D7, Q3); the Wheel
+     * page's test pulses still play. */
+    xbox_FfbMute(XBOX_FFB_MUTE_MENU, 1);
     /* D3: the focus starts in the content, as before; the pointer's place
      * now is no motion, so a resting mouse takes nothing. */
     focus_to(MENU_FOCUS_CONTENT);
@@ -7561,6 +7876,7 @@ void enhance_menu_close(void)
     xbox_JoyListen(0);
     xbox_InputMouseCursorHide(0);
     enhance_input_menu_hold(0);
+    xbox_FfbMute(XBOX_FFB_MUTE_MENU, 0);
     s_close_t = s_now;
     s_dlg.on = 0;
     cap_phase(CAP_OFF);
@@ -7898,13 +8214,19 @@ int enhance_menu_is_open(void)
  * folder and a recording's page, so LB then RB comes back to the same
  * place. Only what waits on an answer drops: a confirm reads as No, and
  * a name being typed is dropped. */
+static int rail_step(int p, int d);
+
+/* The page d steps from p along the rail, hidden pages stepped over. */
+static int rail_next(int p, int d)
+{
+    return rail_step(p, d);
+}
+
 static void page_to(int p)
 {
-    /* A hidden page is stepped over in the direction of travel. */
-    int d = p < s_page ? -1 : 1;
-    p = (p + PAGE_COUNT) % PAGE_COUNT;
-    for (int k = 0; k < PAGE_COUNT && !page_shown(p); k++)
-        p = (p + d + PAGE_COUNT) % PAGE_COUNT;
+    p = (p % PAGE_COUNT + PAGE_COUNT) % PAGE_COUNT;
+    if (!page_shown(p))
+        p = rail_step(p, 1);
     s_page = p;
     s_free_scroll = 0;
     name_end();
@@ -7924,14 +8246,23 @@ static void page_to(int p)
 }
 
 /* The rail's cursor d shown sections from p, round. */
+static int rail_pos(int p)
+{
+    for (int k = 0; k < PAGE_COUNT; k++)
+        if (k_rail[k] == p)
+            return k;
+    return 0;
+}
+
 static int rail_step(int p, int d)
 {
-    for (int k = 0; k < PAGE_COUNT; k++) {
-        p = (p + d + PAGE_COUNT) % PAGE_COUNT;
-        if (page_shown(p))
+    int k = rail_pos(p);
+    for (int i = 0; i < PAGE_COUNT; i++) {
+        k = (k + d + PAGE_COUNT) % PAGE_COUNT;
+        if (page_shown(k_rail[k]))
             break;
     }
-    return p;
+    return k_rail[k];
 }
 
 static void change_slot(struct slot *s, int dir, int ok)
@@ -8297,6 +8628,11 @@ static int row_state(const struct row *r)
         if (enhance_joy_dirty(s_joy_key))
             st |= ENHANCE_ROW_UNSAVED;
         return st;
+    case R_WHEEL:
+        if (WR_KIND(r->ref) == WK_SCOPE ? enhance_joy_ffb_scope() != !!enhance_cfg_bool(
+                "overlay.ffb_scope", 0) : enhance_joy_dirty(s_wheel_key))
+            st |= ENHANCE_ROW_UNSAVED;
+        return st;
     case R_PARAM: {
         const struct nv2a_present_param *p = &s_ptab[r->ref];
         float v = p->initial;
@@ -8353,6 +8689,8 @@ static int page_unsaved(int p)
         return ctl_dirty(-1) > 0 || link_unsaved();
     if (p == PAGE_SHADERS)
         return nv2a_present_chain_overrides_dirty() + shader_edit_unsaved() > 0;
+    if (p == PAGE_WHEEL)
+        return s_wheel_key[0] && enhance_joy_dirty(s_wheel_key);
     return 0;
 }
 
@@ -8661,6 +8999,8 @@ static int row_steps(const struct row *r)
         return 1;
     if (r->type == R_JOYP)
         return joy_row_steps(r->ref);
+    if (r->type == R_WHEEL)
+        return wheel_row_steps(r->ref);
     it = row_item(r, &sl);
     return it && (it->kind == ENHANCE_ITEM_TOGGLE || it->kind == ENHANCE_ITEM_RANGE
                   || it->kind == ENHANCE_ITEM_CHOICE);
@@ -8825,11 +9165,11 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             return 1;
         case ENHANCE_EV_PAGE_UP:
         case ENHANCE_EV_HOME:
-            s_rail_cur = rail_step(PAGE_COUNT - 1, 1);
+            s_rail_cur = rail_step(k_rail[PAGE_COUNT - 1], 1);
             return 1;
         case ENHANCE_EV_PAGE_DOWN:
         case ENHANCE_EV_END:
-            s_rail_cur = rail_step(0, -1);
+            s_rail_cur = rail_step(k_rail[0], -1);
             return 1;
         case ENHANCE_EV_OK:
         case ENHANCE_EV_RIGHT:
@@ -8847,7 +9187,7 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
         case ENHANCE_EV_PAGE_PREV:
         case ENHANCE_EV_PAGE_NEXT:
             /* A commit that stays in the rail. */
-            page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
+            page_to(rail_next(s_page, ev == ENHANCE_EV_PAGE_PREV ? -1 : 1));
             s_rail_cur = s_page;
             return 1;
         case ENHANCE_EV_LEFT:
@@ -8873,7 +9213,7 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             return 1;
         case ENHANCE_EV_PAGE_PREV:
         case ENHANCE_EV_PAGE_NEXT:
-            page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
+            page_to(rail_next(s_page, ev == ENHANCE_EV_PAGE_PREV ? -1 : 1));
             focus_to(MENU_FOCUS_CONTENT);
             return 1;
         case ENHANCE_EV_DOWN:
@@ -8922,7 +9262,7 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
     case ENHANCE_EV_PAGE_NEXT:
         /* The header's breadcrumb names where LB/RB went (D1); the page
          * comes back as it was left (page_to). */
-        page_to(ev == ENHANCE_EV_PAGE_PREV ? s_page - 1 : s_page + 1);
+        page_to(rail_next(s_page, ev == ENHANCE_EV_PAGE_PREV ? -1 : 1));
         break;
     case ENHANCE_EV_SIZE: size_toggle(); break;
     case ENHANCE_EV_SAVE: save(); break;
@@ -8968,6 +9308,8 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             clear_slot(&s_slot[r->ref]);
         if (r && r->type == R_JOYP)
             joy_clear_row(r->ref);
+        if (r && r->type == R_WHEEL)
+            wheel_clear_row(r->ref);
         if (r && r->type == R_STAGE) {
             const struct shader_edit_entry *e = shader_edit_entry(shader_edit_active());
             if (shader_edit_forced()) {
@@ -9052,6 +9394,9 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
             break;
         case R_JOYP:
             joy_row_event(r->ref, dir, ok, now_ms);
+            break;
+        case R_WHEEL:
+            wheel_row_event(r->ref, dir, ok, now_ms);
             break;
         case R_MODRESET:
             if (ok) {
@@ -12298,6 +12643,7 @@ void enhance_menu_reset_for_test(void)
     s_prelaunch = s_pl_saved = s_pl_started = 0;
     s_pl_size = -1;
     enhance_input_menu_hold(0);
+    xbox_FfbMute(XBOX_FFB_MUTE_MENU, 0);
     s_state = ST_CLOSED;
     s_page = 0;
     s_shaders_off = s_shaders_said = 0;

@@ -6,7 +6,9 @@
  * Layering as [input.pad]: a source (axisN, buttonN, hatN_dir) is decided
  * whole, its target and its _mode, _range, _dead_zone, _min and _invert,
  * by the highest file that names the source; player and as are single
- * keys, the highest file wins. Errors are [INPUT] config error lines and
+ * keys, the highest file wins, and so are the Wheel page's wheel_degrees,
+ * steer_mode and ffb* (wheel-page-ffb D3; axisN_centre is a setting of its
+ * source). Errors are [INPUT] config error lines and
  * leave the rest applied. Docs: docs/runtime/config.md, "Input: wheels
  * and joysticks".
  */
@@ -32,6 +34,15 @@ const struct xbox_joy_dev_cfg *enhance_joy_default_dev(const char *key);
 int enhance_joy_set_player(const char *key, int player);
 /* src bound as b (b->target NONE unbinds). */
 int enhance_joy_set_bind(const char *key, int src, const struct xbox_joy_bind *b);
+/* The Wheel page's device keys (wheel-page-ffb D3): degrees (90..2520, 0
+ * the table's; -1 leaves it) and steer_mode (XBOX_JOY_STEER_*; -1 leaves
+ * it); the force settings, each held to 0..100. */
+int enhance_joy_set_wheel(const char *key, int degrees, int steer_mode);
+int enhance_joy_set_ffb(const char *key, const struct xbox_ffb_cfg *f);
+/* overlay.ffb_scope: the in-game force scope (D11.3), saved with the
+ * tables. */
+int enhance_joy_ffb_scope(void);
+void enhance_joy_set_ffb_scope(int on);
 /* Unbind every source of key bound to target, or to one of its halves
  * when target is a stick axis. Returns how many. */
 int enhance_joy_clear_target(const char *key, int target);

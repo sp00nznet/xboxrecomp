@@ -247,6 +247,7 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
 #include "../input/xinput_xbox.h"
 #include "../input/keyboard.h"   /* xbox_FramebufferKeyDown */
 #include "../kernel/guest_time.h"   /* xbox_GuestTimeVirtual */
+#include "../input/joy.h"        /* xbox_InputNoteTitleStick: the phantom wheel */
 
 /* The millisecond clock of RECOMP_PAD_PRESS and of millisecond-timed
  * RECOMP_PAD_SCRIPT steps: the host's, or on the virtual clock
@@ -1165,6 +1166,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     } else if (xbox_InputGetState((DWORD)pad, &state) != 0) {
         out[2] = synth;
         pad_script_apply(pad, out, script_at(flip, polls));
+        xbox_InputNoteTitleStick((DWORD)pad, (int16_t)(out[12] | out[13] << 8));
         if (ses)
             padrec_press(pad, out, &pc);
         pad_record(pad, out, rec_poll() ? polls : flip);
@@ -1178,6 +1180,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     report_from_gamepad(g, out);
     out[2] |= synth;
     pad_script_apply(pad, out, script_at(flip, polls));
+    xbox_InputNoteTitleStick((DWORD)pad, (int16_t)(out[12] | out[13] << 8));
     if (ses)
         padrec_press(pad, out, &pc);
     pad_record(pad, out, rec_poll() ? polls : flip);
@@ -1212,6 +1215,7 @@ void usb_gamepad_game_press(int pad, struct XBOX_GAMEPAD *g)
     if (pad == 0)
         r[2] |= synthetic_buttons();
     pad_script_apply(pad, r, script_at(flip, s_polls));
+    xbox_InputNoteTitleStick((DWORD)pad, (int16_t)(r[12] | r[13] << 8));
     if (ses) {
         pc.game_tap = 1;
         padrec_press(pad, r, &pc);

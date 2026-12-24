@@ -62,6 +62,8 @@
 #include "host_pad.h"
 #include "input_backend.h"
 #include "joy.h"
+#include "ffb.h"
+#include "enhance_joy.h"
 #include "input_names.h"
 #include "keyboard.h"
 #include "mod.h"
@@ -584,7 +586,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_is_open());
     CHECK(enhance_menu_page() == 0);
     CHECK(!strcmp(enhance_menu_page_name(enhance_menu_page()), "Render"));
-    CHECK(enhance_menu_page_count() == 13);   /* Start: the launch page's */
+    CHECK(enhance_menu_page_count() == 14);   /* Start: the launch page's; Wheel */
 
     /* The title: no buttons, one packet number while the pad changes. A
      * trigger: the menu reads none, so the press does nothing there. */
@@ -3755,11 +3757,12 @@ static void test_pages(void)
      * launch page's switch (prelaunch-screen). The Start section shows only
      * while the launch page runs: not drawn here. Pack's Hits row names the
      * level-0 hits too. Debug gains tilt-steering's `tilt`
-     * channel, then input-wheel's `joy`. Controls is unchanged: with no
-     * joystick listed and none bound, its wheels group is not shown. */
+     * channel, then input-wheel's `joy`, then wheel-page-ffb's `ffb`.
+     * Controls is unchanged: with no joystick listed and none bound, its
+     * wheels group is not shown. */
     static const uint32_t k_sum[12] = {
         0xACCF3EE9u, 0x06666EC1u, 0xA370B5ABu, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0x0C2EEDB8u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
+        0xA245D296u, 0x6C8FE4B8u, 0xA294EDD0u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -10623,6 +10626,107 @@ static void test_joy_page(void)
     open_menu();
 }
 
+/* The Wheel page (wheel-page-ffb D4): shown while a wheel is listed, the
+ * lock and the centre written as the Controls page's keys are, the force
+ * rows once a force device is on the wheel's player, and the menu's
+ * mute. */
+static void test_wheel_page(void)
+{
+    struct xbox_joy_bind b;
+    struct xbox_ffb_rec *rec;
+    int h;
+
+    start_with(ARMED, k_mods);
+    f_njoy = 0;
+    open_menu();
+    CHECK(!enhance_menu_set_page("Wheel"));      /* no wheel: no page */
+    CHECK(xbox_FfbMutes() & XBOX_FFB_MUTE_MENU);
+    open_menu();                                 /* F10 closes */
+    CHECK(!(xbox_FfbMutes() & XBOX_FFB_MUTE_MENU));
+
+    memset(&f_jraw, 0, sizeof f_jraw);
+    f_jraw.naxes = 6;
+    f_jraw.nbuttons = 16;
+    f_jraw.nhats = 1;
+    f_jraw.axis[0] = 1200;
+    snprintf(f_jraw.key, sizeof f_jraw.key, "046d_c24f");
+    f_njoy = 1;
+    xbox_JoyBindDefaults(&b, XBOX_JOY_MODE_FULL);
+    b.target = XBOX_JOY_T_LEFT_X;
+    enhance_joy_set_bind("046d_c24f", 0, &b);
+    open_menu();
+    CHECK(enhance_menu_set_page("Wheel"));
+    CHECK(row_value("Device") && !strcmp(row_value("Device"), "Test wheel"));
+    CHECK(row_value("Wheel rotation") && !strncmp(row_value("Wheel rotation"), "900 deg", 7));
+    CHECK(row_value("Steering lock") && !strcmp(row_value("Steering lock"), "900 deg"));
+    CHECK(row_value("Forces") != NULL);          /* no force device yet */
+    CHECK(xbox_JoyListening());
+
+    CHECK(enhance_menu_select_row("Steering lock"));
+    tap(0x25);
+    CHECK(!strcmp(row_value("Steering lock"), "890 deg"));
+    {
+        const char *keys[64], *vals[64];
+        int n = enhance_menu_pending(keys, vals, 64), got = 0;
+        for (int i = 0; i < n; i++)
+            got |= !strcmp(keys[i], "input.joy.046d_c24f.axis0_range") && vals[i];
+        CHECK(got);                              /* the lock is the range, written */
+    }
+
+    CHECK(enhance_menu_select_row("Set centre"));
+    tap(0x0D);
+    CHECK(!strcmp(row_value("Set centre"), "1200"));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis0_centre", "1200"));
+
+    CHECK(enhance_menu_select_row("Wheel rotation"));
+    tap(0x25);
+    CHECK(!strncmp(row_value("Wheel rotation"), "810 deg", 7));
+    CHECK(joy_pending_has("input.joy.046d_c24f.wheel_degrees", "810"));
+
+    /* A force device on player 1: its rows. */
+    rec = xbox_FfbRecOpen(NULL, 0xFFu);
+    h = xbox_FfbOpen(&xbox_ffb_rec_ops, rec, 0, "046d_c24f", NULL, NULL);
+    CHECK(h >= 0);
+    tap(0x25);
+    tap(0x27);                                   /* a rebuild: back to 810 */
+    CHECK(row_value("Strength") && !strcmp(row_value("Strength"), "75%"));
+    CHECK(enhance_menu_select_row("Strength"));
+    tap(0x25);
+    CHECK(!strcmp(row_value("Strength"), "70%"));
+    CHECK(joy_pending_has("input.joy.046d_c24f.ffb_strength", "70"));
+    CHECK(enhance_menu_select_row("Test left"));
+    tap(0x0D);
+    CHECK(strstr(enhance_menu_status(), "Testing") != NULL);
+    /* No scope row until the scope draws (tasks 9.4, 9.6). */
+    CHECK(row_value("Force scope") == NULL && !enhance_menu_select_row("Force scope"));
+    /* Forces off: the switch alone, so it can be turned back on once the
+     * scan has detached the device (here the device stays). */
+    CHECK(enhance_menu_select_row("Force feedback"));    /* the row, not its header */
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Force feedback"));
+    enhance_menu_row(enhance_menu_selected(), NULL, 0, s_val, sizeof s_val, NULL);
+    CHECK(!strcmp(s_val, "Off"));
+    CHECK(row_value("Strength") == NULL && row_value("Test left") == NULL);
+    CHECK(joy_pending_has("input.joy.046d_c24f.ffb", "false"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Force feedback"));
+    enhance_menu_row(enhance_menu_selected(), NULL, 0, s_val, sizeof s_val, NULL);
+    CHECK(!strcmp(s_val, "On") && row_value("Strength") != NULL);
+    CHECK(enhance_menu_unsaved() >= 1);
+
+    tap(VK_F5);
+    CHECK(enhance_menu_unsaved() == 0);
+    {
+        const char *f = read_file("config/config.toml");
+        CHECK(f && strstr(f, "ffb_strength = 70") && strstr(f, "axis0_centre = 1200")
+              && !strstr(f, "ffb_scope"));
+    }
+    xbox_FfbClose(h, 1);
+    open_menu();
+    f_njoy = 0;
+    memset(&f_jraw, 0, sizeof f_jraw);
+}
+
 int main(int argc, char **argv)
 {
     s_pin = argc > 1 && !strcmp(argv[1], "--pin");
@@ -10731,6 +10835,7 @@ int main(int argc, char **argv)
     test_start_toggle();
     test_mods_list_ctl();
     test_joy_page();
+    test_wheel_page();
     test_label_room();
     test_first_row_pointer();
     test_track_still();

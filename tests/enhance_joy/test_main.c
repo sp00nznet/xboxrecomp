@@ -52,6 +52,11 @@ long long enhance_cfg_int(const char *key, long long def)
 
 static xbox_input_joy_fn s_hook;
 void xbox_InputSetJoyHook(xbox_input_joy_fn fn) { s_hook = fn; }
+uint64_t xbox_InputNowMs(void) { return 0; }
+int xbox_InputPortNeutral(DWORD port) { (void)port; return 0; }
+/* ffb_host.c's ties to the input core (the phantom; no RECOMP_FFB_FAKE here). */
+void xbox_InputSetFfbRumbleHook(xbox_input_ffb_rumble_fn fn) { (void)fn; }
+int16_t xbox_InputTitleStickX(DWORD port) { (void)port; return 0; }
 
 static char s_log[16384];
 
@@ -301,11 +306,118 @@ static void test_menu(void)
           "bad player or key");
 }
 
+/* ── the Wheel page's keys (wheel-page-ffb D3) ──────────────────────── */
+
+static void test_wheel_keys(void)
+{
+    const struct xbox_joy_dev_cfg *d;
+    struct xbox_ffb_cfg f;
+
+    start_with(
+        "[input.joy.046d_c29a]\n"
+        "ffb_strength = 50\n",
+        "[input]\n"
+        "ffb = false\n"
+        "steer_lock = 360\n"
+        "[input.joy.046d_c29a]\n"
+        "axis0 = \"left_x\"\n"
+        "axis0_centre = 1200\n"
+        "wheel_degrees = 540\n"
+        "steer_mode = \"pad\"\n"
+        "ffb_strength = 90\n"
+        "ffb_centring = 120\n"
+        "ffb_spring = 10\n"
+        "ffb_damper = -5\n"
+        "ffb_rumble = 40\n"
+        "ffb_invert = true\n"
+        "ffb = 1\n"
+        "[input.joy.046d_c294]\n"
+        "wheel_degrees = 50\n"
+        "steer_mode = \"wheel\"\n"
+        "axis0 = \"left_x\"\n"
+        "axis0_centre = 99999\n"
+        "button0 = \"a\"\n"
+        "button0_centre = 3\n",
+        "[input.joy.046d_c29a]\n"
+        "ffb_rumble = 20\n"
+        "ffb_damper = 70\n");
+    d = dev("046d_c29a");
+    CHECK(d != NULL, "published");
+    if (!d)
+        return;
+    CHECK(d->wheel_degrees == 540 && d->steer_mode == XBOX_JOY_STEER_PAD, "degrees and mode");
+    CHECK(d->src[0].centre == 1200, "axis0_centre");
+    CHECK(d->ffb.strength == 50, "the title file's strength wins: %d", d->ffb.strength);
+    CHECK(d->ffb.centring == 100 && logged("ffb_centring=120 held to 100"), "clamped:\n%s", s_log);
+    CHECK(d->ffb.damper == 0 && logged("ffb_damper=-5 held to 0"), "clamped low");
+    CHECK(d->ffb.spring == 10 && d->ffb.rumble == 40 && d->ffb.invert, "the user's");
+    CHECK(d->ffb.on && logged("ffb should be true or false"), "a bad bool keeps the default");
+    CHECK(!xbox_JoyConfig()->ffb, "input.ffb = false");
+    CHECK(xbox_JoyConfig()->steer_lock == 360, "input.steer_lock");
+    /* Unset range: the published copy takes the game's lock. */
+    CHECK(NEAR(d->src[0].range, 360.0f / 540.0f), "steer_lock / degrees: %f",
+          (double)d->src[0].range);
+    CHECK(!enhance_joy_config()->dev[0].src[0].range_set
+          && NEAR(xbox_JoyLockDeg(enhance_joy_config(), xbox_JoyConfigFindConst(
+                      enhance_joy_config(), "046d_c29a")), 360.0f),
+          "the menu's config keeps it unset and reads the same lock");
+    d = dev("046d_c294");
+    CHECK(d && d->wheel_degrees == 90 && logged("wheel_degrees=50 held to 90"),
+          "degrees clamp");
+    CHECK(d && d->steer_mode == XBOX_JOY_STEER_AUTO && logged("steer_mode should be"),
+          "a bad steer_mode");
+    CHECK(d && d->src[0].centre == 32767 && logged("axis0_centre=99999 held to 32767"),
+          "centre clamp");
+    CHECK(logged("button0_centre: only an axis has centre"), "a centre on a button");
+
+    /* The menu's edits and Save. */
+    CHECK(!enhance_joy_dirty(NULL), "clean");
+    CHECK(enhance_joy_set_wheel("046d_c29a", 900, XBOX_JOY_STEER_DIRECT), "set wheel");
+    f = dev("046d_c29a")->ffb;
+    f.strength = 150;
+    f.rumble = 20;
+    CHECK(enhance_joy_set_ffb("046d_c29a", &f), "set ffb");
+    CHECK(dev("046d_c29a")->ffb.strength == 100, "held to 100");
+    enhance_joy_set_ffb_scope(1);
+    CHECK(enhance_joy_dirty("046d_c29a") && enhance_joy_dirty(NULL) == 2, "dirty: %d",
+          enhance_joy_dirty(NULL));
+    collect();
+    CHECK(!strcmp(pv("input.joy.046d_c29a.wheel_degrees"), "900")
+          && !strcmp(pv("input.joy.046d_c29a.steer_mode"), "\"direct\"")
+          && !strcmp(pv("input.joy.046d_c29a.ffb_strength"), "100"),
+          "written: %s %s %s", pv("input.joy.046d_c29a.wheel_degrees"),
+          pv("input.joy.046d_c29a.steer_mode"), pv("input.joy.046d_c29a.ffb_strength"));
+    CHECK(!strcmp(pv("input.joy.046d_c29a.ffb_rumble"), "(delete)"),
+          "back at the defaults file's value: the user's line goes: %s",
+          pv("input.joy.046d_c29a.ffb_rumble"));
+    CHECK(!strcmp(pv("input.joy.046d_c29a.ffb_invert"), "true")
+          && !strcmp(pv("input.joy.046d_c29a.axis0_centre"), "1200"),
+          "the rest as they are");
+    CHECK(!strcmp(pv("overlay.ffb_scope"), "true"), "the scope");
+    enhance_joy_saved();
+    CHECK(!enhance_joy_dirty(NULL), "saved");
+    /* A steering range the player sets is theirs, even at 1. */
+    {
+        struct xbox_joy_bind b = enhance_joy_config()->dev[0].src[0];
+        b.range = 1.0f;
+        b.range_set = 1;                /* the Wheel page's Steering lock row */
+        enhance_joy_set_bind("046d_c29a", 0, &b);
+        CHECK(NEAR(dev("046d_c29a")->src[0].range, 1.0f), "the set range is in force");
+        collect();
+        CHECK(!strcmp(pv("input.joy.046d_c29a.axis0_range"), "1.0"), "written at 1: %s",
+              pv("input.joy.046d_c29a.axis0_range"));
+    }
+    enhance_joy_revert();
+    CHECK(!enhance_joy_dirty(NULL) && NEAR(dev("046d_c29a")->src[0].range, 360.0f / 900.0f),
+          "reverted");
+}
+
 int main(void)
 {
     test_layers();
     test_errors();
     test_menu();
+    test_wheel_keys();
     for (int i = 0; i < 3; i++)
         if (s_files[i])
             recomp_cfg_free(s_files[i]);

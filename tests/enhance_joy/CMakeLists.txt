@@ -13,12 +13,16 @@ add_executable(enhance_joy_test
     ${XR_SRC}/enhance/enhance_joy.c
     ${XR_SRC}/enhance/recomp_cfg.c
     ${XR_SRC}/input/joy.c
+    ${XR_SRC}/input/ffb.c
+    ${XR_SRC}/input/ffb_rec.c
+    ${XR_SRC}/input/ffb_host.c
     ${XR_SRC}/input/input_map.c)
 target_include_directories(enhance_joy_test PRIVATE ${XR_SRC}/enhance ${XR_SRC}/input
     ${XR_SRC}/platform ${XR_SRC})
 target_link_libraries(enhance_joy_test PRIVATE platform)
 if(NOT WIN32)
-    target_link_libraries(enhance_joy_test PRIVATE m)
+    find_package(Threads REQUIRED)
+    target_link_libraries(enhance_joy_test PRIVATE m Threads::Threads)
 endif()
 enable_testing()
 add_test(NAME enhance_joy COMMAND enhance_joy_test

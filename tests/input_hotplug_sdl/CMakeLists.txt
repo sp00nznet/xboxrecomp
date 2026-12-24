@@ -16,6 +16,12 @@ add_executable(input_hotplug_sdl_test
     test_main.c
     ${INPUT_SRC}/xinput_device.c
     ${INPUT_SRC}/joy.c
+    ${INPUT_SRC}/ffb.c
+    ${INPUT_SRC}/ffb_rec.c
+    ${INPUT_SRC}/ffb_host.c
+    ${INPUT_SRC}/ffb_sdl.c
+    ${INPUT_SRC}/joy_vwheel.c
+    ${INPUT_SRC}/joy_virtual_sdl.c
     ${INPUT_SRC}/input_core.c
     ${INPUT_SRC}/pad_map.c
     ${INPUT_SRC}/keyboard.c

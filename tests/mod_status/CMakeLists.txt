@@ -73,6 +73,9 @@ add_executable(mod_status_test
     ${XR_SRC}/input/tilt.c
     # The Controls page's wheels and joysticks (input-wheel).
     ${XR_SRC}/input/joy.c
+    ${XR_SRC}/input/ffb.c
+    ${XR_SRC}/input/ffb_rec.c
+    ${XR_SRC}/input/ffb_host.c
     ${XR_SRC}/enhance/enhance_padrec.c
     # The touch controls' keys, model and layer (the Controls page rows).
     ${XR_SRC}/enhance/enhance_touch.c

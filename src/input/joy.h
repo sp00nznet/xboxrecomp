@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "xinput_xbox.h"
+#include "ffb.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -129,10 +130,14 @@ struct xbox_joy_bind {
     uint8_t target;                     /* XBOX_JOY_T_* */
     uint8_t mode;                       /* XBOX_JOY_MODE_* (axes only) */
     uint8_t invert;
-    uint8_t pad_;
+    uint8_t range_set;                  /* a file or the menu set range: input.steer_lock
+                                           stands in for an unset one (wheel-page-ffb D2) */
     float   range;                      /* travel for full output, dead + 0.05 .. 1 */
     float   dead_zone;                  /* 0 .. 0.5 */
     float   min;                        /* output just past the dead zone, 0 .. 0.5 */
+    int16_t centre;                     /* the raw reading that is straight ahead (full
+                                           mode; wheel-page-ffb D3) */
+    int16_t pad_;
 };
 
 #define XBOX_JOY_DEAD_MAX      0.5f
@@ -153,9 +158,12 @@ float xbox_JoyClampDead(double v, int *clamped);
 float xbox_JoyClampRange(double v, float dead, int *clamped);
 float xbox_JoyClampMin(double v, int *clamped);
 
-/* An axis reading through b: invert, the mode, the dead zone (at least
- * XBOX_JOY_MIN_DEAD when min > 0), the range and the minimum. -1..1 for full (sign kept), 0..1 otherwise. *in, when
- * not NULL, receives the unit input before the shaping (the menu's Now). */
+/* An axis reading through b: the centre (full mode: each side's travel
+ * scaled to its own end, so full lock still reads +-1 after a shift; at
+ * centre 0 the phase-1 maths bit for bit), invert, the mode, the dead zone
+ * (at least XBOX_JOY_MIN_DEAD when min > 0), the range and the minimum.
+ * -1..1 for full (sign kept), 0..1 otherwise. *in, when not NULL, receives
+ * the unit input before the shaping (the menu's Now). */
 float xbox_JoyAxisOut(int16_t v, const struct xbox_joy_bind *b, float *in);
 /* out (-1..1) written to target on g, the larger magnitude winning against
  * what g holds there (a target may have several sources): a stick axis
@@ -171,16 +179,32 @@ void xbox_JoyMerge(XBOX_GAMEPAD *dst, const XBOX_GAMEPAD *src);
 
 /* ── the config ([input.joy.<key>], enhance_joy.c) ───────────────────── */
 
+/* steer_mode (wheel-page-ffb D5): auto is direct when a game mod offers
+ * direct steering, pad otherwise. */
+enum { XBOX_JOY_STEER_AUTO, XBOX_JOY_STEER_PAD, XBOX_JOY_STEER_DIRECT, XBOX_JOY_STEER_COUNT };
+const char *xbox_JoySteerModeName(int mode);
+int xbox_JoySteerModeFromName(const char *name);
+
+/* wheel_degrees' bounds (D2, D3). */
+#define XBOX_JOY_DEG_MIN   90
+#define XBOX_JOY_DEG_MAX   2520
+#define XBOX_JOY_LOCK_MIN  40
+
 struct xbox_joy_dev_cfg {
     char key[XBOX_JOY_KEY_LEN];
     int  player;                        /* 1..4: slot player - 1 */
     int  as_joystick;                   /* a gamepad SDL maps, moved here (D1) */
+    int  wheel_degrees;                 /* lock to lock; 0: the table's (D2) */
+    int  steer_mode;                    /* XBOX_JOY_STEER_* */
+    struct xbox_ffb_cfg ffb;            /* force feedback (D3) */
     struct xbox_joy_bind src[XBOX_JOY_SRC_COUNT];
 };
 
 struct xbox_joy_config {
     int enabled;                        /* input.joysticks: the kill switch */
     int threshold;                      /* input.pad_threshold, percent */
+    int ffb;                            /* input.ffb: the forces' kill switch */
+    int steer_lock;                     /* input.steer_lock, degrees; 0 none */
     int ndev;
     struct xbox_joy_dev_cfg dev[XBOX_JOY_CFG_MAX];
 };
@@ -207,6 +231,11 @@ void xbox_JoyMapDevice(const struct xbox_joy_dev_cfg *d, const struct xbox_joy_r
 void xbox_JoySetConfig(const struct xbox_joy_config *c);
 /* NULL before the first set: off, nothing wanted. */
 const struct xbox_joy_config *xbox_JoyConfig(void);
+/* The virtual wheel's bindings (RECOMP_DEBUG=joy_virtual, D11.1): kept
+ * here and merged into each published config that does not name its key,
+ * never in the settings files. NULL removes it. Republishes the last
+ * config. */
+void xbox_JoySetVirtual(const struct xbox_joy_dev_cfg *d);
 /* input.joysticks (on before the first set, so a backend that lists before
  * the config is read lists; it opens nothing until a binding says so). */
 int xbox_JoyEnabled(void);
@@ -247,12 +276,122 @@ DWORD xbox_JoyFeed(DWORD port, XBOX_GAMEPAD *g, int *fed, xbox_joy_read_fn rd);
 /* Back to the start: no config, not listening, no counts (tests). */
 void xbox_JoyReset(void);
 
+/* ── wheels (openspec change wheel-page-ffb) ─────────────────────── */
+
+/* The rotation a wheel's axis covers end to end when the config does not
+ * say: the Linux hid-lg4ff table (900 for Logitech's wheels, 270 for the
+ * Driving Force / GT Force and a DFGT in compatibility mode), else 900. */
+int xbox_JoyWheelDegreesDefault(uint16_t vid, uint16_t pid);
+/* The vendor and product of a "vvvv_pppp" key; 0 for a guid_ key. */
+int xbox_JoyKeyVidPid(const char *key, uint16_t *vid, uint16_t *pid);
+/* d's rotation in force: wheel_degrees, else the table's for its key. */
+int xbox_JoyDevDegrees(const struct xbox_joy_dev_cfg *d);
+/* The steering axis (D1): the first axis bound in full mode to left_x,
+ * else to right_x; -1 when none. */
+int xbox_JoySteerAxis(const struct xbox_joy_dev_cfg *d);
+/* The first axis bound in pedal (or upper/lower) mode to target
+ * (XBOX_JOY_T_CONTROL + INPUT_RIGHT_TRIGGER ...); -1 when none. */
+int xbox_JoyPedalAxis(const struct xbox_joy_dev_cfg *d, int target);
+/* A device qualifies as a wheel (D1): SDL types it a wheel, or d binds a
+ * steering axis on a device SDL could not type. A flight stick, throttle,
+ * arcade stick or gamepad with an axis on Left X stays a joystick: no
+ * Wheel page and no forces. Either may be NULL (no info: d decides). */
+int xbox_JoyQualifies(const struct xbox_joy_info *info, const struct xbox_joy_dev_cfg *d);
+/* A qualifying device whose forces are on: input.ffb (c) and its own ffb
+ * (d) both, each true when absent. input.ffb = false or ffb = false opens
+ * no force device for it (D3, D7). */
+int xbox_JoyFfbWanted(const struct xbox_joy_config *c, const struct xbox_joy_info *info,
+                      const struct xbox_joy_dev_cfg *d);
+/* The range src's bind has in force: its own when set, else for the
+ * steering axis input.steer_lock / degrees (clamped as range is). */
+float xbox_JoyRangeInForce(const struct xbox_joy_config *c, const struct xbox_joy_dev_cfg *d,
+                           int src);
+/* The steering lock in degrees, lock to lock: range in force * degrees. */
+float xbox_JoyLockDeg(const struct xbox_joy_config *c, const struct xbox_joy_dev_cfg *d);
+/* Range for a lock in degrees (the Wheel page's row), clamped. */
+float xbox_JoyRangeForLock(float lock_deg, int degrees, float dead);
+/* A raw steering reading as the angle from the centre in degrees (right
+ * +, invert applied) and as steer, -1..1 over half the lock after the
+ * dead zone (D2). Either output may be NULL. */
+void xbox_JoyWheelAngle(const struct xbox_joy_config *c, const struct xbox_joy_dev_cfg *d,
+                        int16_t raw, float *angle_deg, float *steer);
+/* The way back, for a firmware spring (wheel-page-ffb D6): steer (-1..1
+ * after the dead zone, over half the lock) as the raw axis' fraction
+ * (raw / 32767, the bind's centre and invert undone), and *gain, the
+ * steer units per axis fraction, which turns a stiffness per steer unit
+ * into one per axis fraction. With no steering axis, steer and 1. */
+void xbox_JoySteerToAxis(const struct xbox_joy_config *c, const struct xbox_joy_dev_cfg *d,
+                         float steer, float *axis, float *gain);
+
+/* The per-player wheel snapshot (D9's wheel_read), published by
+ * xbox_JoyFeed at each probe of a port a wheel feeds. steer is 0 while
+ * the title's port reads neutral (xbox_InputPortNeutral). */
+struct xbox_joy_wheel {
+    int      present;
+    int      steer_mode;                /* XBOX_JOY_STEER_* of the device */
+    float    angle_deg, steer, lock_deg, wheel_deg, rate_dps;
+    uint32_t seq;
+    char     key[XBOX_JOY_KEY_LEN];
+};
+/* player 0..3: 0 with *out filled (present 0 when no wheel), -1 out of
+ * range. Any thread (a sequence lock). */
+int xbox_JoyWheelRead(uint32_t player, struct xbox_joy_wheel *out);
+/* Publishes a snapshot for player from another source (the phantom force
+ * device, D11.2). present 0 clears it. Writers may race (the phantom and
+ * a bound wheel on player 1): each takes the sequence lock. */
+void xbox_JoyWheelPublish(uint32_t player, const struct xbox_joy_wheel *w);
+
+/* ── pedal calibration (D4.1) ────────────────────────────────────────── */
+
+#define XBOX_JOY_PCAL_MS       8000
+#define XBOX_JOY_PCAL_REST_MS  100
+#define XBOX_JOY_PCAL_PEDALS   2
+struct xbox_joy_pcal {
+    uint64_t t0;
+    int      n;                         /* pedals followed */
+    int      axis[XBOX_JOY_PCAL_PEDALS];
+    int      sum[XBOX_JOY_PCAL_PEDALS], cnt[XBOX_JOY_PCAL_PEDALS];
+    float    rest[XBOX_JOY_PCAL_PEDALS];      /* the median-ish rest, unit travel */
+    float    noise[XBOX_JOY_PCAL_PEDALS];     /* the spread at rest */
+    float    lo[XBOX_JOY_PCAL_PEDALS], hi[XBOX_JOY_PCAL_PEDALS];
+    float    furthest[XBOX_JOY_PCAL_PEDALS];  /* the furthest travel from the rest */
+    int      rested;
+};
+struct xbox_joy_pcal_out {
+    int   axis;
+    int   ok;                           /* pressed past a quarter: the keys are set */
+    float dead_zone, range;
+};
+/* Follows axes[0..n-1] (raw indexes; n up to XBOX_JOY_PCAL_PEDALS) with
+ * their binds' modes. */
+void xbox_JoyPedalCalStart(struct xbox_joy_pcal *p, const int *axes, int n, uint64_t now);
+/* One frame through the axes' binds (their invert and mode give the unit
+ * travel). 1 once XBOX_JOY_PCAL_MS has passed, else 0. */
+int xbox_JoyPedalCalStep(struct xbox_joy_pcal *p, const struct xbox_joy_dev_cfg *d,
+                         const struct xbox_joy_raw *raw, uint64_t now);
+/* The result per pedal (n of them). */
+int xbox_JoyPedalCalEnd(const struct xbox_joy_pcal *p, struct xbox_joy_pcal_out *out);
+
 /* input_core.c's side (implemented there). */
 typedef DWORD (*xbox_input_joy_fn)(DWORD port, XBOX_GAMEPAD *g, int *fed, xbox_joy_read_fn rd);
 void xbox_InputSetJoyHook(xbox_input_joy_fn fn);
 /* A joystick came or went: every slot's cached connection is asked again
  * at the next read (as xbox_InputTouchChanged does for slot 0). */
 void xbox_InputJoyChanged(void);
+/* Whether port reads a neutral pad (the menu, a mod's capture or a
+ * playback holds port 0): the wheel snapshot's steer is 0 then
+ * (wheel-page-ffb D5). The poll clock is host_pad.h's xbox_InputNowMs. */
+uint64_t xbox_InputNowMs(void);
+int xbox_InputPortNeutral(DWORD port);
+/* Force feedback's share of xbox_InputSetState (ffb.h's
+ * xbox_FfbPadRumble): nonzero when a force device took port's levels.
+ * Installed while a wheel has a force output; NULL removes it. */
+typedef int (*xbox_input_ffb_rumble_fn)(uint32_t port, uint16_t low, uint16_t high);
+void xbox_InputSetFfbRumbleHook(xbox_input_ffb_rumble_fn fn);
+/* The left stick X the title last read on port, pad scripts applied
+ * (usb_gamepad.c notes it): what the phantom wheel follows (D11.2). */
+void xbox_InputNoteTitleStick(DWORD port, int16_t lx);
+int16_t xbox_InputTitleStickX(DWORD port);
 /* The backend's list and its try-lock read, for the menu (0 and
  * ERROR_DEVICE_NOT_CONNECTED on a backend without joysticks). */
 int xbox_InputJoyList(struct xbox_joy_info *out, int max);

@@ -67,6 +67,11 @@ static xbox_input_tilt_fn g_tilt;
 /* Wheels and joysticks (joy.h), merged onto a slot's mapped pad; atomic,
  * NULL while no device has a binding, which is all a stock probe pays. */
 static xbox_input_joy_fn g_joy;
+/* Force feedback's pad rumble (ffb.h, xbox_FfbPadRumble); atomic, NULL
+ * until the first wheel's force output attaches, which is all a stock
+ * SetState pays. Once set it stays until exit, answering 0 for a port
+ * with no wheel. */
+static xbox_input_ffb_rumble_fn g_ffb_rumble;
 /* probe hands the touch source's answer to tilt as its source. */
 _Static_assert(XBOX_TOUCH_SRC_LIVE == XBOX_TILT_SRC_TOUCH
                    && XBOX_TOUCH_SRC_LEFT == XBOX_TILT_SRC_TOUCH_LEFT
@@ -180,9 +185,31 @@ void xbox_InputSetJoyHook(xbox_input_joy_fn fn)
     __atomic_store_n(&g_joy, fn, __ATOMIC_RELEASE);
 }
 
+void xbox_InputSetFfbRumbleHook(xbox_input_ffb_rumble_fn fn)
+{
+    __atomic_store_n(&g_ffb_rumble, fn, __ATOMIC_RELEASE);
+}
+
 /* A joystick came or went (the backend's rescan): every slot is asked
  * again at its next read, so a wheel plugged into an empty slot connects
  * at once instead of after the probe backoff. */
+/* The left stick X the title last read per port, after pad scripts
+ * (usb_gamepad.c notes it): the phantom wheel follows it (wheel-page-ffb
+ * D11.2), where xbox_InputLastState sees no scripted stick. */
+static int32_t g_title_lx[XBOX_MAX_CONTROLLERS];
+
+void xbox_InputNoteTitleStick(DWORD port, int16_t lx)
+{
+    if (port < XBOX_MAX_CONTROLLERS)
+        __atomic_store_n(&g_title_lx[port], lx, __ATOMIC_RELAXED);
+}
+
+int16_t xbox_InputTitleStickX(DWORD port)
+{
+    return port < XBOX_MAX_CONTROLLERS
+               ? (int16_t)__atomic_load_n(&g_title_lx[port], __ATOMIC_RELAXED) : 0;
+}
+
 void xbox_InputJoyChanged(void)
 {
     for (int p = 0; p < XBOX_MAX_CONTROLLERS; p++)
@@ -520,8 +547,13 @@ DWORD xbox_InputLastState(DWORD dwPort, XBOX_INPUT_STATE *pState)
  * would read as still held: the number moves by one more each time the
  * neutral pad starts or ends, and stays moved. The title's poll thread
  * only. */
-static int g_neutral;
+static int g_neutral;                   /* atomic: xbox_InputPortNeutral reads it */
 static DWORD g_neutral_bump;
+
+int xbox_InputPortNeutral(DWORD port)
+{
+    return port == 0 && __atomic_load_n(&g_neutral, __ATOMIC_ACQUIRE);
+}
 
 static DWORD finish0(DWORD rc, XBOX_INPUT_STATE *st)
 {
@@ -537,7 +569,7 @@ static DWORD finish0(DWORD rc, XBOX_INPUT_STATE *st)
     if (rc != ERROR_SUCCESS)
         return rc;
     if (held != g_neutral) {
-        g_neutral = held;
+        __atomic_store_n(&g_neutral, held, __ATOMIC_RELEASE);
         g_neutral_bump++;
     }
     if (held)
@@ -554,6 +586,12 @@ void xbox_InputKeepLastState(DWORD dwPort, DWORD rc, const XBOX_INPUT_STATE *pSt
 }
 #else
 #define KEEP(port, rc, st) (rc)
+
+int xbox_InputPortNeutral(DWORD port)
+{
+    (void)port;
+    return 0;
+}
 
 void xbox_InputKeepLastState(DWORD dwPort, DWORD rc, const XBOX_INPUT_STATE *pState)
 {
@@ -629,13 +667,23 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
 {
     DWORD rc;
+    xbox_input_ffb_rumble_fn ffb;
+    int took = 0;
 
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
         return ERROR_DEVICE_NOT_CONNECTED;
     xbox_InputInit();
+    /* A wheel's force output plays the title's rumble too (wheel-page-ffb
+     * D10), beside any pad on the port. */
+    if ((ffb = __atomic_load_n(&g_ffb_rumble, __ATOMIC_ACQUIRE)))
+        took = ffb(dwPort, pVibration->wLeftMotorSpeed, pVibration->wRightMotorSpeed);
     if (!g_connected[dwPort])
-        return ERROR_DEVICE_NOT_CONNECTED;
+        return took ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
     rc = g_be->set_state(dwPort, pVibration);
+    /* A slot a wheel alone feeds has no pad to answer: the force device
+     * took the levels, as a connected port must. */
+    if (rc != ERROR_SUCCESS && took)
+        rc = ERROR_SUCCESS;
     if (rc == ERROR_SUCCESS)
         g_rumbling[dwPort] = pVibration->wLeftMotorSpeed
                           || pVibration->wRightMotorSpeed;

@@ -191,6 +191,7 @@ const xbox_input_backend xbox_input_host_backend = {
 #include <SDL3/SDL.h>
 #include <errno.h>
 #include "platform/sdl_env.h"
+#include "ffb_sdl.h"           /* a wheel's force output (wheel-page-ffb) */
 #include <pthread.h>
 #include <stdio.h>
 #include <time.h>
@@ -369,6 +370,10 @@ struct sdl_joy {
     SDL_JoystickID id;          /* 0: the entry is free */
     SDL_Joystick  *js;          /* open, or NULL: listed only */
     struct xbox_joy_info info;
+    int            ffb;         /* its force output's handle, -1 none (ffb_sdl.c) */
+    int            ffb_player;  /* the player it was attached for */
+    int            ffb_failed;  /* wanted but has no force output: not retried
+                                   until its player changes or it reopens */
 };
 static struct sdl_joy   g_joy[XBOX_JOY_MAX];
 static unsigned         g_joy_gen;      /* xbox_JoyGeneration at the last scan */
@@ -425,6 +430,17 @@ static void joy_publish(void)
     pthread_mutex_unlock(&g_joy_pub_lock);
 }
 
+/* g_slot_lock held, on the pumping thread: a wheel's force output
+ * (wheel-page-ffb D8), for the player its table names now. */
+static void joy_ffb_attach(struct sdl_joy *e)
+{
+    const struct xbox_joy_dev_cfg *d = xbox_JoyConfigFindConst(xbox_JoyConfig(), e->info.key);
+
+    e->ffb_player = d ? d->player : 1;
+    e->ffb = xbox_FfbSdlAttach(e->js, &e->info);
+    e->ffb_failed = e->ffb < 0 && xbox_JoyFfbWanted(xbox_JoyConfig(), &e->info, d);
+}
+
 /* g_slot_lock held, on the pumping thread. */
 static void joy_open(struct sdl_joy *e)
 {
@@ -439,6 +455,7 @@ static void joy_open(struct sdl_joy *e)
         return;
     }
     e->js = js;
+    e->ffb = -1;
     na = SDL_GetNumJoystickAxes(js);
     nb = SDL_GetNumJoystickButtons(js);
     nh = SDL_GetNumJoystickHats(js);
@@ -468,11 +485,19 @@ static void joy_open(struct sdl_joy *e)
             fprintf(stderr, "[INPUT] joystick %s: axis%d rests at %d in full mode: a pedal?"
                     " (axis%d_mode = \"pedal\")\n", e->info.key, a, e->info.rest[a], a);
     fflush(stderr);
+    joy_ffb_attach(e);
 }
 
 /* g_slot_lock held; any thread, as closing goes by pointer. */
 static void joy_close(struct sdl_joy *e)
 {
+    /* The haptic before its joystick, and the force thread out of both.
+     * A wheel still plugged in (closed as the Wheel page's listen ends,
+     * unbound, or the joysticks turned off) gets its own centring back. */
+    if (e->ffb >= 0)
+        xbox_FfbSdlDetach(e->ffb, e->info.dev, SDL_JoystickConnected(e->js));
+    e->ffb = -1;
+    e->ffb_failed = 0;
     SDL_CloseJoystick(e->js);
     e->js = NULL;
     e->info.open = 0;
@@ -517,6 +542,24 @@ static void joy_rescan(void)
         } else if (!e->js && want) {
             joy_open(e);
             changed |= e->js != NULL;
+        } else if (e->js) {
+            /* A new player, a steering axis newly bound, or forces turned
+             * on or off: the force output follows the table. Off detaches
+             * with the wheel's own centring given back (D7). */
+            const struct xbox_joy_config *c = xbox_JoyConfig();
+            const struct xbox_joy_dev_cfg *d = xbox_JoyConfigFindConst(c, e->info.key);
+            int player = d ? d->player : 1, wanted = xbox_JoyFfbWanted(c, &e->info, d);
+            if (e->ffb >= 0 && (!wanted || player != e->ffb_player)) {
+                xbox_FfbSdlDetach(e->ffb, e->info.dev, 1);
+                e->ffb = -1;
+                e->ffb_failed = 0;
+            }
+            if (player != e->ffb_player)
+                e->ffb_failed = 0;
+            /* A device with no force output is tried once, not at every
+             * scan (each try opens its haptic and logs why it failed). */
+            if (e->ffb < 0 && wanted && !e->ffb_failed)
+                joy_ffb_attach(e);
         }
     }
     for (int i = 0; i < n; i++) {
@@ -616,6 +659,12 @@ static void start_sdl(void)
     if (!SDL_WasInit(SDL_INIT_GAMEPAD))
         SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     SDL_AddEventWatch(device_watch, NULL);
+    /* Forces mute while the window is out of focus or the app is in the
+     * background (wheel-page-ffb D7), and the virtual wheel attaches
+     * before the first scan lists it (D11.1; RECOMP_DEBUG=joy_virtual). */
+    xbox_FfbSdlStart();
+    if (xbox_JoyEnabled())
+        xbox_JoyVirtualStart();
     g_ready = 1;
     g_last_scan = sdl_now_ms();
     __atomic_store_n(&g_rescan, 0, __ATOMIC_RELEASE);

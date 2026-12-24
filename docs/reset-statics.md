@@ -50,6 +50,73 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 
 ## Kernel (src/kernel, outside nv2a_*)
 
+### src/input/ffb.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/ffb.c | - | g_in | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_in_lock | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_dev | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_dev_lock | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_pcaps | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_pmute | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_pheld | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_scope | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | - | g_clock | file_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+| src/input/ffb.c | xbox_FfbTick | in | local_static | keep | - | force feedback model, host side; the wheel keeps its state across a guest reset |
+
+### src/input/ffb_host.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/ffb_host.c | - | g_run | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_thread_up | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_tick_hook | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_thread | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_in_hook | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_fake_read | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_fake_on | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_fake_phantom | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_fake_path | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_fake_caps | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_recs | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_started | once | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_handle_rec | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_ph_angle | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_ph_t | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | - | g_ph_seq | file_static | keep | - | force thread and recording devices, host side |
+| src/input/ffb_host.c | xbox_FfbHostStart | exit_done | local_static | keep | - | force thread and recording devices, host side |
+
+### src/input/ffb_rec.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/ffb_rec.c | - | g_file | file_static | keep | - | the recording device's shared CSV, host side |
+| src/input/ffb_rec.c | - | g_refs | file_static | keep | - | the recording device's shared CSV, host side |
+| src/input/ffb_rec.c | - | g_bytes | file_static | keep | - | the recording device's shared CSV, host side |
+| src/input/ffb_rec.c | - | g_capped | file_static | keep | - | the recording device's shared CSV, host side |
+| src/input/ffb_rec.c | - | g_flushed_t | file_static | keep | - | the recording device's shared CSV, host side |
+| src/input/ffb_rec.c | - | g_path | file_static | keep | - | the recording device's shared CSV, host side |
+| src/input/ffb_rec.c | - | g_last_closed | file_static | keep | - | the recording device's shared CSV, host side |
+
+### src/input/ffb_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/ffb_sdl.c | - | g_pos | file_static | keep | - | SDL haptic attach state, host side |
+| src/input/ffb_sdl.c | xbox_FfbSdlStart | done | local_static | keep | - | SDL haptic attach state, host side |
+
+### src/input/joy_virtual_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/joy_virtual_sdl.c | - | g_vw | file_static | keep | - | virtual wheel (RECOMP_DEBUG=joy_virtual), host side |
+| src/input/joy_virtual_sdl.c | - | g_id | file_static | keep | - | virtual wheel (RECOMP_DEBUG=joy_virtual), host side |
+| src/input/joy_virtual_sdl.c | - | g_js | file_static | keep | - | virtual wheel (RECOMP_DEBUG=joy_virtual), host side |
+| src/input/joy_virtual_sdl.c | - | g_key | file_static | keep | - | virtual wheel (RECOMP_DEBUG=joy_virtual), host side |
+| src/input/joy_virtual_sdl.c | - | g_ticks | file_static | keep | - | virtual wheel (RECOMP_DEBUG=joy_virtual), host side |
+| src/input/joy_virtual_sdl.c | - | g_t0 | file_static | keep | - | virtual wheel (RECOMP_DEBUG=joy_virtual), host side |
+
 ### src/kernel/guest_state_hash.c
 
 | file | scope | name | kind | class | hook | why |
@@ -3143,6 +3210,8 @@ change.
 | src/input/input_core.c | - | g_last_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_neutral | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_neutral_bump | file_static | keep | - | monotonic packet number bump |
+| src/input/input_core.c | - | g_ffb_rumble | file_static | keep | - | host force-feedback rumble hook |
+| src/input/input_core.c | - | g_title_lx | file_static | keep | - | title's last stick X for the phantom wheel; refreshed every poll |
 
 ### src/input/joy.c
 
@@ -3153,6 +3222,12 @@ change.
 | src/input/joy.c | - | g_gen | file_static | keep | - | host joystick config generation |
 | src/input/joy.c | - | g_last | file_static | keep | - | host joysticks' last part of each port, for the packet count |
 | src/input/joy.c | - | g_changes | file_static | keep | - | host joysticks' change count added to the packet |
+| src/input/joy.c | - | g_virtual | file_static | keep | - | host wheel state: virtual wheel table and wheel snapshots |
+| src/input/joy.c | - | g_have_virtual | file_static | keep | - | host wheel state: virtual wheel table and wheel snapshots |
+| src/input/joy.c | - | g_last_set | file_static | keep | - | host wheel state: virtual wheel table and wheel snapshots |
+| src/input/joy.c | - | g_have_last | file_static | keep | - | host wheel state: virtual wheel table and wheel snapshots |
+| src/input/joy.c | - | g_wheel | file_static | keep | - | host wheel state: virtual wheel table and wheel snapshots |
+| src/input/joy.c | - | g_wheel_prev | file_static | keep | - | host wheel state: virtual wheel table and wheel snapshots |
 
 ### src/input/kbm_script.c
 
@@ -4031,6 +4106,9 @@ change.
 | src/enhance/enhance_joy.c | - | s_base | file_static | keep | - | input.joy config as last loaded or saved |
 | src/enhance/enhance_joy.c | - | s_def | file_static | keep | - | input.joy config from the defaults file |
 | src/enhance/enhance_joy.c | - | s_name | file_static | keep | - | joystick names the menu saw, for Save |
+| src/enhance/enhance_joy.c | - | s_scope | file_static | keep | - | menu working copy of overlay.ffb_scope, host side |
+| src/enhance/enhance_joy.c | - | s_scope_base | file_static | keep | - | menu working copy of overlay.ffb_scope, host side |
+| src/enhance/enhance_joy.c | - | s_scope_def | file_static | keep | - | menu working copy of overlay.ffb_scope, host side |
 
 ### src/enhance/enhance_menu.c
 
@@ -4243,6 +4321,7 @@ change.
 | src/enhance/enhance_menu.c | - | s_pr_unmet | file_static | keep | - | Recordings page requires key a refused play needed |
 | src/enhance/enhance_menu.c | - | s_pr_note | file_static | keep | - | Recordings page bug-report note |
 | src/enhance/enhance_menu.c | - | k_items | file_static | keep | - | menu item table; the scale slider top is set from the GPU limit |
+| src/enhance/enhance_menu.c | - | s_wheel_key | file_static | keep | - | host menu: the Wheel page's device |
 
 ### src/enhance/enhance_padrec.c
 
@@ -4494,6 +4573,8 @@ change.
 | src/enhance/mod.c | - | s_nfiles | file_static | keep | - | mods' file-read filter count |
 | src/enhance/mod.c | - | s_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
 | src/enhance/mod.c | - | s_nlost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
+| src/enhance/mod.c | - | s_wheel_direct | file_static | keep | - | mods that offered direct steering; set at mod init, host side |
+| src/enhance/mod.c | - | s_ffb_owner | file_static | keep | - | the force-driving mod; set at mod init, host side |
 
 ### src/enhance/mod_describe.c
 

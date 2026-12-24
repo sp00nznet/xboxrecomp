@@ -528,6 +528,26 @@ core against a fake backend), `tests/enhance_joy` (the config tables),
 `tests/input_joy_sdl` (an SDL virtual wheel through the real backend),
 and `tests/input_hotplug_sdl` (an unbound wheel changes no mask).
 
+## Force feedback
+
+`ffb.c` is the model, pure and testable on every host: per device the
+sources (a game mod's frame and jolts, the title's pad rumble, the
+menu's test pulse, a base centring spring), the mutes, the mapping onto
+what the device has (an emulated spring, damper or vibration in the
+constant force where it lacks them) and the diffing that keeps one effect
+per kind, created once and updated only past a step. `ffb_host.c` runs
+the 100 Hz force thread once a device attaches, the recording devices of
+`RECOMP_DEBUG=ffb_fake` (`ffb_rec.c`, one CSV row per change), the
+phantom wheel and the stop at exit. `ffb_sdl.c` is SDL's haptic as a
+device, attached by `xinput_device.c` as a wheel opens, and the focus
+and background mutes. `joy_vwheel.c` is the virtual wheel's script and
+physics; `joy_virtual_sdl.c` attaches it as an SDL virtual joystick.
+
+Tests: `tests/input_ffb` (the mapping, the sources, the diffing, the CSV,
+the scope, the script and the closed loop through the recording device)
+and `tests/input_ffb_sdl` (the virtual wheel and the recording device
+through the real SDL backend, headless).
+
 ## Connection state and rumble
 
 `xbox_InputGetState` reads a connected port at every call. A port last seen

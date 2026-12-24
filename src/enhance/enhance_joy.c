@@ -12,6 +12,7 @@
 #include "enhance_cfg.h"
 #include "recomp_cfg.h"
 #include "recomp_env.h"
+#include "ffb.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -21,8 +22,19 @@
 #define PREFIX  "input.joy."
 #define NFILES  3               /* enhance_cfg_file: 0 title, 1 user, 2 defaults */
 
-enum { HAS_MODE = 1, HAS_RANGE = 2, HAS_DEAD = 4, HAS_MIN = 8, HAS_INVERT = 16 };
-static const char *const k_set[] = { "_mode", "_range", "_dead_zone", "_min", "_invert" };
+enum { HAS_MODE = 1, HAS_RANGE = 2, HAS_DEAD = 4, HAS_MIN = 8, HAS_INVERT = 16,
+       HAS_CENTRE = 32 };
+static const char *const k_set[] = { "_mode", "_range", "_dead_zone", "_min", "_invert",
+                                     "_centre" };
+
+/* The per-device single keys of the Wheel page and force feedback
+ * (wheel-page-ffb D3): the highest file wins, as player does. */
+enum { DK_DEGREES, DK_STEER_MODE, DK_FFB, DK_STRENGTH, DK_CENTRING, DK_SPRING, DK_DAMPER,
+       DK_RUMBLE, DK_INVERT, DK_COUNT };
+static const char *const k_dk[DK_COUNT] = {
+    "wheel_degrees", "steer_mode", "ffb", "ffb_strength", "ffb_centring", "ffb_spring",
+    "ffb_damper", "ffb_rumble", "ffb_invert",
+};
 
 /* One file's view of one device. */
 struct file_src {
@@ -34,6 +46,7 @@ struct file_dev {
     char key[XBOX_JOY_KEY_LEN];
     int has_player, player;
     int has_as, as;
+    int has_dk[DK_COUNT], dk[DK_COUNT];
     struct file_src src[XBOX_JOY_SRC_COUNT];
 };
 static struct file_dev s_file[NFILES][XBOX_JOY_CFG_MAX];
@@ -43,6 +56,11 @@ static int s_nfile[NFILES];
  * one, and the defaults file's alone. The init thread, then the menu's. */
 static struct xbox_joy_config s_cur, s_base, s_def;
 static char s_name[XBOX_JOY_CFG_MAX][XBOX_JOY_NAME_LEN];
+/* overlay.ffb_scope (D11.3): the menu's working value, the saved one and
+ * the defaults file's. */
+static int s_scope, s_scope_base, s_scope_def;
+
+static int same_float(float a, float b);
 
 static void say(const recomp_cfg *c, const char *key, const char *fmt, ...)
 {
@@ -112,7 +130,49 @@ static void scan_key(int f, const recomp_cfg *cfg, const char *key, const char *
         d->has_player = 1;
         d->player = (int)p;
         return;
-    } else if (!strcmp(name, "as")) {
+    }
+    for (int k = 0; k < DK_COUNT; k++) {
+        recomp_cfg_type t;
+        long long v;
+        int lo = 0, hi = 100;
+        if (strcmp(name, k_dk[k]))
+            continue;
+        t = recomp_cfg_type_of(cfg, key);
+        if (k == DK_STEER_MODE) {
+            int m = t == RCFG_STRING ? xbox_JoySteerModeFromName(recomp_cfg_string(cfg, key, ""))
+                                     : -1;
+            if (m < 0) {
+                say(cfg, key, "%s should be \"auto\", \"pad\" or \"direct\"; ignored", key);
+                return;
+            }
+            d->dk[k] = m;
+        } else if (k == DK_FFB || k == DK_INVERT) {
+            if (t != RCFG_BOOL) {
+                say(cfg, key, "%s should be true or false; ignored", key);
+                return;
+            }
+            d->dk[k] = recomp_cfg_bool(cfg, key, 0);
+        } else {
+            if (t != RCFG_INT) {
+                say(cfg, key, "%s should be a whole number; ignored", key);
+                return;
+            }
+            if (k == DK_DEGREES) {
+                lo = XBOX_JOY_DEG_MIN;
+                hi = XBOX_JOY_DEG_MAX;
+            }
+            v = recomp_cfg_int(cfg, key, 0);
+            if (v < lo || v > hi) {
+                long long c = v < lo ? lo : hi;
+                say(cfg, key, "%s=%lld held to %lld (%d to %d)", key, v, c, lo, hi);
+                v = c;
+            }
+            d->dk[k] = (int)v;
+        }
+        d->has_dk[k] = 1;
+        return;
+    }
+    if (!strcmp(name, "as")) {
         const char *v = recomp_cfg_string(cfg, key, "");
         if (recomp_cfg_type_of(cfg, key) != RCFG_STRING
             || (strcmp(v, "joystick") && strcmp(v, "gamepad"))) {
@@ -189,12 +249,28 @@ static void scan_key(int f, const recomp_cfg *cfg, const char *key, const char *
             }
             fs->b.invert = (uint8_t)recomp_cfg_bool(cfg, key, 0);
             break;
+        case HAS_CENTRE: {
+            long long c = recomp_cfg_int(cfg, key, 0);
+            if (recomp_cfg_type_of(cfg, key) != RCFG_INT) {
+                say(cfg, key, "%s should be a whole number (a raw reading); ignored", key);
+                return;
+            }
+            if (c < -32768 || c > 32767) {
+                say(cfg, key, "%s=%lld held to %d (-32768 to 32767)", key, c,
+                    c < 0 ? -32768 : 32767);
+                c = c < 0 ? -32768 : 32767;
+            }
+            fs->b.centre = (int16_t)c;
+            break;
+        }
         }
         fs->has |= (unsigned char)(1 << s);
         return;
     }
     say(cfg, key, "unknown key '%s' under [input.joy.%s] (axisN, buttonN, hatN_up/down/left/"
-        "right, their _mode, _range, _dead_zone, _min, _invert, player, as, name); ignored",
+        "right, their _mode, _range, _dead_zone, _min, _invert, _centre, player, as, name,"
+        " wheel_degrees, steer_mode, ffb, ffb_strength, ffb_centring, ffb_spring, ffb_damper,"
+        " ffb_rumble, ffb_invert); ignored",
         name, lk);
 }
 
@@ -248,7 +324,10 @@ static void file_bind(const struct file_src *fs, struct xbox_joy_bind *b, const 
         b->min = fs->b.min;
     if (fs->has & HAS_INVERT)
         b->invert = fs->b.invert;
+    if (fs->has & HAS_CENTRE)
+        b->centre = fs->b.centre;
     if (fs->has & HAS_RANGE) {
+        b->range_set = 1;
         b->range = xbox_JoyClampRange(fs->b.range, b->dead_zone, &clamped);
         if (clamped && cfg) {
             char key[128], sn[24];
@@ -262,10 +341,45 @@ static void file_bind(const struct file_src *fs, struct xbox_joy_bind *b, const 
 
 /* Files from..NFILES-1 into c (from 0: every layer; NFILES-1: the
  * defaults file alone). say: the range lines, once. */
+static void apply_dk(struct xbox_joy_dev_cfg *d, int k, int v)
+{
+    switch (k) {
+    case DK_DEGREES:    d->wheel_degrees = v; break;
+    case DK_STEER_MODE: d->steer_mode = v; break;
+    case DK_FFB:        d->ffb.on = v; break;
+    case DK_STRENGTH:   d->ffb.strength = v; break;
+    case DK_CENTRING:   d->ffb.centring = v; break;
+    case DK_SPRING:     d->ffb.spring = v; break;
+    case DK_DAMPER:     d->ffb.damper = v; break;
+    case DK_RUMBLE:     d->ffb.rumble = v; break;
+    case DK_INVERT:     d->ffb.invert = v; break;
+    }
+}
+
+static int dk_value(const struct xbox_joy_dev_cfg *d, int k)
+{
+    switch (k) {
+    case DK_DEGREES:    return d->wheel_degrees;
+    case DK_STEER_MODE: return d->steer_mode;
+    case DK_FFB:        return d->ffb.on;
+    case DK_STRENGTH:   return d->ffb.strength;
+    case DK_CENTRING:   return d->ffb.centring;
+    case DK_SPRING:     return d->ffb.spring;
+    case DK_DAMPER:     return d->ffb.damper;
+    case DK_RUMBLE:     return d->ffb.rumble;
+    default:            return d->ffb.invert;
+    }
+}
+
 static void resolve(int from, struct xbox_joy_config *c, int say_lines)
 {
     xbox_JoyConfigDefaults(c);
     c->enabled = enhance_cfg_bool("input.joysticks", 1);
+    c->ffb = enhance_cfg_bool("input.ffb", 1);
+    {
+        long long l = enhance_cfg_int("input.steer_lock", 0);
+        c->steer_lock = (int)(l < 0 ? 0 : l > XBOX_JOY_DEG_MAX ? XBOX_JOY_DEG_MAX : l);
+    }
     {
         long long t = enhance_cfg_int("input.pad_threshold", 50);
         c->threshold = (int)(t < 1 ? 1 : t > 100 ? 100 : t);
@@ -287,6 +401,9 @@ static void resolve(int from, struct xbox_joy_config *c, int say_lines)
                 d->player = fd->player;
             if (fd->has_as)
                 d->as_joystick = fd->as;
+            for (int k = 0; k < DK_COUNT; k++)
+                if (fd->has_dk[k])
+                    apply_dk(d, k, fd->dk[k]);
             for (int s = 0; s < XBOX_JOY_SRC_COUNT; s++)
                 if (fd->src[s].named)
                     file_bind(&fd->src[s], &d->src[s], say_lines ? enhance_cfg_file(f) : NULL,
@@ -298,6 +415,11 @@ static void resolve(int from, struct xbox_joy_config *c, int say_lines)
 static void publish(void)
 {
     xbox_JoySetConfig(&s_cur);
+    /* The force model keeps its own copy per device: its thread never
+     * reads the joystick config. */
+    xbox_FfbSetEnabled(s_cur.ffb);
+    for (int i = 0; i < s_cur.ndev; i++)
+        xbox_FfbSetConfig(s_cur.dev[i].key, &s_cur.dev[i].ffb);
 }
 
 void enhance_joy_start(void)
@@ -309,8 +431,19 @@ void enhance_joy_start(void)
     resolve(0, &s_cur, 1);
     resolve(NFILES - 1, &s_def, 0);
     s_base = s_cur;
+    {
+        const recomp_cfg *def = enhance_cfg_file(NFILES - 1);
+        s_scope = enhance_cfg_bool("overlay.ffb_scope", 0);
+        s_scope_def = def ? recomp_cfg_bool(def, "overlay.ffb_scope", 0) : 0;
+        s_scope_base = s_scope;
+    }
     memset(s_name, 0, sizeof s_name);
     publish();
+    /* The phantom wheel of a no-wheel run (RECOMP_FFB_FAKE=...;phantom)
+     * has no joystick to attach it: it starts here, on every host. A
+     * stock run starts nothing (the first wheel's attach does). */
+    if (recomp_env(RENV_FFB_FAKE))
+        xbox_FfbHostStart();
     for (int i = 0; i < s_cur.ndev; i++)
         bound += xbox_JoyDevBound(&s_cur.dev[i]) > 0;
     /* A line only when a table binds something: a stock log stays as it
@@ -354,15 +487,60 @@ int enhance_joy_set_player(const char *key, int player)
 int enhance_joy_set_bind(const char *key, int src, const struct xbox_joy_bind *b)
 {
     struct xbox_joy_dev_cfg *d = edit(key);
-    int clamped;
+    int clamped, set;
+
     if (!d || src < 0 || src >= XBOX_JOY_SRC_COUNT)
         return 0;
+    /* A range the player moves is theirs from then on: input.steer_lock
+     * no longer stands in for it (D2). */
+    set = !same_float(b->range, d->src[src].range) && b->target == d->src[src].target;
     d->src[src] = *b;
+    if (set)
+        d->src[src].range_set = 1;
     d->src[src].dead_zone = xbox_JoyClampDead(b->dead_zone, &clamped);
     d->src[src].min = xbox_JoyClampMin(b->min, &clamped);
     d->src[src].range = xbox_JoyClampRange(b->range, d->src[src].dead_zone, &clamped);
     publish();
     return 1;
+}
+
+int enhance_joy_set_wheel(const char *key, int degrees, int steer_mode)
+{
+    struct xbox_joy_dev_cfg *d = edit(key);
+    if (!d)
+        return 0;
+    if (degrees >= 0)
+        d->wheel_degrees = degrees < XBOX_JOY_DEG_MIN ? 0
+                         : degrees > XBOX_JOY_DEG_MAX ? XBOX_JOY_DEG_MAX : degrees;
+    if (steer_mode >= 0 && steer_mode < XBOX_JOY_STEER_COUNT)
+        d->steer_mode = steer_mode;
+    publish();
+    return 1;
+}
+
+int enhance_joy_set_ffb(const char *key, const struct xbox_ffb_cfg *f)
+{
+    struct xbox_joy_dev_cfg *d = edit(key);
+    if (!d || !f)
+        return 0;
+    d->ffb = *f;
+#define HOLD(x) d->ffb.x = d->ffb.x < 0 ? 0 : d->ffb.x > 100 ? 100 : d->ffb.x
+    HOLD(strength); HOLD(centring); HOLD(spring); HOLD(damper); HOLD(rumble);
+#undef HOLD
+    d->ffb.on = d->ffb.on != 0;
+    d->ffb.invert = d->ffb.invert != 0;
+    publish();
+    return 1;
+}
+
+int enhance_joy_ffb_scope(void)
+{
+    return s_scope;
+}
+
+void enhance_joy_set_ffb_scope(int on)
+{
+    s_scope = on != 0;
 }
 
 int enhance_joy_clear_target(const char *key, int target)
@@ -416,6 +594,7 @@ void enhance_joy_reset_device(const char *key)
 void enhance_joy_revert(void)
 {
     s_cur = s_base;
+    s_scope = s_scope_base;
     publish();
 }
 
@@ -423,6 +602,7 @@ void enhance_joy_reset_all(void)
 {
     for (int i = 0; i < s_cur.ndev; i++)
         dev_or_default(&s_def, s_cur.dev[i].key, &s_cur.dev[i]);
+    s_scope = s_scope_def;
     publish();
 }
 
@@ -438,13 +618,17 @@ static int same_bind(const struct xbox_joy_bind *a, const struct xbox_joy_bind *
     if (a->target == XBOX_JOY_T_NONE || !axis)
         return 1;
     return a->mode == b->mode && a->invert == b->invert && same_float(a->range, b->range)
-        && same_float(a->dead_zone, b->dead_zone) && same_float(a->min, b->min);
+        && same_float(a->dead_zone, b->dead_zone) && same_float(a->min, b->min)
+        && a->centre == b->centre && a->range_set == b->range_set;
 }
 
 static int same_dev(const struct xbox_joy_dev_cfg *a, const struct xbox_joy_dev_cfg *b)
 {
     if (a->player != b->player || a->as_joystick != b->as_joystick)
         return 0;
+    for (int k = 0; k < DK_COUNT; k++)
+        if (dk_value(a, k) != dk_value(b, k))
+            return 0;
     for (int s = 0; s < XBOX_JOY_SRC_COUNT; s++)
         if (!same_bind(&a->src[s], &b->src[s], xbox_JoySrcIsAxis(s)))
             return 0;
@@ -453,7 +637,7 @@ static int same_dev(const struct xbox_joy_dev_cfg *a, const struct xbox_joy_dev_
 
 int enhance_joy_dirty(const char *key)
 {
-    int n = 0;
+    int n = !key && s_scope != s_scope_base;
     for (int i = 0; i < s_cur.ndev; i++) {
         struct xbox_joy_dev_cfg base;
         if (key && strcmp(key, s_cur.dev[i].key))
@@ -495,6 +679,10 @@ int enhance_joy_pending(enhance_joy_emit_fn emit, void *ud)
 {
     int n = 0;
 
+    if (s_scope != s_scope_base)
+        put(emit, ud, &n, "overlay.ffb_scope",
+            s_scope != s_scope_def ? (s_scope ? "true" : "false") : NULL);
+
     for (int i = 0; i < s_cur.ndev; i++) {
         const struct xbox_joy_dev_cfg *d = &s_cur.dev[i];
         struct xbox_joy_dev_cfg def;
@@ -534,7 +722,9 @@ int enhance_joy_pending(enhance_joy_emit_fn emit, void *ud)
                         }
                         break;
                     case HAS_RANGE:
-                        if (!same_float(b->range, 1.0f))
+                        /* A range the player set is written even at 1, so
+                         * input.steer_lock does not take its place. */
+                        if (!same_float(b->range, 1.0f) || b->range_set)
                             float_lit(b->range, val, sizeof val), v = val;
                         break;
                     case HAS_DEAD:
@@ -549,10 +739,32 @@ int enhance_joy_pending(enhance_joy_emit_fn emit, void *ud)
                         if (b->invert)
                             v = "true";
                         break;
+                    case HAS_CENTRE:
+                        if (b->centre && b->mode == XBOX_JOY_MODE_FULL) {
+                            snprintf(val, sizeof val, "%d", b->centre);
+                            v = val;
+                        }
+                        break;
                     }
                 }
                 put(emit, ud, &n, key, v);
             }
+        }
+        for (int k = 0; k < DK_COUNT; k++) {
+            int cv = dk_value(d, k), dv = dk_value(&def, k);
+            snprintf(key, sizeof key, PREFIX "%s.%s", d->key, k_dk[k]);
+            if (cv == dv) {
+                put(emit, ud, &n, key, NULL);
+                continue;
+            }
+            if (k == DK_STEER_MODE)
+                snprintf(val, sizeof val, "\"%s\"", xbox_JoySteerModeName(cv));
+            else if (k == DK_FFB || k == DK_INVERT)
+                snprintf(val, sizeof val, "%s", cv ? "true" : "false");
+            else
+                snprintf(val, sizeof val, "%d", cv);
+            put(emit, ud, &n, key, val);
+            written = 1;
         }
         snprintf(key, sizeof key, PREFIX "%s.name", d->key);
         if (written && s_name[i][0]) {
@@ -569,4 +781,5 @@ int enhance_joy_pending(enhance_joy_emit_fn emit, void *ud)
 void enhance_joy_saved(void)
 {
     s_base = s_cur;
+    s_scope_base = s_scope;
 }
