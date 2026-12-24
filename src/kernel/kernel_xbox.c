@@ -87,6 +87,11 @@ static ULONG video_flags(void)
     return flags;
 }
 
+ULONG xbox_EepromVideoFlags(void)
+{
+    return video_flags();
+}
+
 /* ============================================================================
  * Section Loading
  *

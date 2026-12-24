@@ -1472,10 +1472,17 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
          *
          * HDTV pack keeps 480p/720p available to titles that offer them;
          * NTSC-M and 60Hz are the North American retail default, and match
-         * the region reported by ExQueryNonVolatileSetting. */
+         * the region reported by ExQueryNonVolatileSetting.
+         *
+         * The console's own video setting is in the word too, at the same bit
+         * positions as in XC_VIDEO (widescreen 0x00010000, 480p 0x00080000).
+         * A title that reads widescreen from XC_VIDEO asks D3D for a
+         * widescreen device, and D3D refuses the mode when this word lacks
+         * the bit. */
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
-                | AV_REFRESH_60Hz;
+                | AV_REFRESH_60Hz
+                | xbox_EepromVideoFlags();
         break;
 
     case AV_OPTION_QUERY_MODE:

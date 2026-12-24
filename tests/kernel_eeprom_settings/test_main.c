@@ -1,6 +1,6 @@
 /* The EEPROM user settings: the time zone is the host's, and XC_MAX_OS --
  * the whole block, which XAPI reads in one query -- agrees with the single
- * queries. */
+ * queries. The AV pack answer carries the same video flags as XC_VIDEO. */
 #include "kernel.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +36,7 @@ static ULONG query(ULONG index)
 int main(int argc, char **argv)
 {
     uint8_t blk[256];
-    ULONG expected_video, type = 0, len = 0, v;
+    ULONG expected_video, av_pack = 0xdeadbeef, type = 0, len = 0, v;
     LONG bias = (LONG)query(XC_TIMEZONE_BIAS);
     char *end;
     size_t i;
@@ -54,6 +54,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "FAIL: XC_VIDEO 0x%08lX, expected 0x%08lX\n",
                 (unsigned long)query(XC_VIDEO),
                 (unsigned long)expected_video);
+        return 1;
+    }
+    /* The whole word: HDTV pack 0x04, NTSC-M 0x0100, and the flags above. */
+    xbox_AvSendTVEncoderOption(NULL, AV_OPTION_QUERY_AVPACK, 0, &av_pack);
+    if (av_pack != (expected_video | 0x00000104)) {
+        fprintf(stderr, "FAIL: QUERY_AVPACK 0x%08lX, expected 0x%08lX\n",
+                (unsigned long)av_pack,
+                (unsigned long)(expected_video | 0x00000104));
         return 1;
     }
     if (bias != host_bias()) {
@@ -101,7 +109,7 @@ int main(int argc, char **argv)
             return 1;
         }
     printf("PASS: time zone bias %ld (host), XC_VIDEO 0x%08lX, "
-           "XC_MAX_OS block matches the single queries.\n",
-           (long)bias, (unsigned long)expected_video);
+           "QUERY_AVPACK 0x%08lX, XC_MAX_OS block matches the single queries.\n",
+           (long)bias, (unsigned long)expected_video, (unsigned long)av_pack);
     return 0;
 }
