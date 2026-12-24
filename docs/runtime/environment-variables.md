@@ -83,13 +83,21 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles; 
 
 The executor is itself opt-in: set `RECOMP_PB_EXEC=1` to execute the pushbuffer. See [Pushbuffer Executor](../technical/pushbuffer-executor.md).
 
+Each `[GPU]` report has a `[GPU] time` line, the executor's wall time since the last report:
+
+- **draws:** vertices, pixels on the executor alone, pixels pooled with the raster workers, and the rest.
+- **clears.**
+- **other:** flips (the present at each FLIP_STALL), methods (the rest of the pushbuffer walk), the last report (a framebuffer dump included), and waiting for the title to submit. A held flip, which the `flip hold` line counts, waits here too.
+
+Much time waiting, with frames short of the title's rate, means the title's own code is the limit, not the GPU.
+
 | Variable | Default | What it does | Where |
 |---|---|---|---|
 | `RECOMP_PB_EXEC` | off | Executes the title's pushbuffer. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
 | `RECOMP_PB_SCAN` | off | Read-only survey of the pushbuffer; ranks what is not implemented. | `nv2a_pb_scan.c`, `xbox_memory_layout.c` |
 | `RECOMP_PB_WALK=dma` | off | Walks the pushbuffer as the DMA engine does, which delivers D3D's software-method interrupt. | `nv2a_pb_scan.c` |
 | `RECOMP_NV2A_TRACE` | off | Shows whether `DMA_PUT` moves at all. | `xbox_memory_layout.c` |
-| `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). Each has a `[GPU] time` line: the executor's wall time since the last report, split into draws (vertices, pixels on the executor alone and pooled with the raster workers, the rest), clears, and other: flips (the present at each FLIP_STALL), methods (the rest of the pushbuffer walk), the last report (a framebuffer dump included) and waiting for the title to submit (a held flip, which the `flip hold` line counts, waits here too). Much time waiting with frames short of the title's rate means the title's own code, not the GPU, is the limit. | `xbox_memory_layout.c` |
+| `RECOMP_PB_REPORT_MS=N` | 10000 | Milliseconds between `[GPU]` reports (minimum 100). | `xbox_memory_layout.c` |
 | `RECOMP_PB_EXEC_VERBOSE` | off | Per-batch trace. | `nv2a_pb_exec.c` |
 | `RECOMP_PB_UNHANDLED_ALL` | top 10 | Lists every method the executor does not model, not only the top ten. | `nv2a_pb_exec.c` |
 | `RECOMP_VBLANK[=paced]` | no vblanks | Raises vblanks: a ~50 Hz tick, or `paced` for the 60 Hz schedule. `0` or empty is off. | `kernel_bridge.c` |
