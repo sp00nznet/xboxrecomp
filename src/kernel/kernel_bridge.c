@@ -92,15 +92,10 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
 
     if (va < 0x1000)            /* page zero is deliberately unmapped */
         return 0;
-    if (end <= mapped)
-        return 1;
-    if (va >= XBOX_CONTIG_BASE
-        && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
-        return 1;
     /* RECOMP_EXT_VMA: memory a title committed above the RAM mirrors is as
      * readable as RAM. Without this check a file name or buffer the title kept
      * there was refused, and every open came back "path not found". */
-    if (guest_vmem_active() && end <= GUEST_VMEM_TOP) {
+    if (end > mapped && end <= GUEST_VMEM_TOP && guest_vmem_active()) {
         uint32_t pg = va & ~0xFFFu;
         while ((uint64_t)pg < end) {     /* one query per region, not per page */
             uint32_t info[7];
@@ -111,7 +106,10 @@ static int bridge_va_mapped(uint32_t va, uint32_t bytes)
         }
         return 1;
     }
-    return 0;
+    if (end <= mapped)
+        return 1;
+    return va >= XBOX_CONTIG_BASE
+        && end <= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
 }
 
 /* STATUS_ACCESS_VIOLATION is what NT answers for a user buffer it cannot
