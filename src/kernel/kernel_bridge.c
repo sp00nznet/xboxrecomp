@@ -410,6 +410,130 @@ static long kernel_log_budget(void)
 /* Guest return address of the call currently in a bridge. */
 RECOMP_TLS uint32_t g_xbox_kernel_caller;
 
+/* Live guest threads, for the watchdog: when one thread hangs, the main
+ * thread's stack alone does not say what the other threads are doing. Each
+ * spawned guest thread records pointers to its own thread-local g_esp and
+ * kernel caller, so the watchdog can sample every thread's stack, not just
+ * the one it was started on. Slots are freed on exit and reused, and the
+ * watchdog only reads pointers for a slot that is still live. Off the hot
+ * path: only the thread entry and exit touch this table. ctx1 matches the
+ * thread's "PsCreateSystemThreadEx #n" line, which names its routine. */
+#define GUEST_THREAD_SLOTS 64
+typedef struct {
+    volatile LONG state;        /* 0 free, 1 live */
+    uint32_t ctx1, ctx2, stack_top;
+    volatile uint32_t *esp;
+    volatile uint32_t *kernel_caller;
+    unsigned long host_tid;
+} GuestThreadSlot;
+static GuestThreadSlot g_guest_threads[GUEST_THREAD_SLOTS];
+static volatile LONG g_guest_threads_lock;
+static RECOMP_TLS int t_guest_thread_slot = -1;
+
+static void guest_threads_lock(void)
+{
+    /* Short critical section; yield the host thread while another holds it. */
+    while (InterlockedCompareExchange(&g_guest_threads_lock, 1, 0))
+        SwitchToThread();
+}
+
+static void guest_threads_unlock(void)
+{
+    InterlockedExchange(&g_guest_threads_lock, 0);
+}
+
+static void guest_thread_register(uint32_t ctx1, uint32_t ctx2,
+                                  uint32_t stack_top)
+{
+    static int said_full;
+    int i;
+
+    guest_threads_lock();
+    for (i = 0; i < GUEST_THREAD_SLOTS; i++) {
+        if (g_guest_threads[i].state != 0)
+            continue;
+        g_guest_threads[i].ctx1 = ctx1;
+        g_guest_threads[i].ctx2 = ctx2;
+        g_guest_threads[i].stack_top = stack_top;
+        g_guest_threads[i].esp = &g_esp;
+        g_guest_threads[i].kernel_caller = &g_xbox_kernel_caller;
+        g_guest_threads[i].host_tid = (unsigned long)GetCurrentThreadId();
+        g_guest_threads[i].state = 1;
+        t_guest_thread_slot = i;
+        guest_threads_unlock();
+        return;
+    }
+    guest_threads_unlock();
+    if (!said_full) {
+        said_full = 1;
+        fprintf(stderr, "  [KERNEL] guest thread table full (%d live);"
+                        " watchdog will not list this thread\n",
+                GUEST_THREAD_SLOTS);
+        fflush(stderr);
+    }
+}
+
+static void guest_thread_note_exit(void)
+{
+    int slot = t_guest_thread_slot;
+
+    if (slot < 0 || slot >= GUEST_THREAD_SLOTS)
+        return;
+    guest_threads_lock();
+    g_guest_threads[slot].esp = NULL;
+    g_guest_threads[slot].kernel_caller = NULL;
+    g_guest_threads[slot].state = 0;
+    guest_threads_unlock();
+    t_guest_thread_slot = -1;
+}
+
+void xbox_GuestThreadsDump(void)
+{
+    const uint8_t *mem = (const uint8_t *)g_xbox_mem_offset;
+    struct {
+        uint32_t ctx1, ctx2, stack_top, esp, caller;
+        unsigned long host_tid;
+    } snap[GUEST_THREAD_SLOTS];
+    int i, j, n = 0;
+
+    guest_threads_lock();
+    for (i = 0; i < GUEST_THREAD_SLOTS; i++) {
+        GuestThreadSlot *s = &g_guest_threads[i];
+
+        if (s->state != 1)
+            continue;
+        snap[n].ctx1 = s->ctx1;
+        snap[n].ctx2 = s->ctx2;
+        snap[n].stack_top = s->stack_top;
+        snap[n].host_tid = s->host_tid;
+        snap[n].esp = s->esp ? *s->esp : 0;
+        snap[n].caller = s->kernel_caller ? *s->kernel_caller : 0;
+        n++;
+    }
+    guest_threads_unlock();
+
+    for (i = 0; i < n; i++) {
+        uint32_t esp = snap[i].esp;
+
+        fprintf(stderr, "  [THREAD] tid=%lu ctx1=0x%08X ctx2=0x%08X"
+                        " stack_top=0x%08X esp=0x%08X caller=0x%08X\n",
+                snap[i].host_tid, snap[i].ctx1, snap[i].ctx2,
+                snap[i].stack_top, esp, snap[i].caller);
+        if (!esp || !mem || !snap[i].stack_top
+                || esp < snap[i].stack_top - 512u * 1024u
+                || esp >= snap[i].stack_top)
+            continue;
+        fprintf(stderr, "    [STACK]");
+        for (j = 0; j < 32 && esp + (uint32_t)j * 4u < snap[i].stack_top; j++) {
+            uint32_t w = *(const uint32_t *)(mem + esp + (uint32_t)j * 4u);
+            if (w >= g_xbox_code_lo && w < g_xbox_code_hi)
+                fprintf(stderr, " 0x%08X", w);
+        }
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+}
+
 /* ── Per-ordinal bridge functions ─────────────────────────
  *
  * Each bridge reads args from the Xbox stack, translates pointer
@@ -763,6 +887,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      * (kernel_hal.c) and shares one host core with the others
      * (kernel_thread.c). The timer, ack and device-model threads do
      * neither. */
+    guest_thread_register(ctx1, ctx2, g_thread_stack_top);
     xbox_DpcMarkGuestThread();
     xbox_GuestThreadPin("guest-worker");
     guest_cpu_join();
@@ -773,6 +898,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     fflush(stderr);
     /* The routine returned instead of calling PsTerminateSystemThread; the
      * stack is still ours to give back. */
+    guest_thread_note_exit();
     xbox_FreeThreadStack(g_thread_stack_top);
     g_thread_stack_top = 0;
     /* The kernel's thread startup ends a returning routine with
@@ -2505,6 +2631,7 @@ static void bridge_PsTerminateSystemThread(void)
         /* The normal exit for a worker, and therefore the one that has to
          * return the stack -- ExitThread never comes back to bridge_thread_main
          * to do it. */
+        guest_thread_note_exit();
         xbox_FreeThreadStack(g_thread_stack_top);
         g_thread_stack_top = 0;
         thobj_exit(g_thread_obj_va, exit_status);

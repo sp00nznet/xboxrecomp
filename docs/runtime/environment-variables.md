@@ -20,7 +20,7 @@ Start here when a title does not run. See [Step 6: Iterative Debugging](../pipel
 
 | Variable | Default | What it does | Where |
 |---|---|---|---|
-| `RECOMP_WATCHDOG_SECS=N` | off | Dumps registers, PUT/GET and the guest stack when the title stops making progress for N seconds. | `xbox_memory_layout.c` |
+| `RECOMP_WATCHDOG_SECS=N` | off | Dumps registers, PUT/GET, the main thread's guest stack and every live spawned guest thread's stack (`[THREAD]` lines) when the title stops making progress for N seconds. | `xbox_memory_layout.c`, `kernel_bridge.c` |
 | `RECOMP_WATCH=<va>` | off | Names the guest code that writes a value at an address (a callback slot, a "ready" flag). Wrap the address in `[` `]` to watch the word it points to. | `xbox_memory_layout.c` |
 | `RECOMP_WATCH_LEN` | off | Length in bytes of the watched range. | `xbox_memory_layout.c` |
 | `RECOMP_WAIT_LOG=1` | off | One `[WAIT]` line for each single-object wait that timed out or lasted 500 ms or more. | `kernel_sync.c` |
