@@ -216,11 +216,17 @@ static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
  * HRIR coefficient setter
  * ============================================================ */
 
+/* A tap is a sign-magnitude byte: bit 7 the sign, bits 0-6 the magnitude in
+ * 1/128. Read as two's complement every negative tap turned into
+ * -(128 - magnitude), so the smallest ones became the largest and a title's
+ * impulse responses never decayed. */
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
-                               int8_t value)
+                               uint8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
-    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+    float magnitude = (value & 0x7F) / 128.0f;
+    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] =
+        (value & 0x80) ? -magnitude : magnitude;
 }
 
 /* ============================================================
@@ -556,10 +562,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
             assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
             slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
-            int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
-            int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
-            int8_t left1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
-            int8_t right1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
+            uint8_t left0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
+            uint8_t right0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
+            uint8_t left1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
+            uint8_t right1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
             int coeff_idx = slot * 2;
             set_hrir_coeff_tar(d, 0, coeff_idx, left0);
             set_hrir_coeff_tar(d, 1, coeff_idx, right0);
@@ -567,8 +573,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
         } else if (method == NV1BA0_PIO_SET_HRIR_X) {
             assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
-            int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
-            int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
+            uint8_t left30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
+            uint8_t right30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
             int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
             set_hrir_coeff_tar(d, 0, 30, left30);
             set_hrir_coeff_tar(d, 1, 30, right30);
