@@ -187,6 +187,12 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | Ord | Symbol | Description |
 |-----|--------|-------------|
 | 156 | `KeTickCount` | System tick count (increments every ~1ms). |
+| 120 | `KeInterruptTime` | Time since boot in 100 ns units, a `KSYSTEM_TIME` (low, high, high again). |
+| 154 | `KeSystemTime` | Time since 1601 in 100 ns units, a `KSYSTEM_TIME`. |
+| 157 | `KeTimeIncrement` | 100 ns units per clock tick. |
+| 88 | `KdDebuggerEnabled` | FALSE on retail. |
+| 102 | `MmGlobalData` | Pointers into the memory manager's tables. |
+| 162 | `KiBugCheckData` | The five values of the last bug check. |
 | 322 | `XboxHardwareInfo` | Hardware flags and revision info. |
 | 324 | `XboxKrnlVersion` | Kernel version (major.minor.build.qfe). |
 | 164 | `LaunchDataPage` | Pointer to launch data page (title ID, launch path). |
@@ -200,8 +206,12 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 355 | `XePublicKeyData` | 284-byte RSA public key data. |
 | 64 | `IoCompletionObjectType` | I/O completion object type. |
 | 70 | `IoDeviceObjectType` | I/O device object type. |
+| 240 | `ObDirectoryObjectType` | Object directory type. |
+| 249 | `ObSymbolicLinkObjectType` | Symbolic link object type. |
+| 245 | `ObpObjectHandleTable` | The kernel's handle table. |
+| 321 | `XboxEEPROMKey` | 16-byte EEPROM key. |
 
-**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount` should be updated from `GetTickCount()`. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
+**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount`, `KeInterruptTime` and `KeSystemTime` must keep running: a title polls them. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
 
 ## Runtime Library (Rtl*)
 

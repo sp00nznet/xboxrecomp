@@ -213,6 +213,16 @@ KDATA_OWNER = {
     "KDATA_XE_PUBLIC_KEY": "XePublicKeyData",
     "KDATA_BOOT_SMC_VIDEO": "HalBootSMCVideoMode",
     "KDATA_IDEX_CHANNEL": "IdexChannelObject",
+    "KDATA_KD_ENABLED": "KdDebuggerEnabled",
+    "KDATA_KD_NOT_PRESENT": "KdDebuggerNotPresent",
+    "KDATA_MM_GLOBAL_DATA": "MmGlobalData",
+    "KDATA_INTERRUPT_TIME": "KeInterruptTime",
+    "KDATA_SYSTEM_TIME": "KeSystemTime",
+    "KDATA_BUGCHECK_DATA": "KiBugCheckData",
+    "KDATA_DIRECTORY_OBJ_TYPE": "ObDirectoryObjectType",
+    "KDATA_OBJ_HANDLE_TABLE": "ObpObjectHandleTable",
+    "KDATA_SYMLINK_OBJ_TYPE": "ObSymbolicLinkObjectType",
+    "KDATA_EEPROM_KEY": "XboxEEPROMKey",
 }
 
 
@@ -239,6 +249,22 @@ def test_data_exports_match_their_ordinal():
                        f"{ordinal} is {actual}")
     assert not bad, "misrouted kernel data exports:\n  " + "\n  ".join(bad)
     print(f"ok  data_exports_match_their_ordinal ({len(entries)} exports)")
+
+
+# The exports the kernel's export list marks as DATA.
+DATA_ORDINALS = {16, 22, 30, 31, 40, 41, 42, 64, 70, 71, 88, 89, 102, 120, 154,
+                 156, 157, 162, 164, 240, 245, 249, 259, 321, 322, 323, 324,
+                 325, 326, 353, 354, 355, 356, 357}
+
+
+def test_every_data_export_has_a_slot():
+    """A title reads these through the thunk. One without a slot falls through
+    to function routing, and the title reads a synthetic code address."""
+    slots = {o for o, _ in load_data_exports()}
+    assert slots == DATA_ORDINALS, (
+        "data exports without a slot: %s; slots that are no data export: %s"
+        % (sorted(DATA_ORDINALS - slots), sorted(slots - DATA_ORDINALS)))
+    print("ok  every_data_export_has_a_slot")
 
 
 def test_no_data_export_ordinal_is_also_a_function_route():
