@@ -59,6 +59,16 @@ the thread that would otherwise answer.
   whole rendered frame, so a level load — thousands of kickoffs — looked
   frozen. The walker now clears them every 256 words
   (`xbox_Nv2aAckBusyBits`).
+- **No work.** Between passes the thread polls without a pause: a register is
+  plain memory, so a store to it wakes nobody. That takes a whole host core, in
+  a menu or a loading screen as much as in a game. `RECOMP_GPU_REST=1` lets the
+  thread sleep. After a millisecond without GPU work it makes the register pages
+  it answers read-only; the next store to one of them faults, wakes the thread,
+  waits until it polls again and then runs, so the title sees no other
+  difference (`nv2a_gpu_rest.h`). An idle runtime went from 100 % of a core to
+  1 % on Linux, and the first kickoff after a sleep took about 70 µs instead
+  of 1. On a host with every core busy it waits for the scheduler's next turn
+  instead, 2 to 4 ms there.
 - **Fence mirrors.** A project that registers `xbox_Nv2aMirrorFence` has the
   poll thread copy the title's "submitted" fence into its "consumed" one. The
   walk now follows every CALL and JUMP, so a pass can be long, and a mirror
