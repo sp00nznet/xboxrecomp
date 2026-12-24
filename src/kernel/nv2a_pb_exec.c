@@ -2621,6 +2621,33 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
         out[0] = out[1] = out[2] = out[3] = 1.0f;
 }
 
+/* The texel of cube map `t` in the direction (x, y, z); of any other texture
+ * the one at (x, y). No direction at all is the first texel of the +X face, as
+ * on a console (nxdk_pgraph_tests' "CubemapZeroVector"). */
+static void rc_cube(const Texture *t, float x, float y, float z, float out[4])
+{
+    float ax = fabsf(x), ay = fabsf(y), az = fabsf(z), ma, sc, tc;
+    uint32_t face;
+
+    if (!t->cube) {
+        rc_texel(t, 0, x, y, NULL, out);
+        return;
+    }
+    if (ax >= ay && ax >= az) {
+        face = x > 0 ? 0 : 1; ma = ax; sc = x > 0 ? -z : z; tc = -y;
+    } else if (ay >= az) {
+        face = y > 0 ? 2 : 3; ma = ay; sc = x; tc = y > 0 ? z : -z;
+    } else {
+        face = z > 0 ? 4 : 5; ma = az; sc = z > 0 ? x : -x; tc = -y;
+    }
+    if (ma == 0.0f) {
+        rc_texel(t, 0, 0.0f, 0.0f, NULL, out);
+        return;
+    }
+    rc_texel(t, face * tex_face_stride(t), (sc / ma + 1.0f) * 0.5f,
+             (tc / ma + 1.0f) * 0.5f, NULL, out);
+}
+
 /* Bits of depth in a texture of a depth buffer's format (D24S8, D16, swizzled
  * or linear), 0 for any other format. Float depths are not read. */
 static uint32_t depth_texel_bits(uint32_t fmt)
@@ -2735,27 +2762,9 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
         }
         rc_texel(t, 0, c[0] / q, c[1] / q, NULL, out);
         return 1;
-    case 3: {                                     /* CUBEMAP */
-        float x = c[0], y = c[1], z = c[2];
-        float ax = fabsf(x), ay = fabsf(y), az = fabsf(z), ma, sc, tc;
-        uint32_t face;
-        if (!t->cube) {
-            rc_texel(t, 0, c[0], c[1], NULL, out);
-            return 1;
-        }
-        if (ax >= ay && ax >= az) {
-            face = x > 0 ? 0 : 1; ma = ax; sc = x > 0 ? -z : z; tc = -y;
-        } else if (ay >= az) {
-            face = y > 0 ? 2 : 3; ma = ay; sc = x; tc = y > 0 ? z : -z;
-        } else {
-            face = z > 0 ? 4 : 5; ma = az; sc = z > 0 ? x : -x; tc = -y;
-        }
-        if (ma == 0.0f)
-            ma = 1.0f;
-        rc_texel(t, face * tex_face_stride(t), (sc / ma + 1.0f) * 0.5f,
-                 (tc / ma + 1.0f) * 0.5f, NULL, out);
+    case 3:                                       /* CUBEMAP */
+        rc_cube(t, c[0], c[1], c[2], out);
         return 1;
-    }
     case 4:                                       /* PASSTHRU */
         for (j = 0; j < 4; j++)
             out[j] = c[j] < 0.0f ? 0.0f : (c[j] > 1.0f ? 1.0f : c[j]);
@@ -2864,7 +2873,182 @@ static void xf_tc_step(const XfTri *T, int st, float l0, float l1, float l2,
                 + m2 * T->stc[2][st][j]) / pw;
 }
 
-/* The same for the fixed-function uv. */
+/* ---- dot-product and dependent stages -------------------------------------
+ *
+ * A stage of these modes works on the colour an earlier stage read, a normal
+ * map as a rule. A dot-product stage takes its coordinate (s, t, r) times that
+ * colour's (r, g, b), so two or three in a row multiply a normal by a matrix,
+ * and the last of them reads its texture there: at the point (DOT_ST), in the
+ * direction (DOT_STR_CUBE), or in the direction the eye is reflected about it
+ * (DOT_RFLCT_SPEC). A dependent stage takes two of the channels for its
+ * coordinates. The rules are those of OpenGL's NV_texture_shader. A stage whose
+ * row is not complete reads zero.
+ *
+ * xf_rows sends these modes here and the others to rc_stage_fetch, where BRDF
+ * and depth replacement (DOT_ZW) still read zero.
+ *
+ * ponytail: DOT_STR_3D reads as a 2D texture, as PROJECT3D does: volume
+ * textures are not sampled. */
+enum { DOT_ST = 0x09, DOT_RFLCT_DIFF = 0x0B, DOT_RFLCT_SPEC = 0x0C, DOT_STR_3D = 0x0D,
+       DOT_STR_CUBE = 0x0E, DPNDNT_AR = 0x0F, DPNDNT_GB = 0x10, DOT_PRODUCT = 0x11,
+       DOT_RFLCT_SPEC_CONST = 0x12 };
+
+/* Each stage's dot product and q; `rows` has a bit for a stage that has them. */
+typedef struct { float dot[4], q[4]; uint32_t rows; } RcDots;
+
+static uint32_t rc_stage_mode(int st)
+{
+    return (s_gpu.rc.stage_program >> (st * 5)) & 0x1F;
+}
+
+static int rc_is_dot_mode(uint32_t mode)
+{
+    return mode == DOT_ST || (mode >= DOT_RFLCT_DIFF && mode <= DOT_RFLCT_SPEC_CONST);
+}
+
+/* The stage whose colour stage `st` works on: stage 0 for stage 1, and as
+ * SET_SHADER_OTHER_STAGE_INPUT says for the two after it. */
+static int rc_dot_input(int st)
+{
+    uint32_t v = s_reg[0x1E78 / 4];
+
+    return st == 2 ? (int)((v >> 16) & 0xF) : st == 3 ? (int)((v >> 20) & 0xF) : 0;
+}
+
+/* A channel of that colour as SET_DOT_RGBMAPPING reads it: 0 to 1, or -1 to 1
+ * with 128 for 0 (D3D), or the byte as two's complement: (2b + 1) / 255, which
+ * has no 0 (GL), or b / 127. Where 0 falls is as console pictures show it. */
+static float rc_dot_mapped(float c, uint32_t map)
+{
+    float b = floorf(c * 255.0f + 0.5f);
+
+    if (map == 0)
+        return c;
+    if (map == 1)
+        return (c * 255.0f - 128.0f) / 127.0f;
+    if (b >= 128.0f)
+        b -= 256.0f;
+    return map == 2 ? (2.0f * b + 1.0f) / 255.0f : b / 127.0f;
+}
+
+/* That colour as the three numbers a dot product takes. Mappings 4 and 7 read
+ * it as two of 16 bits, alpha with red and green with blue: 0 to 1 with 1 for
+ * the third, or -1 to 1 with the third that makes the length 1. Returns 0 for 5
+ * and 6, which a console refuses. */
+static int rc_dot_vector(const float t[4], uint32_t map, float n[3])
+{
+    float z;
+    int j;
+
+    if (map == 5 || map == 6)
+        return 0;
+    if (map < 4) {
+        for (j = 0; j < 3; j++)
+            n[j] = rc_dot_mapped(t[j], map);
+        return 1;
+    }
+    n[0] = floorf((t[3] * 256.0f + t[0]) * 255.0f + 0.5f);
+    n[1] = floorf((t[1] * 256.0f + t[2]) * 255.0f + 0.5f);
+    for (j = 0; j < 2; j++)
+        n[j] = map == 4 ? n[j] / 65535.0f
+             : (n[j] >= 32768.0f ? n[j] - 65536.0f : n[j]) / 32767.0f;
+    z = 1.0f - n[0] * n[0] - n[1] * n[1];
+    n[2] = map == 4 ? 1.0f : z > 0.0f ? sqrtf(z) : 0.0f;
+    return 1;
+}
+
+/* Stage st's dot product and q, the colours of the stages below `have` being
+ * known. Returns 0 when it needs another, or has no mapping. */
+static int rc_stage_dot(const XfTri *T, int st, int have, const float l[3], float pw,
+                        const float (*t)[4], RcDots *d)
+{
+    int in = rc_dot_input(st), j;
+    float c[4], n[3];
+
+    if (in >= have)                               /* stage 0 has none before it */
+        return 0;
+    if (!rc_dot_vector(t[in], (s_reg[0x1E74 / 4] >> ((st - 1) * 4)) & 7, n))
+        return 0;
+    for (j = 0; j < 4; j++)
+        c[j] = (l[0] * T->stc[0][st][j] + l[1] * T->stc[1][st][j]
+              + l[2] * T->stc[2][st][j]) / pw;
+    d->dot[st] = 0.0f;
+    for (j = 0; j < 3; j++)
+        d->dot[st] += c[j] * n[j];
+    d->q[st] = c[3];
+    d->rows |= 1u << st;
+    return 1;
+}
+
+/* What stage st of one of these modes contributes to a pixel, into t[st]: a
+ * DOT_PRODUCT alone is zero, and the last stage of a row works out the products
+ * of the ones before it too. */
+static void rc_dot_stage(const XfTri *T, int st, const float l[3], float pw,
+                         float (*t)[4])
+{
+    const float (*in_t)[4] = (const float (*)[4])t;
+    const Texture *tex = &s_gpu.texs[st];
+    uint32_t mode = rc_stage_mode(st), before, after;
+    float *out = t[st];
+    RcDots d;
+    int k;
+
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    if (mode == DPNDNT_AR || mode == DPNDNT_GB) {
+        int in = rc_dot_input(st), ar = mode == DPNDNT_AR;
+        if (in < st)
+            rc_texel(tex, 0, t[in][ar ? 3 : 1], t[in][ar ? 0 : 2], NULL, out);
+        return;
+    }
+    if (mode == DOT_PRODUCT || st < 2)
+        return;
+    d.rows = 0;
+    for (k = 1; k <= st; k++)
+        rc_stage_dot(T, k, k, l, pw, in_t, &d);
+    if ((d.rows >> (st - 1)) != 3)                /* this row and the one before it */
+        return;
+    before = rc_stage_mode(st - 1);
+    if (mode == DOT_ST) {
+        if (before == DOT_PRODUCT)
+            rc_texel(tex, 0, d.dot[st - 1], d.dot[st], NULL, out);
+        return;
+    }
+    if (mode == DOT_RFLCT_DIFF) {                 /* the normal itself: the next stage has its z */
+        after = st == 2 ? rc_stage_mode(3) : 0;
+        if (before == DOT_PRODUCT && (after == DOT_RFLCT_SPEC || after == DOT_RFLCT_SPEC_CONST)
+            && rc_stage_dot(T, 3, 2, l, pw, in_t, &d))
+            rc_cube(tex, d.dot[1], d.dot[2], d.dot[3], out);
+        return;
+    }
+    if (st != 3 || rc_stage_mode(1) != DOT_PRODUCT || !(d.rows & 2))
+        return;
+    if (mode == DOT_STR_3D || mode == DOT_STR_CUBE) {
+        if (before != DOT_PRODUCT)
+            return;
+        if (mode == DOT_STR_3D)
+            rc_texel(tex, 0, d.dot[1], d.dot[2], NULL, out);
+        else
+            rc_cube(tex, d.dot[1], d.dot[2], d.dot[3], out);
+        return;
+    }
+    if (before == DOT_PRODUCT || before == DOT_RFLCT_DIFF) {
+        /* R = 2 N (N.E) / (N.N) - E, the eye from the stages' q or from
+         * SET_EYE_VECTOR. */
+        const float *n = &d.dot[1];
+        float e[3], nn, k;
+        if (mode == DOT_RFLCT_SPEC)
+            memcpy(e, &d.q[1], sizeof e);
+        else
+            memcpy(e, &s_reg[0x181C / 4], sizeof e);
+        nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if (nn == 0.0f)                           /* no normal: no direction either */
+            e[0] = e[1] = e[2] = 0.0f;
+        k = nn != 0.0f ? 2.0f * (n[0] * e[0] + n[1] * e[1] + n[2] * e[2]) / nn : 0.0f;
+        rc_cube(tex, k * n[0] - e[0], k * n[1] - e[1], k * n[2] - e[2], out);
+    }
+}
+
+/* xf_tc_step for the fixed-function uv. */
 static void xf_uv_step(const XfTri *T, float l0, float l1, float l2, int axis,
                        float *u, float *v)
 {
@@ -2940,6 +3124,11 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                             if (!((s_gpu.rc.stage_program >> (st * 5)) & 0x1F)) {
                                 t[st][0] = t[st][1] = t[st][2] = 0.0f;
                                 t[st][3] = 1.0f;
+                                continue;
+                            }
+                            if (rc_is_dot_mode(rc_stage_mode(st))) {
+                                const float l[3] = { l0, l1, l2 };
+                                rc_dot_stage(T, st, l, pw, t);
                                 continue;
                             }
                             for (j = 0; j < 4; j++)
