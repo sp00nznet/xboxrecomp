@@ -2,9 +2,10 @@
  * saves_zip.c - the saves zip: writer, validating reader, manifest
  * (saves_zip.h; openspec change overlay-saves, D2 and D3).
  *
- * Stored entries only. Our own export never compresses (saves are a few
- * kilobytes and the toolkit has no zlib), so the reader takes method 0 and
- * names anything else, which is a zip a desktop tool re-packed.
+ * Our own export never compresses (saves are a few kilobytes). The reader
+ * takes stored entries and deflated ones, since a player who zips a console
+ * copy with the Windows or macOS zipper gets deflate; the toolkit has no
+ * zlib, so a small inflate lives here. Any other method is refused by name.
  */
 #include "saves_zip.h"
 
@@ -367,19 +368,260 @@ static int by_lo(const void *x, const void *y)
     return a->lo < b->lo ? -1 : a->lo > b->lo;
 }
 
+/* ---- inflate (RFC 1951), for entries a desktop zipper deflated ----
+ *
+ * Canonical Huffman decoding by code counts, as in zlib's puff.c. Each
+ * entry inflates into a buffer of exactly its declared size: a stream that
+ * would write past it, read past its input or reach back before its own
+ * start fails, so a lying index can never make the reader allocate or write
+ * more than the caps allow. */
+
+struct inf {
+    const unsigned char *in;
+    size_t inlen, inpos;
+    unsigned char *out;
+    size_t outlen, outpos;
+    uint32_t bitbuf;
+    int bitcnt;
+    int err;                    /* input ran out */
+};
+
+struct huff {
+    short count[16];            /* codes of each length */
+    short symbol[288];          /* symbols in canonical order */
+};
+
+static int getbits(struct inf *s, int need)
+{
+    uint32_t val = s->bitbuf;
+    while (s->bitcnt < need) {
+        if (s->inpos >= s->inlen) {
+            s->err = 1;
+            return 0;
+        }
+        val |= (uint32_t)s->in[s->inpos++] << s->bitcnt;
+        s->bitcnt += 8;
+    }
+    s->bitbuf = val >> need;
+    s->bitcnt -= need;
+    return (int)(val & ((1u << need) - 1));
+}
+
+static int inf_stored(struct inf *s)
+{
+    unsigned len;
+    s->bitbuf = 0;
+    s->bitcnt = 0;
+    if (s->inlen - s->inpos < 4)
+        return -1;
+    len = s->in[s->inpos] | (unsigned)s->in[s->inpos + 1] << 8;
+    if ((s->in[s->inpos + 2] | (unsigned)s->in[s->inpos + 3] << 8) != (~len & 0xFFFFu))
+        return -1;
+    s->inpos += 4;
+    if (len > s->inlen - s->inpos || len > s->outlen - s->outpos)
+        return -1;
+    memcpy(s->out + s->outpos, s->in + s->inpos, len);
+    s->inpos += len;
+    s->outpos += len;
+    return 0;
+}
+
+static int inf_decode(struct inf *s, const struct huff *h)
+{
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len < 16; len++) {
+        code |= getbits(s, 1);
+        if (s->err)
+            return -1;
+        if (code - h->count[len] < first)
+            return h->symbol[index + (code - first)];
+        index += h->count[len];
+        first = (first + h->count[len]) << 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+/* 0 for a complete code, > 0 for an incomplete one, < 0 for an
+ * over-subscribed one */
+static int inf_build(struct huff *h, const short *length, int n)
+{
+    short offs[16];
+    int left = 1;
+    memset(h->count, 0, sizeof h->count);
+    for (int i = 0; i < n; i++)
+        h->count[length[i]]++;
+    if (h->count[0] == n)
+        return 0;
+    for (int len = 1; len < 16; len++) {
+        left = (left << 1) - h->count[len];
+        if (left < 0)
+            return left;
+    }
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++)
+        offs[len + 1] = (short)(offs[len] + h->count[len]);
+    for (int i = 0; i < n; i++)
+        if (length[i])
+            h->symbol[offs[length[i]]++] = (short)i;
+    return left;
+}
+
+static int inf_codes(struct inf *s, const struct huff *lc, const struct huff *dc)
+{
+    static const short lbase[29] = { 3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                     31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+    static const short lext[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                    2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+    static const short dbase[30] = { 1,    2,    3,    4,    5,    7,     9,     13,    17,  25,
+                                     33,   49,   65,   97,   129,  193,   257,   385,   513, 769,
+                                     1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+    static const short dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
+                                    6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    for (;;) {
+        int sym = inf_decode(s, lc);
+        size_t len, dist;
+        if (sym < 0)
+            return -1;
+        if (sym < 256) {
+            if (s->outpos >= s->outlen)
+                return -1;
+            s->out[s->outpos++] = (unsigned char)sym;
+            continue;
+        }
+        if (sym == 256)
+            return 0;
+        sym -= 257;
+        if (sym >= 29)
+            return -1;
+        len = (size_t)lbase[sym] + (size_t)getbits(s, lext[sym]);
+        sym = inf_decode(s, dc);
+        if (sym < 0 || sym >= 30)
+            return -1;
+        dist = (size_t)dbase[sym] + (size_t)getbits(s, dext[sym]);
+        if (s->err || dist > s->outpos || len > s->outlen - s->outpos)
+            return -1;
+        for (; len; len--, s->outpos++)
+            s->out[s->outpos] = s->out[s->outpos - dist];
+    }
+}
+
+static int inf_fixed(struct inf *s)
+{
+    struct huff lc, dc;
+    short len[288];
+    int i;
+    for (i = 0; i < 144; i++) len[i] = 8;
+    for (; i < 256; i++) len[i] = 9;
+    for (; i < 280; i++) len[i] = 7;
+    for (; i < 288; i++) len[i] = 8;
+    inf_build(&lc, len, 288);
+    for (i = 0; i < 30; i++) len[i] = 5;
+    inf_build(&dc, len, 30);
+    return inf_codes(s, &lc, &dc);
+}
+
+static int inf_dynamic(struct inf *s)
+{
+    static const short order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+    struct huff lc, dc;
+    short len[320];
+    int nlen, ndist, ncode, i, r;
+    nlen = getbits(s, 5) + 257;
+    ndist = getbits(s, 5) + 1;
+    ncode = getbits(s, 4) + 4;
+    if (s->err || nlen > 286 || ndist > 30)
+        return -1;
+    memset(len, 0, sizeof len);
+    for (i = 0; i < ncode; i++)
+        len[order[i]] = (short)getbits(s, 3);
+    if (s->err || inf_build(&lc, len, 19) != 0)
+        return -1;
+    for (i = 0; i < nlen + ndist;) {
+        int sym = inf_decode(s, &lc), rep;
+        short v = 0;
+        if (sym < 0)
+            return -1;
+        if (sym < 16) {
+            len[i++] = (short)sym;
+            continue;
+        }
+        if (sym == 16) {
+            if (i == 0)
+                return -1;
+            v = len[i - 1];
+            rep = 3 + getbits(s, 2);
+        } else if (sym == 17) {
+            rep = 3 + getbits(s, 3);
+        } else {
+            rep = 11 + getbits(s, 7);
+        }
+        if (s->err || i + rep > nlen + ndist)
+            return -1;
+        while (rep--)
+            len[i++] = v;
+    }
+    if (len[256] == 0)
+        return -1;
+    /* an incomplete code is only allowed as a single code of length one */
+    r = inf_build(&lc, len, nlen);
+    if (r && (r < 0 || nlen != lc.count[0] + lc.count[1]))
+        return -1;
+    r = inf_build(&dc, len + nlen, ndist);
+    if (r && (r < 0 || ndist != dc.count[0] + dc.count[1]))
+        return -1;
+    return inf_codes(s, &lc, &dc);
+}
+
+/* Inflate a raw deflate stream into out[0..outlen). 0 with *got set, or -1
+ * for a stream that is cut short, malformed, longer than outlen or followed
+ * by more bytes. */
+static int sz_inflate(const unsigned char *in, size_t inlen, unsigned char *out, size_t outlen,
+                      size_t *got)
+{
+    struct inf s;
+    int last;
+    memset(&s, 0, sizeof s);
+    s.in = in;
+    s.inlen = inlen;
+    s.out = out;
+    s.outlen = outlen;
+    do {
+        int type, r;
+        last = getbits(&s, 1);
+        type = getbits(&s, 2);
+        if (s.err)
+            return -1;
+        r = type == 0 ? inf_stored(&s) : type == 1 ? inf_fixed(&s) : type == 2 ? inf_dynamic(&s) : -1;
+        if (r)
+            return -1;
+    } while (!last);
+    /* bytes after the final block: the CLI's reader refuses them too */
+    if (s.inpos != inlen)
+        return -1;
+    *got = s.outpos;
+    return 0;
+}
+
 void sz_archive_free(struct sz_archive *a)
 {
     free(a->e);
+    free(a->blob);
     a->e = NULL;
+    a->blob = NULL;
     a->n = 0;
 }
 
 int sz_read(const void *zip, size_t len, struct sz_archive *a, char *err, size_t errn)
 {
     const unsigned char *z = zip;
-    size_t eocd = 0, cd_off, cd_size, p, total = 0;
+    size_t eocd = 0, cd_off, cd_size, p, total = 0, packed = 0;
     int count, found = 0, i;
     struct span *spans = NULL;
+    struct pend {
+        const unsigned char *src;   /* deflate stream; NULL for a stored entry */
+        uint32_t csize;
+    } *pk = NULL;
     int *order = NULL;
     const char *why;
 
@@ -413,6 +655,8 @@ int sz_read(const void *zip, size_t len, struct sz_archive *a, char *err, size_t
         return fail(err, errn, "Out of memory reading the zip%s", NULL);
     if (count && !(spans = calloc((size_t)count, sizeof *spans)))
         goto oom;
+    if (count && !(pk = calloc((size_t)count, sizeof *pk)))
+        goto oom;
 
     p = cd_off;
     for (i = 0; i < count; i++) {
@@ -445,12 +689,13 @@ int sz_read(const void *zip, size_t len, struct sz_archive *a, char *err, size_t
             fail(err, errn, "This zip is encrypted (%s)", e->name);
             goto out;
         }
-        if (method != 0) {
+        if (method != 0 && method != 8) {
             fail(err, errn, "This zip is compressed (%s); export it again from the menu",
                  e->name);
             goto out;
         }
-        if (csize != usize || usize == 0xFFFFFFFFu || lo == 0xFFFFFFFFu) {
+        if ((method == 0 && csize != usize) || usize == 0xFFFFFFFFu || csize == 0xFFFFFFFFu
+            || lo == 0xFFFFFFFFu) {
             fail(err, errn, "This zip is damaged (%s)", e->name);
             goto out;
         }
@@ -492,7 +737,7 @@ int sz_read(const void *zip, size_t len, struct sz_archive *a, char *err, size_t
         lx = rd16(z + lo + 28);
         data = lo + 30 + ln + lx;
         if (ln != nl || memcmp(z + lo + 30, e->name, nl) || rd16(z + lo + 8) != method
-            || (rd16(z + lo + 6) & 0x41) || data > cd_off || usize > cd_off - data)
+            || (rd16(z + lo + 6) & 0x41) || data > cd_off || csize > cd_off - data)
             goto damaged_entry;
         /* a data-descriptor entry may leave the local sizes and CRC zero */
         if (!(rd16(z + lo + 6) & 0x08) || rd32(z + lo + 14) || rd32(z + lo + 18)) {
@@ -503,14 +748,19 @@ int sz_read(const void *zip, size_t len, struct sz_archive *a, char *err, size_t
         e->data = z + data;
         e->size = usize;
         e->crc = rd32(c + 16);
-        if (sz_crc32(0, e->data, usize) != e->crc) {
+        if (method == 8) {
+            /* inflated below, once the whole index has passed */
+            pk[i].src = z + data;
+            pk[i].csize = csize;
+            packed += usize;
+        } else if (sz_crc32(0, e->data, usize) != e->crc) {
             fail(err, errn, "This zip is damaged (bad checksum in %s)", e->name);
             goto out;
         }
         mt = extra_mtime(c + 46 + nl, xl);
         e->mtime = mt >= 0 ? mt : from_dos(rd16(c + 12), rd16(c + 14));
         spans[i].lo = lo;
-        spans[i].hi = data + usize;
+        spans[i].hi = data + csize;
         p += 46 + nl + xl + cl;
         continue;
 damaged_entry:
@@ -541,8 +791,30 @@ damaged_entry:
                 goto out;
             }
     }
+    /* the deflated entries, each into exactly its declared size (already
+     * within SZ_MAX_FILE and SZ_MAX_TOTAL): a stream that is longer, shorter
+     * or cut short is damaged, and the CRC checks what came out */
+    for (i = 0, p = 0; i < count; i++) {
+        struct sz_entry *e = &a->e[i];
+        size_t got = 0;
+        if (!pk[i].src)
+            continue;
+        if (!a->blob && !(a->blob = malloc(packed ? packed : 1)))
+            goto oom;
+        if (sz_inflate(pk[i].src, pk[i].csize, a->blob + p, e->size, &got) || got != e->size) {
+            fail(err, errn, "This zip is damaged (%s)", e->name);
+            goto out;
+        }
+        e->data = a->blob + p;
+        if (sz_crc32(0, e->data, e->size) != e->crc) {
+            fail(err, errn, "This zip is damaged (bad checksum in %s)", e->name);
+            goto out;
+        }
+        p += e->size;
+    }
     free(spans);
     free(order);
+    free(pk);
     return 0;
 
 damaged_index:
@@ -553,6 +825,7 @@ oom:
 out:
     free(spans);
     free(order);
+    free(pk);
     sz_archive_free(a);
     return -1;
 }

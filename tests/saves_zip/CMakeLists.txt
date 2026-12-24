@@ -2,7 +2,13 @@
 # openspec change overlay-saves, D2, D3, D5, D6): the writer read back,
 # every refusal of the reader and the saves check (caps, zip-slip, '..',
 # backslashes, drive letters, device names, case duplicates, links,
-# checksums, header mismatches, compressed and encrypted entries, overlaps,
+# checksums, header mismatches, deflated entries (stored, fixed and dynamic
+# blocks, data descriptors, cut short, size lies, bad CRCs, a match before
+# the start, trailing bytes, an empty file, length 285, and hand-made
+# malformed streams: over-subscribed and incomplete codes, repeat 16 first,
+# repeat 18 overrunning, HLIT 287 / HDIST 31, stored LEN/NLEN mismatch,
+# distance code 30), other compression methods and encrypted entries,
+# overlaps,
 # the manifest, another title, entries outside the title, the keys), the
 # SaveMeta.xbx name, and the store on a temp folder: the listing, an export
 # and its import onto other saves, a refused import and a busy one leaving

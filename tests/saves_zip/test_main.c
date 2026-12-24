@@ -47,29 +47,42 @@ struct raw {
     int bad_crc;
 };
 
+/* what raw_zip_packed writes for an entry instead of its data */
+struct packed {
+    const void *comp;   /* the deflate stream; NULL: the data, stored */
+    uint32_t clen;
+    int32_t ulie;       /* added to the size the headers declare */
+};
+
 static void w16(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
 static void w32(unsigned char *p, uint32_t v) { w16(p, v & 0xFFFF); w16(p + 2, v >> 16); }
 
-static unsigned char *raw_zip(const struct raw *e, int n, size_t *len)
+static unsigned char *raw_zip_packed(const struct raw *e, const struct packed *pk, int n,
+                                     size_t *len)
 {
     unsigned char *b = calloc(1, 1 << 20), *cd = calloc(1, 1 << 16);
     size_t at = 0, cl = 0;
     for (int i = 0; i < n; i++) {
         size_t nl = strlen(e[i].name);
         uint32_t crc = sz_crc32(0, e[i].data, e[i].len) ^ (e[i].bad_crc ? 1u : 0u);
+        int c8 = pk && pk[i].comp;
+        const void *body = c8 ? pk[i].comp : e[i].data;
+        uint32_t clen = c8 ? pk[i].clen : e[i].len;
+        uint32_t ulen = e[i].len + (pk ? (uint32_t)pk[i].ulie : 0u);
         unsigned char *h = b + at, *c = cd + cl;
         w32(h, 0x04034b50); w16(h + 4, 20); w16(h + 6, e[i].flags); w16(h + 8, e[i].method);
-        w32(h + 14, crc); w32(h + 18, e[i].len); w32(h + 22, e[i].len);
+        /* a data descriptor (bit 3) leaves the local CRC and sizes zero */
+        if (!(e[i].flags & 8)) { w32(h + 14, crc); w32(h + 18, clen); w32(h + 22, ulen); }
         w16(h + 26, (uint32_t)nl); w16(h + 28, 0);
         memcpy(h + 30, e[i].name, nl);
-        if (e[i].len) memcpy(h + 30 + nl, e[i].data, e[i].len);
+        if (clen) memcpy(h + 30 + nl, body, clen);
         w32(c, 0x02014b50); w16(c + 4, 3 << 8 | 20); w16(c + 6, 20); w16(c + 8, e[i].flags);
-        w16(c + 10, e[i].method); w32(c + 16, crc); w32(c + 20, e[i].len); w32(c + 24, e[i].len);
+        w16(c + 10, e[i].method); w32(c + 16, crc); w32(c + 20, clen); w32(c + 24, ulen);
         w16(c + 28, (uint32_t)nl);
         w32(c + 38, (e[i].mode ? e[i].mode : 0100644u) << 16);
         w32(c + 42, (uint32_t)at);
         memcpy(c + 46, e[i].name, nl);
-        at += 30 + nl + e[i].len;
+        at += 30 + nl + clen;
         cl += 46 + nl;
     }
     memcpy(b + at, cd, cl);
@@ -79,6 +92,11 @@ static unsigned char *raw_zip(const struct raw *e, int n, size_t *len)
     *len = at + cl + 22;
     free(cd);
     return b;
+}
+
+static unsigned char *raw_zip(const struct raw *e, int n, size_t *len)
+{
+    return raw_zip_packed(e, NULL, n, len);
 }
 
 /* sz_read then saves_zip_check; 0 when both pass, with the error kept */
@@ -230,7 +248,7 @@ static void test_refusals(void)
     CHECK(one("hdd\\UDATA\\4d530065\\f", "abc", 0, 0, 0) && has("backslash"));
     CHECK(one("C:/hdd/f", "abc", 0, 0, 0) && has("drive"));
     CHECK(one("hdd/UDATA/4d530065/AUX", "abc", 0, 0, 0) && has("device"));
-    CHECK(one("hdd/UDATA/4d530065/A/f", "abc", 8, 0, 0) && has("compressed"));
+    CHECK(one("hdd/UDATA/4d530065/A/f", "abc", 12, 0, 0) && has("compressed"));  /* bzip2 */
     CHECK(one("hdd/UDATA/4d530065/A/f", "abc", 0, 0120777u, 0) && has("link"));
     CHECK(one("hdd/UDATA/4d530065/A/f", "abc", 0, 0020644u, 0) && has("special"));
     CHECK(one("hdd/UDATA/4d530065/A/f", "abc", 0, 0, 1) && has("checksum"));
@@ -332,6 +350,309 @@ static void test_refusals(void)
         CHECK(sz_read(z, len, &a, s_err, sizeof s_err) && has("too many"));
         free(z);
     }
+}
+
+/* ---- deflated entries (what the Windows and macOS zippers make) ----
+ *
+ * DEFL_DYN and DEFL_FIX are raw deflate streams from Python's zlib:
+ *   zlib.compressobj(9, zlib.DEFLATED, -15) over defl_text(4096), which
+ *   takes a dynamic-Huffman block, and over "hello hello hello save",
+ *   which takes a fixed one. */
+static const unsigned char DEFL_DYN[148] = {
+    0xed, 0x93, 0xb9, 0x0d, 0xc0, 0x30, 0x0c, 0xc4, 0x56, 0x92, 0x7f, 0x7b,
+    0x1c, 0xbf, 0xfb, 0x8f, 0x10, 0x5c, 0xa1, 0x01, 0xa4, 0x36, 0x57, 0xb2,
+    0x24, 0x08, 0x4a, 0xbb, 0x65, 0xa7, 0x19, 0xfa, 0xab, 0x27, 0xaf, 0x38,
+    0xc4, 0xc8, 0xa1, 0xbe, 0x7c, 0xe2, 0x92, 0x71, 0xdb, 0x2e, 0x33, 0x75,
+    0x2b, 0xc7, 0xb2, 0xdb, 0x0d, 0x3d, 0xcd, 0x93, 0x5f, 0x1d, 0xb2, 0xac,
+    0x9c, 0xf2, 0xa9, 0x4f, 0x46, 0x5c, 0xbb, 0xdc, 0xd6, 0xc3, 0xb4, 0x72,
+    0x86, 0x0b, 0x9c, 0xe0, 0x06, 0x27, 0x23, 0x17, 0xb8, 0xc0, 0x09, 0x6e,
+    0x70, 0x32, 0x72, 0x85, 0x0b, 0x9c, 0xe0, 0x06, 0x27, 0x23, 0x37, 0xb8,
+    0xc0, 0x09, 0x6e, 0x70, 0x32, 0xb2, 0xb7, 0xbb, 0xb2, 0xb7, 0xbb, 0xb2,
+    0xb7, 0xbb, 0xb2, 0xb7, 0xbb, 0xb2, 0xb7, 0xbb, 0xb2, 0xb7, 0xbb, 0xb2,
+    0xb7, 0xbb, 0xb2, 0xb7, 0xbb, 0xb2, 0xf0, 0x7f, 0xfe, 0xcf, 0xff, 0xf9,
+    0x3f, 0xff, 0xe7, 0xff, 0xfc, 0x9f, 0xff, 0xf3, 0x7f, 0xfe, 0xcf, 0xff,
+    0x7f, 0xf3, 0xff, 0x07,
+};
+static const unsigned char DEFL_FIX[14] = {
+    0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x22, 0x8b, 0x13, 0xcb,
+    0x52, 0x01,
+};
+
+static void defl_text(char *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        out[i] = "0123456789abcdef"[((i * 7) ^ (i >> 6)) & 15];
+}
+
+/* a final stored deflate block around data */
+static size_t defl_stored(const char *data, size_t n, unsigned char *out)
+{
+    out[0] = 1;
+    w16(out + 1, (uint32_t)n);
+    w16(out + 3, (uint32_t)~n & 0xFFFF);
+    memcpy(out + 5, data, n);
+    return n + 5;
+}
+
+static void test_deflate(void)
+{
+    static char text[4096];
+    static const char fix[] = "hello hello hello save";
+    char man[256];
+    unsigned char sman[300], back[2], cut[148];
+    size_t len, mlen;
+    unsigned char *z;
+    struct sz_archive a;
+    const struct sz_entry *f;
+
+    defl_text(text, sizeof text);
+    snprintf(man, sizeof man,
+             "format = 1\nkind = \"saves\"\ntitle_id = \"4d530065\"\ntitle = \"T\"\n"
+             "keys = \"zero\"\nfiles = 2\nbytes = %u\n",
+             (unsigned)(sizeof text + strlen(fix)));
+    mlen = defl_stored(man, strlen(man), sman);
+    {
+        /* the manifest in a stored block, a dynamic block, a fixed one */
+        struct raw e[3] = {
+            { SZ_MANIFEST, man, (uint32_t)strlen(man), 8, 0, 0, 0 },
+            { "hdd/UDATA/4d530065/A/f", text, sizeof text, 8, 0, 0, 0 },
+            { "hdd/UDATA/4d530065/A/g", fix, (uint32_t)strlen(fix), 8, 0, 0, 0 },
+        };
+        struct packed pk[3] = {
+            { sman, (uint32_t)mlen, 0 },
+            { DEFL_DYN, sizeof DEFL_DYN, 0 },
+            { DEFL_FIX, sizeof DEFL_FIX, 0 },
+        };
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) == 0);
+        if (s_err[0]) printf("  deflate: %s\n", s_err);
+        CHECK(sz_read(z, len, &a, s_err, sizeof s_err) == 0);
+        CHECK((f = sz_find(&a, "hdd/UDATA/4d530065/A/f")) && f->size == sizeof text
+              && !memcmp(f->data, text, sizeof text));
+        CHECK((f = sz_find(&a, "hdd/UDATA/4d530065/A/g")) && f->size == strlen(fix)
+              && !memcmp(f->data, fix, strlen(fix)));
+        CHECK(a.blob != NULL);
+        sz_archive_free(&a);
+        free(z);
+
+        /* with data descriptors: the local sizes are zero, the index rules */
+        for (int i = 0; i < 3; i++)
+            e[i].flags = 8;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) == 0);
+        free(z);
+        for (int i = 0; i < 3; i++)
+            e[i].flags = 0;
+
+        /* cut short */
+        memcpy(cut, DEFL_DYN, sizeof cut);
+        pk[1].comp = cut;
+        pk[1].clen = sizeof cut - 10;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("damaged (hdd/UDATA/4d530065/A/f)"));
+        free(z);
+        /* one byte of the stream flipped: malformed or a bad checksum */
+        pk[1].clen = sizeof cut;
+        cut[60] ^= 0x10;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("damaged"));
+        free(z);
+        pk[1].comp = DEFL_DYN;
+
+        /* the index lies about the size: one byte short (a would-be bomb),
+         * one byte long, and far over the cap (refused before any inflate) */
+        pk[1].ulie = -1;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("damaged (hdd/UDATA/4d530065/A/f)"));
+        free(z);
+        pk[1].ulie = 1;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("damaged (hdd/UDATA/4d530065/A/f)"));
+        free(z);
+        pk[1].ulie = 0x7FFFFFFF - (int32_t)sizeof text;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("over 16 MiB"));
+        free(z);
+        pk[1].ulie = 0;
+
+        /* a wrong CRC on a deflated entry */
+        e[2].bad_crc = 1;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("checksum"));
+        free(z);
+        e[2].bad_crc = 0;
+
+        /* a reserved block type (3), and a match before the first byte:
+         * fixed block, length code 257, distance code 0, end of block */
+        back[0] = 0x07;
+        back[1] = 0x00;
+        pk[2].comp = back;
+        pk[2].clen = 1;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("damaged"));
+        free(z);
+        back[0] = 0x03;  /* BFINAL, BTYPE 01; code 0000001 sent from its top bit */
+        back[1] = 0x02;
+        pk[2].clen = 2;
+        z = raw_zip_packed(e, pk, 3, &len);
+        CHECK(check_zip(z, len) && has("damaged"));
+        free(z);
+    }
+}
+
+/* hand-made streams for each way a stream can be malformed: a bit writer,
+ * least significant bit first, Huffman codes from their top bit */
+struct bits {
+    unsigned char b[128];
+    int n;              /* bits written */
+};
+
+static void bput(struct bits *w, uint32_t v, int n)
+{
+    for (int i = 0; i < n; i++, w->n++)
+        if (v >> i & 1)
+            w->b[w->n >> 3] |= (unsigned char)(1u << (w->n & 7));
+}
+
+static void bputh(struct bits *w, uint32_t code, int n)
+{
+    while (n--)
+        bput(w, code >> n & 1, 1);
+}
+
+/* a dynamic block header: HLIT, HDIST, then the code-length code lengths
+ * in the format's order */
+static void dyn_head(struct bits *w, int hlit, int hdist, const int *cl, int ncl)
+{
+    bput(w, 1, 1);
+    bput(w, 2, 2);
+    bput(w, (uint32_t)(hlit - 257), 5);
+    bput(w, (uint32_t)(hdist - 1), 5);
+    bput(w, (uint32_t)(ncl - 4), 4);
+    for (int i = 0; i < ncl; i++)
+        bput(w, (uint32_t)cl[i], 3);
+}
+
+/* sz_read over one deflated entry; 0 only when it reads back as data */
+static int one_stream(const void *comp, uint32_t clen, const char *data, uint32_t len)
+{
+    struct raw e[1] = { { "hdd/UDATA/4d530065/A/f", data, len, 8, 0, 0, 0 } };
+    struct packed pk[1] = { { comp, clen, 0 } };
+    struct sz_archive a;
+    size_t zl;
+    unsigned char *z = raw_zip_packed(e, pk, 1, &zl);
+    int r = sz_read(z, zl, &a, s_err, sizeof s_err);
+    if (!r) {
+        r = a.n != 1 || a.e[0].size != len || (len && memcmp(a.e[0].data, data, len));
+        sz_archive_free(&a);
+    }
+    free(z);
+    return r;
+}
+
+static void test_inflate_vectors(void)
+{
+    struct bits w;
+    int i;
+#define BYTES(w) (w).b, (uint32_t)(((w).n + 7) / 8)
+    /* over-subscribed lit/len code: all 258 lengths 1 (symbol 1 and 18 of
+     * the code-length code, one bit each; 1 sorts first, code 0) */
+    {
+        int cl[18] = { 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        memset(&w, 0, sizeof w);
+        dyn_head(&w, 257, 1, cl, 18);
+        for (i = 0; i < 258; i++)
+            bputh(&w, 0, 1);
+        CHECK(one_stream(BYTES(w), "abc", 3) && has("damaged"));
+    }
+    /* incomplete code-length code: one symbol, of length 2 */
+    {
+        int cl[4] = { 0, 0, 0, 2 };
+        memset(&w, 0, sizeof w);
+        dyn_head(&w, 257, 1, cl, 4);
+        bput(&w, 0, 16);
+        CHECK(one_stream(BYTES(w), "abc", 3) && has("damaged"));
+    }
+    /* repeat 16 with nothing to repeat (symbols 0 and 16; 16 is code 1) */
+    {
+        int cl[4] = { 1, 0, 0, 1 };
+        memset(&w, 0, sizeof w);
+        dyn_head(&w, 257, 1, cl, 4);
+        bputh(&w, 1, 1);
+        bput(&w, 0, 2);
+        bput(&w, 0, 16);
+        CHECK(one_stream(BYTES(w), "abc", 3) && has("damaged"));
+    }
+    /* repeat 18 past HLIT + HDIST: 138 zeros twice, over 258 */
+    {
+        int cl[4] = { 0, 0, 1, 1 };
+        memset(&w, 0, sizeof w);
+        dyn_head(&w, 257, 1, cl, 4);
+        for (i = 0; i < 2; i++) {
+            bputh(&w, 1, 1);
+            bput(&w, 127, 7);
+        }
+        bput(&w, 0, 16);
+        CHECK(one_stream(BYTES(w), "abc", 3) && has("damaged"));
+    }
+    /* HLIT 287 and HDIST 31, past what the format allows */
+    {
+        int cl[4] = { 0, 0, 1, 1 };
+        memset(&w, 0, sizeof w);
+        dyn_head(&w, 287, 1, cl, 4);
+        bput(&w, 0, 16);
+        CHECK(one_stream(BYTES(w), "abc", 3) && has("damaged"));
+        memset(&w, 0, sizeof w);
+        dyn_head(&w, 257, 31, cl, 4);
+        bput(&w, 0, 16);
+        CHECK(one_stream(BYTES(w), "abc", 3) && has("damaged"));
+    }
+    /* a stored block whose NLEN is not ~LEN */
+    {
+        static const unsigned char st[] = { 0x01, 0x03, 0x00, 0x00, 0x00, 'a', 'b', 'c' };
+        CHECK(one_stream(st, sizeof st, "abc", 3) && has("damaged"));
+    }
+    /* fixed block: 'a', then length 3 at distance code 30 (unassigned) */
+    {
+        memset(&w, 0, sizeof w);
+        bput(&w, 1, 1);
+        bput(&w, 1, 2);
+        bputh(&w, 0x30 + 'a', 8);
+        bputh(&w, 1, 7);
+        bputh(&w, 30, 5);
+        bput(&w, 0, 16);  /* so the decoder runs out of code lengths, not input */
+        CHECK(one_stream(BYTES(w), "aaaa", 4) && has("damaged"));
+    }
+    /* fixed block: 'a', length 285 (258 bytes) at distance 1, end of block */
+    {
+        static char run[259];
+        memset(run, 'a', sizeof run);
+        memset(&w, 0, sizeof w);
+        bput(&w, 1, 1);
+        bput(&w, 1, 2);
+        bputh(&w, 0x30 + 'a', 8);
+        bputh(&w, 0xC0 + (285 - 280), 8);
+        bputh(&w, 0, 5);
+        bputh(&w, 0, 7);
+        CHECK(one_stream(BYTES(w), run, sizeof run) == 0);
+        /* one byte too many after the final block */
+        w.n = (w.n + 7) / 8 * 8 + 8;
+        CHECK(one_stream(BYTES(w), run, sizeof run) && has("damaged"));
+    }
+    /* an empty file, deflated: an empty fixed block */
+    {
+        static const unsigned char empty[] = { 0x03, 0x00 };
+        CHECK(one_stream(empty, sizeof empty, "", 0) == 0);
+    }
+    /* trailing junk after a good stream */
+    {
+        unsigned char tail[sizeof DEFL_FIX + 1];
+        memcpy(tail, DEFL_FIX, sizeof DEFL_FIX);
+        tail[sizeof DEFL_FIX] = 0;
+        CHECK(one_stream(DEFL_FIX, sizeof DEFL_FIX, "hello hello hello save", 22) == 0);
+        CHECK(one_stream(tail, sizeof tail, "hello hello hello save", 22) && has("damaged"));
+    }
+#undef BYTES
 }
 
 /* ---- SaveMeta.xbx ---- */
@@ -1386,6 +1707,8 @@ int main(void)
     test_names();
     test_round_trip();
     test_refusals();
+    test_deflate();
+    test_inflate_vectors();
     test_meta();
     test_store();
     test_rollback();

@@ -74,7 +74,7 @@ int sz_finish(struct sz_writer *w, unsigned char **out, size_t *len);
 
 struct sz_entry {
     char name[SZ_PATH_MAX];
-    const unsigned char *data;  /* into the zip buffer */
+    const unsigned char *data;  /* into the zip buffer, or the archive's blob */
     uint32_t size;
     uint32_t crc;
     int is_dir;
@@ -84,9 +84,12 @@ struct sz_entry {
 struct sz_archive {
     struct sz_entry *e;
     int n;
+    unsigned char *blob;        /* deflated entries, inflated; NULL when none */
 };
 
 /* Parse and check a whole zip (D3 structure, names, types, caps, CRCs).
+ * Entries are stored (method 0) or deflated (method 8); a deflated one is
+ * inflated into a->blob, within the caps on its declared size.
  * 0 with *a filled (free it with sz_archive_free), -1 with err set. */
 int sz_read(const void *zip, size_t len, struct sz_archive *a, char *err, size_t errn);
 void sz_archive_free(struct sz_archive *a);
