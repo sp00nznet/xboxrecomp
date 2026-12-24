@@ -46,7 +46,8 @@
  *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
- *                 the memory, is told the truth when it asks, and is refused
+ *                 the memory (the bridge reads its pointers there, but not in
+ *                 uncommitted pages), is told the truth when it asks, and is refused
  *                 cleanly for an address that would alias live memory.
  *   ext-vma-128   The same switch on a 128 MB map, where the mirrors already
  *                 reach past user space. The tracker must stay out of the way
@@ -555,6 +556,27 @@ int main(int argc, char **argv)
             *G(hi + 0xFFFC) = 0xC0FFEE02u;
             check(*G(hi) == 0xC0FFEE01u && *G(hi + 0xFFFC) == 0xC0FFEE02u,
                   "the committed memory is real", NULL);
+
+            /* The bridge takes a title's pointers from there too (a file name
+             * kept up here used to open as "path not found"): NtFreeVirtualMemory
+             * with its base and size words in the committed page works, and
+             * with one in the reserved, uncommitted part it is refused. */
+            {
+                uint32_t b = 0, args[3];
+                nt_alloc(0x10000, &b);
+                *G(hi + 0x100) = b;
+                *G(hi + 0x104) = 0x10000;
+                args[0] = hi + 0x100; args[1] = hi + 0x104; args[2] = 0x4000;
+                st = call(S_FREE, 3, args);
+                snprintf(d, sizeof d, "status 0x%08X", st);
+                check(st == 0, "bridge reads pointers kept in committed high memory", d);
+                *G(hi + 0xFFFC) = b;
+                args[0] = hi + 0xFFFC; args[1] = hi + 0x10000;   /* not committed */
+                st = call(S_FREE, 3, args);
+                snprintf(d, sizeof d, "status 0x%08X", st);
+                check(st == 0xC0000005u, "and refuses one in reserved, uncommitted memory", d);
+                *G(hi + 0xFFFC) = 0xC0FFEE02u;
+            }
 
             /* Ask about both halves. */
             st = nt_query(hi, mbi);
