@@ -69,7 +69,11 @@ the thread that would otherwise answer.
 - **Semaphore.** `BACK_END_WRITE_SEMAPHORE_RELEASE` (`0x1D70`) writes its value
   where `nv2a_pb_set_semaphore_target()` was told, once everything before it
   has run. `SET_SEMAPHORE_OFFSET` is not added: in *X-Men Legends* it held
-  `0xFF000000` at times. How a title's fence wait uses it is in
+  `0xFF000000` at times. With `RECOMP_D3D_CAUGHT_UP_FILL=1`, once
+  `GET == PUT` the runtime also fills the D3D GPU-read word to the write
+  sequence, only when it stays unchanged across the confirmation reads, and
+  carries that word's fence bits into the `0x400B10` latch. How a title's
+  fence wait uses it is in
   [D3D8LTCG Device Context](d3d8ltcg-device-context.md#when-something-does-read-the-pushbuffer).
 - **Method `0x0310` on subchannel 5.** D3D's `KickOff` ends every kick with it,
   carrying `((pushbuffer address * 8 | fence & 0x1F) << 2) | wrap & 3`. The
