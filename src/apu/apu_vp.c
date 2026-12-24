@@ -1692,10 +1692,11 @@ static void voice_process(MCPXAPUState *d,
             float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
             sv_filter *filter = &d->vp.filters[v].svf[ch];
             setup_svf(filter, fc_f, q_f, F_LP);
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            /* Not clipped here: a resonant peak goes above full scale before
+             * the voice's volume brings it down. The mix is limited at the
+             * output. */
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
                 samples[i][ch] = run_svf(filter, samples[i][ch]);
-                samples[i][ch] = fminf(fmaxf(samples[i][ch], -1.0f), 1.0f);
-            }
         }
     }
 
