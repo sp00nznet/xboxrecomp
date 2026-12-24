@@ -23,8 +23,9 @@ not count the bt family as CF producers -- CF_TRACKED is only add/sub/adc/sbb/
 shl/shr/sar -- so for a function whose sole carry consumer followed a `bts`,
 the capture was never even emitted. Both halves are fixed; this pins both.
 
-Plain `bt` keeps the re-read deliberately: it is exact, and it avoids forcing
-_cf emission across a whole function for the common read-only case.
+Plain `bt` answers from the snapshot too. It leaves the bit alone, but the
+instructions between it and its reader do not have to: in "bt eax, ecx; mov
+eax, [esi]; jb" the re-read tested the new eax.
 """
 import unittest
 
@@ -80,11 +81,11 @@ class BitTestCarryTest(unittest.TestCase):
             with self.subTest(mnemonic=mnemonic):
                 self.assertIn("if (!_cf)", _reg_block(mnemonic, "jae"))
 
-    def test_plain_bt_still_reads_the_bit(self):
-        # bt does not modify, so the re-read is exact and is kept -- otherwise
-        # every function containing a bt would be forced to publish _cf.
+    def test_plain_bt_answers_from_the_snapshot(self):
+        # A re-read would see an operand that changed after the bt.
         generated = _reg_block("bt", "jb")
-        self.assertIn("(edx >> (eax & 31)) & 1", generated.splitlines()[-1])
+        self.assertIn("_cf = (int)((edx >> (eax & 31)) & 1u);", generated)
+        self.assertIn("if (_cf)", generated.splitlines()[-1])
 
     def test_bit_string_form_also_answers_from_the_snapshot(self):
         # bts with a memory base and a register offset is the strpbrk shape.
@@ -105,16 +106,12 @@ class BitTestCarryTest(unittest.TestCase):
     def test_the_snapshot_is_actually_emitted_for_these_functions(self):
         # The other half of the bug. Without this, the consumer would name a
         # _cf the translator never published.
-        for mnemonic in ("bts", "btr", "btc"):
+        for mnemonic in ("bt", "bts", "btr", "btc"):
             with self.subTest(mnemonic=mnemonic):
                 self.assertTrue(
                     FunctionTranslator._function_needs_cf(
                         _insns(mnemonic, "jb")),
                     "a carry branch after %s must publish _cf" % mnemonic)
-
-    def test_plain_bt_does_not_force_cf_publication(self):
-        self.assertFalse(
-            FunctionTranslator._function_needs_cf(_insns("bt", "jb")))
 
 
 if __name__ == "__main__":

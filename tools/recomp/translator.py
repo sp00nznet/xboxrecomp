@@ -1913,14 +1913,15 @@ class FunctionTranslator:
     @staticmethod
     def _function_needs_cf(instructions):
         """True when something in the function reads CF."""
-        from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY,
+        from .lifter import (FLAG_SETTERS, CF_TRACKED,
                              _EFLAGS_SETTERS, _FLAGS_UNDEFINED,
                              _is_rep_compare)
 
         last_setter = None
         for insn in instructions:
             m = insn.mnemonic
-            if m in ("adc", "sbb", "stc", "clc", "cmc", "rcl", "rcr"):
+            if m in ("adc", "sbb", "stc", "clc", "cmc", "rcl", "rcr",
+                     "bt", "bts", "btr", "btc"):
                 return True
             cc = None
             if m.startswith("j") and len(m) > 1:
@@ -1938,7 +1939,6 @@ class FunctionTranslator:
             if (cc in FunctionTranslator._CARRY_CC
                     and (last_setter in CF_TRACKED
                          or last_setter in ("inc", "dec", "rol", "ror")
-                         or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
                 return True
             if cc in FunctionTranslator._OF_CC and last_setter in ("shl", "sal"):
@@ -2093,7 +2093,7 @@ class FunctionTranslator:
             m = insn.mnemonic
             if m in ("inc", "dec"):
                 return _OTHER_FLAGS
-            if m in ("stc", "clc", "cmc"):
+            if m in ("stc", "clc", "cmc", "bt", "bts", "btr", "btc"):
                 return _CARRY
             if m in ("shl", "sal", "shr", "sar", "shld", "shrd",
                      "rol", "ror", "rcl", "rcr"):
