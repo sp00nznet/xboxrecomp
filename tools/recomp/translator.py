@@ -571,6 +571,9 @@ class FunctionTranslator:
         # (end, last instruction) of cut bodies already warned about: the
         # tail_jump_aliases that share a cut parent's end would repeat it.
         self._teardown_reported = set()
+        # Functions found to need _cf only once translated; see the end of
+        # translate_function.
+        self._carry_by_jump = set()
         # _flag_boundaries, computed once the function list is final.
         self._flag_plan = None
         # The guest CPU's quantum check at every loop back edge
@@ -1941,12 +1944,14 @@ class FunctionTranslator:
                          or last_setter in BT_MODIFY
                          or last_setter == "rep-compare")):
                 return True
-            if cc in FunctionTranslator._OF_CC and last_setter in ("shl", "sal"):
+            if (cc in FunctionTranslator._OF_CC and last_setter in ("shl", "sal", "shld")
+                    or cc in FunctionTranslator._CARRY_CC
+                    and last_setter in ("shld", "shrd")):
                 return True
             if m in FLAG_SETTERS or m in _EFLAGS_SETTERS:
                 last_setter = m
-            elif _is_rep_compare(insn):
-                # A REPE/REPNE CMPS/SCAS produces CF into _cf, so a jb/ja
+            elif _is_rep_compare(insn) or m in _STRING_COMPARES:
+                # A CMPS/SCAS, repeated or not, produces CF into _cf, so a jb/ja
                 # after one needs it declared. Anything else starting "rep"
                 # (movs/stos) leaves the flags and the setter alone.
                 last_setter = "rep-compare"
@@ -3239,6 +3244,11 @@ class FunctionTranslator:
             # Flag snapshot: a cmp/test that is not fused with its jcc records
             # its operands here, zero- and sign-extended to the compare's own
             # width, so the branch tests what the compare saw.
+        elif any("cmps" in insn.mnemonic or "scas" in insn.mnemonic
+                 for insn in instructions):
+            # So does a string compare, for the last pair it looked at.
+            lines.append("    uint32_t _fa = 0, _fb = 0; int32_t _fas = 0, _fbs = 0;")
+            lines.append("    (void)_fa; (void)_fb; (void)_fas; (void)_fbs;")
 
 
         # Float compare snapshot, same reasoning as the integer one above and
@@ -3276,7 +3286,8 @@ class FunctionTranslator:
         self.lifter.flag_publish_sites = publish_sites
         self.lifter.flag_live_returns = live_after
         has_carry = (self._function_needs_cf(instructions)
-                     or bool(publish_sites) or publish_tail)
+                     or bool(publish_sites) or publish_tail
+                     or start in self._carry_by_jump)
         if has_carry:
             carry_in = "g_eflags & 1u" if caller_flags else "0"
             lines.append(f"    int _cf = {carry_in}; /* carry flag */")
@@ -3390,10 +3401,10 @@ class FunctionTranslator:
         # itself, which is what this function did before the probe existed.
         out_state = {}
         settled_state = out_state
+        saved_unimplemented = {
+            k: list(v) for k, v in self.lifter.unimplemented.items()
+        }
         if any(p >= bb.start for bb in blocks for p in preds[bb.start]):
-            saved_unimplemented = {
-                k: list(v) for k, v in self.lifter.unimplemented.items()
-            }
             for _ in range(3):
                 changed = False
                 for bb in blocks:
@@ -3570,6 +3581,15 @@ class FunctionTranslator:
         lines.append(f"")
 
         code = "\n".join(lines)
+        # _function_needs_cf scans in address order, so it misses a carry that
+        # reaches its reader along a jump ("add eax, ecx; jmp L; ... L: jb"),
+        # and _cf came out used but never declared. The text settles it:
+        # translate once more, with the carry declared and written.
+        if not has_carry and re.search(r"\b_cf\b", code):
+            self.lifter.unimplemented.clear()
+            self.lifter.unimplemented.update(saved_unimplemented)
+            self._carry_by_jump.add(start)
+            return self.translate_function(func_addr, func_info)
         # An entry variant is split once entry_stub has added its entry jump.
         if getattr(self, "_forced_leaders", None):
             return code
