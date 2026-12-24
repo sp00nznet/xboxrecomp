@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(d3d8_gl_device_test C)
+# The OpenGL device of the D3D8 layer, drawing for real in a hidden window and
+# read back pixel by pixel. Skips where the host has no OpenGL 3.3.
+if(WIN32)
+    message(FATAL_ERROR "Windows builds the Direct3D 11 device; see tests/d3d8_smoke")
+endif()
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../../src/platform platform)
+add_subdirectory(../../src/d3d d3d)
+add_executable(d3d8_gl_device_test test_main.c)
+target_link_libraries(d3d8_gl_device_test PRIVATE xbox_d3d8)
+enable_testing()
+add_test(NAME d3d8_gl_device_test COMMAND d3d8_gl_device_test)
+set_tests_properties(d3d8_gl_device_test PROPERTIES SKIP_RETURN_CODE 77)

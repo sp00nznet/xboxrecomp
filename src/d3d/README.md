@@ -59,6 +59,24 @@ Game calls DrawPrimitive(...)
   → Issue ID3D11DeviceContext::Draw()
 ```
 
+## On Linux and macOS
+
+The same interface is backed by OpenGL 3.3 there (`d3d8_gl.c`, in an SDL2
+window). That device is younger than the Direct3D 11 one and covers less:
+
+| Part | OpenGL device |
+|------|---------------|
+| Vertices | `XYZRHW` in pixels, or `XYZ` through the world, view and projection matrices; diffuse colour and one set of texture coordinates |
+| Primitives | every type listed under [Primitive Types](#primitive-types), from buffers or from memory |
+| Textures | stage 0: L8, AL8, A8, A8L8, the 16-bit colour formats, 32-bit colour in every channel order, DXT1/3/5; swizzled or `LIN_`, with mip levels, filters and address modes |
+| States | depth test and write, blending, culling, colour write mask, viewport |
+| Surfaces | the back buffer, image surfaces and texture levels can be locked, read and written |
+| Not yet | alpha test, stencil, fog, lighting, further texture stages, render targets other than the back buffer, cube and volume textures, vertex and pixel shader programs, push buffers, gamma ramps |
+
+A title that asks for something in the last row gets one line on stderr,
+`[d3d8_gl] not supported yet: ...`, so a missing effect has a name.
+`tests/d3d8_gl_device` draws with every part above and checks the pixels.
+
 ## Supported Features
 
 ### Render States (D3DRENDERSTATETYPE)
