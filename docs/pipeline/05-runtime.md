@@ -429,8 +429,8 @@ What it reports on every title, and why those reports are correct, is in
 
 1. Load the XBE file from disk (keep in memory for .rdata string fallback)
 2. Call `xbox_MemoryLayoutInit()` to map sections to Xbox VAs
-3. Call `xbox_kernel_init()` to fill the kernel thunk table
-4. Call `xbox_kernel_bridge_init()` to wire synthetic VAs
+3. Call `xbox_kernel_init()` to open the kernel log and set up the host side
+4. Call `xbox_kernel_bridge_init()` to connect the title's kernel imports
 5. Initialize g_esp to XBOX_STACK_TOP
 6. Create the window and D3D11 device
 7. Call the decoded entry point function: `sub_001D2807()`
