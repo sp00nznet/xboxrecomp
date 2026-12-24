@@ -24,8 +24,6 @@ uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 uint32_t xbox_Nv2aFenceWordVa(void) { return 0; }
-uint32_t xbox_D3dSemaphoreVa(void) { return 0; }
-int xbox_D3dCaughtUpFillEnabled(void) { return 0; }
 void xbox_Nv2aProgressNotify(void) {}
 int nv2a_pb_dma_walk(void) { return 1; }
 void xbox_FramebufferWindowStart(void) {}
