@@ -656,3 +656,32 @@ for _name, _hi, _fold in (
          "lock cmpxchg8b qword ptr [esp]", "setz cl", "movzx ecx, cl",
          "xor eax, dword ptr [esp]", "add eax, dword ptr [esp+4]",
          "add eax, ecx"] + _fold + ["add esp, 8", "pop ebx"], _PAIRS))
+
+# The other instructions a lock prefix is allowed on, at every width, and the
+# exchange family's narrow and register forms and their flags. The memory
+# operand is eax on the stack (ecx for cmpxchg, so that some pairs match);
+# afterwards SF and OF are folded in through edx, and CF through the adc.
+_FOLD_FLAGS = ["mov edx, 0", "sets dl", "seto dh", "adc dword ptr [esp], 0"]
+for _ptr, _src in (("byte", "cl"), ("word", "cx"), ("dword", "ecx")):
+    _mem = _ptr + " ptr [esp]"
+    for _asm in (["lock %s %s, %s" % (_op, _mem, _src) for _op in
+                  ("add", "or", "adc", "sbb", "and", "sub", "xor", "xadd")]
+                 + ["lock %s %s" % (_op, _mem) for _op in ("inc", "dec", "neg", "not")]
+                 + ["xadd %s, %s" % (_mem, _src)]):
+        CASES.append(Case(_asm.replace(" ptr [esp]", "").replace(",", "").replace(" ", "_"),
+            _asm + ": the unlocked result and flags",
+            ["push eax", "cmp eax, ecx", _asm] + _FOLD_FLAGS
+            + ["pop eax", "lea eax, [eax + edx*8]", "lea eax, [eax + ecx*4]"], _PAIRS))
+    CASES.append(Case("cmpxchg_" + _ptr, "cmpxchg at this width, and its flags are cmp's",
+        ["push ecx", "mov edx, 0x5A5A5A5A",
+         "lock cmpxchg %s, %s" % (_mem, _src.replace("c", "d", 1))] + _FOLD_FLAGS
+        + ["pop ecx", "lea eax, [eax + edx*8]", "lea eax, [eax + ecx*4]"], _PAIRS))
+    CASES.append(Case("cmpxchg_reg_" + _ptr, "cmpxchg on a register",
+        ["push 0", "mov edx, 0x5A5A5A5A",
+         "cmpxchg %s, %s" % (_src, _src.replace("c", "d", 1))] + _FOLD_FLAGS
+        + ["pop edx", "lea eax, [eax + edx*8]", "lea eax, [eax + ecx*4]"], _PAIRS))
+for _op in ("bts", "btr", "btc"):
+    CASES.append(Case("lock_" + _op, "a locked bit test and its carry",
+        ["push eax", "and ecx, 31", "lock %s dword ptr [esp], ecx" % _op,
+         "sbb edx, edx", "lock %s dword ptr [esp], 5" % _op, "adc edx, 0",
+         "pop eax", "lea eax, [eax + edx*8]"], _PAIRS))

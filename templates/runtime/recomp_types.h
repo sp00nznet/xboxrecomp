@@ -266,16 +266,36 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
  * pointer and a sequence count in the two halves precisely so they change
  * together, and splitting them reopens the ABA race the count is there to
  * close. On an x86-64 host both spellings are a single lock cmpxchg.
+ *
+ * The 8- and 16-bit ones are the narrow forms of the same. Every other locked
+ * instruction ("lock or", "lock inc", "lock bts") is a loop around the
+ * compare-and-swap of its width: see Lifter._lift_locked.
  */
 #if defined(_MSC_VER)
 #include <intrin.h>
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p),                                            (long)(val), (long)(cmp)))
 #define RECOMP_ATOMIC_CAS64(p, cmp, val)     ((uint64_t)_InterlockedCompareExchange64((volatile __int64 *)(p),                                            (__int64)(val), (__int64)(cmp)))
+#define RECOMP_ATOMIC_ADD16(p, v) \
+    ((uint16_t)_InterlockedExchangeAdd16((volatile short *)(p), (short)(v)))
+#define RECOMP_ATOMIC_ADD8(p, v) \
+    ((uint8_t)_InterlockedExchangeAdd8((volatile char *)(p), (char)(v)))
+#define RECOMP_ATOMIC_CAS16(p, cmp, val) \
+    ((uint16_t)_InterlockedCompareExchange16((volatile short *)(p), (short)(val), (short)(cmp)))
+#define RECOMP_ATOMIC_CAS8(p, cmp, val) \
+    ((uint8_t)_InterlockedCompareExchange8((volatile char *)(p), (char)(val), (char)(cmp)))
 #else
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)__sync_fetch_and_add((volatile uint32_t *)(p), (uint32_t)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)__sync_val_compare_and_swap((volatile uint32_t *)(p),                                            (uint32_t)(cmp), (uint32_t)(val)))
 #define RECOMP_ATOMIC_CAS64(p, cmp, val)     ((uint64_t)__sync_val_compare_and_swap((volatile uint64_t *)(p),                                            (uint64_t)(cmp), (uint64_t)(val)))
+#define RECOMP_ATOMIC_ADD16(p, v) \
+    ((uint16_t)__sync_fetch_and_add((volatile uint16_t *)(p), (uint16_t)(v)))
+#define RECOMP_ATOMIC_ADD8(p, v) \
+    ((uint8_t)__sync_fetch_and_add((volatile uint8_t *)(p), (uint8_t)(v)))
+#define RECOMP_ATOMIC_CAS16(p, cmp, val) \
+    ((uint16_t)__sync_val_compare_and_swap((volatile uint16_t *)(p), (uint16_t)(cmp), (uint16_t)(val)))
+#define RECOMP_ATOMIC_CAS8(p, cmp, val) \
+    ((uint8_t)__sync_val_compare_and_swap((volatile uint8_t *)(p), (uint8_t)(cmp), (uint8_t)(val)))
 #endif
 
 #include <setjmp.h>

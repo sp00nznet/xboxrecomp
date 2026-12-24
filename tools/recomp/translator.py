@@ -2440,10 +2440,9 @@ class FunctionTranslator:
                     and insn.mnemonic not in ("mov", "lea", "call")):
                 clear_memory(constants)
 
-            mnemonic = insn.mnemonic.removeprefix("lock ")
-            if mnemonic in ("cmpxchg", "cmpxchg8b"):
+            if insn.mnemonic in ("cmpxchg", "cmpxchg8b"):
                 constants.pop("eax", None)
-                if mnemonic == "cmpxchg8b":
+                if insn.mnemonic == "cmpxchg8b":
                     constants.pop("edx", None)
 
             if insn.is_call:
@@ -3228,10 +3227,9 @@ class FunctionTranslator:
         # cmpxchg belongs here too: it snapshots the compare it performed,
         # because eax may be replaced before the branch reads the result.
         if any(insn.mnemonic in ("cmp", "test", "bsf", "bsr", "cmpxchg",
-                                 "lock cmpxchg", "cmpxchg8b",
-                                 "lock cmpxchg8b", "inc", "dec", "imul", "mul", "sahf", "fcomi",
+                                 "cmpxchg8b", "inc", "dec", "imul", "mul", "sahf", "fcomi",
                                  "fcomip", "fcompi", "fucomi", "fucomip", "fucompi")
-               or insn.mnemonic.removeprefix("lock ") in _RESULT_SNAPSHOT_SETTERS
+               or insn.mnemonic in _RESULT_SNAPSHOT_SETTERS
                for insn in instructions):
             lines.append("    uint32_t _fa = 0, _fb = 0;")
             lines.append("    int32_t _fas = 0, _fbs = 0;")
