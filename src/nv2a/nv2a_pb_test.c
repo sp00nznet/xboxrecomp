@@ -1,8 +1,10 @@
 /*
  * NV2A Push Buffer Test
  *
- * Generates NV2A GPU commands directly into the push buffer to validate
- * the push buffer → command parser → PGRAPH method dispatch pipeline.
+ * Generates the NV2A commands of a frame, then parses and dispatches them, to
+ * validate the command parser → PGRAPH method dispatch pipeline. It uses a
+ * buffer of its own, so it works with any title and changes nothing in guest
+ * memory.
  *
  * Phase 1: Basic commands (NOP, surface setup, clear)
  * Phase 2: Full frame sequence (viewport, transforms, clear color,
@@ -13,36 +15,7 @@
 #include <stdio.h>
 #include <math.h>
 
-/* Xbox memory access (from recomp_types.h) */
-extern ptrdiff_t g_xbox_mem_offset;
-#define NV2A_TEST_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset)
-#define NV2A_TEST_MEM32(addr) (*(volatile uint32_t *)NV2A_TEST_PTR(addr))
-
-/* Push buffer pointers - game-specific, override before including.
- * Default values are from Burnout 3 as reference. Your game will
- * have different addresses - find them via xemu GDB debugging. */
-#ifndef PB_BASE_ADDR
-#define PB_BASE_ADDR  0x35D69C
-#endif
-#ifndef PB_WRITE_ADDR
-#define PB_WRITE_ADDR 0x35D6A0
-#endif
-#ifndef PB_END_ADDR
-#define PB_END_ADDR   0x35D6A4
-#endif
-
-/* NV2A Kelvin (NV097) method addresses.
- * Use nv2a_regs.h if available; these are fallbacks for standalone use. */
 #include "nv2a_regs.h"
-
-/* All NV097 defines come from nv2a_regs.h above.
- * Supplemental defines not in the register file: */
-#ifndef NV097_SET_BEGIN_END_OP_END
-#define NV097_SET_BEGIN_END_OP_END      0x00
-#endif
-#ifndef NV097_SET_BEGIN_END_OP_TRIANGLES
-#define NV097_SET_BEGIN_END_OP_TRIANGLES 0x04
-#endif
 
 /* Push buffer command encoding */
 #define PB_METHOD_INC(subchannel, method, count) \
@@ -124,7 +97,7 @@ static uint32_t nv2a_generate_frame_commands(uint32_t *buf, int frame)
 
     /* ── Clear surface (color + zeta) ── */
     *p++ = PB_METHOD_INC(0, NV097_CLEAR_SURFACE, 1);
-    *p++ = 0x000000F0;  /* F0 = clear color R,G,B,A + Z + stencil */
+    *p++ = 0x000000F3;  /* F3 = clear color R,G,B,A + Z + stencil */
 
     /* ── Render state setup ── */
     *p++ = PB_METHOD_INC(0, NV097_SET_DEPTH_TEST_ENABLE, 1);
@@ -229,77 +202,42 @@ static uint32_t nv2a_generate_frame_commands(uint32_t *buf, int frame)
 }
 
 /*
- * Called once per frame to inject test commands into the push buffer.
+ * Called once per frame to generate, parse and dispatch the test commands.
  */
 void nv2a_pb_test_frame(void)
 {
     if (!g_pb_test_active) return;
 
+    NV2AState *nv2a = nv2a_get_state();
+    if (!nv2a) return;
+
     g_pb_test_frame++;
 
-    uint32_t base = NV2A_TEST_MEM32(PB_BASE_ADDR);
-    uint32_t write_ptr = NV2A_TEST_MEM32(PB_WRITE_ADDR);
-    uint32_t end_ptr = NV2A_TEST_MEM32(PB_END_ADDR);
-
-    if (base == 0 || end_ptr == 0) return;
-
-    /* Need ~512 bytes for the full frame command sequence */
-    if (write_ptr + 512 >= end_ptr) {
-        NV2A_TEST_MEM32(PB_WRITE_ADDR) = base;
-        write_ptr = base;
-    }
-
-    /* Write test commands into push buffer */
-    uint32_t *buf = (uint32_t *)NV2A_TEST_PTR(write_ptr);
+    uint32_t buf[256];      /* a frame takes 80 */
     uint32_t dwords = nv2a_generate_frame_commands(buf, g_pb_test_frame);
-
-    /* Advance write pointer */
-    uint32_t new_write = write_ptr + dwords * 4;
-    NV2A_TEST_MEM32(PB_WRITE_ADDR) = new_write;
 
     /* Log first few frames and periodically */
     if (g_pb_test_frame <= 3 || (g_pb_test_frame % 300) == 0) {
-        fprintf(stderr, "[PB-TEST] Frame %d: wrote %u dwords (%u bytes) at 0x%08X\n",
-                g_pb_test_frame, dwords, dwords * 4, write_ptr);
+        fprintf(stderr, "[PB-TEST] Frame %d: %u dwords\n", g_pb_test_frame, dwords);
         fflush(stderr);
     }
 
     /* Parse and dispatch commands through PGRAPH */
-    {
-        NV2AState *nv2a = nv2a_get_state();
-        if (!nv2a) return;
+    for (uint32_t pos = 0; pos < dwords; ) {
+        uint32_t word = buf[pos++];
+        uint32_t count = (word >> 18) & 0x7ff;
+        uint32_t method = word & 0x1ffc;
+        uint32_t subchan = (word >> 13) & 7;
+        uint32_t step;
 
-        uint32_t pos = write_ptr;
-        while (pos < new_write) {
-            uint32_t word = NV2A_TEST_MEM32(pos);
-            pos += 4;
-
-            if ((word & 0xe0030003) == 0) {
-                /* increasing methods */
-                uint32_t count = (word >> 18) & 0x7ff;
-                uint32_t method = word & 0x1ffc;
-                uint32_t subchan = (word >> 13) & 7;
-
-                for (uint32_t i = 0; i < count && pos < new_write; i++) {
-                    uint32_t param = NV2A_TEST_MEM32(pos);
-                    pos += 4;
-                    pgraph_method(nv2a, subchan, method + i * 4, param);
-                }
-            } else if ((word & 0xe0030003) == 0x40000000) {
-                /* non-increasing methods */
-                uint32_t count = (word >> 18) & 0x7ff;
-                uint32_t method = word & 0x1ffc;
-                uint32_t subchan = (word >> 13) & 7;
-
-                for (uint32_t i = 0; i < count && pos < new_write; i++) {
-                    uint32_t param = NV2A_TEST_MEM32(pos);
-                    pos += 4;
-                    pgraph_method(nv2a, subchan, method, param);
-                }
-            } else {
-                break;
-            }
-        }
+        if ((word & 0xe0030003) == 0)
+            step = 4;                   /* increasing methods */
+        else if ((word & 0xe0030003) == 0x40000000)
+            step = 0;                   /* non-increasing methods */
+        else
+            break;
+        for (uint32_t i = 0; i < count && pos < dwords; i++)
+            pgraph_method(nv2a, subchan, method + i * step, buf[pos++]);
     }
 }
 

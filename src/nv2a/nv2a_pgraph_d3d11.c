@@ -4,11 +4,9 @@
  * Translates NV2A push buffer methods into D3D8→D3D11 rendering calls.
  * Designed for Xbox static recompilation (xboxrecomp toolkit).
  *
- * Menu rendering profile (captured from xemu):
- *   - INLINE_ARRAY with 5-dword vertices (X, Y, U, V, Color)
- *   - TRIANGLE_STRIP topology
- *   - ~448 vertices per frame (~89 quads)
- *   - Textured 2D elements in 640×480 screen space
+ * What it draws: screen-space 2D sent through INLINE_ARRAY, 5 dwords per
+ * vertex (X, Y, U, V, Color), with the vertex colour only. The full path, any
+ * vertex format with textures and shaders, is src/kernel/nv2a_pb_exec.c.
  */
 
 #include "nv2a_pgraph_d3d11.h"
@@ -16,86 +14,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <math.h>
 
 /* D3D8 device — we include the full header for COM vtable access */
 #include "../d3d/d3d8_xbox.h"
 extern IDirect3DDevice8 *xbox_GetD3DDevice(void);
-
-/* Global.txd texture lookup */
-/* Game-specific texture lookup - only available when GAME_HAS_FONT_ATLAS is defined */
-#ifdef GAME_HAS_FONT_ATLAS
-typedef struct { char name[24]; IDirect3DTexture8 *texture; uint32_t width, height, format; } TXD_Entry;
-typedef struct { TXD_Entry entries[512]; int count; } TXD_Dict;
-extern TXD_Dict g_global_txd;
-extern int g_textures_loaded;
-extern IDirect3DTexture8 *txd_find(const TXD_Dict *dict, const char *name);
-#else
-static int g_textures_loaded = 0;
-#endif
-
-/* Font atlas DXT5 data - reference-title frontend data. Only compiled in when
- * GAME_HAS_FONT_ATLAS is defined for a title whose HUD needs this mapping. */
-#ifdef GAME_HAS_FONT_ATLAS
-#include "font_atlas_data.h"
-#endif
-
-/* Create a D3D8 texture from raw DXT5 data */
-static IDirect3DTexture8 *create_dxt5_texture(IDirect3DDevice8 *dev,
-    uint32_t width, uint32_t height, const void *dxt5_data, uint32_t data_size)
-{
-    IDirect3DTexture8 *tex = NULL;
-    /* D3DFMT_DXT5 = 0x35545844 ('DXT5') on Xbox, mapped to DXGI_FORMAT_BC3 in our layer.
-     * Our d3d8 layer uses format code 0x0F for DXT5. */
-    HRESULT hr = dev->lpVtbl->CreateTexture(dev, width, height, 1,
-        0 /*Usage*/, 0x0F /*DXT5*/, 0 /*D3DPOOL_DEFAULT*/, &tex);
-    if (hr != 0 || !tex) {
-        fprintf(stderr, "[PGRAPH-D3D11] Failed to create font atlas texture: hr=0x%08X\n", hr);
-        return NULL;
-    }
-
-    /* Lock and fill with DXT5 data */
-    D3DLOCKED_RECT lr = {0};
-    hr = tex->lpVtbl->LockRect(tex, 0, &lr, NULL, 0);
-    if (hr == 0 && lr.pBits) {
-        memcpy(lr.pBits, dxt5_data, data_size);
-        tex->lpVtbl->UnlockRect(tex, 0);
-        fprintf(stderr, "[PGRAPH-D3D11] Created font atlas: %ux%u DXT5 (%u bytes)\n",
-                width, height, data_size);
-    } else {
-        fprintf(stderr, "[PGRAPH-D3D11] Failed to lock font atlas: hr=0x%08X\n", hr);
-    }
-    return tex;
-}
-
-/* ══════════════════════════════════════════════════════════════════════
- * NV2A method constants (from nv2a_regs.h, subset for translator)
- * ══════════════════════════════════════════════════════════════════════ */
-
-#define NV097_SET_BEGIN_END             0x17FC
-#define NV097_INLINE_ARRAY              0x1818
-#define NV097_CLEAR_SURFACE             0x01D0
-#define NV097_SET_COLOR_CLEAR_VALUE     0x01D4
-#define NV097_SET_CLEAR_RECT_HORIZONTAL 0x01D8
-#define NV097_SET_CLEAR_RECT_VERTICAL   0x01DC
-
-#define NV097_SET_DEPTH_TEST_ENABLE     0x0354
-#define NV097_SET_BLEND_ENABLE          0x0304
-#define NV097_SET_BLEND_FUNC_SFACTOR    0x0344
-#define NV097_SET_BLEND_FUNC_DFACTOR    0x0348
-#define NV097_SET_CULL_FACE_ENABLE      0x039C
-#define NV097_SET_ALPHA_TEST_ENABLE     0x0300
-#define NV097_SET_COLOR_MASK            0x0358
-#define NV097_SET_SHADE_MODE            0x0368
-
-#define NV097_SET_VIEWPORT_OFFSET       0x0A20
-#define NV097_SET_VIEWPORT_SCALE        0x0AF0
-#define NV097_SET_SURFACE_CLIP_HORIZONTAL 0x0200
-#define NV097_SET_SURFACE_CLIP_VERTICAL 0x0204
-
-#define NV097_SET_TEXTURE_OFFSET        0x1B00  /* +0x40 per stage */
-#define NV097_SET_TEXTURE_FORMAT        0x1B04  /* +0x40 per stage */
-#define NV097_SET_TEXTURE_CONTROL0      0x1B08  /* +0x40 per stage */
 
 /* NV2A draw modes → D3D primitive types */
 static int nv2a_draw_mode_to_d3d(uint32_t mode) {
@@ -108,18 +30,9 @@ static int nv2a_draw_mode_to_d3d(uint32_t mode) {
         case 6:  return D3DPT_TRIANGLESTRIP;
         case 7:  return D3DPT_TRIANGLEFAN;
         case 8:  return D3DPT_TRIANGLELIST; /* QUADS → TRI_LIST (needs conversion) */
+        case 9:  return D3DPT_TRIANGLESTRIP; /* QUAD_STRIP: same vertex order */
+        case 10: return D3DPT_TRIANGLEFAN;   /* POLYGON */
         default: return D3DPT_TRIANGLELIST;
-    }
-}
-
-/* NV2A blend factors → D3D blend */
-static uint32_t nv2a_blend_to_d3d(uint32_t nv) {
-    switch (nv) {
-        case 0x0000: return D3DBLEND_ZERO;
-        case 0x0001: return D3DBLEND_ONE;
-        case 0x0302: return D3DBLEND_SRCALPHA;
-        case 0x0303: return D3DBLEND_INVSRCALPHA;
-        default:     return D3DBLEND_ONE;
     }
 }
 
@@ -177,16 +90,8 @@ static struct {
         int enabled;         /* Decoded from control0 bit 30 */
     } tex[4];
 
-    /* Cached texture pointers */
-    void *menu_texture;           /* IDirect3DTexture8* from Global.txd */
-    IDirect3DTexture8 *font_atlas; /* Created from captured DXT5 data */
-    int texture_lookup_done;
-
     /* Stats */
     PgraphD3D11Stats stats;
-
-    /* Chyron scroll */
-    float chyron_scroll_offset;  /* Pixels to shift X for chyron text */
 
     /* Init flag */
     int initialized;
@@ -296,39 +201,6 @@ static void submit_draw(void)
     }
     #undef CONVERT_VERT
 
-    /* Chyron scroll: shift X for vertices in the chyron Y band (366-382).
-     * Simple continuous scroll — no per-vertex wrapping to avoid artifacts
-     * from split triangle-strip quads spanning the screen. */
-    if (g_pg.chyron_scroll_offset != 0.0f && out_vert_count >= 6) {
-        /* Check if this draw is in the chyron band */
-        int is_chyron = 1;
-        for (uint32_t i = 0; i < (out_vert_count < 8 ? out_vert_count : 8); i++) {
-            if (out[i].y < 360.0f || out[i].y > 390.0f) {
-                is_chyron = 0;
-                break;
-            }
-        }
-        if (is_chyron) {
-            /* Find the total text width */
-            float min_x = 9999.0f, max_x = -9999.0f;
-            for (uint32_t i = 0; i < out_vert_count; i++) {
-                if (out[i].x < min_x) min_x = out[i].x;
-                if (out[i].x > max_x) max_x = out[i].x;
-            }
-            float text_width = max_x - min_x;
-
-            /* Scroll loops: text slides left, then resets to start position.
-             * Total cycle = text scrolls fully off-left + re-enters from right. */
-            float cycle = text_width + 640.0f;
-            float scroll = fmodf(g_pg.chyron_scroll_offset, cycle);
-
-            /* Apply uniform shift to ALL vertices (no per-vertex wrap) */
-            for (uint32_t i = 0; i < out_vert_count; i++) {
-                out[i].x -= scroll;
-            }
-        }
-    }
-
     /* Log first few draws' vertex positions (once) */
     if (g_pg.stats.draw_calls < 3 && num_verts >= 3) {
         fprintf(stderr, "[PGRAPH-D3D11] Draw verts (mode=%u, %u in → %u out):\n",
@@ -356,83 +228,12 @@ static void submit_draw(void)
     /* Set FVF for pre-transformed 2D with texture */
     dev->lpVtbl->SetVertexShader(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 
-    /* Bind texture based on NV2A VRAM offset.
-     * Game-specific texture mapping is handled via GAME_HAS_FONT_ATLAS
-     * compile flag. Generic path uses vertex color only. */
-#ifdef GAME_HAS_FONT_ATLAS
-    if (g_textures_loaded) {
-        if (!g_pg.texture_lookup_done) {
-            g_pg.texture_lookup_done = 1;
-            fprintf(stderr, "[PGRAPH-D3D11] Texture lookup init (global_txd has %d textures)\n",
-                    g_global_txd.count);
-            for (int ti = 0; ti < g_global_txd.count; ti++) {
-                fprintf(stderr, "    [%3d] %-24s %3ux%-3u fmt=0x%X\n",
-                        ti, g_global_txd.entries[ti].name,
-                        g_global_txd.entries[ti].width,
-                        g_global_txd.entries[ti].height,
-                        g_global_txd.entries[ti].format);
-            }
-        }
-
-        IDirect3DTexture8 *tex = NULL;
-        uint32_t vram_off = g_pg.tex[0].offset;
-        switch (vram_off) {
-            case 0x03C1ED00: tex = txd_find(&g_global_txd, "B3Logo"); break;
-            case 0x03C24700: tex = txd_find(&g_global_txd, "bg"); break;
-            case 0x03C24B80: tex = txd_find(&g_global_txd, "big_curve"); break;
-            case 0x03C7BE00: tex = txd_find(&g_global_txd, "Buttons"); break;
-            case 0x03C95700: tex = txd_find(&g_global_txd, "dpad"); break;
-            case 0x03C95980: tex = txd_find(&g_global_txd, "FE"); break;
-            case 0x03CA1A80: tex = txd_find(&g_global_txd, "small_curve"); break;
-            case 0x03D57000: tex = txd_find(&g_global_txd, "box_curve"); break;
-            case 0x03CB9200: tex = txd_find(&g_global_txd, "grid"); break;
-            case 0x02EC0400:
-                dev->lpVtbl->EndScene(dev);
-                g_pg.inline_count = 0;
-                return;
-            case 0x021C4100:
-                if (!g_pg.font_atlas) {
-                    g_pg.font_atlas = create_dxt5_texture(dev,
-                        FONT_ATLAS_WIDTH, FONT_ATLAS_HEIGHT,
-                        font_atlas_dxt5, FONT_ATLAS_SIZE);
-                }
-                tex = g_pg.font_atlas;
-                break;
-            case 0: tex = NULL; break;
-            default: tex = NULL; break;
-        }
-
-        if (tex) {
-            dev->lpVtbl->SetTexture(dev, 0, (IDirect3DBaseTexture8 *)tex);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 1 /*COLOROP*/, 4 /*MODULATE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 2 /*COLORARG1*/, 2 /*TEXTURE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 3 /*COLORARG2*/, 0 /*DIFFUSE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 4 /*ALPHAOP*/, 4 /*MODULATE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 5 /*ALPHAARG1*/, 2 /*TEXTURE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 6 /*ALPHAARG2*/, 0 /*DIFFUSE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 13 /*ADDRESSU*/, 3 /*CLAMP*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 14 /*ADDRESSV*/, 3 /*CLAMP*/);
-        } else {
-            /* No texture — use vertex color only */
-            dev->lpVtbl->SetTexture(dev, 0, NULL);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 1 /*COLOROP*/, 2 /*SELECTARG1*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 2 /*COLORARG1*/, 0 /*DIFFUSE*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 4 /*ALPHAOP*/, 2 /*SELECTARG1*/);
-            dev->lpVtbl->SetTextureStageState(dev, 0, 5 /*ALPHAARG1*/, 0 /*DIFFUSE*/);
-        }
-    } else {
-        dev->lpVtbl->SetTexture(dev, 0, NULL);
-    }
-#else
-    /* Generic path: no game-specific texture lookup, use vertex color only */
-    {
-        dev->lpVtbl->SetTexture(dev, 0, NULL);
-        dev->lpVtbl->SetTextureStageState(dev, 0, 1, 2 /*SELECTARG1*/);
-        dev->lpVtbl->SetTextureStageState(dev, 0, 2, 0 /*DIFFUSE*/);
-        dev->lpVtbl->SetTextureStageState(dev, 0, 4, 2 /*SELECTARG1*/);
-        dev->lpVtbl->SetTextureStageState(dev, 0, 5, 0 /*DIFFUSE*/);
-    }
-#endif
+    /* Vertex colour only: textures are not bound here */
+    dev->lpVtbl->SetTexture(dev, 0, NULL);
+    dev->lpVtbl->SetTextureStageState(dev, 0, 1, 2 /*SELECTARG1*/);
+    dev->lpVtbl->SetTextureStageState(dev, 0, 2, 0 /*DIFFUSE*/);
+    dev->lpVtbl->SetTextureStageState(dev, 0, 4, 2 /*SELECTARG1*/);
+    dev->lpVtbl->SetTextureStageState(dev, 0, 5, 0 /*DIFFUSE*/);
 
     /* Begin scene if needed */
     dev->lpVtbl->BeginScene(dev);
@@ -608,17 +409,15 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
 
     default:
         /* Check if it's in a known range we can safely ignore */
-        if ((method >= 0x0B80 && method < 0x0C00) ||  /* Transform program */
-            (method >= 0x0E00 && method < 0x1000) ||  /* Transform constants */
+        if ((method >= 0x0B00 && method < 0x0C00) ||  /* Transform program and constants */
             (method >= 0x1680 && method < 0x1780) ||  /* Vertex array format/offset */
             (method >= 0x1B00 && method < 0x1C00) ||  /* Texture registers */
-            (method >= 0x1D60 && method < 0x1EA0) ||  /* Combiners */
+            (method >= 0x1D60 && method < 0x1EA0) ||  /* Combiners, program control */
             method == 0x0100 ||                        /* NOP */
-            method == 0x0180 ||                        /* SET_OBJECT */
-            method == 0x0394 ||                        /* TRANSFORM_EXECUTION_MODE */
-            method == 0x0398 ||                        /* TRANSFORM_PROGRAM_CXT_WRITE_EN */
-            method == 0x039C ||                        /* TRANSFORM_PROGRAM_LOAD */
-            method == 0x01E0 ||                        /* SHADER_STAGE_PROGRAM */
+            method == 0x0180 ||                        /* SET_CONTEXT_DMA_NOTIFIES */
+            method == 0x0394 ||                        /* SET_CLIP_MIN */
+            method == 0x0398 ||                        /* SET_CLIP_MAX */
+            method == 0x039C ||                        /* SET_CULL_FACE */
             method == NV097_SET_FLIP_READ ||           /* 0x0120 */
             method == NV097_SET_FLIP_WRITE ||          /* 0x0124 */
             method == NV097_SET_FLIP_MODULO ||         /* 0x0128 */
@@ -640,11 +439,6 @@ void pgraph_d3d11_flush(void)
         g_pg.in_draw = 0;
     }
     g_pg.stats.frames++;
-}
-
-void pgraph_d3d11_set_chyron_scroll(uint32_t pixels)
-{
-    g_pg.chyron_scroll_offset = (float)pixels;
 }
 
 void pgraph_d3d11_get_stats(PgraphD3D11Stats *out)
