@@ -19,7 +19,8 @@
 
 #define GPU_REST_SPIN_NS  200000ll
 #define GPU_REST_RING_NS  50000ll
-#define GPU_REST_NAP_MS   60000
+static int s_nap_ms = 60000;
+#define GPU_REST_NAP_MS   s_nap_ms
 #define GPU_REST_START_NS 0ull
 #include "nv2a_gpu_rest.h"
 
@@ -152,6 +153,19 @@ static void steps(void)
 
     gpu_rest_init(s_file);
     check(s_rest.regs != NULL, "RECOMP_GPU_REST=1 is on");
+#ifdef _WIN32
+    /* Nothing here has raised the timer resolution, so a nap that went by the
+     * system tick would take 15.6 ms and these 780. */
+    s_nap_ms = 1;
+    t = xbox_HostNowNs();
+    for (i = 0; i < 50; i++)
+        gpu_rest_nap();
+    t = xbox_HostNowNs() - t;
+    s_nap_ms = 60000;
+    printf("  50 naps of 1 ms took %.0f ms\n", (double)t / 1e6);
+    check(t < 400000000ull, "a nap keeps to its length at the default timer resolution");
+    gpu_rest_init(s_file);                  /* the spin time starts again */
+#endif
     check(until_closed() > 1, "closes the pages when nothing happens");
     *reg(DMA_PUT) = 0x1000;
     gpu_rest();
