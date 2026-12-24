@@ -267,6 +267,14 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
  * pointer and a sequence count in the two halves precisely so they change
  * together, and splitting them reopens the ABA race the count is there to
  * close. On an x86-64 host both spellings are a single lock cmpxchg.
+ *
+ * Alignment: x86 takes cmpxchg8b at any address (a split lock, slow but
+ * atomic). An arm64 host faults (SIGBUS) on a 64-bit exclusive or CAS at an
+ * address that is not 8-byte aligned, and a guest address is only as aligned
+ * as the title made it. XDK SLIST_HEADERs are 8-byte aligned, which is the
+ * case this exists for (no lifted cmpxchg8b site in this fork's games so far).
+ * A site that trips it on arm64 needs a lock-based fallback here, not
+ * a cast.
  */
 #if defined(_MSC_VER)
 #include <intrin.h>
