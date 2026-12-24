@@ -10,9 +10,6 @@
  * docs/technical/ms-fusion-codegen-teardown.md.
  *
  * Static analysis cannot see where a vtable call goes. Running the title can.
- * tools/recomp/analyze_unresolved.py currently classifies unresolved targets by
- * where they land relative to known functions, which is inference; this is
- * measurement.
  *
  * Opt-in: define RECOMP_ICALL_FEEDBACK. Without it this file compiles to
  * nothing and the RECOMP_ICALL_OBSERVE hook in recomp_types.h expands to

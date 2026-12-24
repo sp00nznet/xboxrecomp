@@ -2,7 +2,7 @@
 CLI entry point for the function identification tool.
 
 Usage:
-    py -3 -m tools.func_id "Burnout 3 Takedown/default.xbe" [-v]
+    py -3 -m tools.func_id path/to/default.xbe [-v]
     py -3 -m tools.func_id path/to/default.xbe --functions path/to/functions.json -v
 """
 
@@ -45,8 +45,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        # Derive address ranges from the XBE being analyzed so classification
-        # is per-title, not tied to the reference fallback layout.
+        # Read the address ranges from the XBE being analyzed.
         from . import config
         config.configure_from_xbe(args.xbe_path)
 

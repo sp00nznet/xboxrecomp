@@ -5,9 +5,9 @@ Usage:
     py -3 -m tools.disasm <path_to_xbe> [options]
 
 Examples:
-    py -3 -m tools.disasm "Burnout 3 Takedown/default.xbe" --text-only --stats-only -v
-    py -3 -m tools.disasm "Burnout 3 Takedown/default.xbe" --text-only
-    py -3 -m tools.disasm "Burnout 3 Takedown/default.xbe" -o output/
+    py -3 -m tools.disasm path/to/default.xbe --text-only --stats-only -v
+    py -3 -m tools.disasm path/to/default.xbe --text-only
+    py -3 -m tools.disasm path/to/default.xbe -o output/
 """
 
 import argparse
@@ -42,7 +42,7 @@ def main():
     parser.add_argument(
         "--text-only",
         action="store_true",
-        help="Only disassemble the .text section (faster, ~2.73 MB)",
+        help="Only disassemble the .text section (faster)",
     )
     parser.add_argument(
         "--stats-only",
@@ -73,8 +73,8 @@ def main():
         metavar="JSON",
         help="JSON file with additional function entry points to seed the detector. "
              "Format: array of objects with 'start' field (hex address string). "
-             "Use icall_targets.json from tools.recomp.icall_feedback, which holds "
-             "indirect-branch targets the title was measured reaching. "
+             "Use the file `python -m tools.recomp.icall_feedback seeds` writes: "
+             "the indirect-branch targets the title was measured reaching. "
              "NOT identified_functions.json from func_id: that is inference, not "
              "measurement, and it carries addresses that sit at a valid instruction "
              "boundary *inside* an existing function. The mid-instruction guard below "
@@ -98,10 +98,6 @@ def main():
     args = parser.parse_args()
 
     try:
-        # Derive the section layout from the XBE being analyzed.
-        from . import config
-        config.configure_from_xbe(args.xbe_path)
-
         extra = [s.strip() for s in args.extra_sections.split(",")] if args.extra_sections else []
         seed_funcs = []
         observed = set()

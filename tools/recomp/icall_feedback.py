@@ -14,8 +14,9 @@ Workflow:
   1. Build the title with RECOMP_ICALL_FEEDBACK defined, run it, and call
      recomp_icall_feedback_dump("icall.txt") from atexit and your crash handler.
   2. python -m tools.recomp.icall_feedback merge icall.txt
-  3. python -m tools.disasm --seed-functions tools/recomp/output/icall_targets.json
-  4. Re-run the recompiler. Targets that were unresolved stubs are now real
+  3. python -m tools.recomp.icall_feedback seeds --xbe default.xbe --out icall_seeds.json
+  4. python -m tools.disasm default.xbe --seed-functions icall_seeds.json
+  5. Re-run the recompiler. Targets that were unresolved stubs are now real
      functions. Repeat -- each pass reaches further into the title, so it
      converges rather than being one-shot.
 
@@ -30,11 +31,11 @@ saturated and never guarded.
 
 The database is *cumulative*. A target observed in an earlier run is never
 dropped because a later run did not reach it; that is the whole point of
-persisting it, and it is why step 4 converges. Delete the file to start over.
+persisting it, and it is why step 5 converges. Delete the file to start over.
 
-The database is written in the format tools/disasm --seed-functions already
-accepts (a list of {"start": "0x..."}), so it needs no conversion step. Extra
-keys are ignored by that loader.
+Do not hand the database itself to tools/disasm --seed-functions, although the
+format is the same: it also holds targets that are not the start of a function,
+and each of those cuts a real function short. `seeds` leaves them out.
 """
 
 import argparse
@@ -301,10 +302,12 @@ def cmd_merge(args):
             print("     0x%08X" % va)
         if len(missing) > 20:
             print("     ... and %d more" % (len(missing) - 20))
-        print("\n  These are the real gaps. Seed them:")
-        print("    python -m tools.disasm ... --seed-functions %s" % args.db)
-        print("  Then classify what the detector still cannot place:")
-        print("    python tools/recomp/analyze_unresolved.py")
+        print("\n  These are the real gaps. Write those that are functions to a seed")
+        print("  file and disassemble again with it:")
+        print("    python -m tools.recomp.icall_feedback --db %s%s seeds "
+              "--xbe default.xbe --out icall_seeds.json"
+              % (args.db, " --functions " + args.functions if args.functions else ""))
+        print("    python -m tools.disasm default.xbe --seed-functions icall_seeds.json")
     return 0
 
 

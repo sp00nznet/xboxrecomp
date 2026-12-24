@@ -330,11 +330,9 @@ sets) and `UpdateEnlightenments: true` (a persisted analysis database the
 compiler rewrites on every build). See
 [ms-fusion-codegen-teardown.md](ms-fusion-codegen-teardown.md).
 
-It replaces inference with measurement. `analyze_unresolved.py` classifies
-unresolved addresses by where they land relative to known functions, which is a
-guess; this is a record of where the title actually branched. Use both — feed the
-measured set in as seeds first, then classify whatever the detector still cannot
-place.
+It replaces inference with measurement: where an address lands relative to the
+known functions only allows a guess; this is a record of where the title actually
+branched.
 
 ### Measured result, Halo build 2276
 
