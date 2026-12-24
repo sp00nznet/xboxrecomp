@@ -12,6 +12,8 @@ external front end without running `xbr new`. It never overwrites a file.
 
 Run from the toolkit root. If DIR is absent, the template is copied first.
 If DIR already exists (the usual `cp -r` result), only game.toml is added.
+A newly copied project also gets recomp.env, the game's RECOMP_* switches
+(tools/env_table.py), all off except the window.
 
 The TOML itself belongs to xboxrecomp-cli (apexJCL). GAME_TOML below follows
 src/xboxrecomp_cli/scaffold.py at v0.22.0
@@ -324,6 +326,13 @@ def build_values(
     }
 
 
+def write_env(dest):
+    """recomp.env: every RECOMP_* switch, commented out (tools/env_table.py)."""
+    from tools import env_table
+    path = os.path.join(dest, "recomp.env")
+    return None if os.path.exists(path) else env_table.write(path)
+
+
 def prepare_dest(dest, template_dir=TEMPLATE_DIR):
     """Copy templates/new-game when DIR is new; otherwise leave it as-is."""
     if os.path.exists(dest):
@@ -336,6 +345,9 @@ def prepare_dest(dest, template_dir=TEMPLATE_DIR):
             )
         return False
     copy_template(dest, template_dir=template_dir)
+    env = write_env(dest)
+    if env:
+        print("wrote %s (this game's RECOMP_* switches; all off but the window)" % env)
     return True
 
 

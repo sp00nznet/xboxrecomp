@@ -199,6 +199,8 @@ def test_main_copies_template_and_emits(tmp_path):
     assert (dest / "src" / "main.c").is_file()
     assert (dest / "src" / "recomp_manual.c").is_file()
     assert (dest / ".gitignore").is_file()
+    env = (dest / "recomp.env").read_text(encoding="utf-8")
+    assert "\nRECOMP_FB_WINDOW=1\n" in env and "\n#RECOMP_PB_EXEC=1\n" in env
     doc = load_toml((dest / "game.toml").read_text(encoding="utf-8"))
     assert doc["game"]["slug"] == "my-xbox-game"
     assert doc["game"]["name"] == "My Xbox Game"
@@ -250,6 +252,17 @@ def test_main_rejects_a_non_template_directory(tmp_path):
     dest.mkdir()
     assert new_game.main([str(dest), "--toml", "--slug", "empty", "--toolkit-tag", "v0.1.0"]) == 1
     assert not (dest / "game.toml").exists()
+
+
+def test_a_new_copy_gets_recomp_env_and_says_so(tmp_path, capsys):
+    dest = tmp_path / "game"
+    assert new_game.prepare_dest(str(dest)) is True
+    assert (dest / "recomp.env").is_file()
+    assert "recomp.env (this game's RECOMP_* switches" in capsys.readouterr().out
+    # an existing project is left alone: no new recomp.env
+    (dest / "recomp.env").unlink()
+    assert new_game.prepare_dest(str(dest)) is False
+    assert not (dest / "recomp.env").exists()
 
 
 def test_default_toolkit_pin_exact_tag(tmp_path):

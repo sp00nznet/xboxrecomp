@@ -99,6 +99,12 @@ if(MSVC)
     target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
 endif()
 
+# recomp.env: this game's RECOMP_* switches, applied by the exe at start.
+# recomp.env beside the exe is read first (a copied or shipped build);
+# otherwise this folder's copy, so an edit here takes effect on the next run.
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    RECOMP_ENV_FILE_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/recomp.env")
+
 # ── Game-specific additions ─────────────────────────────────────
 #
 # Add any game-specific libraries, loaders, or custom renderers below.

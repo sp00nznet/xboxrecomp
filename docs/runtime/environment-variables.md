@@ -14,6 +14,63 @@ How to read the tables:
 - **Where** is the source file that reads it, so the code is one search away.
 - Values are text. A flag is "set" when the variable exists, unless the entry says `1` or non-zero is required.
 
+## Set them once per game: recomp.env
+
+A game repo keeps the switches its title needs in `recomp.env`, one `KEY=VALUE` per line, so nobody sets them in the shell by hand. The exe applies the file first thing at start (`recomp_env_load()`, `src/kernel/recomp_env.c`) and prints one `[ENV]` line per switch, so every log shows what was on.
+
+- **Make one:** `py -3 -m tools.env_table ../my_game/recomp.env` from the toolkit root. It lists every switch on this page, commented out, except `RECOMP_FB_WINDOW=1`. `tools.new_game` writes it for a new project.
+- **Turn a switch on:** remove the `#`. Replace placeholders (`<va>`, `N`, `1..8`, `a|b`) with a real value; a line still holding one is skipped with a warning.
+- **Which file:** `recomp.env` beside the `.exe` first, then the game folder's copy (the template bakes its path in), or any file named by `RECOMP_ENV_FILE`.
+- **Shell wins:** a variable already set in the shell is kept, so one run can still try something without editing the file.
+- **Find what a title needs:** let `tools.env_probe` try the switches for you, as described next.
+
+### Let env_probe find the switches
+
+Run it from the folder you run the game from (the one holding `game/`):
+
+```
+py -3 xboxrecomp/tools/env_probe.py build/Release/my_game.exe --lock
+```
+
+`xboxrecomp/` is the toolkit's folder; write its real path if it is somewhere else. `-m tools.env_probe` is found only from inside the toolkit.
+
+1. It runs the game as it is, then once more per switch: the documented boot fixers one by one, plus a few GPU bundles whose switches only help together. A switch the exe does not read (built from an older runtime) is skipped.
+2. It keeps each switch that gets the title clearly further: longer alive, more files opened, more of the last frame lit, more frames, more threads. A gain under 10%, within run-to-run noise, or of only one or two frames does not count.
+3. It tries the switches again on top of a later pick that opened a gate. A title that quits at an early check shows nothing for anything tried before the switch that gets it past.
+4. It tries the rest on top of a switch that crashed only after getting further.
+5. It drops any pick the title does just as well without, and an earlier pick of a switch that a later pick sets to another value (`RECOMP_VBLANK=1` once `=paced` is kept).
+6. It makes one last run with every pick, 150 s long, also when no new switch helped. With `--lock` it writes the picks into `recomp.env`.
+
+**What to look at:** `env_probe/best_frame.bmp` (with `RECOMP_PB_EXEC`) is the last frame of that last run. It shows whether the title reached its title screen, even when that comes after a long intro. Every run's log and last frame are in `env_probe/` too.
+
+**A title that loads for minutes** needs `--final-secs 300`. One reached its title at about 150 s.
+
+#### When the picture freezes late
+
+Some stalls come only after a title has drawn for a while, past where a `--secs` run ends. One title froze about 95 s in, as its front-end movie opened, which a 90 s run never saw. `env_probe` prints `FROZE` when the last run's frames stop (its last two `[GPU]` reports show the same flip count), and then does this on its own:
+
+1. It takes the switches made for such a stall that are not already picked: `RECOMP_GUEST_LOCK`, `RECOMP_GUEST_CPUS=one`, `RECOMP_VBLANK=paced`. Their runs are as long as the last run.
+2. It tries them all together, then leaves each out once and drops one the title does just as well without. A pick here replaces an earlier pick of the same switch, such as `RECOMP_VBLANK=paced` over `=1`.
+3. When all together do not help, it leaves each out of the whole set once (one of them may break the rest), then tries them one at a time.
+
+A run counts as past the stall when all of these hold:
+
+- Frames still come over its last 30 s. The frame total is not used, because a title can flip fast on a loading screen before it freezes.
+- Its last frame is not black.
+- It opened no clearly fewer files and started no clearly fewer threads. How long the frozen run lived is not compared, because a run that froze can end on its own early.
+
+#### With test input
+
+Test input in the shell (`RECOMP_PAD_SCRIPT`, `RECOMP_PAD_LIVE`) reaches every run. When its first press comes after the first half of a `--secs` run, the same long runs come also when the last run did not freeze, over those switches and `RECOMP_USB` (a title's pad is a USB device, so without it a scripted press never arrives). A run counts there when it opens clearly more files than the last run: it got past the title screen into a race or level.
+
+### Where the file belongs
+
+The file belongs to the game, never to the toolkit: what one title needs stays in that title's repo.
+
+| Variable | Default | What it does | Where |
+|---|---|---|---|
+| `RECOMP_ENV_FILE=<path>` | `recomp.env` beside the `.exe` | Reads the switches from this file instead. Set it in the shell: inside a switch file it has no effect. | `recomp_env.c` |
+
 ## Bring-up and diagnostics
 
 Start here when a title does not run. See [Step 6: Iterative Debugging](../pipeline/06-debugging.md) for the workflow these belong to.
