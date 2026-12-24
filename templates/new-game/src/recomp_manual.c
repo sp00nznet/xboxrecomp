@@ -101,6 +101,19 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 
 /* ── ICALL failure logging ─────────────────────────────────── */
 
+/* The compiler primitives behind RECOMP_ATOMIC_* in recomp_types.h, which this
+ * file does not include: that would bring the register macros into hand-written
+ * code. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define ICALL_ADD32(p, v)      ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
+#define ICALL_CAS64(p, cmp, v) ((uint64_t)_InterlockedCompareExchange64((volatile __int64 *)(p), \
+                                                                        (__int64)(v), (__int64)(cmp)))
+#else
+#define ICALL_ADD32(p, v)      __sync_fetch_and_add((p), (v))
+#define ICALL_CAS64(p, cmp, v) __sync_val_compare_and_swap((p), (cmp), (v))
+#endif
+
 /*
  * Called when RECOMP_ICALL cannot resolve a target address.
  * This usually means one of:
@@ -111,9 +124,54 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
  * During early bring-up you will see many of these. Most are harmless
  * (the ICALL macro pops the dummy return address and continues).
  * Focus on the ones that cause crashes or incorrect behavior.
+ *
+ * Rate-limited per address: a missing function is usually called from a loop
+ * or once a frame, and a full report each time buries the rest of the log. The
+ * first failure of an address prints the report, the 10th, 100th, 1000th ...
+ * one line. Once the table is full, an address that is not in it gets one line
+ * per failure: more output, but no address goes unseen.
+ *
+ * Guest threads are host threads, so several can fail at once. Slots are
+ * claimed in order and never freed, which makes a compare-and-swap enough.
  */
 void recomp_icall_fail_log(uint32_t va)
 {
+    enum { SLOTS = 32 };
+    static volatile uint64_t seen[SLOTS];
+    static volatile uint32_t hits[SLOTS];
+    /* Bit 32 marks a slot as taken: a tail jump through a null pointer brings
+     * va 0 here, and that must not look like a free slot. */
+    const uint64_t key = ((uint64_t)1 << 32) | va;
+    uint32_t n = 0, p;
+    int slot;
+
+    for (slot = 0; slot < SLOTS; slot++) {
+        uint64_t old = ICALL_CAS64(&seen[slot], (uint64_t)0, key);
+        if (old == 0 || old == key) {
+            n = ICALL_ADD32(&hits[slot], 1u) + 1;
+            break;
+        }
+    }
+    if (slot == SLOTS) {
+        fprintf(stderr, "[ICALL] Failed to resolve VA 0x%08X (not counted, %d other "
+                        "addresses came first; total calls: %llu)\n",
+                va, SLOTS, (unsigned long long)g_icall_count);
+        fflush(stderr);
+        return;
+    }
+    if (n != 1) {
+        /* n is 0 when the counter wraps, once in 2^32 failures: no line, and
+         * the next failure starts again with the full report. */
+        for (p = n; p >= 10 && p % 10 == 0; p /= 10)
+            ;
+        if (p != 1)
+            return;
+        fprintf(stderr, "[ICALL] Failed to resolve VA 0x%08X %u times (total calls: %llu)\n",
+                va, n, (unsigned long long)g_icall_count);
+        fflush(stderr);
+        return;
+    }
+
     fprintf(stderr, "[ICALL] Failed to resolve VA 0x%08X (total calls: %llu)\n",
             va, (unsigned long long)g_icall_count);
 
