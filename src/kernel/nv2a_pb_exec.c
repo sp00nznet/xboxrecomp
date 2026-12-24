@@ -2116,6 +2116,66 @@ static void texture_matrix(uint32_t st, float tc[4])
               + reg_f(at + 16 * i + 8) * in[2] + reg_f(at + 16 * i + 12) * in[3];
 }
 
+/* ---- Vertex blending (skinning) ------------------------------------------
+ *
+ * SET_SKIN_MODE makes the unit blend up to four model-view matrices for each
+ * vertex, with weights from attribute 1:
+ *   1  2 matrices, x and 1 - x          2  2 matrices, x y
+ *   3  3 matrices, x y and 1 - x - y    4  3 matrices, x y z
+ *   5  4 matrices, x y z and the rest   6  4 matrices, x y z w
+ * The matrices are SET_MODEL_VIEW_MATRIX 0..3, and SET_INVERSE_MODEL_VIEW_MATRIX
+ * 0..3 for the normals. The composite matrix then holds the projection alone and
+ * applies to the blended eye-space position. A character's limbs drawn this way
+ * were read as object space through a projection, and landed off the surface.
+ *
+ * Lighting needs no skinning of its own: it reads the blended matrices. */
+#define NV097_SET_SKIN_MODE  0x0328
+#define NV_MODEL_VIEW        (0x0480 / 4)      /* 16 floats a matrix, four of them */
+#define NV_INV_MODEL_VIEW    (0x0580 / 4)
+
+static uint32_t ffp_skin_mode(void)
+{
+    return s_reg[NV097_SET_SKIN_MODE / 4] & 7;
+}
+
+/* The matrices this vertex blends and their weights. Without a weight array the
+ * attribute's current value is every vertex's. A mode that is none, or an array
+ * that cannot be read, leaves the first matrix the whole vertex. */
+static uint32_t ffp_skin_weights(uint32_t index, float w[4])
+{
+    uint32_t mode = ffp_skin_mode(), n = (mode + 3) / 2, i;
+    float v[4];
+
+    w[0] = 1.0f;
+    if (mode > 6)
+        return 1;
+    if (!s_gpu.attr[1].size)
+        memcpy(v, s_gpu.imm_attr[1], sizeof v);
+    else if (!fetch_attr(&s_gpu.attr[1], index, v))
+        return 1;
+    memcpy(w, v, 4 * sizeof *w);
+    if (mode & 1)                              /* the last one takes the rest */
+        for (w[n - 1] = 1.0f, i = 0; i + 1 < n; i++)
+            w[n - 1] -= w[i];
+    return n;
+}
+
+/* A skinned vertex's clip position: through the model-view matrix, which
+ * ffp_skinned_vertex() has blended, and then the composite. */
+static void ffp_skin_clip(const float in[4], float clip[4])
+{
+    const float *mv = (const float *)&s_reg[NV_MODEL_VIEW], *m = s_gpu.composite;
+    float e[4];
+    int i;
+
+    for (i = 0; i < 4; i++)
+        e[i] = mv[4 * i] * in[0] + mv[4 * i + 1] * in[1]
+             + mv[4 * i + 2] * in[2] + mv[4 * i + 3] * in[3];
+    for (i = 0; i < 4; i++)
+        clip[i] = m[4 * i] * e[0] + m[4 * i + 1] * e[1]
+                + m[4 * i + 2] * e[2] + m[4 * i + 3] * e[3];
+}
+
 /* One fixed-function vertex, in the shape a vertex program produces. */
 static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
 {
@@ -2129,6 +2189,8 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
     for (i = 0; i < 4; i++)
         clip[i] = m[4 * i] * in[0] + m[4 * i + 1] * in[1]
                 + m[4 * i + 2] * in[2] + m[4 * i + 3] * in[3];
+    if (ffp_skin_mode())
+        ffp_skin_clip(in, clip);
     /* A vertex behind the camera (w < 0) is kept: the clipper cuts it at the
      * near plane, and rejecting it dropped every batch that reached behind
      * the eye -- X-Men Legends' street and sidewalk meshes, which extend past
@@ -2164,6 +2226,31 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
     for (st = 0; st < 4; st++)
         texture_matrix(st, out->tex[st]);
     return 1;
+}
+
+/* The same for a skinned one: an ordinary vertex whose model-view matrix and
+ * inverse are the weighted sums of its own. Everything in ffp_vertex() that
+ * reads them -- lighting, texture generation -- follows without knowing. */
+static int ffp_skinned_vertex(uint32_t index, Nv2aVshOutput *out)
+{
+    static const uint32_t at[2] = { NV_MODEL_VIEW, NV_INV_MODEL_VIEW };
+    uint32_t keep[2][16], n, i, k, j;
+    float w[4], sum[16];
+    int ok;
+
+    n = ffp_skin_weights(index, w);
+    for (i = 0; i < 2; i++) {
+        memcpy(keep[i], &s_reg[at[i]], sizeof keep[i]);
+        memset(sum, 0, sizeof sum);
+        for (k = 0; k < n; k++)
+            for (j = 0; j < 16; j++)
+                sum[j] += w[k] * ((const float *)&s_reg[at[i]])[16 * k + j];
+        memcpy(&s_reg[at[i]], sum, sizeof sum);
+    }
+    ok = ffp_vertex(index, out);
+    for (i = 0; i < 2; i++)
+        memcpy(&s_reg[at[i]], keep[i], sizeof keep[i]);
+    return ok;
 }
 
 /* An untransformed batch drawn as if it were screen space smears a few pixels
@@ -3567,7 +3654,7 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
     uint32_t a;
 
     if (!batch_uses_program())
-        return ffp_vertex(index, out);
+        return ffp_skin_mode() ? ffp_skinned_vertex(index, out) : ffp_vertex(index, out);
     for (a = 0; a < NV2A_VSH_INPUTS; a++) {
         /* An attribute with no array (size 0) reads its current value, the
          * one the SET_VERTEX_DATA* methods left -- as the hardware does --

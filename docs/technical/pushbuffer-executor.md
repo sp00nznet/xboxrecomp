@@ -170,6 +170,37 @@ a game project sets it for a mesh it has seen need it, so it cannot change how
 another title is lit. Check against xemu or hardware if a surface ever looks
 lit from the wrong side.
 
+### Vertex Blending
+
+`SET_SKIN_MODE` (`0x0328`) makes the unit blend up to four model-view matrices
+for each vertex, with the weights in attribute 1:
+
+| Mode | Matrices | Weights |
+|---|---|---|
+| 0 | | off |
+| 1 | 2 | `x`, `1 - x` |
+| 2 | 2 | `x`, `y` |
+| 3 | 3 | `x`, `y`, `1 - x - y` |
+| 4 | 3 | `x`, `y`, `z` |
+| 5 | 4 | `x`, `y`, `z`, `1 - x - y - z` |
+| 6 | 4 | `x`, `y`, `z`, `w` |
+
+The matrices are the four from `0x0480`, and the four from `0x0580`, their
+inverses, for the normals. The composite matrix then holds the projection alone,
+and applies to the blended eye-space position. A character's limbs drawn this
+way were read as object space through a projection before, and landed far off the
+surface.
+
+`ffp_skinned_vertex()` puts the weighted sums where the model-view matrix and
+its inverse are read from and runs `ffp_vertex()` as for any other vertex, so
+lighting and texture generation see the blended ones and need no skinning of
+their own. The weights may come in any vertex format; with no attribute 1 array
+its current value is every vertex's. An array that cannot be read, or mode 7,
+leaves the first matrix the whole vertex: what the hardware does there is not
+established. Weights need not sum to 1; the sum ends up in the position's w and
+is divided out with it. `tests/nv2a_ffp_skinning` checks each mode by
+hand-worked positions.
+
 ## Shadow Maps
 
 A title draws a light's shadow map into a depth buffer with no colour surface,
