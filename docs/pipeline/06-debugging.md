@@ -45,6 +45,8 @@ void recomp_icall_fail_log(uint32_t va) {
 }
 ```
 
+The new-game template's version prints a full report for the first failure of an address and one line at the 10th, 100th, 1000th ... failure.
+
 The caller address is a native Windows address in the compiled binary. Map it to a function name using the linker's `.map` file:
 
 1. Build with `/MAP` flag: `cmake --build build --config Release -- /p:MapFile=true`
