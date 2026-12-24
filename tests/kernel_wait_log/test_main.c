@@ -1,7 +1,7 @@
 /*
  * RECOMP_WAIT_LOG: one stderr line for each single-object wait that timed out
- * or lasted at least 500 ms; nothing at all when the variable is unset; and the
- * wait itself returns what it always did.
+ * or lasted at least 500 ms; none for a poll (timeout 0); nothing at all when
+ * the variable is unset; and the wait itself returns what it always did.
  *
  * Cross-platform: it calls the xbox_Nt* / xbox_Ke* wait functions directly. The
  * CTest entries run it twice, once with the variable set and once without; the
@@ -65,6 +65,13 @@ int main(void)
     check(xbox_KeWaitForSingleObject(ev, 0, 0, FALSE, &t) == STATUS_TIMEOUT,
           "KeWaitForSingleObject times out");
 
+    t.QuadPart = 0;                             /* a poll, not a wait */
+    check(xbox_NtWaitForSingleObject(ev, FALSE, &t) == STATUS_TIMEOUT &&
+          xbox_NtWaitForSingleObjectEx(ev, 0, FALSE, &t) == STATUS_TIMEOUT &&
+          xbox_KeWaitForSingleObject(ev, 0, 0, FALSE, &t) == STATUS_TIMEOUT,
+          "a poll finds the event not signalled");
+
+    t.QuadPart = -20 * 10000LL;
     xbox_NtSetEvent(ev, NULL);
     check(xbox_NtWaitForSingleObject(ev, FALSE, &t) == STATUS_SUCCESS,
           "a signalled wait returns at once");
@@ -87,7 +94,7 @@ int main(void)
         check(count_of(buf, timeout_field) == 3,
               "set: each line carries the 20 ms timeout and the timeout result");
         check(count_of(buf, "[WAIT]") == 3,
-              "set: the quick signalled wait wrote nothing");
+              "set: the polls and the quick signalled wait wrote nothing");
     } else {
         check(count_of(buf, "[WAIT]") == 0, "unset: no [WAIT] line at all");
     }
