@@ -1,0 +1,19 @@
+{
+  "_about": "Hand-checked status for each port, read from the port's own README. Keys are owner/repo in lower case. level: complete | playable | ingame | menus | booting | early. Ports not listed here fall back to the status in the upstream README table.",
+  "limeylicious/nightfire-windows-port": { "level": "playable", "checked": "2026-12-15", "summary": "Played from the Paris opening through The Exchange, plus local multiplayer. First alpha; online play is unfinished." },
+  "bertibertig/amped2-recomp": { "level": "playable", "checked": "2026-12-15", "summary": "Menus and rides at 60 fps on Linux. Windows is not playable yet (2–6 fps)." },
+  "apexjcl/blinx2-recomp": { "level": "complete", "checked": "2026-12-15", "summary": "The whole game plays at 30 fps, with sound, saves and mods. Windows is untested." },
+  "sp00nznet/bloodwake": { "level": "early", "checked": "2026-12-15", "summary": "Code is lifted to C. Audio and gameplay are not started." },
+  "sp00nznet/burnout3": { "level": "ingame", "checked": "2026-12-15", "summary": "Races and Crash mode play to the finish, but only at 2–4 fps. No saves yet." },
+  "norain211/doaxvb-re": { "level": "complete", "checked": "2026-12-15", "summary": "The full vacation plays to the end, with movies, saves and the store. A few known issues." },
+  "vyanhursky/defjamffny-recomp": { "level": "complete", "checked": "2026-12-15", "summary": "Every game feature works. Adds mods, your own music and a restored debug menu." },
+  "andeecollard/jsrf-recomp": { "level": "playable", "checked": "2026-12-15", "summary": "Plays into chapter 2 at 60 fps on Apple Silicon Macs. Short freezes and missing cutscene parts." },
+  "maxiumpro/kungfuchaos-recomp": { "level": "playable", "checked": "2026-12-15", "summary": "Every mode tested plays at 60 fps with sound and saves. A few modes are not checked yet." },
+  "fotlabs/mkda-nx": { "level": "playable", "checked": "2026-12-15", "summary": "Menus, matches and the first Konquest lessons tested on Switch. Some visual glitches. Needs the European disc." },
+  "koenhendriks/ssx3-recomp": { "level": "complete", "checked": "2026-12-15", "summary": "The whole game works on Windows, with saves and audio. A 2-hour test ran with no crash." },
+  "bertibertig/ssx3-recomp": { "level": "playable", "checked": "2026-12-15", "summary": "Races at 55–60 fps on Linux. A rare crash after the intro. Windows tested only under Proton." },
+  "matiasriverac/ssx-tricky-pc": { "level": "playable", "checked": "2026-12-15", "inactive": true, "summary": "Menus and races against the AI at 60 fps, with saves. No longer developed." },
+  "aknavj/scghost-recomp": { "level": "playable", "checked": "2026-12-15", "summary": "Missions, reloads and level changes work. Some audio crackle. A full run is not checked yet." },
+  "sp00nznet/wreckless": { "level": "booting", "checked": "2026-12-15", "summary": "Starts and runs its setup code. Nothing on screen yet." },
+  "sp00nznet/xboxdashboard": { "level": "booting", "checked": "2026-12-15", "summary": "Loads its files and reaches its main loop. Nothing drawn yet." }
+}
