@@ -152,6 +152,26 @@ one field at a time. Normals go through the model-view matrix itself rather than
 the inverse transpose (exact for rotations and uniform scale); there is no
 specular, no spot cone, no back-face colour and no skinning.
 
+### Fog
+
+`RECOMP_FFP_FOG=1` gives a fixed-function vertex the distance
+`SET_FOG_GEN_MODE` (`0x02A0`) asks for:
+
+| Value | Distance |
+|---|---|
+| 0 | the specular colour's alpha (attribute 4) |
+| 1 | radial: the length of the eye-space position |
+| 2, 3 | the eye-space position against `SET_FOG_PLANE` (`0x09D0`); 3 takes its absolute value |
+| 6 | the fog coordinate, attribute 5's x |
+
+An attribute with no array is read from its current value. The distance goes
+where a vertex program's `oFog` goes, so `SET_FOG_MODE` and `SET_FOG_PARAMS` turn
+it into the factor the combiners read in the same way.
+
+Without the switch every fixed-function vertex is at distance 0, as before. That
+is no fog with the parameters most titles set. It is a switch because it
+changes how a title with such fog looks. `tests/nv2a_ffp_fog` checks the modes.
+
 ### Normals facing away
 
 Some meshes store normals that face away from the camera, and that is
@@ -273,6 +293,7 @@ when it matters rather than adding callbacks.
 | `RECOMP_TEX_BILINEAR` | the CPU rasteriser blends the four nearest texels of every textured pixel instead of taking the nearest one, whatever `SET_TEXTURE_FILTER` asked for. All three sampling paths: pixel-position batches, the perspective path and the register-combiner stages. Off by default: nearest texel. No mip levels, so a minified texture is not blurred by level. A GPU back end has its own filtering and is not affected |
 | `RECOMP_TEX_ANISO` | `8` or `16`: anisotropic filtering on the CPU rasteriser, implies `RECOMP_TEX_BILINEAR`. Up to that many bilinear taps along the longer of a pixel's two texel gradients, so a floor or wall seen at a slant averages along its stretched axis instead of aliasing. Any other value leaves it off. Gradients are exact per triangle for pixel-position batches and taken one pixel over on the perspective path, which costs two more texture-coordinate evaluations per pixel, so it is slower. No mip levels. Off by default |
 | `RECOMP_FFP_FLIP_NORMALS` | light the side of a fixed-function mesh that faces the viewer, even when the title left two-sided lighting off. Not hardware behaviour: a compatibility option for a game project to turn on, off by default |
+| `RECOMP_FFP_FOG` | fog for fixed-function batches, from the distance `SET_FOG_GEN_MODE` asks for; see [Fog](#fog). Off by default |
 | `RECOMP_STRIP_ALT_WINDING` | emit every odd triangle of a triangle strip with its first two vertices swapped, so all of a strip's triangles wind the same way, as a strip does on hardware. Off by default: the executor emits `(i, i+1, i+2)` for every `i`. A back end that culls, or lights two-sided, from the winding drops or back-lights every second strip triangle without it |
 
 ## The DMA Walk Is Opt-In

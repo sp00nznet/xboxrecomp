@@ -2102,6 +2102,57 @@ static void texture_generation(uint32_t index, Nv2aVshOutput *out)
     }
 }
 
+/* RECOMP_FFP_FOG, off by default: fog for fixed-function batches. Without it
+ * every such vertex is at distance 0, which most titles' parameters turn into
+ * no fog; with it, a title that fogs its scenery that way gets its fog. */
+static int ffp_fog(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FFP_FOG");
+        on = e && e[0] && strcmp(e, "0") != 0;
+    }
+    return on;
+}
+
+/* Attribute `a`, or its current value where it has no array. */
+static void ffp_fog_input(uint32_t a, uint32_t index, float v[4])
+{
+    if (s_gpu.attr[a].size)
+        fetch_attr(&s_gpu.attr[a], index, v);
+    else
+        memcpy(v, s_gpu.imm_attr[a], sizeof s_gpu.imm_attr[a]);
+}
+
+/* The distance SET_FOG_GEN_MODE makes of a vertex, which fog_factor() turns
+ * into a factor as it does a program's oFog. */
+static float ffp_fog_distance(uint32_t index)
+{
+    const float *mv = (const float *)&s_reg[0x0480 / 4];
+    const float *plane = nv2a_vsh_constant(57);              /* SET_FOG_PLANE */
+    float v[4], e[4], d;
+    int i;
+
+    switch (s_reg[0x02A0 / 4]) {
+    case 1: case 2: case 3:             /* radial, planar, absolute planar */
+        fetch_attr(&s_gpu.attr[0], index, v);
+        for (i = 0; i < 4; i++)
+            e[i] = mv[4 * i] * v[0] + mv[4 * i + 1] * v[1]
+                 + mv[4 * i + 2] * v[2] + mv[4 * i + 3] * v[3];
+        if (s_reg[0x02A0 / 4] == 1)
+            return sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+        d = plane[0] * e[0] + plane[1] * e[1] + plane[2] * e[2] + plane[3];
+        return s_reg[0x02A0 / 4] == 3 ? fabsf(d) : d;
+    case 6:                             /* the fog coordinate, attribute 5 */
+        ffp_fog_input(5, index, v);
+        return v[0];
+    default:                            /* 0: the specular colour's alpha */
+        ffp_fog_input(4, index, v);
+        return v[3] < 0.0f ? 0.0f : v[3] > 1.0f ? 1.0f : v[3];
+    }
+}
+
 /* SET_TEXTURE_MATRIX_ENABLE and SET_TEXTURE_MATRIX, laid out as the composite. */
 static void texture_matrix(uint32_t st, float tc[4])
 {
@@ -2163,6 +2214,8 @@ static int ffp_vertex(uint32_t index, Nv2aVshOutput *out)
     texture_generation(index, out);
     for (st = 0; st < 4; st++)
         texture_matrix(st, out->tex[st]);
+    if (s_gpu.fog_enable && ffp_fog())
+        out->fog[0] = ffp_fog_distance(index);
     return 1;
 }
 
