@@ -152,6 +152,16 @@ int xbox_GuestStateHashSetSkips(const char *v)
     return s_nskips;
 }
 
+int xbox_GuestStateHashExclude(uint32_t lo, uint32_t hi)
+{
+    if (hi <= lo || s_nskips == MAX_SKIPS)
+        return -1;
+    s_skip_lo[s_nskips] = lo;
+    s_skip_hi[s_nskips] = hi;
+    s_nskips++;
+    return 0;
+}
+
 int xbox_GuestStateHashSetDumps(const char *v)
 {
     char item[64];

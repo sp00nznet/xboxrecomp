@@ -138,6 +138,9 @@ void xbox_SetTotalRam(size_t bytes);
  * @return TRUE on success, FALSE on failure.
  */
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size);
+/* A 64-bit FNV-1a of the XBE bytes xbox_MemoryLayoutInit was given; 0
+ * before it ran. A netplay session compares it at the handshake. */
+uint64_t xbox_XbeContentHash(void);
 
 /**
  * Reserve the whole 4 GB guest window now, before layout init.

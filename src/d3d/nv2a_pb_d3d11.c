@@ -55,6 +55,7 @@
 #include "d3d8_combiners.h"
 #include "d3d8_swizzle.h"
 #include "nv2a_basic_hlsl.h"
+#include "guest_det_device.h"
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
@@ -480,6 +481,14 @@ typedef struct {
 typedef struct nv2a_stage Stage;
 static RenderTarget s_rt[RT_MAX];
 static RenderTarget *s_drawn;   /* what the last flip presented */
+#ifdef XBOXRECOMP_ENHANCE
+/* The last flip's back buffer before the overlay, kept while the guest
+ * runs deterministic with the overlay armed: d3d11_on_idle shows it again
+ * during a netplay wait. The flipped target itself may already hold the
+ * next frame's first draws. */
+static ID3D11Texture2D *s_idle_frame;
+static struct nv2a_rect s_idle_place;
+#endif
 static RenderTarget *s_cur;     /* the target of the batch being drawn */
 /* Its scale, from the moment on_draw picks it (before s_cur is set): what
  * the bias, snap and tex-mag of the batch take (nv2a_host_draw_scale). */
@@ -6359,6 +6368,12 @@ static void swap_resize(UINT cw, UINT ch)
         ID3D11Texture2D_Release(s_back);
         s_back = NULL;
     }
+#ifdef XBOXRECOMP_ENHANCE
+    if (s_idle_frame) {
+        ID3D11Texture2D_Release(s_idle_frame);
+        s_idle_frame = NULL;
+    }
+#endif
     hr = IDXGISwapChain_ResizeBuffers(s_swap, 0, cw, ch, DXGI_FORMAT_UNKNOWN, 0);
     /* Said once per size: output_surface retries every flip while it
      * fails, and a line per flip would bury the log. */
@@ -7730,6 +7745,31 @@ static void d11p_after_present(double present_ms)
     }
 }
 
+#ifdef XBOXRECOMP_ENHANCE
+/* Only under the det ring with the overlay armed (a netplay session's
+ * case): one back-buffer-sized GPU copy per flip, none in stock play. */
+static void idle_frame_keep(void)
+{
+    D3D11_TEXTURE2D_DESC d;
+    if (!s_back || !xbox_GuestDetOn() || !nv2a_overlay_armed())
+        return;
+    if (!s_idle_frame) {
+        ID3D11Texture2D_GetDesc(s_back, &d);
+        d.BindFlags = 0;
+        d.CPUAccessFlags = 0;
+        d.MiscFlags = 0;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &d, NULL, &s_idle_frame))) {
+            s_idle_frame = NULL;
+            return;
+        }
+    }
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_idle_frame,
+                                     (ID3D11Resource *)s_back);
+    s_idle_place = s_ovl_place;
+}
+#endif
+
 static void d3d11_flip(uint32_t surface_offset, uint32_t pitch)
 {
     HRESULT hr;
@@ -7885,6 +7925,7 @@ static void d3d11_flip(uint32_t surface_offset, uint32_t pitch)
     s_presents++;
     dump_frame();
 #ifdef XBOXRECOMP_ENHANCE
+    idle_frame_keep();
     ovl_present();
     nv2a_stats_add(NV2A_STAT_PRESENTS, 1);
 #endif
@@ -7953,6 +7994,50 @@ static void d3d11_flip(uint32_t surface_offset, uint32_t pitch)
         fprintf(stderr, LOGP "present #%llu: 2D blits %llu target copies, %llu in guest"
                 " memory\n", (unsigned long long)s_presents, (unsigned long long)s_blits_gpu,
                 (unsigned long long)s_blits_guest);
+}
+
+/* The ring granted no pass for 100 ms (nv2a_pb_backend.on_idle): a
+ * netplay session waits for the partner, so no flip comes, and this
+ * window shows only what flips present. The last frame again, copied
+ * (no draw), with the overlay over it: the "waiting for your partner"
+ * note shows as on Metal, whose window redraws the overlay itself.
+ * Mid-frame, so the overlay's draws count into no open visibility test
+ * (paused, as the AO passes do) and the next draw rebinds everything. */
+static void d3d11_on_idle(void)
+{
+#ifdef XBOXRECOMP_ENHANCE
+    static const float black[4] = {0, 0, 0, 1};
+    if (!s_dev || !s_swap)
+        return;
+    /* The window's messages first, whatever the overlay: this thread owns
+     * the window, and a guest held for seconds (a netplay wait, the copy
+     * back's hold) must not leave it "Not Responding". */
+    d3d11_host_pump();
+    if (!s_back || !nv2a_overlay_armed())
+        return;
+    nv2a_overlay_poll(d3d11_host_ticks_ms());
+    if (!nv2a_overlay_visible())
+        return;
+    nv2a_occ_pause(&s_occ);
+    if (s_idle_frame) {
+        /* The frame the player last saw, as it was presented (filters,
+         * chain and all), without its overlay. */
+        ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_back,
+                                         (ID3D11Resource *)s_idle_frame);
+        s_ovl_place = s_idle_place;
+    } else {
+        if (s_back_rtv || SUCCEEDED(ID3D11Device_CreateRenderTargetView(
+                s_dev, (ID3D11Resource *)s_back, NULL, &s_back_rtv)))
+            ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_back_rtv, black);
+        s_ovl_place.w = s_ovl_place.h = 0;
+    }
+    ovl_present();
+    d3d11_host_present_begin();
+    IDXGISwapChain_Present(s_swap, 1, 0);
+    d3d11_host_present_end();
+    s_state_gen++;              /* the next draw rebinds everything */
+    nv2a_occ_resume(&s_occ);
+#endif
 }
 
 /* render.scale changed at this flip: every target and depth buffer was made
@@ -8264,6 +8349,7 @@ static int occ_ready_on(void)
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
         nv2a_occ_set_exact(&s_occ, recomp_env_on(RENV_DETERMINISTIC));
+        nv2a_occ_set_pace(&s_occ, recomp_env(RENV_DET_PACE));
         nv2a_occ_set_boolean(&s_occ, nv2a_occ_boolean_pick(recomp_env(RENV_OCC_BOOL),
                                                         recomp_env_on(RENV_DETERMINISTIC)));
     }
@@ -8671,6 +8757,7 @@ WORK_VOID(d3d11_on_poll, (void), ())
 WORK_INT(d3d11_on_report_pending, (void), ())
 WORK_INT(d3d11_merge_placed, (int program), (program))
 WORK_VOID(d3d11_on_blit, (const struct nv2a_pb_blit *b), (b))
+WORK_VOID(d3d11_on_idle, (void), ())
 #undef WORK_VOID
 #undef WORK_INT
 
@@ -8689,6 +8776,7 @@ static const struct nv2a_pb_backend s_d3d11_backend = {
     d3d11_merge_placed_w,
     d3d11_on_blit_w,
     d3d11_on_report_pending_w,
+    d3d11_on_idle_w,
 };
 
 /* For tests/d3d11_backend_smoke: the size of the target at a colour offset

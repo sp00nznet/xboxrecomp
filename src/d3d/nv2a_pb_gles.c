@@ -5209,6 +5209,7 @@ static int occ_ready_on(void)
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
         nv2a_occ_set_exact(&s_occ, recomp_env_on(RENV_DETERMINISTIC));
+        nv2a_occ_set_pace(&s_occ, recomp_env(RENV_DET_PACE));
         /* RECOMP_DEBUG=occ_bool: the boolean answers on purpose, as on Metal
          * and D3D11. */
         s_occ_count = gles_host_caps()->frag_ssbo && !gles_occ_bool();
@@ -6265,6 +6266,17 @@ static int gles_merge_placed(int program)
     return nv2a_merge_placed(program, v->depth_enable, &ve->hp, rt);
 }
 
+/* The deterministic ring's idle call (a netplay wait): D3D11 redraws the
+ * last frame and the overlay there; GLES does not yet (a gap, listed in
+ * TASKS), so the window holds still until the partner's input comes. */
+static void gles_on_idle(void)
+{
+    static int said;
+    if (!said++)
+        fprintf(stderr, LOGP "gap: the overlay (netplay's waiting note) is not redrawn while"
+                " the guest waits\n");
+}
+
 static const struct nv2a_pb_backend s_gles_backend = {
     gles_on_clear,
     gles_on_zclear,
@@ -6280,6 +6292,7 @@ static const struct nv2a_pb_backend s_gles_backend = {
     gles_merge_placed,
     gles_on_blit,
     gles_on_report_pending,
+    gles_on_idle,
 };
 
 /* The backend, or NULL when no context can be made (nv2a_pb_gles_why says

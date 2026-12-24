@@ -20,6 +20,12 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 
 /* Shut down and free the APU state. */
 void mcpx_apu_shutdown(MCPXAPUState *d);
+/* The voice processor's powf (pitch rate, envelopes, volume, filter). The
+ * rate and the envelope state land in guest-visible voice memory, so two
+ * hosts of one netplay session must compute them alike: the portable float
+ * mode (portable_math.c) installs musl-based pow here. NULL: the host's
+ * powf, stock. */
+void apu_vp_set_powf(float (*fn)(float base, float exp));
 
 /* MMIO read from APU register space (addr is offset from 0xFE800000). */
 uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);

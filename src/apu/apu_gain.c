@@ -54,3 +54,41 @@ void apu_master_gain_apply(int16_t *s, int n)
         s[i] = (int16_t)v;
     }
 }
+
+/* The netplay fade: 0 none, 1 silenced, 2.. ramping back in (the step). */
+#define FADE_RAMP_SAMPLES 1920      /* 20 ms of 48 kHz stereo frames */
+static _Atomic int g_fade;
+static int g_fade_pos;              /* frame thread only */
+
+void apu_output_fade(int out)
+{
+    if (out)
+        atomic_store_explicit(&g_fade, 1, memory_order_relaxed);
+    else if (atomic_load_explicit(&g_fade, memory_order_relaxed) == 1)
+        atomic_store_explicit(&g_fade, 2, memory_order_relaxed);
+}
+
+void apu_output_fade_apply(int16_t *s, int n)
+{
+    int f = atomic_load_explicit(&g_fade, memory_order_relaxed);
+    if (!f)
+        return;
+    if (f == 1) {
+        for (int i = 0; i < n; i++)
+            s[i] = 0;
+        g_fade_pos = 0;
+        return;
+    }
+    for (int i = 0; i + 1 < n; i += 2) {
+        int32_t g = g_fade_pos >= FADE_RAMP_SAMPLES ? 32768
+                  : (int32_t)((int64_t)g_fade_pos * 32768 / FADE_RAMP_SAMPLES);
+        s[i] = (int16_t)(((int32_t)s[i] * g) >> 15);
+        s[i + 1] = (int16_t)(((int32_t)s[i + 1] * g) >> 15);
+        if (g_fade_pos < FADE_RAMP_SAMPLES)
+            g_fade_pos++;
+    }
+    if (g_fade_pos >= FADE_RAMP_SAMPLES) {
+        int two = 2;
+        atomic_compare_exchange_strong(&g_fade, &two, 0);
+    }
+}

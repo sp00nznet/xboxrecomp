@@ -71,6 +71,8 @@
 #   enhance_prelaunch.c the launch page: the menu on its Start section
 #                  before the guest starts (prelaunch.show, enhance_prelaunch.h);
 #                  enhance_prelaunch_rows.c its rows and decision, pure
+#   enhance_net.c  netplay (online co-op): the session at boot, the lockstep
+#                  hooks, desync reports and the Netplay page (enhance_net.h)
 # docs/runtime/config.md has the file format and the keys.
 #
 # The layer links the runtime (xbox_kernel, for nv2a_host_opts_set; xbox_apu,
@@ -107,6 +109,22 @@ target_sources(xbox_enhance PRIVATE enhance_padrec.c)
 target_sources(xbox_enhance PRIVATE enhance_touch.c enhance_touch_layout.c enhance_tilt.c
                                     enhance_joy.c)
 target_sources(xbox_enhance PRIVATE enhance_prelaunch.c enhance_prelaunch_rows.c)
+# Netplay (online co-op, src/net): the session's start, the lockstep hooks,
+# the reports and the Netplay page. Its handshake compares the commits the
+# exe was built from: xbr_build_id rewrites a header with them at every
+# build (only when they changed), the game's from the top-level source dir.
+target_sources(xbox_enhance PRIVATE enhance_net.c)
+target_link_libraries(xbox_enhance PUBLIC xbox_net)
+add_custom_target(xbr_build_id
+    COMMAND ${CMAKE_COMMAND} -DTOOLKIT_DIR=${PROJECT_SOURCE_DIR}
+            -DGAME_DIR=${CMAKE_SOURCE_DIR}
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR}/xbr_build_id.h
+            -P ${PROJECT_SOURCE_DIR}/cmake/build_id.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/xbr_build_id.h
+    COMMENT "netplay build id"
+    VERBATIM)
+add_dependencies(xbox_enhance xbr_build_id)
+target_include_directories(xbox_enhance PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 # audio.volume sets the APU's master gain (apu_gain.h).
 target_link_libraries(xbox_enhance PUBLIC xbox_apu)
 if(WIN32)

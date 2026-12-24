@@ -25,6 +25,7 @@
  */
 #include "recomp_types.h"
 #include "portable_math.h"
+#include "apu/apu.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -45,9 +46,24 @@ double recomp_musl_expm1(double x);
 
 int g_recomp_portable_fp;
 
+/* pow for the APU's voice processor (apu.h), from musl's log2 and expm1
+ * in double: not powf's last bit, but the same bits on every host. */
+static float portable_powf(float b, float e)
+{
+    double r;
+    if (b == 1.0f || e == 0.0f)
+        return 1.0f;
+    if (!(b > 0.0f))
+        return powf(b, e);   /* the APU passes positive bases only */
+    r = recomp_musl_expm1((double)e * recomp_musl_log2((double)b) * 0.69314718055994530942)
+        + 1.0;
+    return (float)r;
+}
+
 void recomp_portable_fp_set(int on)
 {
     g_recomp_portable_fp = on ? 1 : 0;
+    apu_vp_set_powf(on ? portable_powf : NULL);
 }
 
 /* Rare by nature (a title's arithmetic overflowing to NaN), so a plain

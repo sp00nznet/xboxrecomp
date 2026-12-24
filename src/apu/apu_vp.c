@@ -26,6 +26,17 @@
 #include "fpconv.h"
 #include <stdarg.h>
 
+static float (*volatile s_powf)(float, float);
+
+void apu_vp_set_powf(float (*fn)(float base, float exp)) { s_powf = fn; }
+
+/* powf, or the portable one while the det profile is on (apu.h). */
+static float vp_powf(float b, float e)
+{
+    float (*fn)(float, float) = s_powf;
+    return fn ? fn(b, e) : powf(b, e);
+}
+
 /* #define DEBUG_MCPX */
 
 #ifdef DEBUG_MCPX
@@ -129,7 +140,7 @@ static float clampf(float v, float mn, float mx)
 static float attenuate(uint16_t vol)
 {
     vol &= 0xFFF;
-    return (vol == 0xFFF) ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
+    return (vol == 0xFFF) ? 0.0f : vp_powf(10.0f, vol / (64.0f * -20.0f));
 }
 
 /* ============================================================
@@ -972,7 +983,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
         if (decay_rate == 0) {
             value = 0.0f;
         } else {
-            value = 255.0f * powf(0.99988799f, (decay_rate * 16 - count) *
+            value = 255.0f * vp_powf(0.99988799f, (decay_rate * 16 - count) *
                                                    4096.0f / decay_rate);
         }
         if (value <= (sustain_level + 0.2f) || (value > 255.0f)) {
@@ -1005,7 +1016,7 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
         } else {
             float pos = clampf(1 - count / (release_rate * 16.0f), 0, 1);
             uint8_t lvl = (uint8_t)voice_get_mask(d, v, lvl_reg, lvl_mask);
-            value = powf((float)M_E, -6.91f * pos) * lvl;
+            value = vp_powf((float)M_E, -6.91f * pos) * lvl;
             count--;
             voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
         }
@@ -1861,7 +1872,7 @@ static void voice_process(MCPXAPUState *d,
                                          NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
     int8_t ps = (int8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
                                         NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
-    float rate = 1.0f / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
+    float rate = 1.0f / vp_powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
     dbg->rate = rate;
 
     /* Step amplitude envelope */
@@ -1987,7 +1998,7 @@ static void voice_process(MCPXAPUState *d,
             int16_t fc = (int16_t)voice_get_mask(
                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC0);
-            float fc_f = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
+            float fc_f = clampf(vp_powf(2, fc / 4096.0f), 0.003906f, 1.0f);
             uint16_t q = (uint16_t)voice_get_mask(
                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
                 NV_PAVS_VOICE_TAR_FCA_FC1);

@@ -2111,6 +2111,10 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         }
     }
 
+    /* While the presents still run: a netplay session leaves (and copies
+     * its saves) before a stalled present can change the guest. */
+    if (quit)
+        recomp_exit_begin("window");
     /* No present may be mid-publish (it pushes an SDL event) once SDL goes. */
     recomp_quit_set(NULL);
     __atomic_store_n(&s_running, 0, __ATOMIC_SEQ_CST);

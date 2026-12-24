@@ -36,6 +36,7 @@
 #include "enhance_files.h"
 #include "enhance_menu_input.h"
 #include "enhance_menu_layout.h"
+#include "enhance_net.h"
 #include "enhance_osk.h"
 #include "enhance_padrec.h"
 #include "enhance_prelaunch.h"
@@ -109,16 +110,20 @@ enum page {
     /* A wheel's own page (wheel-page-ffb D4): shown while a wheel is
      * listed. After Start in number, after Controls on the rail
      * (k_rail). */
-    PAGE_WHEEL, PAGE_COUNT
+    PAGE_WHEEL,
+    /* Netplay (online co-op, enhance_net.h): after Wheel in number, after
+     * Saves on the rail. */
+    PAGE_NETPLAY, PAGE_COUNT
 };
 /* The rail's order: the numbers above stay, the rail reads this. */
 static const int k_rail[PAGE_COUNT] = {
     PAGE_RENDER, PAGE_SHADERS, PAGE_PACK, PAGE_AUDIO, PAGE_GAME, PAGE_MODS, PAGE_STATS,
-    PAGE_CONTROLS, PAGE_WHEEL, PAGE_DEBUG, PAGE_SAVES, PAGE_RECORDINGS, PAGE_FILES, PAGE_START,
+    PAGE_CONTROLS, PAGE_WHEEL, PAGE_DEBUG, PAGE_SAVES, PAGE_NETPLAY, PAGE_RECORDINGS, PAGE_FILES,
+    PAGE_START,
 };
 static const char *const s_page_name[PAGE_COUNT] = {
     "Render", "Shaders", "Pack", "Audio", "Game", "Mods", "Stats", "Controls", "Debug", "Saves",
-    "Recordings", "Files", "Start", "Wheel"
+    "Recordings", "Files", "Start", "Wheel", "Netplay"
 };
 /* Each section's intro line (A.8): the toolkit's below, a title's through
  * enhance_menu_page_intro. Held for the section header to draw. */
@@ -138,6 +143,7 @@ static const char *const k_page_intro[PAGE_COUNT] = {
     "Where the settings are saved, and the way back to the defaults.",
     "Before you play: the settings most players change first. Start game saves them.",
     "Your wheel: its rotation, the steering lock, its centre and the forces you feel.",
+    "Play together over a local network: one player hosts, the other joins by address.",
 };
 
 /* ---- the toolkit's items ------------------------------------------------ */
@@ -598,6 +604,31 @@ static const char *get_volume(const struct enhance_item *it, char *b, size_t n)
 
 /* The D3D11 windows draw the overlay in the backend's present, which no
  * guest has started before the launch page; the Win32 window has no hook. */
+/* Netplay rows (enhance_net.h). */
+static const char *const k_net_role[] = { "host", "join", NULL };
+
+static const char *get_net_status(const struct enhance_item *it, char *b, size_t n)
+{
+    (void)it;
+    enhance_net_status_text(b, n);
+    return b;
+}
+
+static void set_net_action(const struct enhance_item *it, const char *v)
+{
+    (void)v;
+    if (it->user)
+        enhance_net_leave();
+    else
+        enhance_net_pause_toggle();
+}
+
+static const char *net_unavailable(const struct enhance_item *it)
+{
+    (void)it;
+    return enhance_net_state() == ENET_RUNNING ? NULL : "No session is running";
+}
+
 static const char *prelaunch_unavailable(const struct enhance_item *it)
 {
     (void)it;
@@ -745,6 +776,26 @@ static struct enhance_item k_items[] = {
     { ITEM("overlay.padrec_hud", "Strip", "Recordings", ENHANCE_ITEM_CHOICE),
       .choices = k_padrec_hud, .set = set_padrec, .def = "auto",
       .help = "The strip over the game while a record or playback runs" },
+    /* Netplay (enhance_net.h): a session starts with the run, so Start
+     * (a row of its own, R_NET) keeps the role, the address and the delay
+     * and restarts the game into the session (coop-p1-lockstep D11). */
+    { ITEM("net.status", "Session", "Netplay", ENHANCE_ITEM_INFO), .get = get_net_status,
+      .help = "This run's session: who you play with, the input delay and the round trip" },
+    { ITEM("net.role", "Play as", "Netplay", ENHANCE_ITEM_CHOICE), .choices = k_net_role,
+      .def = "host",
+      .help = "Host waits for a player and plays on your saves; join connects to the host's "
+              "address and plays on theirs. Your own saves are never touched by a join" },
+    { ITEM("net.delay", "Input delay", "Netplay", ENHANCE_ITEM_RANGE), .lo = 1,
+      .hi = 8, .step = 1, .def = "2",
+      .help = "Pad reads between a press and the game seeing it, on both machines: 2 is "
+              "67 ms at 30 fps. Raise it when the game waits for the partner often" },
+    { ITEM("net.pause", "Pause or resume", "Netplay", ENHANCE_ITEM_ACTION),
+      .set = set_net_action, .unavailable = net_unavailable,
+      .help = "Holds both games until you resume; the partner sees a note" },
+    { ITEM("net.leave", "Leave the session", "Netplay", ENHANCE_ITEM_ACTION),
+      .set = set_net_action, .user = (void *)(uintptr_t)1, .unavailable = net_unavailable,
+      .help = "Ends the session for both and restarts into normal play; the host's saves "
+              "take the session's progress (a backup of the old ones is kept)" },
     /* The launch page (enhance_prelaunch.h): read once at start, so a
      * change shows at the next launch. Its rows are placed by hand (the
      * Start and Files sections), never by slot_rows. */
@@ -1608,7 +1659,8 @@ enum row_type {
     R_JOYP,             /* a row of a device's page: ref is JR(kind, source, row) */
     R_TOUCH,            /* the touch layouts' rows and views: ref is TR_* */
     R_WHEEL,            /* a row of the Wheel page: ref is WR(kind, arg) */
-    R_START             /* the launch page's Start game: Save, then close */
+    R_START,            /* the launch page's Start game: Save, then close */
+    R_NET               /* the Netplay page's address (NR_PEER) and Start (NR_START) */
 };
 enum { TINT_NONE, TINT_BAD, TINT_WARN };
 enum { FIO_IMPORT, FIO_EXPORT_CFG, FIO_EXPORT_SHADER, FIO_OPEN_DIR, FIO_SAVES_EXPORT,
@@ -1948,22 +2000,27 @@ static void header(const char *label)
     row_add(R_HEADER, -1, 0, label);
 }
 
+static void slot_row_at(int i)
+{
+    struct slot *s = &s_slot[i];
+    struct row *r = row_add(R_SLOT, i, s->it->kind != ENHANCE_ITEM_INFO, s->it->label);
+    if (r && s->it->kind == ENHANCE_ITEM_INFO)
+        slot_read(s);
+    if (!r)
+        return;
+    snprintf(r->value, sizeof r->value, "%s", s->cur);
+    if (s->off || s->help || s->it->help)
+        snprintf(r->help, sizeof r->help, "%s",
+                 s->off ? s->off : s->help ? s->help : s->it->help);
+}
+
 static void slot_rows(int page, int mod)
 {
     for (int i = 0; i < s_nslot; i++) {
         struct slot *s = &s_slot[i];
-        struct row *r;
         if (s->page != page || s->mod != mod || s->toggle || s->dset >= 0)
             continue;
-        r = row_add(R_SLOT, i, s->it->kind != ENHANCE_ITEM_INFO, s->it->label);
-        if (r && s->it->kind == ENHANCE_ITEM_INFO)
-            slot_read(s);
-        if (!r)
-            continue;
-        snprintf(r->value, sizeof r->value, "%s", s->cur);
-        if (s->off || s->help || s->it->help)
-            snprintf(r->help, sizeof r->help, "%s",
-                     s->off ? s->off : s->help ? s->help : s->it->help);
+        slot_row_at(i);
     }
 }
 
@@ -1974,7 +2031,7 @@ static const uint32_t k_page_icon[PAGE_COUNT] = {
     NV2A_OVL_ICON_SLIDERS, NV2A_OVL_ICON_SPARKLES, NV2A_OVL_ICON_PACKAGE, NV2A_OVL_ICON_VOLUME,
     NV2A_OVL_ICON_GAMEPAD, NV2A_OVL_ICON_PUZZLE, NV2A_OVL_ICON_ACTIVITY, NV2A_OVL_ICON_KEYBOARD,
     NV2A_OVL_ICON_BUG, NV2A_OVL_ICON_DOWNLOAD, NV2A_OVL_ICON_RESET, NV2A_OVL_ICON_FOLDER,
-    NV2A_OVL_ICON_CHECK, NV2A_OVL_ICON_GAMEPAD
+    NV2A_OVL_ICON_CHECK, NV2A_OVL_ICON_GAMEPAD, NV2A_OVL_ICON_UPLOAD
 };
 
 /* Q11: the footer's buttons carry the shortcut that presses them. */
@@ -2784,7 +2841,7 @@ static const char *s_pchoice[NV2A_PRESENT_PARAMS_MAX][SHADER_PARAM_CHOICES_MAX +
  * record's start point or a recording's new name; the name being edited
  * and the cursor, in bytes. An export's name may carry its extension,
  * which fb_name_check takes off. */
-enum { NAME_RENAME, NAME_EXPORT, NAME_START, NAME_PADREC, NAME_NOTE, NAME_TOUCH_NEW,
+enum { NAME_RENAME, NAME_EXPORT, NAME_START, NAME_PADREC, NAME_NOTE, NAME_NETPEER, NAME_TOUCH_NEW,
        NAME_TOUCH_RENAME };
 static int s_name_on, s_name_for;
 static char s_name[FB_NAME_MAX + FB_EXT_MAX + 1];
@@ -2885,6 +2942,79 @@ static void name_end(void)
     enhance_osk_close(&s_osk);
     s_osk_lay_ok = 0;
     enhance_actions_quiet(0);
+}
+
+/* ---- the Netplay page (coop-p1-lockstep D11) ----------------------------
+ * Play as, the host's address (typed here; a connection code later goes in
+ * the same row), the input delay, then Start: it keeps them and restarts
+ * the game straight into the session. A running session shows Pause and
+ * Leave instead; leaving restarts into normal play. */
+enum { NR_PEER, NR_START };
+static char s_net_peer[256];
+static int s_net_peer_ok;
+
+static void net_slot(const char *key)
+{
+    int i = slot_find(key);
+    if (i >= 0)
+        slot_row_at(i);
+}
+
+static void net_rows(void)
+{
+    int live = enhance_net_state() == ENET_RUNNING || enhance_net_state() == ENET_WAITING;
+    int pi = slot_find("net.role");
+    int join = pi >= 0 && !strcmp(s_slot[pi].cur, "join");
+    struct row *r;
+    if (!s_net_peer_ok) {
+        snprintf(s_net_peer, sizeof s_net_peer, "%s", enhance_cfg_string("net.peer", ""));
+        s_net_peer_ok = 1;
+    }
+    net_slot("net.status");
+    if (live) {
+        net_slot("net.pause");
+        net_slot("net.leave");
+        return;
+    }
+    net_slot("net.role");
+    r = row_add(R_NET, NR_PEER, 1, "Host address");
+    if (r) {
+        if (s_name_on && s_name_for == NAME_NETPEER) {
+            snprintf(r->value, sizeof r->value, "%.*s|%s", s_name_cur, s_name,
+                     s_name + s_name_cur);
+            r->tint = TINT_WARN;
+        } else {
+            snprintf(r->value, sizeof r->value, "%s", s_net_peer[0] ? s_net_peer : "not set");
+        }
+        r->dim = !join;
+        snprintf(r->help, sizeof r->help, "%s",
+                 join ? "The host's address: a name or an IP, with :port when it is not 47960"
+                      : "Only a joiner types an address; the host tells it theirs");
+    }
+    net_slot("net.delay");
+    r = row_add(R_NET, NR_START, 1, join ? "Join" : "Host");
+    if (r) {
+        r->dim = join && !s_net_peer[0];
+        snprintf(r->help, sizeof r->help, "%s",
+                 r->dim ? "Type the host's address first"
+                        : "Restarts the game into the session; leaving it restarts into "
+                          "normal play");
+    }
+}
+
+static void net_row_press(int ref)
+{
+    char why[256];
+    int pi = slot_find("net.role"), di = slot_find("net.delay");
+    int join = pi >= 0 && !strcmp(s_slot[pi].cur, "join");
+    if (ref == NR_PEER) {
+        if (!s_name_on && join)
+            name_begin(NAME_NETPEER, s_net_peer);
+        return;
+    }
+    if (enhance_net_start(join, s_net_peer, di >= 0 ? atoi(s_slot[di].cur) : 2, why,
+                          sizeof why) != 0)
+        status("Netplay: %s", why);
 }
 
 /* The parameter rows of the table as the chain published it: every one, or
@@ -4244,6 +4374,9 @@ static void build_rows(void)
         break;
     case PAGE_WHEEL:
         wheel_rows();
+        break;
+    case PAGE_NETPLAY:
+        net_rows();
         break;
     case PAGE_PACK: {
         unsigned n = nv2a_tex_pack_count();
@@ -9420,6 +9553,10 @@ static int menu_event(enum enhance_menu_event ev, uint64_t now_ms)
                 status("Press a key or hold a pad chord (Esc cancels)");
             }
             break;
+        case R_NET:
+            if (ok)
+                net_row_press(r->ref);
+            break;
         case R_START:
             /* Save, then close: the window's guest thread sees the menu
              * closed and the boot goes on. A failed save (a folder that
@@ -9984,6 +10121,15 @@ static void name_keep(void)
         name_end();
         return;
     }
+    if (s_name_for == NAME_NETPEER) {
+        /* Trimmed: a pasted address often ends in a space or a newline. */
+        size_t a = strspn(s_name, " \t"), z = strlen(s_name);
+        while (z > a && (s_name[z - 1] == ' ' || s_name[z - 1] == '\t' || s_name[z - 1] == '\n'))
+            z--;
+        snprintf(s_net_peer, sizeof s_net_peer, "%.*s", (int)(z - a), s_name + a);
+        name_end();
+        return;
+    }
     if (s_name_for == NAME_PADREC) {
         /* A refused name keeps the field open with the reason. */
         if (padrec_rename_keep(s_name))
@@ -10010,6 +10156,7 @@ static void name_cancel(void)
     status(s_name_for == NAME_EXPORT  ? "Export cancelled"
            : s_name_for == NAME_START ? "Start point unchanged"
            : s_name_for == NAME_NOTE  ? "Note unchanged"
+           : s_name_for == NAME_NETPEER ? "Address unchanged"
                                       : "Rename cancelled");
 }
 
@@ -12163,7 +12310,7 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
         int w, h, px, py, live = s_page == PAGE_STATS || s_page == PAGE_DEBUG
                                  || s_page == PAGE_SHADERS
                                  || s_page == PAGE_PACK || s_page == PAGE_CONTROLS
-                                 || s_page == PAGE_RECORDINGS;
+                                 || s_page == PAGE_RECORDINGS || s_page == PAGE_NETPLAY;
         nv2a_overlay_placement(&px, &py, &w, &h);
         if (w <= 0 || h <= 0)
             w = 1920, h = 1080;

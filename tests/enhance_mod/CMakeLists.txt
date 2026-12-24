@@ -33,6 +33,7 @@ add_executable(enhance_mod_test
     ${XR_SRC}/input/ffb.c
     # The pad session's menu side, without a pad (mod.c asks padrec_playing).
     ${XR_SRC}/../tests/pad_session/padrec_stub.c
+    ${XR_SRC}/../tests/enhance_net_stub.c
     ${XR_SRC}/enhance/hud_anchor.c
     ${XR_SRC}/enhance/hud_capture.c
     ${XR_SRC}/kernel/recomp_hook.c
@@ -57,7 +58,7 @@ add_executable(enhance_mod_test
     ${XR_SRC}/platform/recomp_exit_hook.c)
 target_include_directories(enhance_mod_test PRIVATE ${XR_SRC}/enhance ${XR_SRC}/usb ${XR_SRC}/platform
     ${XR_SRC}/input ${XR_SRC}/kernel ${XR_SRC}/d3d ${XR_SRC} ${XR_SRC}/../third_party/librashader)
-target_compile_definitions(enhance_mod_test PRIVATE RECOMP_ENV_HAVE_ENHANCE_KEYS
+target_compile_definitions(enhance_mod_test PRIVATE RECOMP_EXIT_HOOK_TEST_SEAM RECOMP_ENV_HAVE_ENHANCE_KEYS
     XBOXRECOMP_ENHANCE)
 if(NOT MSVC)
     target_compile_options(enhance_mod_test PRIVATE -Wall -Wextra)

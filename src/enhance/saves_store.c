@@ -863,3 +863,8 @@ undo_stage:
             remove_tree(stage[t], 0);
     return -1;
 }
+
+int saves_remove_tree(const char *path)
+{
+    return remove_tree(path, 0);
+}

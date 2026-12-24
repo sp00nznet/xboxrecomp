@@ -2697,35 +2697,47 @@ class Lifter:
         # (al quotient, ah remainder), dx:ax by a 16-bit one. Both used to
         # divide edx:eax at 32 bits, so `div cl` wrote the whole quotient to
         # eax and the remainder to edx (conformance fuzzer).
+        #
+        # A zero divisor gives quotient 0 and remainder the dividend, and a
+        # signed divide by -1 negates with wrap (remainder 0): what arm64's
+        # udiv/sdiv compute, now on every host. x86-64 hosts died on SIGFPE
+        # instead, and two hosts of one netplay session must agree
+        # (coop-p1-lockstep D12). The guest's own #DE never ran on any host.
         elif m == "div":
             if w == 1:
                 return [f"{{ uint32_t _n = LO16(eax), _d = (uint8_t)({src});",
-                        "  SET_LO8(eax, _n / _d); SET_HI8(eax, _n % _d); } /* div r/m8 */"]
+                        "  uint32_t _q = _d ? _n / _d : 0, _r = _d ? _n % _d : _n;",
+                        "  SET_LO8(eax, _q); SET_HI8(eax, _r); } /* div r/m8 */"]
             if w == 2:
                 return [f"{{ uint32_t _n = ((uint32_t)LO16(edx) << 16) | LO16(eax),"
                         f" _d = (uint16_t)({src});",
-                        "  SET_LO16(eax, _n / _d); SET_LO16(edx, _n % _d); } /* div r/m16 */"]
+                        "  uint32_t _q = _d ? _n / _d : 0, _r = _d ? _n % _d : _n;",
+                        "  SET_LO16(eax, _q); SET_LO16(edx, _r); } /* div r/m16 */"]
             return [
                 f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;"
                 f" uint32_t _d = (uint32_t)({src});",
-                "  eax = (uint32_t)(_dividend / _d);",
-                "  edx = (uint32_t)(_dividend % _d); }"
+                "  eax = (uint32_t)(_d ? _dividend / _d : 0);",
+                "  edx = (uint32_t)(_d ? _dividend % _d : _dividend); }"
             ]
         elif m == "idiv":
             if w == 1:
                 return [f"{{ int32_t _n = (int16_t)LO16(eax), _d = (int8_t)({src});",
-                        "  SET_LO8(eax, (uint32_t)(_n / _d));"
-                        " SET_HI8(eax, (uint32_t)(_n % _d)); } /* idiv r/m8 */"]
+                        "  int32_t _q = _d ? _n / _d : 0, _r = _d ? _n % _d : _n;",
+                        "  SET_LO8(eax, (uint32_t)_q);"
+                        " SET_HI8(eax, (uint32_t)_r); } /* idiv r/m8 */"]
             if w == 2:
                 return [f"{{ int32_t _n = (int32_t)(((uint32_t)LO16(edx) << 16) | LO16(eax)),"
                         f" _d = (int16_t)({src});",
-                        "  SET_LO16(eax, (uint32_t)(_n / _d));"
-                        " SET_LO16(edx, (uint32_t)(_n % _d)); } /* idiv r/m16 */"]
+                        "  int32_t _q = !_d ? 0 : _d == -1 ? (int32_t)(0u - (uint32_t)_n)"
+                        " : _n / _d, _r = !_d ? _n : _d == -1 ? 0 : _n % _d;",
+                        "  SET_LO16(eax, (uint32_t)_q);"
+                        " SET_LO16(edx, (uint32_t)_r); } /* idiv r/m16 */"]
             return [
                 f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;"
                 f" int32_t _d = (int32_t)({src});",
-                "  eax = (uint32_t)((int32_t)(_dividend / _d));",
-                "  edx = (uint32_t)((int32_t)(_dividend % _d)); }"
+                "  eax = (uint32_t)(!_d ? 0 : _d == -1 ? (int64_t)(0u - (uint64_t)_dividend)"
+                " : _dividend / _d);",
+                "  edx = (uint32_t)(!_d ? _dividend : _d == -1 ? 0 : _dividend % _d); }"
             ]
         return [f"/* {m}: unhandled */"]
 

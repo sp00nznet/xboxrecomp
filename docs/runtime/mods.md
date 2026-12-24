@@ -136,6 +136,8 @@ thread.
 | [`tilt_recentre`, `tilt_gate`](config.md#tilt-steering) | 15 | Any | Tilt steering: take the phone's pose as straight ahead now (a race starting); shut tilt while the player is not driving (a game whose menus read that stick). Both do nothing while tilt is off. |
 | `struct xbox_mod.flags`, `XBOX_MOD_HIDDEN` | 16 | | A mod that runs but is never listed or switched; `mods."<id>"` is ignored. No descriptor, not third-party. |
 | [`wheel_direct`, `wheel_read`, `ffb_claim`, `ffb_set`, `ffb_jolt`](config.md#wheels-and-force-feedback-v17) | 17 | Init, any | A racing wheel: steer the car from its angle (direct steering), and drive its forces. Every call is a no-op with no wheel bound. |
+| `struct xbox_mod.flags`, `XBOX_MOD_LOCKSTEP_SAFE` | 18 | | The mod keeps two netplay peers in step ([netplay](netplay.md#mods)). An enabled mod without it refuses a session, named. |
+| `state_exclude(lo, hi)` | 18 | init | Guest memory that only shapes this machine's picture, left out of a netplay session's state hash (up to 8 ranges; the handshake compares them). |
 
 `mod.h` heads each version's members "check size before using these", and
 `config.md` asks it of `glyph_name` and `status`. At or below a mod's guard

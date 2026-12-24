@@ -980,7 +980,7 @@ static void host_clear_stale(const char *dir, const char *prefix)
     FindClose(f);
 }
 
-void xbox_path_init(const char* game_dir, const char* save_dir)
+static void path_init_impl(const char* game_dir, const char* save_dir)
 {
     WCHAR save_base[MAX_PATH];
     WCHAR legacy_root[MAX_PATH];
@@ -1718,7 +1718,7 @@ static void host_clear_stale(const char *dir, const char *prefix)
     closedir(d);
 }
 
-void xbox_path_init(const char* game_dir, const char* save_dir)
+static void path_init_impl(const char* game_dir, const char* save_dir)
 {
     char legacy_root[MAX_PATH];
 
@@ -1969,6 +1969,38 @@ translate:
 }
 
 #endif /* _WIN32 */
+
+/* ── Init, and the netplay session's scratch disk ─────────────────────── */
+
+/* The game dir as the title passed it, for xbox_path_reinit. */
+static char s_init_game_dir[MAX_PATH * 3];
+static int s_init_game_set;
+static int s_in_ready_hook;
+void (*g_xbox_path_ready_hook)(void) = NULL;
+
+void xbox_path_init(const char* game_dir, const char* save_dir)
+{
+    s_init_game_set = game_dir != NULL;
+    if (game_dir)
+        snprintf(s_init_game_dir, sizeof(s_init_game_dir), "%s", game_dir);
+    path_init_impl(game_dir, save_dir);
+    /* Once the paths are known and before any guest code: a netplay
+     * session's handshake runs here (enhance_net.c), and may call
+     * xbox_path_reinit. Not again from inside it. */
+    if (g_xbox_path_ready_hook && !s_in_ready_hook) {
+        s_in_ready_hook = 1;
+        g_xbox_path_ready_hook();
+        s_in_ready_hook = 0;
+    }
+}
+
+void xbox_path_reinit(const char* hdd_dir)
+{
+    /* The session's disk holds its own UDATA and TDATA: a RECOMP_SAVE_DIR
+     * would point the title back at the player's saves. */
+    recomp_env_set(RENV_SAVE_DIR, NULL);
+    path_init_impl(s_init_game_set ? s_init_game_dir : NULL, hdd_dir);
+}
 
 /* Both hosts: it only builds on the hdd root each half resolves. */
 int xbox_path_shader_cache(char *out, size_t n)

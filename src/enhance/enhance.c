@@ -18,6 +18,7 @@
 #include "../apu/apu_gain.h"
 #include "enhance_actions.h"
 #include "enhance_cfg.h"
+#include "enhance_net.h"
 #include "enhance_display.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
@@ -417,6 +418,10 @@ int xbox_enhance_init(const char *root, const char *title)
     int rc, pacing, surface, shader_lines;
     char surface_txt[48], overscan_txt[64] = "", hud_txt[96] = "", shader[512];
 
+    /* A Windows netplay relaunch: the game it replaces may still be
+     * shutting down (its config, saves, port); wait for it before any of
+     * them is read. */
+    enhance_net_wait_parent();
     snprintf(s_root, sizeof s_root, "%s", root && *root ? root : ".");
     rc = enhance_cfg_init(root, title) < 0 ? -1 : 0;
     memset(&o, 0, sizeof o);
@@ -642,6 +647,10 @@ int xbox_enhance_init(const char *root, const char *title)
     /* Last: a mod's init reads its keys over every file and the [input]
      * keys already applied (mod.h). */
     xbox_mod_init();
+    /* Netplay (enhance_net.h): with a session asked for, the det profile
+     * before the memory layout reads it, and the handshake's hook on the
+     * path layer. Nothing, not even a line, without one. */
+    enhance_net_configure();
     /* The HUD keys only mean something once a mod registered a HUD table,
      * so they are named only then: the stock line stays as it was. */
     /* Only with a wide aspect (a pad): a HUD mod at 4:3 adds no line, so
@@ -679,6 +688,9 @@ int xbox_enhance_init(const char *root, const char *title)
             && nv2a_overlay_arm((1u << NV2A_OVL_STATS) | (1u << NV2A_OVL_TOAST), 1080) == 0
             && stats)
             nv2a_overlay_set_stats(1);
+        /* A session's notes (waiting, lost, ended) are toasts. */
+        else if (!enhance_actions_armed() && enhance_net_wanted())
+            nv2a_overlay_arm(1u << NV2A_OVL_TOAST, 1080);
     }
     /* The menu (menu.enabled) arms its own layer and the actions hook's
      * menu step; off, it logs that and nothing more. */

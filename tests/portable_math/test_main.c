@@ -108,6 +108,32 @@ static uint64_t ulps(double a, double b)
     return ia > ib ? (uint64_t)(ia - ib) : (uint64_t)(ib - ia);
 }
 
+/* apu.h's hook, which recomp_portable_fp_set installs: kept here to check
+ * the portable powf against pinned bits and the host's powf. */
+static float (*s_apu_powf)(float, float);
+void apu_vp_set_powf(float (*fn)(float base, float exp));
+void apu_vp_set_powf(float (*fn)(float base, float exp)) { s_apu_powf = fn; }
+
+static void check_apu_powf(void)
+{
+    /* The APU's calls: pitch rates, a decay step, the release curve. */
+    static const float b[] = { 2.0f, 2.0f, 2.0f, 0.99988799f, 2.718281828f, 10.0f, 1.0f };
+    static const float e[] = { 0.25f, -1.5f, 0.0009765625f, 4096.0f, -3.455f, -0.5f, 7.0f };
+    for (size_t k = 0; k < sizeof b / sizeof b[0]; k++) {
+        float r = s_apu_powf ? s_apu_powf(b[k], e[k]) : 0.0f, h = powf(b[k], e[k]);
+        if (!(fabsf(r - h) <= fabsf(h) * 4e-7f)) {
+            printf("FAIL apu powf(%a, %a) = %a, host %a\n", b[k], e[k], r, h);
+            g_fail++;
+        }
+    }
+    recomp_portable_fp_set(0);
+    if (s_apu_powf) {
+        printf("FAIL portable_fp off leaves the APU's portable powf in\n");
+        g_fail++;
+    }
+    recomp_portable_fp_set(1);
+}
+
 int main(int argc, char **argv)
 {
     int gen = argc > 1 && strcmp(argv[1], "--gen") == 0;
@@ -115,6 +141,8 @@ int main(int argc, char **argv)
     int f;
 
     recomp_portable_fp_set(1);
+    if (!gen)
+        check_apu_powf();
     if (gen) {
         printf("/* written by portable_math_test --gen: [function][input] */\n");
         printf("static const uint64_t k_want[%d][%zu] = {\n", F_COUNT, N_IN);

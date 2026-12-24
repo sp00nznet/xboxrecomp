@@ -24,8 +24,24 @@ void recomp_exit_hook_set(recomp_exit_hook_fn fn);
  * one twice keeps one. Returns 0 when the table is full. Any thread. */
 int recomp_exit_hook_add(recomp_exit_hook_fn fn);
 
-/* Calls the hook, if one is set, then the added ones, with why ("window"). */
+/* Calls the begin hooks (below, once), the hook, if one is set, then the
+ * added ones, with why ("window"). Once per process: a later call (a
+ * relaunch's shutdown and the window's close both reaching here) returns
+ * after the begin stage's wait. */
 void recomp_exit_hook_run(const char *why);
+#ifdef RECOMP_EXIT_HOOK_TEST_SEAM
+/* Tests only (built with RECOMP_EXIT_HOOK_TEST_SEAM): lets
+ * recomp_exit_hook_run run its hooks again. */
+void recomp_exit_hook_rearm(void);
+#endif
+/* Hooks that must act while the run is still whole: a window calls
+ * recomp_exit_begin as soon as it sees its close, before it stops
+ * presenting (a stalled present changes what the guest sees, which a
+ * netplay session's partner would take for a desync). Up to four; they
+ * run once per process, from recomp_exit_begin or else first thing in
+ * recomp_exit_hook_run. Any thread. */
+int  recomp_exit_begin_add(recomp_exit_hook_fn fn);
+void recomp_exit_begin(const char *why);
 
 /* A quit asked for by code that is not the window's (RECOMP_DEBUG=pad_quit,
  * on a game's pad thread): the window sets a poster while its loop runs,

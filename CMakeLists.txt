@@ -209,6 +209,9 @@ add_subdirectory(src/usb)
 # Input: Xbox gamepad → XInput
 add_subdirectory(src/input)
 
+# Netplay: online co-op's input lockstep (the enhance layer starts it)
+add_subdirectory(src/net)
+
 # Shared FMV player (Media Foundation -> D3D8 texture)
 add_subdirectory(src/video)
 
@@ -226,6 +229,7 @@ list(APPEND XBOXRECOMP_LIBS
     xbox_apu
     xbox_nv2a
     xbox_video
+    xbox_net
 )
 if(XBOXRECOMP_ENHANCE)
     # In the list, so GNU ld sees it inside the group below.

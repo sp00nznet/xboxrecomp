@@ -587,6 +587,13 @@ void xbox_kernel_set_ordinal_remap(const unsigned short *map, int count);
  * before that. A per-title root copies the title's saves from
  * <base>/xboxrecomp once (xbox_path_adopt_legacy_saves). */
 void xbox_path_init(const char* game_dir, const char* save_dir);
+/* Run at the end of xbox_path_init, before any guest code (a netplay
+ * session's handshake, enhance_net.c). NULL: nothing. */
+extern void (*g_xbox_path_ready_hook)(void);
+/* Init again on another hard disk root, with its own saves (the session's
+ * scratch disk): RECOMP_SAVE_DIR is cleared, the game dir kept. Before any
+ * guest code only. */
+void xbox_path_reinit(const char* hdd_dir);
 
 /* The running title's id, which names the default root above.
  * xbox_MemoryLayoutInit sets it from the XBE certificate; 0 clears it. */

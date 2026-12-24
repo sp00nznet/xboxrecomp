@@ -80,6 +80,26 @@ void usb_gamepad_detach(int pad)
 static const UsbPadSource *s_source;
 
 void usb_gamepad_set_source(const UsbPadSource *src) { s_source = src; }
+
+static const UsbLockstep *volatile s_lockstep;
+
+void usb_gamepad_set_lockstep(const UsbLockstep *ls) { s_lockstep = ls; }
+
+uint32_t usb_gamepad_game_mask(uint32_t m)
+{
+    const UsbLockstep *ls = s_lockstep;
+    return ls ? ls->ports() & ((1u << USB_GAMEPAD_MAX) - 1u) : m;
+}
+
+/* The session's state for pad's report; 0 when its port is unplugged. */
+static int lockstep_exchange(const UsbLockstep *ls, int pad, uint8_t *report, uint32_t polls)
+{
+    if (!(ls->ports() & (1u << pad)) || !ls->exchange(pad, report, polls)) {
+        memset(report + 2, 0, 18);
+        return 0;
+    }
+    return 1;
+}
 const UsbPadSource *usb_gamepad_source(void) { return s_source; }
 
 /* ---- control transfers ------------------------------------------------- */
@@ -811,7 +831,10 @@ static uint32_t script_pads(void)
 
 uint32_t usb_gamepad_present(void)
 {
-    uint32_t m = script_pads();
+    uint32_t m;
+    if (s_lockstep)
+        return usb_gamepad_game_mask(0);
+    m = script_pads();
     if (s_source && s_source->present)
         m |= s_source->present();
     return m & ((1u << USB_GAMEPAD_MAX) - 1u);
@@ -1169,6 +1192,8 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
         xbox_InputNoteTitleStick((DWORD)pad, (int16_t)(out[12] | out[13] << 8));
         if (ses)
             padrec_press(pad, out, &pc);
+        if (s_lockstep)
+            lockstep_exchange(s_lockstep, pad, out, polls);
         pad_record(pad, out, rec_poll() ? polls : flip);
         if (ses)
             padrec_feed(pad, out, &pc);
@@ -1183,6 +1208,8 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     xbox_InputNoteTitleStick((DWORD)pad, (int16_t)(out[12] | out[13] << 8));
     if (ses)
         padrec_press(pad, out, &pc);
+    if (s_lockstep)
+        lockstep_exchange(s_lockstep, pad, out, polls);
     pad_record(pad, out, rec_poll() ? polls : flip);
     if (ses)
         padrec_feed(pad, out, &pc);
@@ -1215,11 +1242,18 @@ void usb_gamepad_game_press(int pad, struct XBOX_GAMEPAD *g)
     if (pad == 0)
         r[2] |= synthetic_buttons();
     pad_script_apply(pad, r, script_at(flip, s_polls));
+    /* Stock order, as usb_gamepad_report: the phantom wheel (host-only
+     * state, nothing the guest reads) follows this peer's own stick. */
     xbox_InputNoteTitleStick((DWORD)pad, (int16_t)(r[12] | r[13] << 8));
     if (ses) {
         pc.game_tap = 1;
         padrec_press(pad, r, &pc);
     }
+    /* After every local source, the pad-recording playback included: what
+     * this peer presses is its local input; the session's state is what
+     * the title gets. */
+    if (s_lockstep)
+        lockstep_exchange(s_lockstep, pad, r, s_polls);
     gamepad_from_report(r, g);
 }
 
@@ -1250,6 +1284,8 @@ void usb_gamepad_game_record(int pad, const struct XBOX_GAMEPAD *g)
 
 uint32_t usb_gamepad_game_pads(void)
 {
+    if (s_lockstep)
+        return usb_gamepad_game_mask(0);
     return script_pads() & ((1u << USB_GAMEPAD_MAX) - 1u);
 }
 

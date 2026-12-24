@@ -854,6 +854,23 @@ void xbox_GuestDetDeviceWait(int id)
     LeaveCriticalSection(&s_lock);
 }
 
+void xbox_GuestDetDeviceWaitIdle(int id, void (*idle)(void))
+{
+    EnterCriticalSection(&s_lock);
+    while (!s_dev[id].grant) {
+        /* No pass for 100 ms: a guest thread is held outside the ring (a
+         * netplay wait for the partner's pads). idle runs unlocked and
+         * touches nothing the guest can see. */
+        if (!SleepConditionVariableCS(&s_cv, &s_lock, 100) && idle && !s_dev[id].grant) {
+            LeaveCriticalSection(&s_lock);
+            idle();
+            EnterCriticalSection(&s_lock);
+        }
+    }
+    s_dev[id].grant = 0;
+    LeaveCriticalSection(&s_lock);
+}
+
 void xbox_GuestDetDeviceDone(int id, int worked)
 {
     EnterCriticalSection(&s_lock);
@@ -899,7 +916,13 @@ static int device_round(int id)
  * wall clock, decide the frame. */
 #define DET_PACE_PERIOD_NS 16666667ull
 #define DET_PACE_SLIP_NS (6ull * DET_PACE_PERIOD_NS)
+/* det_pace=net, a netplay session (openspec coop-p1-lockstep D7): behind
+ * by up to a second (a load, a shader compile), the host runs unpaced until
+ * it is back on schedule instead of starting a new one, so its partner,
+ * blocked at its pad poll meanwhile, is not left a frame behind for good. */
+#define DET_PACE_NET_SLIP_NS (60ull * DET_PACE_PERIOD_NS)
 static int s_pace = -1;
+static uint64_t s_pace_slip_ns = DET_PACE_SLIP_NS;
 static uint64_t s_pace_due;
 static uint64_t s_pace_held_ns;
 
@@ -907,12 +930,16 @@ static void pace_step(void)
 {
     uint64_t now;
 
-    if (s_pace < 0)
+    if (s_pace < 0) {
+        const char *v = recomp_env(RENV_DET_PACE);
         s_pace = recomp_env_on(RENV_DET_PACE);
+        if (s_pace && v && strcmp(v, "net") == 0)
+            s_pace_slip_ns = DET_PACE_NET_SLIP_NS;
+    }
     if (!s_pace)
         return;
     now = xbox_HostNowNs();
-    if (!s_pace_due || now > s_pace_due + DET_PACE_SLIP_NS)
+    if (!s_pace_due || now > s_pace_due + s_pace_slip_ns)
         s_pace_due = now;
     else if (now < s_pace_due) {
         xbox_HostSleepNs(s_pace_due - now);

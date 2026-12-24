@@ -125,6 +125,37 @@ void usb_gamepad_game_press(int pad, struct XBOX_GAMEPAD *g);
 void usb_gamepad_game_record(int pad, const struct XBOX_GAMEPAD *g);
 uint32_t usb_gamepad_game_pads(void);
 
+/* A netplay session's input lockstep (src/net, enhance_net.c; openspec
+ * coop-p1-lockstep D4). Installed before the title's first poll; NULL
+ * removes it, and with none every path is what it was.
+ *
+ *   exchange  pad `pad`'s report for this poll, after the pad script, the
+ *             live file and the synthetic press (so a scripted peer's
+ *             presses are its local input), replaced in place by the
+ *             session's state for that port. poll is the port-0 poll count
+ *             now: for pad 0 the poll the call belongs to, for the other
+ *             pads one past it. Returns 0 when the port is unplugged (the
+ *             report is then all released). May block (the partner's
+ *             state is late): guest time is virtual in a session.
+ *   ports     the ports the session plugs in now, bit n for port n: the
+ *             two players' while it runs, this peer's alone once it ended.
+ *             Every other port is unplugged whatever the host has on it,
+ *             since a pad only one peer has would part the two games.
+ *
+ * The game tap: usb_gamepad_game_pads() is the session's ports, so the
+ * game presses (and the session replaces) exactly those; a game filters its
+ * own connected mask through usb_gamepad_game_mask and reports a port
+ * outside it unplugged. The USB model plugs exactly the session's ports. */
+#define USB_GAMEPAD_HAVE_LOCKSTEP 1
+typedef struct {
+    int      (*exchange)(int pad, uint8_t report[20], uint32_t poll);
+    uint32_t (*ports)(void);
+} UsbLockstep;
+void usb_gamepad_set_lockstep(const UsbLockstep *ls);
+/* m (the game's own connected mask) with no session; the session's ports
+ * with one. */
+uint32_t usb_gamepad_game_mask(uint32_t m);
+
 /* A file the title opened (status 0) or failed to: the pad script's armed
  * anchor may be waiting on it, and the pad record may write an anchor for
  * it (pad_script.h). Called by NtCreateFile on the thread that opened it.

@@ -95,6 +95,10 @@ int report_export(const struct saves_paths *p, const struct report_manifest *bas
 int saves_import(const struct saves_paths *p, const struct sz_archive *a, int trees,
                  int (*busy)(void *ctx), void *ctx, char *err, size_t errn);
 
+/* Remove a folder and everything in it; a link inside is removed, never
+ * followed. 0, or -1 when something stayed. A missing path is 0. */
+int saves_remove_tree(const char *path);
+
 /* For the ctest: fail(from, to) is asked before each rename of a save
  * tree and fails it when non-zero. NULL, the default, never fails. */
 void saves_store_rename_hook(int (*fail)(const char *from, const char *to));

@@ -41,6 +41,11 @@ uint64_t xbox_GuestStateHashBytes(const void *p, size_t len);
  * a decimal poll, anything past 16. Exposed for tests. */
 int      xbox_GuestStateHashSetSkips(const char *list);
 int      xbox_GuestStateHashSetDumps(const char *list);
+/* One more range [lo, hi) read as zero, after any state_hash_skip ones:
+ * guest memory a netplay session declares render-only (a mod's, through
+ * the mod API's state_exclude). 0, or -1 when full or empty. Before the
+ * first hash. */
+int      xbox_GuestStateHashExclude(uint32_t lo, uint32_t hi);
 
 /* The record's hash of one 64 KB page read from p, as the guest page at va
  * (rounded down to the page), with the skipped ranges read as zero. */

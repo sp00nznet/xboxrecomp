@@ -461,6 +461,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_guest_det.c | - | s_pace | file_static | keep | - | det_pace config from env |
 | src/kernel/kernel_guest_det.c | - | s_pace_due | file_static | keep | - | det_pace host schedule; a stale one restarts itself (slip bound) |
 | src/kernel/kernel_guest_det.c | - | s_pace_held_ns | file_static | keep | - | det_pace stats total |
+| src/kernel/kernel_guest_det.c | - | s_pace_slip_ns | file_static | keep | - | det_pace slip, from the det_pace key at mode decision |
 
 ### src/kernel/kernel_hal.c
 
@@ -602,9 +603,13 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_path.c | - | s_save_dir | file_static | keep | - | host path config resolved at path init |
 | src/kernel/kernel_path.c | - | s_user_dir | file_static | keep | - | host path config resolved at path init |
 | src/kernel/kernel_path.c | - | s_initialized | file_static | keep | - | host path config resolved at path init |
-| src/kernel/kernel_path.c | xbox_path_init | subs | local_static | constant | - | fixed path substitution tables |
-| src/kernel/kernel_path.c | xbox_path_init | names | local_static | constant | - | fixed path substitution tables |
+| src/kernel/kernel_path.c | path_init_impl | subs | local_static | constant | - | fixed path substitution tables |
+| src/kernel/kernel_path.c | path_init_impl | names | local_static | constant | - | fixed path substitution tables |
 | src/kernel/kernel_path.c | xbox_path_adopt_legacy_saves | names | local_static | constant | - | fixed legacy save names |
+| src/kernel/kernel_path.c | - | s_init_game_dir | file_static | keep | - | the game dir xbox_path_init was given, for xbox_path_reinit (netplay scratch disk) |
+| src/kernel/kernel_path.c | - | s_init_game_set | file_static | keep | - | the ready hook ran once (netplay handshake) |
+| src/kernel/kernel_path.c | - | s_in_ready_hook | file_static | keep | - | recursion guard for the path-ready hook |
+| src/kernel/kernel_path.c | - | g_xbox_path_ready_hook | global | keep | - | netplay handshake hook, set at enhance init and cleared when it runs |
 
 ### src/kernel/kernel_prof.c
 
@@ -1096,6 +1101,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | heap_trace_va | va | local_static | keep | - | heap trace VA env cache |
 | src/kernel/xbox_memory_layout.c | xbox_PhysRamAlias | alias | local_static | keep | - | env cache |
 | src/kernel/xbox_memory_layout.c | heap_alloc_locked | split | local_static | keep | - | env cache |
+| src/kernel/xbox_memory_layout.c | - | s_xbe_hash | file_static | keep | - | hash of the loaded XBE, set once at layout init |
 
 ### src/kernel/kernel_reset_probe.c
 
@@ -1172,6 +1178,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_backend_common.c | - | s_rt_hashes | file_static | keep | - | render-target hash counter stat |
+| src/kernel/nv2a_backend_common.c | - | nv2a_report_hook | global | keep | - | visibility result hook; NULL today |
 | src/kernel/nv2a_backend_common.c | - | s_rt_hash_bytes | file_static | keep | - | render-target hash bytes stat |
 | src/kernel/nv2a_backend_common.c | - | s_rt_hash_ns | file_static | keep | - | render-target hash time stat |
 | src/kernel/nv2a_backend_common.c | - | nv2a_rt_own_cost_on | global | keep | - | cached RECOMP_TRACE=pb_cost read (nv2a_pb_cost_init) |
@@ -1206,6 +1213,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_backend_common.c | nv2a_batch_filter_ask | memo | local_static | reset | renderer.common | memo keyed by prog_dwords/start, not content; unreachable local |
 | src/kernel/nv2a_backend_common.c | nv2a_depth_bias | logged | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_backend_common.c | nv2a_wdepth_consts_fill | logged | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_backend_common.c | - | nv2a_occ_guesses | global | keep | - | count of guessed occlusion results; netplay compares against its own snapshot |
 
 ### src/kernel/nv2a_backend_common.h
 
@@ -2289,6 +2297,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_blit_cb | file_static | keep | - | present blit constant buffer |
 | src/d3d/nv2a_pb_d3d11.c | - | s_blit_failed | file_static | keep | - | present blit build failed flag |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ovl_place | file_static | keep | - | where this present placed the frame |
+| src/d3d/nv2a_pb_d3d11.c | - | s_idle_frame | file_static | keep | - | host copy of the last presented back buffer, for on_idle; released at a back-buffer resize |
+| src/d3d/nv2a_pb_d3d11.c | - | s_idle_place | file_static | keep | - | where that copied frame sits, for on_idle's overlay |
 | src/d3d/nv2a_pb_d3d11.c | - | s_held | file_static | keep | - | the last present held the output-sized surface |
 | src/d3d/nv2a_pb_d3d11.c | - | s_held_end | file_static | keep | - | this present ended the output hold |
 | src/d3d/nv2a_pb_d3d11.c | - | s_resize_fail_w | file_static | keep | - | width ResizeBuffers last refused, logged once |
@@ -2720,6 +2730,7 @@ gap in the row.
 | src/d3d/nv2a_pb_gles.c | - | s_stock_bytes | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_stock_refused | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | tex_stock | said | local_static | keep | - | once-per-process log flag |
+| src/d3d/nv2a_pb_gles.c | gles_on_idle | said | local_static | keep | - | once-per-process log flag |
 | src/d3d/nv2a_pb_gles.c | - | s_tex_rehash | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_tex_changed | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | - | s_writebacks | file_static | keep | - | stats totals |
@@ -3039,6 +3050,8 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/apu/apu_gain.c | - | g_master_volume | file_static | keep | - | menu setting (audio.volume), the master volume |
+| src/apu/apu_gain.c | - | g_fade | file_static | keep | - | netplay output fade request, host-side audio only |
+| src/apu/apu_gain.c | - | g_fade_pos | file_static | keep | - | netplay output fade ramp position, host-side audio only |
 
 ### src/apu/apu_lockstat.c
 
@@ -3148,6 +3161,7 @@ change.
 | src/apu/apu_vp.c | - | s_pos_frames | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | mcpx_apu_vp_frame | queue_full_warned | local_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_ssl_advance | file_static | keep | - | SSL advance switch from env |
+| src/apu/apu_vp.c | - | s_powf | file_static | keep | - | portable powf hook, set with the portable float mode |
 
 ### src/apu/apu_wav.c
 
@@ -3677,8 +3691,20 @@ change.
 |---|---|---|---|---|---|---|
 | src/platform/recomp_exit_hook.c | - | s_hook | file_static | keep | - | host exit hooks |
 | src/platform/recomp_exit_hook.c | - | s_more | file_static | keep | - | host exit hooks |
+| src/platform/recomp_exit_hook.c | - | s_begin | file_static | keep | - | host exit hooks run at a close's start |
+| src/platform/recomp_exit_hook.c | - | s_begun | file_static | keep | - | once-per-process guard for those |
+| src/platform/recomp_exit_hook.c | - | s_begin_done | file_static | keep | - | set when the begin hooks returned; a second caller waits on it |
+| src/platform/recomp_exit_hook.c | - | s_ran | file_static | keep | - | once-per-process guard for recomp_exit_hook_run |
+| src/platform/recomp_exit_hook.c | - | s_ran_done | file_static | keep | - | set when those hooks returned; a second caller waits on it |
 | src/platform/recomp_exit_hook.c | - | s_quit | file_static | keep | - | host exit hooks |
 | src/platform/recomp_exit_hook.c | - | s_prelaunch | file_static | keep | - | launch page hook, run once before the first boot |
+
+### src/platform/recomp_relaunch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/recomp_relaunch.c | recomp_relaunch | buf | local_static | keep | - | command line scratch for the exec |
+| src/platform/recomp_relaunch.c | recomp_relaunch | slots | local_static | keep | - | argv scratch for the exec |
 
 ### src/platform/recomp_fatal.c
 
@@ -3825,6 +3851,7 @@ change.
 | src/usb/usb_gamepad.c | - | s_game_flip | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_game_pressed | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | usb_gamepad_file_open | on | local_static | keep | - | pad automation or host diag |
+| src/usb/usb_gamepad.c | - | s_lockstep | file_static | keep | - | netplay lockstep hooks, installed once per run |
 
 ### src/usb/pad_session.c
 
@@ -3869,6 +3896,19 @@ change.
 | src/usb/pad_script.c | - | s_action_fire | file_static | keep | - | pad script hook (fires a !<action>), set by the layer at start |
 | src/usb/pad_session.c | - | s_title_id | file_static | keep | - | pad session: the running title, set before each play |
 | src/usb/pad_session.c | - | s_title | file_static | keep | - | pad session: the running title, set before each play |
+
+### src/net/net_session.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/net/net_session.c | now_ms | f | local_static | constant | - | host clock frequency, read once |
+| src/net/net_session.c | - | s_random_fail | file_static | keep | - | test seam: the OS random source fails |
+
+### src/net/net_sock.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/net/net_sock.c | wsa_ready | state | local_static | keep | - | Winsock started once per process |
 
 ### src/video/fb_present.c
 
@@ -4125,6 +4165,8 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_menu.c | - | s_page_intro | file_static | keep | - | page intro texts |
+| src/enhance/enhance_menu.c | - | s_net_peer | file_static | keep | - | Netplay page's typed host address |
+| src/enhance/enhance_menu.c | - | s_net_peer_ok | file_static | keep | - | Netplay page's address loaded from config |
 | src/enhance/enhance_menu.c | - | s_pack_off | file_static | keep | - | menu's texture-pack off bits |
 | src/enhance/enhance_menu.c | - | s_pack_name | file_static | keep | - | pack picker's listed file names, host files |
 | src/enhance/enhance_menu.c | - | s_pack_choice | file_static | keep | - | pack picker's choice list, host files |
@@ -4367,6 +4409,21 @@ change.
 | src/enhance/enhance_mod_status.c | - | s_shown | file_static | keep | - | panel shown flag |
 | src/enhance/enhance_mod_status.c | - | s_stop_gen | file_static | keep | - | stop generation for the flip tick |
 | src/enhance/enhance_mod_status.c | - | s_seen_gen | file_static | keep | - | stop generation the tick saw |
+
+### src/enhance/enhance_net.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_net.c | - | g | file_static | keep | - | netplay session state: one session per run |
+| src/enhance/enhance_net.c | write_report | info | local_static | keep | - | report scratch buffer |
+| src/enhance/enhance_net.c | - | s_cancel_seen | file_static | keep | - | netplay handshake cancel flag |
+| src/enhance/enhance_net.c | - | s_excl_lo | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
+| src/enhance/enhance_net.c | - | s_excl_hi | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
+| src/enhance/enhance_net.c | - | s_excl_mod | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
+| src/enhance/enhance_net.c | - | s_nexcl | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
+| src/enhance/enhance_net.c | - | s_old_int | file_static | keep | - | SIGINT handler chained after the netplay BYE |
+| src/enhance/enhance_net.c | - | s_old_term | file_static | keep | - | SIGTERM handler chained after the netplay BYE |
+| src/enhance/enhance_net.c | net_boot | info | local_static | keep | - | handshake scratch buffer |
 
 ### src/enhance/enhance_osk.c
 

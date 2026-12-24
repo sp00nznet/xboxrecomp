@@ -5152,6 +5152,7 @@ static int occ_ready_on(void)
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
         nv2a_occ_set_exact(&s_occ, recomp_env_on(RENV_DETERMINISTIC));
+        nv2a_occ_set_pace(&s_occ, recomp_env(RENV_DET_PACE));
         nv2a_occ_set_boolean(&s_occ, nv2a_occ_boolean_pick(recomp_env(RENV_OCC_BOOL),
                                                         recomp_env_on(RENV_DETERMINISTIC)));
     }

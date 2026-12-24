@@ -1,0 +1,1452 @@
+/*
+ * enhance_net.c - see enhance_net.h.
+ */
+#include "enhance_net.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <signal.h>
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <dirent.h>
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
+
+#include "../apu/apu_gain.h"
+#include "enhance_cfg.h"
+#include "file_browser.h"
+#include "mod.h"
+#include "net_session.h"
+#include "nv2a_backend_common.h"
+#include "nv2a_overlay.h"
+#include "pad_script.h"
+#include "pb_backend.h"
+#include "recomp_env.h"
+#include "recomp_cfg.h"
+#include "recomp_exit_hook.h"
+#include "recomp_relaunch.h"
+#include "saves_store.h"
+#include "saves_zip.h"
+#include "usb_gamepad.h"
+#include "xbr_build_id.h"
+
+#define LOGP "[NET] "
+
+/* kernel.h's side, declared here as the menu's are: the layer takes no
+ * kernel header. */
+uint32_t xbox_path_title_id(void);
+const char *xbox_path_title_name(void);
+int xbox_path_save_root(int tdata, char *out, size_t n);
+int xbox_path_hdd_root(char *out, size_t n);
+void xbox_path_reinit(const char *hdd_dir);
+extern void (*g_xbox_path_ready_hook)(void);
+const char *xbox_saves_keys_id(void);
+uint64_t xbox_XbeContentHash(void);
+extern size_t g_xbox_total_ram;
+extern ptrdiff_t g_xbox_mem_offset;
+uint64_t xbox_GuestStateHashPage(const void *p, uint32_t va);
+int xbox_GuestStateHashExclude(uint32_t lo, uint32_t hi);
+int xbox_saves_busy(void);
+unsigned xbox_saves_gen(void);
+
+#ifndef XBR_TOOLKIT_VERSION
+#define XBR_TOOLKIT_VERSION ""
+#endif
+
+#define PAGE_SHIFT 16
+#define MARKER ".xbr-netplay"
+/* Written by the host once the session's saves are on the scratch disk
+ * (it names their two roots), removed once they are copied back: a session
+ * that ended without the copy leaves it, and the next one zips those saves
+ * before it empties the disk. */
+#define PENDING ".xbr-netplay-pending"
+
+static struct {
+    int want;                   /* a session asked for */
+    int role;                   /* NET_HOST, NET_JOIN */
+    char peer[256];
+    unsigned port, delay, timeout_s;
+    char dir[FB_PATH_MAX];      /* the scratch root */
+    net_session *s;
+    int state;                  /* ENET_*: the guest, the receive thread and the menu share it;
+                                 * every access is atomic (st_get, st_set) */
+    int own;                    /* this peer's port */
+    uint8_t latch[2][NET_PAD_BYTES];
+    uint32_t desync_at;         /* net_desync_at + 1; 0 none */
+    uint32_t guesses0;
+    int frozen_note;
+    uint32_t polls;
+    char why[NET_REASON_MAX + 1];
+    char peer_text[96];
+    int relaunch;               /* RECOMP_NET_RELAUNCH: back to normal play at the end */
+    struct saves_paths real;    /* the player's own save roots, before the scratch disk */
+    char real_hdd[FB_PATH_MAX];
+    int have_real;
+    int end_started;            /* atomic: end_start's once */
+    int end_done;               /* atomic: end_work finished the copy (or had none) */
+    int exiting;                /* atomic: the process is closing; no relaunch */
+    int hold;                   /* atomic: the guest waits at its next poll (D13) */
+    int held;                   /* atomic: the guest is waiting there */
+} g;
+
+static int st_get(void)
+{
+    return __atomic_load_n(&g.state, __ATOMIC_ACQUIRE);
+}
+
+static void st_set(int st)
+{
+    __atomic_store_n(&g.state, st, __ATOMIC_RELEASE);
+}
+
+/* The render-only ranges the mods declared (state_exclude), kept apart
+ * from g, which enhance_net_configure clears after the mods' init. */
+static uint32_t s_excl_lo[8], s_excl_hi[8];
+static int s_excl_mod[8];       /* the declaring mod's index; only an ON mod's range counts */
+static int s_nexcl;
+
+/* Range i counts: its mod is on now (a mod switched off live writes
+ * nothing there, and its range must not blind the check). */
+static int excl_on(int i)
+{
+    return s_excl_mod[i] < 0 || xbox_mod_state(s_excl_mod[i]) == XBOX_MOD_ON;
+}
+
+static void toast(unsigned ms, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+static void toast(unsigned ms, const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    nv2a_overlay_toast_for(ms, "%s", buf);
+}
+
+static void sleep_ms(unsigned ms)
+{
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    usleep(ms * 1000u);
+#endif
+}
+
+/* ── RECOMP_NET ── */
+
+int enhance_net_parse(const char *v, int *role, char *addr, size_t an, unsigned *port,
+                      unsigned def_port, char *why, size_t wn)
+{
+    *role = -1;
+    *port = def_port;
+    if (an)
+        addr[0] = 0;
+    if (!v || !*v || !strcmp(v, "off") || !strcmp(v, "0"))
+        return 0;
+    if (!strncmp(v, "host", 4) && (v[4] == 0 || v[4] == ':')) {
+        *role = NET_HOST;
+        if (v[4] == ':') {
+            char *end;
+            unsigned long p = strtoul(v + 5, &end, 10);
+            if (!v[5] || *end || p == 0 || p > 65535) {
+                snprintf(why, wn, "RECOMP_NET=%s: the port is not 1-65535", v);
+                *role = -1;
+                return -1;
+            }
+            *port = (unsigned)p;
+        }
+        return 0;
+    }
+    if (!strncmp(v, "join:", 5) && v[5]) {
+        *role = NET_JOIN;
+        snprintf(addr, an, "%s", v + 5);
+        return 0;
+    }
+    snprintf(why, wn, "RECOMP_NET=%s: want host[:port], join:<address>[:port] or off", v);
+    return -1;
+}
+
+int enhance_net_wanted(void) { return g.want; }
+
+/* ── The settings and identity the handshake compares ── */
+
+/* Toolkit keys the handshake compares (design D3). The rest of the config
+ * is the player's own: present.*, overlay.*, audio, input deadzones (those
+ * shape the local pad before it is sent).
+ *
+ * Sim keys change what the game computes and must always match. Render
+ * keys only change the picture in principle, but today they reach guest
+ * state (the LOD table scales with render.scale, occlusion counts with the
+ * target size, the HUD layer with the aspect), so they must match too; once
+ * their guest memory is excluded from the hash (state_exclude) and the
+ * occlusion results come from one source (nv2a_report_hook), each player
+ * may keep their own. */
+static const char *const k_sim_keys[] = {
+    "input.pad_square_left", "fps.mode", "system.language", NULL
+};
+static const char *const k_render_keys[] = {
+    "render.scale", "display.aspect", "display.hud_aspect", "display.hud_margin", NULL
+};
+
+static int appendf(char *out, size_t n, size_t *at, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 4, 5)))
+#endif
+    ;
+
+static int appendf(char *out, size_t n, size_t *at, const char *fmt, ...)
+{
+    va_list ap;
+    int w;
+    if (*at >= n)
+        return -1;
+    va_start(ap, fmt);
+    w = vsnprintf(out + *at, n - *at, fmt, ap);
+    va_end(ap);
+    if (w < 0 || (size_t)w >= n - *at) {
+        *at = n;
+        return -1;
+    }
+    *at += (size_t)w;
+    return 0;
+}
+
+static const char *host_os(void)
+{
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__ANDROID__)
+    return "android";
+#else
+    return "linux";
+#endif
+}
+
+/* "gpu" for Metal, D3D11 and GLES, "cpu" for the CPU rasteriser (and a
+ * D3D11 run that will be demoted to it for want of a window). */
+static const char *backend_class(void)
+{
+    if (pb_backend_is("metal") || pb_backend_is("gles"))
+        return "gpu";
+    if (pb_backend_is("d3d11") && !recomp_env_on(RENV_HEADLESS))
+        return "gpu";
+    return "cpu";
+}
+
+int enhance_net_info(char *out, size_t n)
+{
+    size_t at = 0;
+    int nm = xbox_mod_count();
+
+    out[0] = 0;
+    appendf(out, n, &at, "proto=%u\n", NET_PROTO_VERSION);
+    appendf(out, n, &at, "toolkit=%s\n", XBR_TOOLKIT_COMMIT);
+    appendf(out, n, &at, "game=%s\n", XBR_GAME_COMMIT);
+    appendf(out, n, &at, "xbe=%016llx\n", (unsigned long long)xbox_XbeContentHash());
+    appendf(out, n, &at, "title=%08x\n", (unsigned)xbox_path_title_id());
+    appendf(out, n, &at, "ram=%llu\n", (unsigned long long)g_xbox_total_ram);
+    appendf(out, n, &at, "det.deterministic=%s\n", recomp_env_on(RENV_DETERMINISTIC) ? "1" : "0");
+    {
+        const char *v = recomp_env(RENV_PORTABLE_FP);
+        appendf(out, n, &at, "det.portable_fp=%s\n", v ? v : "");
+        v = recomp_env(RENV_OCC_BOOL);
+        appendf(out, n, &at, "det.occ_bool=%s\n", v ? v : "");
+    }
+    for (int i = 0; k_sim_keys[i]; i++)
+        appendf(out, n, &at, "sim.%s=%s\n", k_sim_keys[i], enhance_cfg_string(k_sim_keys[i], ""));
+    /* A key already under render. is not prefixed twice. */
+    for (int i = 0; k_render_keys[i]; i++)
+        appendf(out, n, &at, "%s%s=%s\n",
+                strncmp(k_render_keys[i], "render.", 7) ? "render." : "", k_render_keys[i],
+                enhance_cfg_string(k_render_keys[i], ""));
+    /* The CPU rasteriser and the GPU backends do not compute the same
+     * guest RAM (write-backs, occlusion): such a pair desyncs (a headless
+     * peer against Metal at hash window 124), so it is refused here. */
+    appendf(out, n, &at, "render.backend_class=%s\n", backend_class());
+    for (int i = 0, k = 0; i < s_nexcl; i++)
+        if (excl_on(i))
+            appendf(out, n, &at, "exclude.%d=%08x-%08x\n", k++, (unsigned)s_excl_lo[i],
+                    (unsigned)s_excl_hi[i]);
+    for (int i = 0; i < nm; i++) {
+        const char *name = xbox_mod_name(i);
+        const struct xbox_mod_desc *d = xbox_mod_desc_of(i);
+        enum xbox_mod_state st = xbox_mod_state(i);
+        if (!name)
+            continue;
+        appendf(out, n, &at, "mod.%s=%s%s\n", name, xbox_mod_state_name(st),
+                xbox_mod_lockstep_safe(i) ? ",lockstep" : "");
+        if (d && d->version_text)
+            appendf(out, n, &at, "mod.%s.version=%s\n", name, d->version_text);
+        for (uint32_t k = 0; d && k < d->n_settings; k++)
+            appendf(out, n, &at, "mod.%s.%s=%.17g\n", name, d->settings[k].name,
+                    xbox_mod_setting_value(i, k));
+    }
+    appendf(out, n, &at, "~os=%s\n", host_os());
+    if (at >= n) {
+        out[n - 1] = 0;
+        return -1;
+    }
+    return 0;
+}
+
+/* An enabled mod that does not keep peers in step: its name, or NULL. */
+static const char *unsafe_mod(void)
+{
+    int nm = xbox_mod_count();
+    for (int i = 0; i < nm; i++)
+        if (xbox_mod_state(i) == XBOX_MOD_ON && !xbox_mod_lockstep_safe(i))
+            return xbox_mod_name(i);
+    return NULL;
+}
+
+/* ── The scratch disk ── */
+
+static void prune_backups(const char *dir, const char *prefix);
+static void manifest_base(struct saves_manifest *m);
+
+/* <hdd>/netplay-backups/<prefix>YYYYmmdd-HHMMSS.zip, then the folder's
+ * keep-3 for that prefix. 0, or -1 with why. */
+static int backup_write(const char *hdd, const char *prefix, const unsigned char *zip,
+                        size_t zlen, char *path, size_t pn, char *why, size_t wn)
+{
+    char dir[FB_PATH_MAX], name[64], stamp[32];
+    time_t t = time(NULL);
+    struct tm tm;
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
+    snprintf(name, sizeof name, "%s%s.zip", prefix, stamp);
+    if (fb_path_join(hdd, "netplay-backups", dir, sizeof dir) != FB_OK || fb_mkdirs(dir) != 0
+            || fb_path_join(dir, name, path, pn) != FB_OK
+            || fb_write_atomic(path, zip, zlen) != 0) {
+        snprintf(why, wn, "the backup could not be written under %s", hdd);
+        return -1;
+    }
+    prune_backups(dir, prefix);
+    return 0;
+}
+
+/* A host session that ended without its copy back (a lost link, a crash,
+ * a refused copy) left PENDING: its saves are zipped into the player's
+ * netplay-backups before the disk is emptied, never dropped. 0, or -1
+ * with why (the disk is then left as it is). */
+static int scratch_keep_pending(const char *dir, char *why, size_t wn)
+{
+    char pend[FB_PATH_MAX], hdd[FB_PATH_MAX], path[FB_PATH_MAX], err[SZ_ERR_MAX];
+    struct saves_paths p;
+    struct saves_manifest base;
+    unsigned char *zip = NULL;
+    char *text = NULL, *b, *c, *e;
+    size_t zlen = 0, tl = 0;
+    int n;
+
+    if (fb_path_join(dir, PENDING, pend, sizeof pend) != FB_OK || !fb_exists(pend))
+        return 0;
+    if (!xbox_path_hdd_root(hdd, sizeof hdd)) {
+        snprintf(why, wn, "the hard disk folder is not known");
+        return -1;
+    }
+    /* "<tid hex>\n<UDATA root>\n<TDATA root>\n" */
+    memset(&p, 0, sizeof p);
+    if (fb_read_file(pend, 3 * FB_PATH_MAX, &text, &tl) != FB_OK) {
+        snprintf(why, wn, "cannot read %s", pend);
+        return -1;
+    }
+    b = strchr(text, '\n');
+    c = b ? strchr(b + 1, '\n') : NULL;
+    e = c ? strchr(c + 1, '\n') : NULL;
+    if (!e) {
+        free(text);
+        snprintf(why, wn, "%s is not readable; move the folder aside to go on", pend);
+        return -1;
+    }
+    *b = *c = *e = 0;
+    p.tid = (uint32_t)strtoul(text, NULL, 16);
+    snprintf(p.root[0], sizeof p.root[0], "%s", b + 1);
+    snprintf(p.root[1], sizeof p.root[1], "%s", c + 1);
+    free(text);
+    manifest_base(&base);
+    base.title_id = p.tid;
+    n = saves_export(&p, &base, &zip, &zlen, err, sizeof err);
+    if (n < 0) {
+        snprintf(why, wn, "the last session's saves could not be kept: %s", err);
+        return -1;
+    }
+    if (n > 0) {
+        if (backup_write(hdd, "session-", zip, zlen, path, sizeof path, why, wn) != 0) {
+            free(zip);
+            return -1;
+        }
+        fprintf(stderr, LOGP "the last session's saves were never copied back; kept in %s\n",
+                path);
+        toast(8000, "Netplay: the last session's saves were not copied; kept in"
+              " netplay-backups");
+    }
+    free(zip);
+    remove(pend);
+    return 0;
+}
+
+/* Empty dir for a session: made, or emptied when it holds our marker (or
+ * nothing). A folder of the player's that is not ours is never touched. */
+static int scratch_prepare(const char *dir, char *why, size_t wn)
+{
+    char marker[FB_PATH_MAX], sub[FB_PATH_MAX];
+    if (fb_mkdirs(dir) != 0) {
+        snprintf(why, wn, "cannot make %s", dir);
+        return -1;
+    }
+    if (fb_path_join(dir, MARKER, marker, sizeof marker) != FB_OK) {
+        snprintf(why, wn, "%s: path too long", dir);
+        return -1;
+    }
+    if (!fb_exists(marker)) {
+        /* Not ours: only an empty one may become ours. */
+        if (fb_path_join(dir, "hdd", sub, sizeof sub) == FB_OK && fb_exists(sub)) {
+            snprintf(why, wn, "%s holds files that are not a netplay session's; set net.dir",
+                     dir);
+            return -1;
+        }
+        if (fb_write_atomic(marker, "netplay scratch disk\n", 21) != 0) {
+            snprintf(why, wn, "cannot write %s", marker);
+            return -1;
+        }
+    }
+    if (scratch_keep_pending(dir, why, wn) != 0)
+        return -1;
+    if (fb_path_join(dir, "hdd", sub, sizeof sub) == FB_OK && saves_remove_tree(sub) != 0) {
+        snprintf(why, wn, "cannot empty %s", sub);
+        return -1;
+    }
+    return 0;
+}
+
+/* ── The host's saves ── */
+
+static void manifest_base(struct saves_manifest *m)
+{
+    time_t t = time(NULL);
+    struct tm tm;
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    memset(m, 0, sizeof *m);
+    m->format = SAVES_FORMAT;
+    snprintf(m->kind, sizeof m->kind, "saves");
+    m->title_id = xbox_path_title_id();
+    snprintf(m->title, sizeof m->title, "%.*s", (int)sizeof m->title - 1, xbox_path_title_name());
+    strftime(m->created, sizeof m->created, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    snprintf(m->keys, sizeof m->keys, "%s", xbox_saves_keys_id());
+    snprintf(m->toolkit, sizeof m->toolkit, "%s", XBR_TOOLKIT_VERSION);
+}
+
+static int live_paths(struct saves_paths *p)
+{
+    memset(p, 0, sizeof *p);
+    p->tid = xbox_path_title_id();
+    return p->tid && xbox_path_save_root(0, p->root[0], sizeof p->root[0])
+        && xbox_path_save_root(1, p->root[1], sizeof p->root[1]);
+}
+
+/* The session's saves into the scratch disk's trees (after the reinit). */
+static int saves_unpack(const uint8_t *zip, uint32_t len, char *why, size_t wn)
+{
+    struct sz_archive a;
+    struct saves_manifest m;
+    struct saves_paths p;
+    int trees = 0;
+    char err[SZ_ERR_MAX];
+
+    if (!len)
+        return 0;
+    memset(&a, 0, sizeof a);
+    if (sz_read(zip, len, &a, err, sizeof err) != 0
+            || saves_zip_check(&a, xbox_path_title_id(), xbox_saves_keys_id(), &m, &trees, err,
+                               sizeof err) != 0) {
+        snprintf(why, wn, "the host's saves: %s", err);
+        sz_archive_free(&a);
+        return -1;
+    }
+    if (saves_zip_keys_differ(&m, xbox_saves_keys_id())) {
+        snprintf(why, wn, "the host's saves were made under other console keys");
+        sz_archive_free(&a);
+        return -1;
+    }
+    if (!live_paths(&p) || saves_import(&p, &a, trees, NULL, NULL, err, sizeof err) != 0) {
+        snprintf(why, wn, "the host's saves could not be written: %s", err);
+        sz_archive_free(&a);
+        return -1;
+    }
+    sz_archive_free(&a);
+    return 0;
+}
+
+/* ── The lockstep at the pad ── */
+
+static uint64_t page_hash(uint32_t page, void *user)
+{
+    uint32_t va = page << PAGE_SHIFT;
+    (void)user;
+    return xbox_GuestStateHashPage((const uint8_t *)(uintptr_t)g_xbox_mem_offset + va, va);
+}
+
+static uint32_t ls_ports(void)
+{
+    int st = st_get();
+    if (st == ENET_RUNNING || st == ENET_FROZEN)
+        return 0x3u;
+    return 1u << g.own;
+}
+
+/* A desync: the guest must not go on. The window stays, the toast says
+ * where the report is; the player closes it. */
+static void freeze_forever(void)
+{
+    for (;;)
+        sleep_ms(1000);
+}
+
+/* The guest's side of the hold (D13): while the session's saves are read
+ * and copied, the guest writes none, so the copy is whole. */
+static void guest_wait_hold(void)
+{
+    if (!__atomic_load_n(&g.hold, __ATOMIC_ACQUIRE))
+        return;
+    __atomic_store_n(&g.held, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g.hold, __ATOMIC_ACQUIRE))
+        sleep_ms(10);
+    __atomic_store_n(&g.held, 0, __ATOMIC_RELEASE);
+}
+
+static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
+{
+    if (pad == 0)
+        guest_wait_hold();
+    if (pad == 0) {
+        uint8_t local[NET_PAD_BYTES], out[2][NET_PAD_BYTES];
+        int rc;
+        uint32_t guesses = __atomic_load_n(&nv2a_occ_guesses, __ATOMIC_RELAXED);
+        memcpy(local, report + 2, NET_PAD_BYTES - 1);
+        local[NET_PAD_BYTES - 1] = 1;
+        if (g.desync_at && poll + 1 == g.desync_at && g_xbox_total_ram) {
+            /* RECOMP_DEBUG=net_desync_at: one byte of this peer's guest RAM,
+             * the last one, which no title uses: the detection's test. */
+            uint8_t *b = (uint8_t *)(uintptr_t)g_xbox_mem_offset + g_xbox_total_ram - 1;
+            *b ^= 0x5A;
+            fprintf(stderr, LOGP "net_desync_at: guest RAM's last byte flipped at poll %u\n",
+                    poll);
+        }
+        if (guesses != g.guesses0 && st_get() == ENET_RUNNING) {
+            g.guesses0 = guesses;
+            net_session_desync(g.s, "an occlusion result was guessed (the GPU did not answer"
+                                    " in time)");
+        }
+        rc = net_session_poll(g.s, poll, local, out);
+        g.polls = poll + 1;
+        /* One line a minute at 30 polls/s: the long sessions' trail (the
+         * LAN gate reads it) without a line per window. */
+        if (rc == NET_POLL_OK && poll && poll % 1800 == 0) {
+            struct net_status st;
+            net_session_status(g.s, &st);
+            fprintf(stderr, LOGP "poll %u: %u checks in step, round trip %d ms, %u waits"
+                    " (%llu ms blocked)\n", poll, st.windows_ok, st.rtt_ms, st.waits,
+                    (unsigned long long)st.wait_ms);
+            fflush(stderr);
+        }
+        if (rc == NET_POLL_FROZEN) {
+            st_set(ENET_FROZEN);
+            freeze_forever();
+        }
+        if (rc == NET_POLL_ALONE) {
+            int run = ENET_RUNNING;
+            __atomic_compare_exchange_n(&g.state, &run, ENET_ENDED, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE);
+        }
+        memcpy(g.latch, out, sizeof g.latch);
+    }
+    if (pad > 1 || !(ls_ports() & (1u << pad)))
+        return 0;
+    memcpy(report + 2, g.latch[pad], NET_PAD_BYTES - 1);
+    return g.latch[pad][NET_PAD_BYTES - 1] != 0;
+}
+
+static const UsbLockstep k_lockstep = { ls_exchange, ls_ports };
+
+/* ── Reports ── */
+
+static void write_inputs(const char *path)
+{
+    uint32_t polls = 0;
+    const uint8_t *log = net_session_inputs(g.s, &polls);
+    PadRecorder rec[2];
+    char lines[1024];
+    FILE *f = fopen(path, "w");
+
+    if (!f)
+        return;
+    memset(rec, 0, sizeof rec);
+    for (int p = 0; p < 2; p++) {
+        rec[p].pad = p;
+        rec[p].poll = 1;
+    }
+    fprintf(f, "# pad_record: pad_script steps timed by the title's pad polls"
+               " (g<poll>:<buttons>:<hold polls>, sticks lx=<v>, analog depth lt=<v>)\n"
+               "# a netplay session's two pads, as both peers' titles got them\n");
+    for (uint32_t i = 0; i < polls; i++)
+        for (int p = 0; p < 2; p++) {
+            uint8_t r[20];
+            memset(r, 0, sizeof r);
+            r[1] = 20;
+            memcpy(r + 2, log + ((size_t)i * 2 + (size_t)p) * NET_PAD_BYTES, NET_PAD_BYTES - 1);
+            if (pad_recorder_feed(&rec[p], pad_bits_from_report(r), i, lines, sizeof lines))
+                fputs(lines, f);
+        }
+    if (pad_recorder_end_line(rec, 2, polls, lines, sizeof lines) > 0)
+        fputs(lines, f);
+    for (int p = 0; p < 2; p++)
+        if (pad_recorder_end(&rec[p], polls, lines, sizeof lines))
+            fputs(lines, f);
+    fclose(f);
+}
+
+static void write_report(void)
+{
+    struct net_desync d;
+    char dir[FB_PATH_MAX], sub[FB_PATH_MAX], path[FB_PATH_MAX], name[96];
+    FILE *f;
+    int differ = 0;
+
+    if (net_session_desync_info(g.s, &d) != 0)
+        return;
+    snprintf(name, sizeof name, "desync-%016llx-%s", (unsigned long long)net_session_id(g.s),
+             g.role == NET_HOST ? "host" : "join");
+    if (fb_path_join(g.dir, "reports", sub, sizeof sub) != FB_OK
+            || fb_path_join(sub, name, dir, sizeof dir) != FB_OK || fb_mkdirs(dir) != 0
+            || fb_path_join(dir, "report.txt", path, sizeof path) != FB_OK
+            || !(f = fopen(path, "w"))) {
+        fprintf(stderr, LOGP "desync: the report could not be written under %s\n", g.dir);
+        return;
+    }
+    fprintf(f, "netplay desync report (kept on this machine; nothing is sent)\n");
+    fprintf(f, "reason: %s\n", d.reason);
+    if (d.window != ~0u)
+        fprintf(f, "window: %u (polls %u-%u)\n", d.window, d.first_poll, d.last_poll);
+    fprintf(f, "role: %s, session %016llx, polls played %u\n",
+            g.role == NET_HOST ? "host" : "joiner", (unsigned long long)net_session_id(g.s),
+            g.polls);
+    if (d.mine && d.theirs) {
+        fprintf(f, "\npages that differ (64 KB, guest address: mine theirs):\n");
+        for (uint32_t i = 0; i < d.pages; i++)
+            if (d.mine[i] != d.theirs[i]) {
+                differ++;
+                fprintf(f, "  0x%08x %016llx %016llx\n", i << PAGE_SHIFT,
+                        (unsigned long long)d.mine[i], (unsigned long long)d.theirs[i]);
+            }
+        fprintf(f, "%d page(s) differ\n", differ);
+    } else if (d.mine)
+        fprintf(f, "\nthe partner's page hashes did not arrive\n");
+    {
+        static char info[16384];
+        enhance_net_info(info, sizeof info);
+        fprintf(f, "\n--- this peer ---\n%s\n--- the partner ---\n%s\n", info,
+                net_session_peer_info(g.s));
+    }
+    fprintf(f, "\ninputs.pad holds both pads on the poll clock. To replay the session on\n"
+               "one machine: import saves.zip into an empty hard disk, then run with\n"
+               "RECOMP_DEBUG=deterministic,portable_fp,occ_bool and\n"
+               "RECOMP_PAD_SCRIPT=inputs.pad.\n");
+    fclose(f);
+    if (fb_path_join(dir, "inputs.pad", path, sizeof path) == FB_OK)
+        write_inputs(path);
+    {
+        char src[FB_PATH_MAX];
+        char *data = NULL;
+        size_t len = 0;
+        if (fb_path_join(g.dir, "saves.zip", src, sizeof src) == FB_OK
+                && fb_read_file(src, NET_BLOB_MAX, &data, &len) == FB_OK
+                && fb_path_join(dir, "saves.zip", path, sizeof path) == FB_OK)
+            fb_write_atomic(path, data, len);
+        free(data);
+    }
+    fprintf(stderr, LOGP "desync report: %s (%d page(s) differ)\n", dir, differ);
+    toast(15000, "Netplay: out of step (%s). Report: %s", d.reason, dir);
+}
+
+/* ── The session's end ── */
+
+/* The host's own saves, brought up to date from the session's (a clean end
+ * only: this side left, or the partner said goodbye). The old saves go to
+ * a zip beside the hard disk's save folders first, <hdd>/netplay-backups/,
+ * the newest 3 kept. A desync or a lost link never copies: the session's
+ * saves stay on the scratch disk, for the report. 0, or -1 with why. */
+#define BACKUPS_KEPT 3
+
+static int backup_cmp(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)b, *(const char *const *)a);   /* newest first */
+}
+
+static void prune_backups(const char *dir, const char *prefix)
+{
+    /* Names are <prefix>YYYYmmdd-HHMMSS.zip: the order of the names is the
+     * order of the times. Each prefix keeps its own three. */
+    char *names[64];
+    int n = 0;
+    size_t pl = strlen(prefix);
+#ifdef _WIN32
+    char pat[FB_PATH_MAX];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    snprintf(pat, sizeof pat, "%s\\%s*.zip", dir, prefix);
+    h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (n < 64)
+                names[n++] = strdup(fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && (e = readdir(d)) != NULL)
+        if (!strncmp(e->d_name, prefix, pl) && strstr(e->d_name, ".zip") && n < 64)
+            names[n++] = strdup(e->d_name);
+    if (d)
+        closedir(d);
+#endif
+    qsort(names, (size_t)n, sizeof names[0], backup_cmp);
+    for (int i = 0; i < n; i++) {
+        char path[FB_PATH_MAX];
+        if (i >= BACKUPS_KEPT && names[i] && fb_path_join(dir, names[i], path, sizeof path) == FB_OK)
+            remove(path);
+        free(names[i]);
+    }
+}
+
+/* Busy, or touched since *ctx was read: the guest wrote a save. */
+static int scratch_busy_cb(void *ctx)
+{
+    return xbox_saves_busy() || xbox_saves_gen() != *(const unsigned *)ctx;
+}
+
+/* The guest stops at its next poll (D13). 1 once it waits there, 0 when
+ * it did not come within ms (a load with no pad read): the copy then
+ * leans on the busy checks alone. */
+static int guest_hold(unsigned ms)
+{
+    __atomic_store_n(&g.hold, 1, __ATOMIC_RELEASE);
+    for (unsigned t = 0; t < ms; t += 10) {
+        if (__atomic_load_n(&g.held, __ATOMIC_ACQUIRE))
+            return 1;
+        sleep_ms(10);
+    }
+    return __atomic_load_n(&g.held, __ATOMIC_ACQUIRE);
+}
+
+static void guest_release(void)
+{
+    __atomic_store_n(&g.hold, 0, __ATOMIC_RELEASE);
+}
+
+/* The session's saves into the player's own, with a backup of those
+ * first. The guest is held by the caller. 1 copied, 0 nothing to copy,
+ * -1 with why (the player's saves are then as they were). */
+static int copy_back(char *why, size_t wn)
+{
+    struct saves_paths scratch;
+    struct saves_manifest base;
+    struct sz_archive a;
+    struct saves_manifest m;
+    unsigned char *zip = NULL;
+    size_t zlen = 0;
+    char err[SZ_ERR_MAX], path[FB_PATH_MAX], pend[FB_PATH_MAX];
+    int trees = 0, n;
+    unsigned gen;
+
+    if (!g.have_real || !live_paths(&scratch)) {
+        snprintf(why, wn, "the save folders are not known");
+        return -1;
+    }
+    for (int i = 0; i < 50 && xbox_saves_busy(); i++)
+        sleep_ms(100);
+    if (xbox_saves_busy()) {
+        snprintf(why, wn, "the game was still saving");
+        return -1;
+    }
+    gen = xbox_saves_gen();
+    manifest_base(&base);
+    /* The backup of the player's own saves. */
+    n = saves_export(&g.real, &base, &zip, &zlen, err, sizeof err);
+    if (n < 0) {
+        snprintf(why, wn, "the backup failed: %s", err);
+        return -1;
+    }
+    if (n > 0) {
+        if (backup_write(g.real_hdd, "saves-", zip, zlen, path, sizeof path, why, wn) != 0) {
+            free(zip);
+            return -1;
+        }
+        fprintf(stderr, LOGP "your saves before the session: %s\n", path);
+    }
+    free(zip);
+    zip = NULL;
+    /* The session's saves, into the player's folders. */
+    n = saves_export(&scratch, &base, &zip, &zlen, err, sizeof err);
+    if (n <= 0) {
+        free(zip);
+        snprintf(why, wn, n < 0 ? "the session's saves could not be read" :
+                 "the session has no saves");
+        if (n == 0 && fb_path_join(g.dir, PENDING, pend, sizeof pend) == FB_OK)
+            remove(pend);
+        return n < 0 ? -1 : 0;
+    }
+    if (scratch_busy_cb(&gen)) {   /* a torn read: the guest saved under it */
+        free(zip);
+        snprintf(why, wn, "the game saved while the session's saves were read");
+        return -1;
+    }
+    memset(&a, 0, sizeof a);
+    if (sz_read(zip, zlen, &a, err, sizeof err) != 0
+            || saves_zip_check(&a, scratch.tid, xbox_saves_keys_id(), &m, &trees, err,
+                               sizeof err) != 0
+            || saves_import(&g.real, &a, trees, scratch_busy_cb, &gen, err, sizeof err) != 0) {
+        sz_archive_free(&a);
+        free(zip);
+        snprintf(why, wn, "%s", err);
+        return -1;
+    }
+    sz_archive_free(&a);
+    free(zip);
+    if (fb_path_join(g.dir, PENDING, pend, sizeof pend) == FB_OK)
+        remove(pend);
+    fprintf(stderr, LOGP "the session's saves copied to your own (%d file(s))\n", n);
+    return 1;
+}
+
+/* RECOMP_NET_RELAUNCH_PARENT=<token> for a Windows relaunch's new game,
+ * or the variable's unset elsewhere (so a stale one is not inherited). */
+static void parent_env(char *out, size_t n)
+{
+    char tok[64];
+    if (recomp_relaunch_parent_token(tok, sizeof tok))
+        snprintf(out, n, "RECOMP_NET_RELAUNCH_PARENT=%s", tok);
+    else
+        snprintf(out, n, "RECOMP_NET_RELAUNCH_PARENT");
+}
+
+/* RECOMP_STDIO_LOG for the relaunched game: the new game truncates its
+ * log at start, while this one (on Windows, a second process) may still
+ * be writing; so it gets the other of two names, <log> and
+ * <log>.relaunch.log, in turn. Without a log, the variable stays unset. */
+#define RELAUNCH_LOG_SUFFIX ".relaunch.log"
+static void stdio_log_env(char *out, size_t n)
+{
+    const char *log = recomp_env(RENV_STDIO_LOG);
+    size_t len = log ? strlen(log) : 0, sl = sizeof RELAUNCH_LOG_SUFFIX - 1;
+    if (!len) {
+        snprintf(out, n, "RECOMP_STDIO_LOG");   /* unset, as it was */
+        return;
+    }
+    if (len > sl && !strcmp(log + len - sl, RELAUNCH_LOG_SUFFIX))
+        snprintf(out, n, "RECOMP_STDIO_LOG=%.*s", (int)(len - sl), log);
+    else
+        snprintf(out, n, "RECOMP_STDIO_LOG=%s" RELAUNCH_LOG_SUFFIX, log);
+}
+
+static void exit_hooks_now(void)
+{
+    recomp_exit_hook_run("netplay relaunch");
+}
+
+/* Back to normal play: the same exe without a session (D11). The exit
+ * hooks run only once the relaunch can go ahead. */
+static void relaunch_normal(void)
+{
+    char parent[80], log[1100];
+    const char *env[] = { "RECOMP_NET=off", "RECOMP_NET_RELAUNCH", parent, log, NULL };
+    char why[256];
+    parent_env(parent, sizeof parent);
+    stdio_log_env(log, sizeof log);
+    fprintf(stderr, LOGP "relaunching into normal play\n");
+    fflush(stderr);
+    if (recomp_relaunch(env, exit_hooks_now, why, sizeof why) != 0) {
+        fprintf(stderr, LOGP "relaunch failed: %s; close the game and open it again\n", why);
+        toast(15000, "Netplay: could not restart the game (%s); close it and open it again", why);
+        guest_release();
+    }
+}
+
+/* Off the receive thread (which must not wait) and the guest's: copy the
+ * saves back on a clean end, say how it ended, then go back to normal
+ * play when the session came from the page. */
+static void end_work(int desync)
+{
+    char why[256];
+    int clean = 0, copied = 0, exiting;
+    if (!desync && g.s) {
+        struct net_status st;
+        net_session_status(g.s, &st);
+        clean = st.end_kind == NET_END_LEFT || st.end_kind == NET_END_BYE;
+    }
+    /* The guest stops writing the scratch disk for the copy, and stays
+     * stopped until the relaunch when one follows. */
+    if ((g.role == NET_HOST && clean) || g.relaunch)
+        guest_hold(2000);
+    if (g.role == NET_HOST) {
+        if (clean) {
+            copied = copy_back(why, sizeof why);
+            if (copied < 0) {
+                fprintf(stderr, LOGP "the session's saves were not copied: %s; the next session"
+                        " keeps them in netplay-backups\n", why);
+                toast(10000, "Netplay: %s. Saves not copied (%s); the next session keeps them in"
+                      " netplay-backups", g.why, why);
+            } else
+                toast(8000, "Netplay: %s. Your saves now hold the session's progress.", g.why);
+        } else {
+            fprintf(stderr, LOGP "%s: the session's saves are not copied to yours; the next"
+                    " session keeps them in netplay-backups\n",
+                    desync ? "a desync" : "the link was lost");
+            toast(10000, "Netplay: %s. Not saved to your games: the next session keeps them in"
+                  " netplay-backups", g.why);
+        }
+    } else {
+        toast(8000, "Netplay: %s.", g.why);
+    }
+    fflush(stderr);
+    __atomic_store_n(&g.end_done, 1, __ATOMIC_RELEASE);
+    exiting = __atomic_load_n(&g.exiting, __ATOMIC_ACQUIRE);
+    if (g.relaunch && !exiting) {
+        sleep_ms(desync ? 20000 : 6000);
+        if (!__atomic_load_n(&g.exiting, __ATOMIC_ACQUIRE))
+            relaunch_normal();
+    } else if (!exiting)
+        guest_release();
+}
+
+#ifdef _WIN32
+static DWORD WINAPI end_thread(LPVOID arg)
+{
+    end_work(arg != NULL);
+    return 0;
+}
+#else
+static void *end_thread(void *arg)
+{
+    end_work(arg != NULL);
+    return NULL;
+}
+#endif
+
+static void end_start(int desync)
+{
+    if (__atomic_exchange_n(&g.end_started, 1, __ATOMIC_ACQ_REL))
+        return;
+#ifdef _WIN32
+    {
+        HANDLE h = CreateThread(NULL, 0, end_thread, desync ? (LPVOID)1 : NULL, 0, NULL);
+        if (h)
+            CloseHandle(h);
+    }
+#else
+    {
+        pthread_t t;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_create(&t, &at, end_thread, desync ? (void *)1 : NULL);
+        pthread_attr_destroy(&at);
+    }
+#endif
+}
+
+/* ── Events from the session ── */
+
+static void on_event(void *user, int ev, const char *text)
+{
+    (void)user;
+    switch (ev) {
+    case NET_EV_LOG:
+        fprintf(stderr, LOGP "%s\n", text);
+        break;
+    case NET_EV_WAITING:
+        toast(2000, "Netplay: %s...", text);
+        break;
+    case NET_EV_LOST:
+        fprintf(stderr, LOGP "%s\n", text);
+        toast(2000, "Netplay: %s", text);
+        break;
+    case NET_EV_ENDED:
+        st_set(ENET_ENDED);
+        snprintf(g.why, sizeof g.why, "%s", text);
+        fprintf(stderr, LOGP "session over: %s; %s\n", text,
+                g.relaunch ? "back to normal play" : "playing alone");
+        end_start(0);
+        break;
+    case NET_EV_DESYNC:
+        st_set(ENET_FROZEN);
+        snprintf(g.why, sizeof g.why, "%s", text);
+        fprintf(stderr, LOGP "desync: %s\n", text);
+        write_report();
+        end_start(1);
+        break;
+    case NET_EV_FADE:
+        apu_output_fade(text[0] == '1');
+        break;
+    case NET_EV_RESUMED:
+        fprintf(stderr, LOGP "%s\n", text);
+        break;
+    default:
+        break;
+    }
+    fflush(stderr);
+}
+
+static int s_cancel_seen;
+
+/* SIGTERM and SIGINT (a launcher's stop, Ctrl-C): the partner hears at
+ * once, not after 20 s. Then whatever handler was there. */
+#ifdef _WIN32
+static BOOL WINAPI ctrl_bye(DWORD type)
+{
+    (void)type;
+    net_session_bye_now(g.s);
+    return FALSE;
+}
+#else
+static struct sigaction s_old_int, s_old_term;
+
+static void signal_bye(int sig)
+{
+    net_session_bye_now(g.s);
+    sigaction(sig, sig == SIGINT ? &s_old_int : &s_old_term, NULL);
+    raise(sig);
+}
+#endif
+
+static void bye_on_signals(void)
+{
+#ifdef _WIN32
+    SetConsoleCtrlHandler(ctrl_bye, TRUE);
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = signal_bye;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, &s_old_int);
+    sigaction(SIGTERM, &sa, &s_old_term);
+#endif
+}
+
+/* The window closed (or the title quit): a handshake still waiting stops,
+ * a running session tells the partner, and a clean end's copy back
+ * finishes before the process goes (bounded: a copy that hangs must not
+ * keep a closed window's process alive). */
+static void exit_hook(const char *why)
+{
+    net_session *s = g.s;
+    s_cancel_seen = 1;
+    __atomic_store_n(&g.exiting, 1, __ATOMIC_RELEASE);
+    /* The page's relaunch runs these hooks itself, after its end_work. */
+    if (why && !strcmp(why, "netplay relaunch"))
+        return;
+    /* Leave, never close: the guest thread may be inside a poll, and the
+     * process exit frees everything anyway. */
+    if (s && st_get() == ENET_RUNNING)
+        net_session_leave(s, "the window closed");
+    if (__atomic_load_n(&g.end_started, __ATOMIC_ACQUIRE)) {
+        for (int t = 0; t < 10000 && !__atomic_load_n(&g.end_done, __ATOMIC_ACQUIRE); t += 20)
+            sleep_ms(20);
+        if (!__atomic_load_n(&g.end_done, __ATOMIC_ACQUIRE))
+            fprintf(stderr, LOGP "closing before the copy back finished; the next session"
+                    " keeps the saves in netplay-backups\n");
+    }
+}
+
+/* ── The handshake, at the end of xbox_path_init ── */
+
+static int on_cancel(void *user)
+{
+    (void)user;
+    return s_cancel_seen;
+}
+
+static void net_boot(void)
+{
+    static char info[16384];
+    struct net_config c;
+    char why[256], hdd[FB_PATH_MAX], zpath[FB_PATH_MAX];
+    unsigned char *zip = NULL;
+    size_t zlen = 0;
+    const char *unsafe;
+    uint32_t got_len = 0;
+    const uint8_t *got;
+
+    g_xbox_path_ready_hook = NULL;
+    st_set(ENET_WAITING);
+    recomp_exit_begin_add(exit_hook);
+    if (!g.dir[0]) {
+        char root[FB_PATH_MAX];
+        if (!xbox_path_hdd_root(root, sizeof root)
+                || fb_path_join(root, "netplay", g.dir, sizeof g.dir) != FB_OK) {
+            snprintf(g.why, sizeof g.why, "the hard disk folder is not known");
+            goto fail;
+        }
+    }
+    if ((unsafe = unsafe_mod()) != NULL) {
+        snprintf(g.why, sizeof g.why, "turn off the %s mod for netplay (it does not keep two"
+                 " games in step)", unsafe);
+        goto fail;
+    }
+    if (scratch_prepare(g.dir, why, sizeof why) != 0) {
+        snprintf(g.why, sizeof g.why, "%s", why);
+        goto fail;
+    }
+    if (enhance_net_info(info, sizeof info) != 0) {
+        snprintf(g.why, sizeof g.why, "the settings list is too long");
+        goto fail;
+    }
+    if (g.role == NET_HOST) {
+        struct saves_paths p;
+        struct saves_manifest base;
+        char err[SZ_ERR_MAX];
+        int nfiles;
+        manifest_base(&base);
+        if (!live_paths(&p)) {
+            snprintf(g.why, sizeof g.why, "the save folders are not known");
+            goto fail;
+        }
+        nfiles = saves_export(&p, &base, &zip, &zlen, err, sizeof err);
+        if (nfiles < 0) {
+            snprintf(g.why, sizeof g.why, "your saves could not be packed: %s", err);
+            goto fail;
+        }
+        if (zlen > NET_BLOB_MAX) {
+            snprintf(g.why, sizeof g.why, "your saves are over %u MB", NET_BLOB_MAX >> 20);
+            goto fail;
+        }
+        fprintf(stderr, LOGP "host saves: %d file(s), %zu bytes\n", nfiles, zlen);
+    }
+
+    memset(&c, 0, sizeof c);
+    c.role = g.role;
+    c.port = (uint16_t)g.port;
+    c.delay = (int)g.delay;
+    c.info = info;
+    c.saves = zip;
+    c.saves_len = (uint32_t)zlen;
+    c.handshake_ms = g.timeout_s * 1000u;
+    c.window = 30;
+    c.pages = (uint32_t)(g_xbox_total_ram >> PAGE_SHIFT);
+    c.page_hash = page_hash;
+    c.event = on_event;
+    c.cancel = on_cancel;
+    if (g.role == NET_JOIN
+            && net_addr_parse(g.peer, (uint16_t)g.port, &c.peer, why, sizeof why) != 0) {
+        snprintf(g.why, sizeof g.why, "%s", why);
+        goto fail;
+    }
+    if (g.role == NET_HOST)
+        toast(g.timeout_s ? g.timeout_s * 1000u : 600000u,
+              "Netplay: waiting for a player on port %u...", g.port);
+    else
+        toast(10000, "Netplay: joining %s...", g.peer);
+    fflush(stderr);
+    g.s = net_session_open(&c, why, sizeof why);
+    if (!g.s) {
+        snprintf(g.why, sizeof g.why, "%s", why);
+        goto fail;
+    }
+    {
+        struct net_addr a;
+        net_session_peer_addr(g.s, &a);
+        net_addr_format(&a, g.peer_text, sizeof g.peer_text);
+    }
+
+    /* The session's saves: the host's own pack, or what it sent. Kept
+     * beside the disk, for a desync report's replay. */
+    got = g.role == NET_HOST ? zip : net_session_saves(g.s, &got_len);
+    if (g.role == NET_HOST)
+        got_len = (uint32_t)zlen;
+    if (fb_path_join(g.dir, "saves.zip", zpath, sizeof zpath) == FB_OK) {
+        if (got_len)
+            fb_write_atomic(zpath, got, got_len);
+        else
+            saves_remove_tree(zpath);
+    }
+    /* The player's own folders, for the copy back at a clean end. */
+    g.have_real = live_paths(&g.real) && xbox_path_hdd_root(g.real_hdd, sizeof g.real_hdd);
+    if (fb_path_join(g.dir, "hdd", hdd, sizeof hdd) != FB_OK || fb_mkdirs(hdd) != 0) {
+        snprintf(g.why, sizeof g.why, "cannot make the scratch disk under %s", g.dir);
+        net_session_close(g.s, "the partner's scratch disk failed");
+        g.s = NULL;
+        goto fail;
+    }
+    xbox_path_reinit(hdd);
+    if (saves_unpack(got, got_len, why, sizeof why) != 0) {
+        snprintf(g.why, sizeof g.why, "%s", why);
+        net_session_close(g.s, "the save hand-over failed");
+        g.s = NULL;
+        goto fail;
+    }
+    if (g.role == NET_HOST) {
+        /* From here until the copy back, the session's progress lives only
+         * on the scratch disk: PENDING names its roots for the next
+         * session's backup should this one end without the copy. */
+        struct saves_paths sp;
+        char pend[FB_PATH_MAX], text[3 * FB_PATH_MAX + 16];
+        int tl;
+        if (live_paths(&sp) && fb_path_join(g.dir, PENDING, pend, sizeof pend) == FB_OK) {
+            tl = snprintf(text, sizeof text, "%08x\n%s\n%s\n", sp.tid, sp.root[0], sp.root[1]);
+            if (tl > 0 && (size_t)tl < sizeof text)
+                fb_write_atomic(pend, text, (size_t)tl);
+        }
+    }
+    free(zip);
+    g.own = g.role == NET_HOST ? 0 : 1;
+    g.guesses0 = __atomic_load_n(&nv2a_occ_guesses, __ATOMIC_RELAXED);
+    for (int i = 0; i < s_nexcl; i++)
+        if (excl_on(i))
+            xbox_GuestStateHashExclude(s_excl_lo[i], s_excl_hi[i]);
+    st_set(ENET_RUNNING);
+    usb_gamepad_set_lockstep(&k_lockstep);
+    bye_on_signals();
+    fprintf(stderr, LOGP "playing with %s as %s (port %d), input delay %d, scratch disk %s\n",
+            g.peer_text, g.role == NET_HOST ? "host" : "joiner", g.own + 1,
+            net_session_delay(g.s), hdd);
+    toast(4000, "Netplay: connected to %s. You are player %d.", g.peer_text, g.own + 1);
+    fflush(stderr);
+    return;
+
+fail:
+    free(zip);
+    st_set(ENET_FAILED);
+    fprintf(stderr, LOGP "no session: %s; playing alone\n", g.why);
+    toast(8000, "Netplay: %s. Playing alone.", g.why);
+    fflush(stderr);
+    /* From the page: the game it relaunched holds the scratch disk's
+     * nothing; back to the player's own game. */
+    if (g.relaunch) {
+        sleep_ms(6000);
+        relaunch_normal();
+    }
+}
+
+/* ── Start ── */
+
+void enhance_net_wait_parent(void)
+{
+    recomp_relaunch_wait_parent(recomp_env(RENV_NET_RELAUNCH_PARENT), 15000);
+}
+
+void enhance_net_configure(void)
+{
+    const char *env = recomp_env(RENV_NET);
+    char why[256], addr[256];
+    int role = -1;
+    unsigned port;
+    long long v;
+
+    memset(&g, 0, sizeof g);
+    enhance_cfg_bind_env("net.mode", RENV_NET_MODE);
+    enhance_cfg_bind_env("net.peer", RENV_NET_PEER);
+    enhance_cfg_bind_env("net.port", RENV_NET_PORT);
+    enhance_cfg_bind_env("net.delay", RENV_NET_DELAY);
+    enhance_cfg_bind_env("net.dir", RENV_NET_DIR);
+    enhance_cfg_bind_env("net.timeout", RENV_NET_TIMEOUT);
+    v = enhance_cfg_int("net.port", NET_DEFAULT_PORT);
+    port = v >= 1 && v <= 65535 ? (unsigned)v : NET_DEFAULT_PORT;
+    if (env && *env) {
+        if (enhance_net_parse(env, &role, addr, sizeof addr, &port, port, why, sizeof why)) {
+            fprintf(stderr, LOGP "%s; no session\n", why);
+            return;
+        }
+    } else {
+        static const char *const modes[] = { "off", "host", "join", NULL };
+        int m = enhance_cfg_choice("net.mode", modes, 0);
+        role = m == 1 ? NET_HOST : m == 2 ? NET_JOIN : -1;
+        snprintf(addr, sizeof addr, "%s", enhance_cfg_string("net.peer", ""));
+    }
+    if (role < 0)
+        return;
+    if (role == NET_JOIN && !addr[0]) {
+        fprintf(stderr, LOGP "join needs the host's address (net.peer); no session\n");
+        return;
+    }
+    {
+        const char *occ = recomp_env(RENV_OCC_BOOL);
+        if (occ && (*occ == '0' || !strcmp(occ, "off"))) {
+            fprintf(stderr, LOGP "occ_bool=0 keeps exact occlusion counts, which part a Mac"
+                                 " and a PC; co-op needs visible/hidden: no session\n");
+            nv2a_overlay_toast_for(8000, "Netplay: occ_bool=0 is set; no session");
+            return;
+        }
+    }
+    g.want = 1;
+    g.relaunch = recomp_env_on(RENV_NET_RELAUNCH);
+    g.role = role;
+    g.port = port;
+    snprintf(g.peer, sizeof g.peer, "%s", addr);
+    v = enhance_cfg_int("net.delay", 2);
+    g.delay = v >= 1 && v <= NET_DELAY_MAX ? (unsigned)v : 2;
+    v = enhance_cfg_int("net.timeout", role == NET_HOST ? 300 : 60);
+    g.timeout_s = v >= 0 && v <= 86400 ? (unsigned)v : 60;
+    snprintf(g.dir, sizeof g.dir, "%s", enhance_cfg_string("net.dir", ""));
+    {
+        long long at = recomp_env_int(RENV_NET_DESYNC_AT, -1);
+        if (at >= 0 && at < 0xFFFFFFFFll)
+            g.desync_at = (uint32_t)at + 1;
+    }
+    /* The det profile (P0, coop-p0-determinism): every host computes the
+     * same guest state from the same pads. Set before the memory layout
+     * reads it; the DEBUG rows stay for replays. */
+    recomp_env_set(RENV_DETERMINISTIC, "1");
+    recomp_env_set(RENV_PORTABLE_FP, "1");
+    recomp_env_set(RENV_OCC_BOOL, "1");
+    recomp_env_set(RENV_DET_PACE, "net");
+    recomp_env_set(RENV_RUN_AHEAD, "0");
+    g_xbox_path_ready_hook = net_boot;
+    if (role == NET_HOST)
+        fprintf(stderr, LOGP "session asked: host on port %u, input delay %u\n", port, g.delay);
+    else
+        fprintf(stderr, LOGP "session asked: join %s\n", addr);
+    fprintf(stderr, LOGP "det profile set: deterministic, portable_fp, occ_bool,"
+                         " det_pace=net, run_ahead=0\n");
+    fflush(stderr);
+}
+
+/* ── The page's side ── */
+
+int enhance_net_state(void) { return st_get(); }
+
+void enhance_net_status_text(char *out, size_t n)
+{
+    struct net_status st;
+    switch (st_get()) {
+    case ENET_OFF:
+        snprintf(out, n, "Off");
+        return;
+    case ENET_WAITING:
+        snprintf(out, n, g.role == NET_HOST ? "Waiting for a player" : "Joining");
+        return;
+    case ENET_FAILED:
+        snprintf(out, n, "No session: %s", g.why);
+        return;
+    default:
+        break;
+    }
+    if (!g.s) {
+        snprintf(out, n, "Over: %s", g.why);
+        return;
+    }
+    net_session_status(g.s, &st);
+    if (st_get() == ENET_ENDED)
+        snprintf(out, n, "Over: %s", g.why);
+    else if (st_get() == ENET_FROZEN)
+        snprintf(out, n, "Out of step: %s", g.why);
+    else
+        snprintf(out, n, "%s with %s, player %d, delay %d, ping %d ms, %u checks in step%s",
+                 g.role == NET_HOST ? "Hosting" : "Joined", g.peer_text, g.own + 1, st.delay,
+                 st.rtt_ms, st.windows_ok,
+                 st.paused ? ", paused" : st.peer_paused ? ", partner paused" : "");
+}
+
+void enhance_net_pause_toggle(void)
+{
+    struct net_status st;
+    if (!g.s || st_get() != ENET_RUNNING)
+        return;
+    net_session_status(g.s, &st);
+    net_session_pause(g.s, !st.paused);
+}
+
+void enhance_net_leave(void)
+{
+    if (g.s && st_get() == ENET_RUNNING)
+        net_session_leave(g.s, "left from the Netplay page");
+}
+
+int enhance_net_exclude(uint32_t lo, uint32_t hi, int mod)
+{
+    if (hi <= lo || s_nexcl == 8)
+        return -1;
+    s_excl_lo[s_nexcl] = lo;
+    s_excl_hi[s_nexcl] = hi;
+    s_excl_mod[s_nexcl] = mod;
+    s_nexcl++;
+    return 0;
+}
+
+int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n)
+{
+    static const char *const keys[] = { "net.role", "net.peer", "net.delay" };
+    char q_role[16], q_peer[300], q_delay[16], env_net[300], env_delay[32];
+    const char *vals[3] = { q_role, q_peer, q_delay };
+    char parent[80], log[1100];
+    const char *env[6] = { env_net, env_delay, "RECOMP_NET_RELAUNCH=1", parent, log, NULL };
+    const char *path = enhance_cfg_user_path();
+    unsigned port = (unsigned)enhance_cfg_int("net.port", NET_DEFAULT_PORT);
+    char err[512];
+
+    if (st_get() == ENET_RUNNING || st_get() == ENET_WAITING) {
+        snprintf(why, n, "a session is running; leave it first");
+        return -1;
+    }
+    /* The relaunch ends this process: a save being written now would be
+     * torn, as the Saves page refuses then too. */
+    if (xbox_saves_busy()) {
+        snprintf(why, n, "saving, try again");
+        return -1;
+    }
+    if (join && (!addr || !*addr)) {
+        snprintf(why, n, "type the host's address first");
+        return -1;
+    }
+    if (delay < 1 || delay > NET_DELAY_MAX)
+        delay = 2;
+    if (port < 1 || port > 65535)
+        port = NET_DEFAULT_PORT;
+    recomp_cfg_quote(join ? "join" : "host", q_role, sizeof q_role);
+    recomp_cfg_quote(addr ? addr : "", q_peer, sizeof q_peer);
+    snprintf(q_delay, sizeof q_delay, "%d", delay);
+    /* The page's picks, kept for next time; never net.mode, which would
+     * start a session at every launch. */
+    if (path && enhance_cfg_patch(path, keys, vals, 3, err, sizeof err) != 0)
+        fprintf(stderr, LOGP "keeping the Netplay page's settings failed: %s\n", err);
+    if (join)
+        snprintf(env_net, sizeof env_net, "RECOMP_NET=join:%s", addr);
+    else
+        snprintf(env_net, sizeof env_net, "RECOMP_NET=host:%u", port);
+    /* The delay through the environment too: a RECOMP_NET_DELAY the
+     * player set would otherwise win over the page's. */
+    snprintf(env_delay, sizeof env_delay, "RECOMP_NET_DELAY=%d", delay);
+    parent_env(parent, sizeof parent);
+    stdio_log_env(log, sizeof log);
+    fprintf(stderr, LOGP "relaunching into a session: %s\n", env_net + 11);
+    fflush(stderr);
+    if (recomp_relaunch(env, exit_hooks_now, why, n) != 0) {
+        fprintf(stderr, LOGP "relaunch failed: %s\n", why);
+        return -1;
+    }
+    return 0;
+}

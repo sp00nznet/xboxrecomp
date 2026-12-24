@@ -39,6 +39,8 @@ int  xbox_GuestDetUndecided(void);       /* 1 until the first guest join decides
 void xbox_GuestDetDeviceAdd(int id);        /* before the device's thread starts */
 void xbox_GuestDetDeviceRemove(int id);     /* the device thread is leaving */
 void xbox_GuestDetDeviceWait(int id);       /* the device thread: until granted a pass */
+/* The same, calling idle (when not NULL) every 100 ms without a grant. */
+void xbox_GuestDetDeviceWaitIdle(int id, void (*idle)(void));
 void xbox_GuestDetDeviceDone(int id, int worked);
 
 /* RECOMP_DEBUG=det_profile=<path>: where the vblanks of a game

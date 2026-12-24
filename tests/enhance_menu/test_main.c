@@ -586,7 +586,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_is_open());
     CHECK(enhance_menu_page() == 0);
     CHECK(!strcmp(enhance_menu_page_name(enhance_menu_page()), "Render"));
-    CHECK(enhance_menu_page_count() == 14);   /* Start: the launch page's; Wheel */
+    CHECK(enhance_menu_page_count() == 15);   /* Start: the launch page's; Wheel; Netplay */
 
     /* The title: no buttons, one packet number while the pad changes. A
      * trigger: the menu reads none, so the press does nothing there. */
@@ -3760,9 +3760,13 @@ static void test_pages(void)
      * channel, then input-wheel's `joy`, then wheel-page-ffb's `ffb`.
      * Controls is unchanged: with no joystick listed and none bound, its
      * wheels group is not shown. */
-    static const uint32_t k_sum[12] = {
-        0xACCF3EE9u, 0x06666EC1u, 0xA370B5ABu, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
-        0xA245D296u, 0x6C8FE4B8u, 0xA294EDD0u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
+    /* coop-p1-lockstep: the rail's Netplay entry moves every page's
+     * section toolbar; Netplay itself is pinned too (index 14, after the
+     * unshown Start and Wheel). */
+    static const uint32_t k_sum[15] = {
+        0x933B58F1u, 0x0E4F71D9u, 0xAA64681Bu, 0xBC5905C0u, 0xDB7FC15Fu, 0xA9842AD8u,
+        0xD96A8876u, 0x2F3BDE1Cu, 0x0DAF2174u, 0x459C781Du, 0x2B0A8512u, 0x67BAC9DDu,
+        0u, 0u, 0x1C0E5884u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */
@@ -3774,7 +3778,7 @@ static void test_pages(void)
     CHECK(enhance_menu_is_open());
     for (int p = 0; p < enhance_menu_page_count(); p++) {
         const struct nv2a_ovl_list *l;
-        uint32_t want = p < 12 ? k_sum[p] : 0;  /* a page after Start lands unpinned */
+        uint32_t want = p < 15 ? k_sum[p] : 0;  /* a page after Netplay lands unpinned */
         /* Start shows only while the launch page runs (test_prelaunch). */
         if (!enhance_menu_page_shown(p))
             continue;

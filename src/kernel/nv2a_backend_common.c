@@ -618,9 +618,14 @@ void nv2a_wdepth_consts_fill(const struct nv2a_pb_vsh *v, uint32_t prim,
     }
 }
 
+uint32_t (*volatile nv2a_report_hook)(uint32_t va, uint32_t count);
+
 void nv2a_report_write(uint8_t *mem, uint32_t va, uint32_t count)
 {
     volatile uint32_t *r = (volatile uint32_t *)(mem + va);
+    uint32_t (*hook)(uint32_t, uint32_t) = nv2a_report_hook;
+    if (hook)
+        count = hook(va, count);
     r[0] = 0;                              /* timestamp */
     r[1] = 0;
     r[2] = count;
@@ -643,6 +648,7 @@ void nv2a_occ_init(struct nv2a_occ *o, const struct nv2a_occ_ops *ops,
     o->mem = mem;
     o->scale = nv2a_host_render_scale();
     o->settle_us = NV2A_OCC_SETTLE_US;
+    o->exact_us = NV2A_OCC_EXACT_US;
 }
 
 static void occ_put_all(struct nv2a_occ *o, struct nv2a_occ_report *p)
@@ -692,6 +698,12 @@ void nv2a_occ_set_boolean(struct nv2a_occ *o, int on)
 void nv2a_occ_set_exact(struct nv2a_occ *o, int on)
 {
     o->exact = on;
+}
+
+void nv2a_occ_set_pace(struct nv2a_occ *o, const char *det_pace)
+{
+    o->exact_us = det_pace && strcmp(det_pace, "net") == 0 ? NV2A_OCC_NET_EXACT_US
+                                                           : NV2A_OCC_EXACT_US;
 }
 
 int nv2a_occ_boolean_pick(const char *value, int det)
@@ -938,6 +950,7 @@ static int occ_crowded(const struct nv2a_occ *o, int i)
 }
 
 uint64_t nv2a_occ_wait_us;
+volatile uint32_t nv2a_occ_guesses;
 
 void nv2a_occ_settle(struct nv2a_occ *o)
 {
@@ -953,7 +966,7 @@ void nv2a_occ_settle(struct nv2a_occ *o)
      * on a host far behind would otherwise wait a dozen times over. The
      * deterministic mode waits for every result instead (exact). */
     if (o->npend && (o->exact || o->frame_wait_us < o->settle_us)) {
-        uint64_t left = o->exact ? NV2A_OCC_EXACT_US : o->settle_us - o->frame_wait_us, w, el;
+        uint64_t left = o->exact ? o->exact_us : o->settle_us - o->frame_wait_us, w, el;
         uint64_t t = o->ops->now_us(o->ops->ctx);
         while (o->npend && (el = o->ops->now_us(o->ops->ctx) - t) < left) {
             /* Wait on the oldest report's last query: reports end in
@@ -974,10 +987,12 @@ void nv2a_occ_settle(struct nv2a_occ *o)
     }
     if (!o->npend)
         return;
-    if (o->exact)
+    if (o->exact) {
         fprintf(stderr, "[OCC] deterministic settle: %d result(s) not in after %u ms;"
                         " settled by guess, so this run is not exact\n",
-                o->npend, NV2A_OCC_EXACT_US / 1000u);
+                o->npend, o->exact_us / 1000u);
+        __atomic_add_fetch(&nv2a_occ_guesses, 1u, __ATOMIC_RELAXED);
+    }
     now = o->ops->now_us(o->ops->ctx);
     for (i = 0; i < o->npend; i++) {
         struct nv2a_occ_report *p = &o->pend[i];

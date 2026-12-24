@@ -580,6 +580,9 @@ static void test_exit_hooks(void)
         added += recomp_exit_hook_add(hooks[i]);
     CHECK(added == 15);
     CHECK(recomp_exit_hook_add(hook0) == 1);    /* twice keeps one */
+    recomp_exit_hook_run("test");               /* once per process */
+    CHECK(s_hooks_run == 0);
+    recomp_exit_hook_rearm();                   /* test 6 ran them */
     recomp_exit_hook_run("test");
     CHECK(s_hooks_run == 15);
 }
@@ -646,7 +649,7 @@ static void test_wheel(void)
 
     xbox_mod_register_table(mods);
     CHECK(xbox_mod_init() == 2);
-    CHECK(s_wapi && s_wapi->version == 17u && s_wapi->size >= sizeof *s_wapi);
+    CHECK(s_wapi && s_wapi->version == 18u && s_wapi->size >= sizeof *s_wapi);
     CHECK(s_wbad == 0);                     /* first: it had the claim */
     CHECK(s_wclaim == 0 && s_wdirect == 0); /* the failed init let it go */
     CHECK(s_wsecond == -1);                 /* one driver */

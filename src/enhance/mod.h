@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 17u
+#define XBOX_MOD_API_VERSION 18u
 
 struct xbox_mod_api;
 
@@ -200,6 +200,16 @@ struct xbox_mod {
 
 /* struct xbox_mod.flags. */
 #define XBOX_MOD_HIDDEN 0x1u
+/* v18: the mod keeps two netplay peers in step (online co-op, openspec
+ * coop-p1-lockstep D9): it writes guest memory, hooks guest code or skips
+ * draws the guest reads back only as a function of its settings and of
+ * guest state, never of local input, host time, the host's files or
+ * anything else that differs between two machines. A mod that is on and
+ * lacks it refuses a session, named, so the player turns it off first. The
+ * mod's settings are compared at the handshake either way. A mod that only
+ * draws (an overlay, a status panel) and never touches the guest is safe.
+ * Test with #ifdef: a toolkit before v18 has no bit and no session. */
+#define XBOX_MOD_LOCKSTEP_SAFE 0x2u
 
 /* struct xbox_mod.needs. */
 #define XBOX_MOD_NEED_ASPECT 0x01u
@@ -740,6 +750,17 @@ struct xbox_mod_api {
      * strike, a landing. Up to 4 overlap; the oldest is dropped. 0, or -1
      * as ffb_set. */
     int (*ffb_jolt)(uint32_t player, float force, uint32_t ms);
+
+    /* ---- version 18 (check size before using these) --------------------
+     * Netplay (BLiNX 2 openspec coop-p1-lockstep, the own-settings hooks). */
+
+    /* Init only: guest memory [lo, hi) that only shapes the picture on
+     * this machine (a LOD table a render setting scales, say), which a
+     * netplay session leaves out of its state hash, so two players may
+     * one day keep their own render settings. Up to 8 ranges in all;
+     * the guest must never branch on them. 0, or -1 (not in init, an
+     * empty range, the list full). */
+    int (*state_exclude)(uint32_t lo, uint32_t hi);
 };
 
 /* glyph_name's flags: one of the two. */
@@ -855,6 +876,8 @@ int xbox_mod_wheel_direct_offered(void);
  * for one whose flag was refused (a descriptor, a third-party entry): it
  * fails and is listed with the reason. */
 int xbox_mod_hidden(int i);
+/* 1 when mod i declares XBOX_MOD_LOCKSTEP_SAFE (v18). */
+int xbox_mod_lockstep_safe(int i);
 /* The Mods page's toggle as it reads: xbox_mod_enabled, except for a
  * third-party mod whose enable setting is forced (env row,
  * display.aspect), where it is mods.<id> alone (v14). */

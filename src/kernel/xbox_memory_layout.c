@@ -2494,6 +2494,15 @@ static void xbox_Nv2aKickStart(void *regs)
 #define NV2A_ACK_PCRTC_INTR_0       0x600100u
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
 
+/* The ring granted no pass for a while: the backend may show the overlay
+ * (a netplay "waiting for your partner" note) over the last frame. */
+static void nv2a_ack_idle(void)
+{
+    const struct nv2a_pb_backend *b = nv2a_pb_get_backend();
+    if (b && b->on_idle)
+        b->on_idle();
+}
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     xbox_log_thread_role("nv2a-ack", 0);
@@ -2518,7 +2527,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         }
         det = xbox_GuestDetOn();        /* decided now: final for the run */
         if (det)
-            xbox_GuestDetDeviceWait(XBOX_DET_DEV_NV2A);
+            xbox_GuestDetDeviceWaitIdle(XBOX_DET_DEV_NV2A, nv2a_ack_idle);
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing and acknowledges no KickOff, which is how the title feels
          * the console's FLIP_STALL. Nothing is held while it waits; the
@@ -4000,11 +4009,30 @@ int xbox_MemoryPageSizeOk(long page_size, int android)
     return !android || page_size == 4096;
 }
 
+static uint64_t s_xbe_hash;
+
+uint64_t xbox_XbeContentHash(void)
+{
+    return s_xbe_hash;
+}
+
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     g_force_return = recomp_env(RENV_FORCE_RETURN) != NULL;
     DWORD old_protect;
     const uint8_t *xbe = (const uint8_t *)xbe_data;
+
+    /* The XBE as loaded, for a netplay session's build check: the exe's own
+     * bytes differ between a Mac and a PC build of one commit, the game
+     * image they run does not. FNV-1a, once, about 4 ms for BLiNX 2. */
+    {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (size_t i = 0; i < xbe_size; i++) {
+            h ^= xbe[i];
+            h *= 0x100000001B3ull;
+        }
+        s_xbe_hash = h;
+    }
 
     /* Decide the clock mode, and with it the portable float helpers
      * (guest_time.c), before any guest code can call recomp_sin. */

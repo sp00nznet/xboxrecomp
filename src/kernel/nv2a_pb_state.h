@@ -448,6 +448,14 @@ struct nv2a_pb_backend {
      * the walk and the title still reads no report before it is written.
      * The walker's thread. */
     int  (*on_report_pending)(void);
+    /* on_idle (optional): the deterministic ring has granted the ack
+     * thread no pass for 100 ms, as while a netplay session waits for the
+     * partner's pads, so nothing flips. A backend whose window shows only
+     * what its flips present (D3D11) re-presents the last frame with the
+     * overlay, so a note shows. Mid-frame: it counts nothing into an open
+     * visibility test and leaves no state the next draw relies on. The ack
+     * thread, every 100 ms while it lasts. */
+    void (*on_idle)(void);
 };
 
 /* Route the executor's events to `backend`. NULL restores the CPU rasteriser.

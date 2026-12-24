@@ -38,6 +38,7 @@
 #include "keyboard.h"           /* xbox_FramebufferKeyDown: a host key binding */
 #include "mouse.h"              /* xbox_InputMouseHeld: a mouse button binding */
 #include "tilt.h"               /* api->tilt_recentre, tilt_gate */
+#include "enhance_net.h"      /* api->state_exclude (v18) */
 #include "ffb.h"                /* api->ffb_claim, ffb_set, ffb_jolt (v17) */
 #include "joy.h"                /* api->wheel_read (v17) */
 
@@ -363,6 +364,13 @@ static int api_ffb_jolt(uint32_t player, float force, uint32_t ms)
     if (player >= 4 || __atomic_load_n(&s_ffb_owner, __ATOMIC_ACQUIRE) < 0)
         return -1;
     return xbox_FfbJolt(player, force, ms, xbox_FfbNow());
+}
+
+static int api_state_exclude(uint32_t lo, uint32_t hi)
+{
+    if (s_init_owner < 0)
+        return -1;
+    return enhance_net_exclude(lo, hi, s_init_owner);
 }
 
 static int api_on_frame(xbox_mod_frame_fn fn, void *user)
@@ -2559,6 +2567,7 @@ static int mod_init(int describe)
     s_api.ffb_claim = api_ffb_claim;
     s_api.ffb_set = api_ffb_set;
     s_api.ffb_jolt = api_ffb_jolt;
+    s_api.state_exclude = api_state_exclude;
     hud_layer_set_mem(&s_api.mem);
     s_menu_on = enhance_cfg_bool("menu.enabled", 0);
 
@@ -2941,6 +2950,11 @@ int xbox_mod_hidden(int i)
 {
     return i >= 0 && i < s_count && s_table && (s_table[i]->flags & XBOX_MOD_HIDDEN)
         && !s_third[i] && !s_table[i]->desc;
+}
+
+int xbox_mod_lockstep_safe(int i)
+{
+    return i >= 0 && i < s_count && s_table && (s_table[i]->flags & XBOX_MOD_LOCKSTEP_SAFE);
 }
 
 /* A third-party mod whose enable setting something forces: its switch is

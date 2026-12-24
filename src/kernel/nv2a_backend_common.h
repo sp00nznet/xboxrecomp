@@ -1936,6 +1936,12 @@ void nv2a_wdepth_consts_fill(const struct nv2a_pb_vsh *v, uint32_t prim,
 /* A report's 16 bytes at guest va: timestamp (two words), count, status.
  * The count is stored before the status, with a fence between, so a title
  * polling the status from another core never reads a stale count. */
+/* Every visibility result the guest gets passes here first:
+ * a netplay session may one day replace the local GPU's count with a
+ * canonical one (the host's, sent with the inputs, or a CPU test) so two
+ * players can draw at their own render scale. NULL (always, today): the
+ * count as the backend measured it. Called on the ack thread. */
+extern uint32_t (*volatile nv2a_report_hook)(uint32_t va, uint32_t count);
 void nv2a_report_write(uint8_t *mem, uint32_t va, uint32_t count);
 
 /* Mark a report pending: status 0xFFFFFFFF, which GetVisibilityTestResult
@@ -2053,6 +2059,10 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
 #define NV2A_OCC_SETTLE_US_HOST NV2A_OCC_SETTLE_US
 #endif
 #define NV2A_OCC_EXACT_US 2000000u /* one exact settle's bound (2 s) */
+/* Under det_pace=net (a netplay session): a guess ends the session as a
+ * desync, and a first-run shader compile can stall the GPU past 2 s, so
+ * the bound is a lost GPU's, not a slow one's. */
+#define NV2A_OCC_NET_EXACT_US 15000000u
 #define NV2A_OCC_NEAR     0x100u    /* "beside": report slots this close */
 #define NV2A_OCC_ORDS     128       /* reports a flip with a count by ordinal */
 
@@ -2168,6 +2178,7 @@ struct nv2a_occ {
      * the host GPU was: two runs of one record on one PC parted on it.
      * NV2A_OCC_EXACT_US bounds one settle against a lost GPU. */
     int      exact;
+    uint32_t exact_us;          /* that bound: NV2A_OCC_EXACT_US, or _NET_ (set_pace) */
     /* RECOMP_TRACE=zpass: print the first 64 settles and, in the summary,
      * the age histogram. */
     int      trace;
@@ -2179,6 +2190,11 @@ struct nv2a_occ {
  * settles it asks for and reports the difference as settle, not decode.
  * Ack thread only, as the settles. */
 extern uint64_t nv2a_occ_wait_us;
+/* Exact settles (the deterministic mode) that gave up after
+ * NV2A_OCC_EXACT_US and guessed: a guess may differ between two hosts, so
+ * a netplay session counts a new one as a desync (coop-p1-lockstep D8).
+ * Any thread reads it with an atomic load. */
+extern volatile uint32_t nv2a_occ_guesses;
 
 void nv2a_occ_init(struct nv2a_occ *o, const struct nv2a_occ_ops *ops,
                    uint8_t *mem);
@@ -2218,6 +2234,9 @@ void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
 void nv2a_occ_set_spin(struct nv2a_occ *o, int on);
 void nv2a_occ_set_boolean(struct nv2a_occ *o, int on);
 void nv2a_occ_set_exact(struct nv2a_occ *o, int on);
+/* RECOMP_DEBUG=det_pace's value (NULL: unset): "net" lengthens the exact
+ * settle's bound to NV2A_OCC_NET_EXACT_US. */
+void nv2a_occ_set_pace(struct nv2a_occ *o, const char *det_pace);
 /* Whether visibility results go to the title as visible/hidden only, from
  * RECOMP_DEBUG=occ_bool (`value`, NULL when unset) and the deterministic
  * mode (`det`). Unset follows the mode: Metal and D3D11 count the samples
