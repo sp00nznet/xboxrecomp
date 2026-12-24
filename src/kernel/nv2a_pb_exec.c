@@ -1897,8 +1897,7 @@ static uint32_t vertex_color(uint32_t index)
  * fixed-function batch shares the program path's near-plane clipping,
  * texturing, combiners and depth buffer.
  *
- * ponytail: of the texture-coordinate generation no linear modes (the stream's
- * coordinates stay), no fog coordinate, no specular, no point sprites. */
+ * ponytail: no fog coordinate, no specular, no point sprites. */
 
 /* Is this batch transformed by the fixed-function unit? Where its vertices
  * come from (arrays, INLINE_ARRAY, SET_VERTEX) makes no difference. */
@@ -2048,32 +2047,59 @@ static int lit_color(uint32_t index, float out[4])
 #define TEXGEN_SPHERE      0x2402u
 #define TEXGEN_NORMAL      0x8511u
 #define TEXGEN_REFLECTION  0x8512u
+#define TEXGEN_EYE_LINEAR     0x2400u
+#define TEXGEN_OBJECT_LINEAR  0x2401u
 
-/* SET_TEXGEN_S, T and R, which take OpenGL's values: what the normal and the
- * view direction in eye space make of a coordinate, in place of the stream's.
- *
- * ponytail: always the local viewer (SET_TEXGEN_VIEW_MODEL). */
+/* A linear mode's coordinate: the vertex's position, in eye space or its own,
+ * against SET_TEXGEN_PLANE_S, T, R or Q, four floats each. The stream's
+ * coordinate stays for a vertex that cannot be read. */
+static void texgen_linear(uint32_t index, uint32_t st, uint32_t i, int eye, float *out)
+{
+    const float *mv = (const float *)&s_reg[0x0480 / 4];
+    const float *pl = (const float *)&s_reg[(0x0840 + 64 * st + 16 * i) / 4];
+    float pos[4], p[4];
+    int k;
+
+    if (!fetch_attr(&s_gpu.attr[0], index, pos))
+        return;
+    for (k = 0; k < 4; k++)
+        p[k] = !eye ? pos[k] : mv[4 * k] * pos[0] + mv[4 * k + 1] * pos[1]
+                             + mv[4 * k + 2] * pos[2] + mv[4 * k + 3] * pos[3];
+    *out = pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3] * p[3];
+}
+
+/* SET_TEXGEN_S, T, R and Q, which take OpenGL's values: what the position, or
+ * the normal and the view direction in eye space, make of a coordinate in place
+ * of the stream's. Q has the linear modes alone, and R no sphere map. */
 static void texture_generation(uint32_t index, Nv2aVshOutput *out)
 {
     const float *mv = (const float *)&s_reg[0x0480 / 4];
     const float *inv = (const float *)&s_reg[0x0580 / 4];    /* the normals' matrix */
     float n[3] = { 0 }, r[3] = { 0 }, s[3] = { 0 };
-    uint32_t st, i, known = 0;
+    uint32_t st, i;
+    int known = 0;                         /* -1: this vertex has no normal */
 
     for (st = 0; st < 4; st++) {
         const uint32_t *mode = &s_reg[(0x03C0 + 16 * st) / 4];
 
-        for (i = 0; i < 3; i++) {
-            if (mode[i] != TEXGEN_NORMAL && mode[i] != TEXGEN_REFLECTION
-                && (mode[i] != TEXGEN_SPHERE || i == 2))
+        for (i = 0; i < 4; i++) {
+            if (mode[i] == TEXGEN_EYE_LINEAR || mode[i] == TEXGEN_OBJECT_LINEAR) {
+                texgen_linear(index, st, i, mode[i] == TEXGEN_EYE_LINEAR, &out->tex[st][i]);
+                continue;
+            }
+            if (i == 3 || known < 0
+                || (mode[i] != TEXGEN_NORMAL && mode[i] != TEXGEN_REFLECTION
+                    && (mode[i] != TEXGEN_SPHERE || i == 2)))
                 continue;
             if (!known) {
                 float pos[4], nrm[4], u[3], len, d;
                 int k;
 
                 if (!fetch_attr(&s_gpu.attr[0], index, pos)
-                    || !fetch_attr(&s_gpu.attr[2], index, nrm))
-                    return;
+                    || !fetch_attr(&s_gpu.attr[2], index, nrm)) {
+                    known = -1;
+                    continue;
+                }
                 for (k = 0; k < 3; k++) {
                     u[k] = mv[4 * k] * pos[0] + mv[4 * k + 1] * pos[1]
                          + mv[4 * k + 2] * pos[2] + mv[4 * k + 3] * pos[3];
@@ -2084,6 +2110,10 @@ static void texture_generation(uint32_t index, Nv2aVshOutput *out)
                 if (s_reg[0x03A4 / 4] && len > 1e-8f)    /* SET_NORMALIZATION_ENABLE */
                     for (k = 0; k < 3; k++)
                         n[k] /= len;
+                if (s_reg[0x09CC / 4] == 1) {            /* SET_TEXGEN_VIEW_MODEL: */
+                    u[0] = u[1] = 0.0f;                  /* an infinite viewer looks */
+                    u[2] = 1.0f;                         /* along z everywhere */
+                }
                 len = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
                 if (len > 1e-8f)
                     for (k = 0; k < 3; k++)
