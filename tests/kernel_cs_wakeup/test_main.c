@@ -20,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 typedef void (*recomp_func_t)(void);
 recomp_func_t recomp_lookup(uint32_t xbox_va);
@@ -119,7 +121,11 @@ int main(int argc, char **argv)
     int i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef _WIN32
     _putenv_s("RECOMP_CS_MODE", "guest");
+#else
+    setenv("RECOMP_CS_MODE", "guest", 1);
+#endif
 
     xbe = load_file(path, &xbe_len);
     if (!xbe) {
