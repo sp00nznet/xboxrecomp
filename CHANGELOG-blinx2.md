@@ -9,6 +9,53 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.18.0] - 2026-12-24
+
+### Added
+- Upstream xboxrecomp v0.19.0 ("Out of Turn") is merged. Where both sides
+  fixed the same thing, upstream's fix is taken: narrow `div`/`idiv` and
+  the divisor read once, the 32-stack worker cap that stops with a
+  message, TryEnter on Enter's lock, `CS_WATCH` in either mode, XAudio2 at
+  6 x 512 buffers. This fork keeps its own pushbuffer executor and pad
+  record/script sessions; upstream's CPU rasteriser and fixed-function
+  work on its executor are not ported, and its combiner fast path is left
+  out (its equivalence test fails against this fork's evaluator).
+- Cross-host determinism for online co-op: with `deterministic` on, a
+  two-player record replays to the same per-poll state hash on arm64
+  Metal, x86-64 D3D11 (Windows and Proton) and native Linux. x87
+  transcendentals come from vendored musl (MIT, `third_party/musl-math`),
+  `rcpss`/`rsqrtss` are exact, default NaNs are written as x86's
+  indefinite on arm64, file attributes match across hosts, and occlusion
+  results are always waited for (2 s bound) with a boolean visible/hidden
+  rule in the deterministic profile. `tools/det/compare.py` finds the
+  first poll where two runs part. Deterministic mode now runs faster than
+  real time on the GPU backends.
+- Force feedback for wheels: SDL haptics driven from a 100 Hz force
+  thread, with safety mutes and a runaway guard, a Wheel page in the menu
+  for setup and a test pull, and mod API v17 so a game's mod can supply
+  forces. Virtual-wheel tooling tests it without hardware.
+- A touch layout editor in the menu: move, resize, add and remove touch
+  controls, save layouts and pick the active one (`touch.active_layout`),
+  with no file editing.
+
+### Changed
+- `-ffp-contract=off` for the toolkit, the game and its generated code on
+  every build: the Pentium III never fused a multiply and an add, and
+  arm64 builds now round as x86 does, at no measurable cost.
+- The pushbuffer walker runs `ARRAY_ELEMENT16` indices as runs, and the
+  vertex-constant generation moves only when a constant changes: about
+  14% less walker time in heavy Auto Modellista races, with byte-identical
+  frames.
+
+### Fixed
+- The saves import reads zips made by Windows' and macOS' own zippers,
+  which deflate: a bounded inflate with size and CRC checks, the 16/64 MiB
+  caps on the declared sizes before anything is inflated, and bytes after
+  the final block counted as damage.
+- `rol`/`ror` by `cl` with a destination in `ecx` reads the count for the
+  carry flag before the write. No current game's generated code changes.
+- `kernel_cs_wakeup` runs on POSIX hosts too.
+
 ## [blinx2-v0.17.5] - 2026-12-09
 
 ### Added
