@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include "platform/env_switch.h"
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #endif
@@ -269,7 +270,7 @@ static void win_settle_placeholders(void)
  * differ from the stock one. */
 static uint64_t ext_vma_span(uint64_t mirror_top)
 {
-    if (!getenv("RECOMP_EXT_VMA") || mirror_top >= GUEST_VMEM_TOP)
+    if (!xbox_EnvOn("RECOMP_EXT_VMA") || mirror_top >= GUEST_VMEM_TOP)
         return 0;
     return GUEST_VMEM_TOP - mirror_top;
 }
@@ -2247,7 +2248,7 @@ static void watch_report(void)
      * answers "who wrote this"; the raw frame answers "to what object", which
      * is the next question every time -- saved registers and pointer
      * arguments live there and look nothing like code. */
-    if (getenv("RECOMP_WATCH_RAW")) {
+    if (xbox_EnvOn("RECOMP_WATCH_RAW")) {
         for (i = 0; esp && i < 24u; i++) {
             uint32_t slot = esp + i * 4u;
             if (!peek_readable(slot))
@@ -2798,7 +2799,7 @@ static void xbox_heap_reset_base(void);
 
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
-    g_force_return = getenv("RECOMP_FORCE_RETURN") != NULL;
+    g_force_return = xbox_EnvOn("RECOMP_FORCE_RETURN");
     DWORD old_protect;
     const uint8_t *xbe = (const uint8_t *)xbe_data;
 
@@ -2992,7 +2993,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * expects whether or not the page is trapped.
      *
      * Best-effort: failing to protect it costs only the diagnostic. */
-    if (XBOX_MAP_START == 0 && getenv("RECOMP_TRAP_NULL")) {
+    if (XBOX_MAP_START == 0 && xbox_EnvOn("RECOMP_TRAP_NULL")) {
         DWORD old_protect;
         /* Protection is applied at host page granularity, and the host page
          * is not always the guest's 4 KB -- Apple Silicon uses 16 KB, so this
@@ -3503,10 +3504,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         g_nv2a_memory = layout_commit_at((LPVOID)nv2a_native, XBOX_NV2A_SIZE);
         /* The pushbuffer survey rides on the same poll, so either
          * variable arms it. */
-        s_nv2a_trace_kicks = getenv("RECOMP_NV2A_TRACE") != NULL;
-        s_nv2a_trace = getenv("RECOMP_NV2A_TRACE") != NULL
-                    || getenv("RECOMP_PB_SCAN") != NULL
-                    || getenv("RECOMP_PB_EXEC") != NULL;
+        s_nv2a_trace_kicks = xbox_EnvOn("RECOMP_NV2A_TRACE");
+        s_nv2a_trace = xbox_EnvOn("RECOMP_NV2A_TRACE")
+                    || xbox_EnvOn("RECOMP_PB_SCAN")
+                    || xbox_EnvOn("RECOMP_PB_EXEC");
         if (g_nv2a_memory) {
             fprintf(stderr, "  NV2A register aperture: %u MB at Xbox VA "
                     "0x%08X (zeroed, no register semantics)\n",
@@ -3575,7 +3576,7 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
              * init. Until the DSP handshake is answered, the honest default is
              * the failure that gets further, with the correct behaviour one
              * variable away. */
-            if (getenv("RECOMP_AC97_READY")) {
+            if (xbox_EnvOn("RECOMP_AC97_READY")) {
                 /* The APU's registers have to fault so they can be routed to
                  * the emulated APU, which is the half that answers the DSP
                  * handshake. Backed as plain memory the guest's writes go
@@ -4115,7 +4116,7 @@ int xbox_HeapReclaimEnabled(void)
 {
     static int on = -1;
     if (on < 0)
-        on = getenv("RECOMP_HEAP_RECLAIM") != NULL;
+        on = xbox_EnvOn("RECOMP_HEAP_RECLAIM");
     return on;
 }
 

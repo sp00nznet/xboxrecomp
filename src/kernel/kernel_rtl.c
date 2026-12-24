@@ -10,6 +10,7 @@
 #include "kernel.h"
 /* RECOMP_TLS, and the guest stack pointer the contention report walks. */
 #include "xbox_memory_layout.h"
+#include "platform/env_switch.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -511,7 +512,7 @@ static void crt_lock_trace(const char *what, PRTL_CRITICAL_SECTION guest)
 
     if (enabled < 0) {
         const char *v = getenv("RECOMP_CS_TRACE_CRT");
-        enabled = v != NULL;
+        enabled = xbox_EnvOn("RECOMP_CS_TRACE_CRT");
         all = v && !strcmp(v, "all");
     }
     if (!enabled)

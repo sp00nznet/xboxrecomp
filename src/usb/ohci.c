@@ -7,6 +7,7 @@
  * that decides how the rest gets built.
  */
 #include "ohci.h"
+#include "../platform/env_switch.h"
 #include "../platform/mmio_decode.h"
 #include "../platform/mmio_decode_a64.h"
 #include "../platform/mmio_decode_x86_64.h"
@@ -843,7 +844,7 @@ static int ohci_run_periodic_list(OhciController *hc, uint32_t *done_head)
         unsigned long now;
         total += (unsigned)completed;
         if (stats < 0)
-            stats = getenv("RECOMP_USB_STATS") != NULL;
+            stats = xbox_EnvOn("RECOMP_USB_STATS");
         now = (unsigned long)GetTickCount();
         if (stats && now - last >= 5000) {
             uint32_t seen[8] = {0};
@@ -1350,11 +1351,11 @@ void xbox_OhciInit(void)
     /* Opt-in. Without a descriptor list walker behind it a driver that finds
      * a port has nothing to enumerate, so this must not change how a title
      * behaves until the rest of it exists. */
-    if (!getenv("RECOMP_USB"))
+    if (!xbox_EnvOn("RECOMP_USB"))
         return;
 
     s_enabled = 1;
-    s_trace   = getenv("RECOMP_USB_TRACE") != NULL;
+    s_trace   = xbox_EnvOn("RECOMP_USB_TRACE");
     {
         const char *hcspec = getenv("RECOMP_USB_HC");
         const char *ndpspec = getenv("RECOMP_USB_NDP");

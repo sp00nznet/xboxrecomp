@@ -11,6 +11,7 @@
  */
 #include "keyboard_sdl.h"
 #include "keyboard.h"
+#include "../platform/env_switch.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -127,7 +128,7 @@ void xbox_InputSdlInit(void)
 static void trace_down(int vk)
 {
     static unsigned n;
-    if (getenv("RECOMP_KEY_TRACE") && n++ < 40) {
+    if (xbox_EnvOn("RECOMP_KEY_TRACE") && n++ < 40) {
         fprintf(stderr, "  [KEY] down vk=0x%02X\n", (unsigned)vk);
         fflush(stderr);
     }

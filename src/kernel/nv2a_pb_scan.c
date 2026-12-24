@@ -25,6 +25,7 @@
 #include <stddef.h>   /* ptrdiff_t */
 #include <stdlib.h>
 #include <string.h>
+#include "../platform/env_switch.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -72,9 +73,9 @@ static uint32_t s_ack_tick;
 static int pb_walk_enabled(void)
 {
     if (s_exec_enabled < 0)
-        s_exec_enabled = getenv("RECOMP_PB_EXEC") != NULL;
+        s_exec_enabled = xbox_EnvOn("RECOMP_PB_EXEC");
     if (s_scan_enabled < 0)
-        s_scan_enabled = getenv("RECOMP_PB_SCAN") != NULL;
+        s_scan_enabled = xbox_EnvOn("RECOMP_PB_SCAN");
     return s_exec_enabled || s_scan_enabled;
 }
 
@@ -173,7 +174,7 @@ void nv2a_pb_scan_report(void)
         nv2a_pb_exec_report();
         fprintf(stderr, "[PB] %u pushbuffer calls followed\n", s_tot_calls);
     }
-    if (!s_seen_count || !getenv("RECOMP_PB_SCAN"))
+    if (!s_seen_count || !xbox_EnvOn("RECOMP_PB_SCAN"))
         return;
     fprintf(stderr, "[PB] %u segments, %u words, %u jumps, %u calls,"
                     " %u unrecognised -- %d distinct (subchannel, method)"
