@@ -327,13 +327,20 @@ class DisasmEngine:
             # pass as a jump table -- and resyncing over real instructions is
             # far worse than missing a table. A switch never jumps out of its
             # own section, so require that.
-            home = self.image.get_section_at_va(tbl)
+            home = self.image.get_section_at_va(self._jt_sites[tbl][0][0])
             if home is None:
                 continue
             lo = home.virtual_addr
             hi = lo + home.virtual_size
+            # Not every compiler parks the table in the code. In .rdata the
+            # tables follow each other without a gap, so one ends where the
+            # next begins, and no code comes after them.
+            inline = lo <= tbl < hi
             entries = 0
             while entries < max_entries:
+                if (entries and not inline
+                        and tbl + entries * 4 in self._jt_candidates):
+                    break
                 # MSVC's two-level switch parks the byte index table straight
                 # after the dword table. Its first bytes, small arm numbers
                 # such as `00 02 02 00`, read as a dword are an address low
@@ -394,7 +401,8 @@ class DisasmEngine:
             # slot on has nothing below it: slot 0 is not a pointer.
             sites = self._jt_sites.get(tbl, ())
             anchor = (self.image.read_u32_at_va(tbl)
-                      if entries and tbl not in self._jt_base.values() else None)
+                      if entries and inline
+                      and tbl not in self._jt_base.values() else None)
             back = 0
             while anchor is not None and entries + back < max_entries:
                 slot = tbl - (back + 1) * 4
@@ -423,7 +431,8 @@ class DisasmEngine:
             self._sorted_addrs = None
 
             self.jump_tables[tbl] = end
-            self.decode_at(end)
+            if inline:
+                self.decode_at(end)
             resynced += 1
 
         return resynced
