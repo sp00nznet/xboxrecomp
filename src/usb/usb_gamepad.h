@@ -41,6 +41,13 @@ int usb_gamepad_report(int pad, uint8_t *out, int max);
 uint8_t usb_gamepad_address(int pad);
 int usb_gamepad_configured(int pad);
 
+/* Copy into `out` (20 bytes) the report last built for pad `pad`, the input
+ * the title last read from it, pad-script presses included. Returns 0, and
+ * leaves `out` alone, when none was built in the last `max_age_ms`: USB off,
+ * or a title that has stopped reading the pad. Safe from any thread; a report
+ * built at the same moment may arrive half old, half new. */
+int usb_gamepad_last_report(int pad, uint8_t *out, unsigned long max_age_ms);
+
 /* Up to four pads, one per Xbox controller port. Pad n is driven by host
  * XInput pad n and by pad-script steps prefixed "p<n+1>-". */
 #define USB_GAMEPAD_MAX 4
