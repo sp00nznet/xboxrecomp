@@ -153,7 +153,6 @@ typedef struct DSPState {
 typedef struct {
     float f;
     float q;
-    float qnrm;
     float h;
     float b;
     float l;
@@ -165,7 +164,6 @@ typedef struct {
 static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
     sv->f = fc;
     sv->q = q;
-    sv->qnrm = (float)sqrt(sv->q / 2.0 + 0.01);
     switch (t) {
     case F_LP: sv->op = &(sv->l); break;
     case F_HP: sv->op = &(sv->h); break;
@@ -175,11 +173,14 @@ static inline void setup_svf(sv_filter *sv, float fc, float q, int t) {
     }
 }
 
+/* The voice filter's coefficients describe the plain filter: f = 2 sin(pi fc
+ * / 48000) and damping q = 10^(-dB/20) for a DLS2 resonance of dB, which puts
+ * the lowpass at 0 dB below the cutoff and at the resonance's gain at it, as
+ * DLS2 defines them. So the input is not scaled by q and the band is not
+ * soft-limited: both lowered the whole response as the resonance rose. */
 static inline float run_svf(sv_filter *sv, float in) {
     float out;
-    in = sv->qnrm * in;
     for (int i = 0; i < F_R; i++) {
-        sv->b = flush_to_zero(sv->b - sv->b * sv->b * sv->b * 0.001f);
         sv->h = flush_to_zero(in - sv->l - sv->q * sv->b);
         sv->b = sv->b + sv->f * sv->h;
         sv->l = flush_to_zero(sv->l + sv->f * sv->b);

@@ -5,6 +5,9 @@
  *   - adpcm_*: the decode buffers held two 36-byte blocks' worth, so a
  *     wider samples-per-block value overran them on the stack (a mono
  *     voice already at two).
+ *   - dls2_*: the lowpass scaled its input down with the resonance, so the
+ *     whole response fell 3 dB with none and more with some, and a resonant
+ *     peak was clipped at full scale before the voice's volume.
  *   - voice_lock_*: VOICE_LOCK took d->lock, which the frame thread holds for
  *     a whole frame of voices, so a title's lock waited out the frame.
  *   - gain_*: a volume change stepped at the frame boundary instead of
@@ -117,6 +120,69 @@ static void adpcm_whole_field_fits(void)
      * the descriptor can name, so adpcm_wide_block_decodes covers them all
      * and no voice is ever refused. */
     CHECK(ADPCM_MAX_BLOCKS >= 0x1F + 1, "ADPCM_MAX_BLOCKS %d < 32", ADPCM_MAX_BLOCKS);
+}
+
+/* Voice 100, a mono 2D multipass voice reading mixbin 20 through the DLS2
+ * lowpass (filter mode 1), fed a sine of `level` at `freq` Hz for 300 frames:
+ * its settled peak in bin 1, relative to the input. `fc` is the cutoff in Hz
+ * (code 4096 * log2(2 sin(pi fc / 48000))), `res_db` the resonance (code
+ * 0x8000 * 10^(-dB/20)). */
+static float lowpass_gain(float fc, float res_db, float level, float freq)
+{
+    static MCPXAPUState d;
+    static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const uint16_t v = 100;
+    const float pi = 3.14159265f;
+    uint32_t fc_code = (uint32_t)(int32_t)lrintf(
+        4096.0f * log2f(2.0f * sinf(pi * fc / 48000.0f))) & 0xFFFF;
+    uint32_t q_code = (uint32_t)lrintf(0x8000 * powf(10.0f, -res_db / 20.0f));
+    float peak = 0.0f;
+    int n = 0;
+
+    memset(s_ram, 0, RAM_SIZE);
+    memset(&d, 0, sizeof(d));
+    d.regs[NV_PAPU_VPVADDR] = VOICE_BASE;
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_FMT,
+                  NV_PAVS_VOICE_CFG_FMT_MULTIPASS | (20u << 16));
+    set_voice_reg(v, NV_PAVS_VOICE_PAR_STATE,
+                  NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);  /* envelopes off: 1.0 */
+    set_voice_reg(v, NV_PAVS_VOICE_CFG_VBIN, 1);              /* V0BIN = 1 */
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLA,
+                  0xFFFFFFFFu & ~NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFFu);
+    set_voice_reg(v, NV_PAVS_VOICE_TAR_FCA, q_code << 16 | fc_code);
+    voice_set_mask(&d, v, NV_PAVS_VOICE_CFG_MISC, NV_PAVS_VOICE_CFG_MISC_FMODE, 1);
+    for (int f = 0; f < 300; f++) {
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++, n++)
+            mixbins[20][i] = level * sinf(2.0f * pi * freq * (float)n / 48000.0f);
+        memset(mixbins[1], 0, sizeof(mixbins[1]));
+        voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
+        for (int i = 0; f >= 200 && i < NUM_SAMPLES_PER_FRAME; i++)
+            if (fabsf(mixbins[1][i]) > peak)
+                peak = fabsf(mixbins[1][i]);
+    }
+    return peak / level;
+}
+
+/* DLS2 puts the lowpass at 0 dB below the cutoff and at the resonance's gain
+ * at it. +12 dB is a gain of 3.98. */
+static void dls2_lowpass_keeps_its_passband(void)
+{
+    float g;
+
+    g = lowpass_gain(450.0f, 0.0f, 0.25f, 60.0f);
+    CHECK(fabsf(g - 1.0f) < 0.05f, "no resonance, 60 Hz: gain %f, expected 1", g);
+    g = lowpass_gain(450.0f, 0.0f, 0.25f, 3600.0f);
+    CHECK(g < 0.03f, "no resonance, three octaves above the cutoff: gain %f,"
+          " expected under 0.03", g);
+    g = lowpass_gain(450.0f, 12.0f, 0.25f, 60.0f);
+    CHECK(fabsf(g - 1.0f) < 0.05f, "+12 dB, 60 Hz: gain %f, expected 1", g);
+    g = lowpass_gain(450.0f, 12.0f, 0.1f, 450.0f);
+    CHECK(fabsf(g - 3.98f) < 0.2f, "+12 dB at the cutoff: gain %f, expected 3.98", g);
+    g = lowpass_gain(450.0f, 12.0f, 0.5f, 450.0f);
+    CHECK(fabsf(g - 3.98f) < 0.2f, "+12 dB at the cutoff, peak above full scale:"
+          " gain %f, expected 3.98", g);
 }
 
 static MCPXAPUState s_lock_d;
@@ -511,6 +577,7 @@ int main(void)
     if (!s_ram) return 2;
 
     voice_lock_waits_only_for_its_voice();
+    dls2_lowpass_keeps_its_passband();
     adpcm_wide_block_decodes();
     adpcm_whole_field_fits();
     gain_ramps_across_a_frame();
@@ -527,6 +594,7 @@ int main(void)
         return 1;
     }
     puts("PASS: every ADPCM block count the descriptor can name decodes, "
+         "the DLS2 lowpass keeps 0 dB below its cutoff, "
          "VOICE_LOCK waits only for its own voice, and volume "
          "changes ramp across a frame; mono HRTF keeps both output channels; "
          "voice fields survive concurrent writes; "
