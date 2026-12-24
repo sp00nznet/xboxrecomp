@@ -4086,7 +4086,9 @@ static void draw_primitive(void)
  * strides are ours, and it has not stopped using its.
  *
  * Every attribute starts on a dword and takes its own size rounded up to one:
- * three signed shorts are 8 bytes, a packed normal is 4.
+ * two signed shorts are 4 bytes, three are 8. The rounding only matters for a
+ * size that is no whole dword (one or three shorts, up to three bytes). No
+ * title has shown one of those yet, so there it is an assumption.
  */
 static void draw_inline_array(void)
 {
