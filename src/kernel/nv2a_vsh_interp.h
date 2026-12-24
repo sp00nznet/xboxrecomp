@@ -34,6 +34,7 @@ typedef struct {
     float pos[4];
     float d0[4], d1[4];
     float fog[4];
+    float pts;              /* oPts.x: a point's size */
     float tex[4][4];
 } Nv2aVshOutput;
 

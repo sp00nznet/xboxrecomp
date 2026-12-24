@@ -201,6 +201,30 @@ where unclipped ones do. The framebuffer window takes every other pixel of a
 2×-wide surface instead of showing it black, and the host-side depth buffer is
 wide enough for 1280×960.
 
+## Points
+
+A point is drawn as a square of `SET_POINT_SIZE` eighths of a pixel around its
+position. The rules are the console's, read off the pictures published with
+`nxdk_pgraph_tests`:
+
+- **Size.** With `SET_POINT_PARAMS_ENABLE` a vertex program's `oPts.x` is the
+  size. The fixed function has `range * (1 / sqrt(A + B*d + C*d*d) + bias) + min`,
+  no smaller than `min` and no larger than `min + range`, where `d` is the
+  distance from the eye, not the depth. No point is larger than 63.875 pixels.
+- **Pixels.** Every pixel with its middle in the square or on its edge. The far
+  edge does not count for the sizes 1, 2, 4, 8, 16 and 32. So a size of 5 on the
+  middle of a pixel covers 5 pixels, 6 covers 7 and 8 covers 8.
+- **Sprites.** With `SET_POINT_SMOOTH_ENABLE` the fourth stage's coordinate runs
+  from 0 to 1 across and down the square. It does so for a linear texture too,
+  which is addressed in texels and so shows its first one. The other stages keep
+  the vertex's coordinate.
+
+Points are not culled, use their own polygon offset switch, and reach a render
+back end as two triangles with whole-pixel corners. Lines, and triangles drawn as
+points by `SET_FRONT_POLYGON_MODE`, are not done. `tests/nv2a_points` has the
+measured sizes. Where the fixed-function section says there is no point sprite,
+this one is newer.
+
 ## Index Width
 
 The index list was `uint16_t` and held 4096 entries, but `DRAW_ARRAYS` starts
