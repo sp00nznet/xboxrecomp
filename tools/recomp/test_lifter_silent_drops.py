@@ -73,6 +73,16 @@ class MovqXmmTest(unittest.TestCase):
         self.assertEqual(lifter.unimplemented, {})
 
 
+class RepeatedStringTest(unittest.TestCase):
+
+    def test_port_strings_are_reported(self):
+        for mnem in ("rep insd", "rep outsb"):
+            with self.subTest(mnemonic=mnem):
+                lifter, out = _lift(mnem)
+                self.assertIn("RECOMP_UNIMPL", out)
+                self.assertIn(mnem, lifter.unimplemented)
+
+
 class X87FallthroughTest(unittest.TestCase):
 
     def test_free_wait_and_stack_rotate_are_explicit(self):

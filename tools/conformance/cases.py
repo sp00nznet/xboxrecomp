@@ -600,7 +600,12 @@ for _name, _setup, _count, _copy, _result in (
         ("rep_copy_dword", ["mov esi, eax", "lea edi, [eax+16]"], 4, "rep movsd", "mov eax, [edi-16]"),
         ("rep_copy_overlap", ["mov esi, eax", "lea edi, [eax+4]"], 3, "rep movsd", "mov eax, [edi-4]"),
         ("rep_copy_backward", ["lea esi, [eax+12]", "lea edi, [eax+28]", "std"], 4, "rep movsd", "mov eax, [edi+4]"),
-        ("rep_copy_zero", ["mov esi, eax", "lea edi, [eax+16]"], 0, "rep movsd", "mov eax, [edi]")):
+        ("rep_copy_zero", ["mov esi, eax", "lea edi, [eax+16]"], 0, "rep movsd", "mov eax, [edi]"),
+        ("rep_load_byte", ["mov esi, eax"], 3, "rep lodsb", "lea eax, [eax+esi*2]"),
+        ("rep_load_word", ["mov esi, eax"], 3, "rep lodsw", "lea eax, [eax+esi*2]"),
+        ("rep_load_dword", ["mov esi, eax"], 3, "rep lodsd", "lea eax, [eax+esi*2]"),
+        ("rep_load_backward", ["lea esi, [eax+12]", "std"], 3, "rep lodsd", "lea eax, [eax+esi*2]"),
+        ("rep_load_zero", ["mov esi, eax"], 0, "rep lodsd", "lea eax, [eax+esi*2]")):
     CASES.append(Case(_name, "REP copy preserves element order, direction and count",
         ["cld"] + _setup + ["mov ecx, %d" % _count, _copy, "cld", _result], _SSE, "sse"))
 

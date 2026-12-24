@@ -17,8 +17,10 @@ from .lifter import Lifter
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RUNTIME = os.path.join(ROOT, "templates", "runtime")
 
-# push cx; push word [esi]; pop dx; pop word [edi]; push ecx; pop eax
-CODE = bytes.fromhex("6651" "66ff36" "665a" "668f07" "51" "58")
+# push cx; push word [esi]; pop dx; pop word [edi]; push ecx; pop eax;
+# push word 5; push word 1234h; pop ebx
+CODE = bytes.fromhex("6651" "66ff36" "665a" "668f07" "51" "58"
+                     "666a05" "66683412" "5b")
 
 
 def _body():
@@ -41,7 +43,7 @@ HARNESS = r"""
 #include <stdio.h>
 static uint8_t g_mem[0x10000];
 ptrdiff_t g_xbox_mem_offset;
-static uint32_t eax, ecx, edx, esi, edi, esp;
+static uint32_t eax, ebx, ecx, edx, esi, edi, esp;
 int main(void)
 {
     g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)g_mem;
@@ -49,7 +51,7 @@ int main(void)
     esi = 0x100; edi = 0x200;
     MEM32(0x100) = 0xCCCC5678u; MEM32(0x200) = 0xDDDDDDDDu;
 %s
-    printf("%%04X %%08X %%08X %%08X\n", esp, edx, MEM32(0x200), eax);
+    printf("%%04X %%08X %%08X %%08X %%08X\n", esp, edx, MEM32(0x200), eax, ebx);
     return 0;
 }
 """
@@ -71,5 +73,7 @@ class RuntimeTest(unittest.TestCase):
                                  text=True).stdout.split()
         # esp back at 0x8000; dx took the second word pushed (0x5678) and
         # kept its high half; [edi] took 0x1234 into its low word only; the
-        # 32-bit pair is untouched by the word traffic around it.
-        self.assertEqual(out, ["8000", "BBBB5678", "DDDD1234", "AAAA1234"])
+        # 32-bit pair is untouched by the word traffic around it. The two
+        # word immediates make up the last dword.
+        self.assertEqual(out, ["8000", "BBBB5678", "DDDD1234", "AAAA1234",
+                               "00051234"])

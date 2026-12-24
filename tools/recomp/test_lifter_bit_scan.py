@@ -9,7 +9,8 @@ publishes ZF through the same snapshot a `cmp src, 0` leaves and so composes
 with everything else that reads flags.
 """
 
-from tools.recomp.disasm import BasicBlock, Instruction, Operand
+from tools.recomp.disasm import (BasicBlock, Disassembler, Instruction,
+                                 Operand)
 from tools.recomp.lifter import Lifter, lift_basic_block
 
 
@@ -34,6 +35,14 @@ def test_bsf_scans_from_the_low_bit():
 def test_bsr_scans_from_the_high_bit():
     body = "".join(Lifter().lift_instruction(_scan("bsr")))
     assert "_bs_i = 31" in body and "_bs_i--" in body
+
+
+def test_an_f3_prefix_is_ignored_as_on_the_pentium_iii():
+    # rep bsf eax, ecx; rep bsr eax, ecx; rep nop: tzcnt, lzcnt and pause to a
+    # newer CPU.
+    code = bytes.fromhex("f30fbcc1" "f30fbdc1" "f390")
+    insns = Disassembler().disassemble_function(code, 0x1000, 0x1000 + len(code))
+    assert [insn.mnemonic for insn in insns] == ["bsf", "bsr", "nop"]
 
 
 def test_zero_source_leaves_the_destination_untouched():
