@@ -2895,7 +2895,16 @@ class Lifter:
         bits = (_operand_width(ops[0]) or 4) * 8
         suffix = {8: "8", 16: "16"}.get(bits, "32")
         func = ("ROL" if m == "rol" else "ROR") + suffix
+        # `rol cl, cl` (any ecx part rotated by cl): the CF test below reads
+        # the count after the write has replaced it, so take it first. Only
+        # that form, so every other rotate emits the same text as before.
+        snap = (self.needs_cf and ops[1].type == "reg"
+                and ops[0].type == "reg" and ops[0].reg in ("cl", "ch", "cx", "ecx"))
+        if snap:
+            cnt = "_rn"
         out = [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        if snap:
+            out.insert(0, f"{{ uint32_t _rn = (uint32_t)({_fmt_operand_read(ops[1])});")
         if self.needs_cf:
             # CF is the bit that wrapped round -- bit 0 of the result after
             # rol, the top bit after ror -- unless the masked count is zero,
@@ -2904,7 +2913,7 @@ class Lifter:
             res = _fmt_operand_read(ops[0])
             take = (f"(({res}) & 1u)" if m == "rol"
                     else f"((({res}) >> {bits - 1}) & 1u)")
-            out.append(f"if (({cnt}) & 31u) _cf = (int){take};")
+            out.append(f"if (({cnt}) & 31u) _cf = (int){take};" + (" }" if snap else ""))
         return out
 
     # ── Compare / Test (standalone) ──
