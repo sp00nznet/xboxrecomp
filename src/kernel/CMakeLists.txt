@@ -21,6 +21,7 @@ set(KERNEL_SOURCES
     kernel_prof.c
     kernel_pacing.c
     guest_time.c
+    portable_math.c
     guest_state_hash.c
     kernel_guest_cpu.c
     kernel_guest_det.c
@@ -173,6 +174,25 @@ target_include_directories(xbox_kernel PUBLIC
 # the two cannot drift; only that file sees templates/runtime.
 set_source_files_properties(recomp_store_trace.c PROPERTIES
     INCLUDE_DIRECTORIES "${XBOXRECOMP_SRC_DIR}/../templates/runtime;${XBOXRECOMP_SRC_DIR}/platform")
+# The portable transcendentals (RECOMP_PORTABLE_MATH, recomp_types.h) must
+# give the same bits on every host: no fused multiply-adds, which arm64
+# clang makes by default (MSVC's /fp:precise default makes none), and the
+# vendored musl sources are not ours to warn about.
+set(_xr_musl "${XBOXRECOMP_SRC_DIR}/../third_party/musl-math/src")
+set(XBOXRECOMP_MUSL_MATH_SOURCES
+    ${_xr_musl}/__rem_pio2_large.c ${_xr_musl}/__rem_pio2.c ${_xr_musl}/__sin.c
+    ${_xr_musl}/__cos.c ${_xr_musl}/__tan.c ${_xr_musl}/sin.c ${_xr_musl}/cos.c
+    ${_xr_musl}/tan.c ${_xr_musl}/atan.c ${_xr_musl}/atan2.c ${_xr_musl}/log2_data.c
+    ${_xr_musl}/log2.c ${_xr_musl}/log1p.c ${_xr_musl}/expm1.c
+    CACHE INTERNAL "musl's transcendentals behind RECOMP_PORTABLE_MATH")
+target_sources(xbox_kernel PRIVATE ${XBOXRECOMP_MUSL_MATH_SOURCES})
+set_source_files_properties(${XBOXRECOMP_MUSL_MATH_SOURCES} PROPERTIES
+    INCLUDE_DIRECTORIES "${_xr_musl}"
+    COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/fp:precise;/w,-ffp-contract=off;-w>")
+set_source_files_properties(portable_math.c PROPERTIES
+    INCLUDE_DIRECTORIES "${XBOXRECOMP_SRC_DIR}/../templates/runtime;${XBOXRECOMP_SRC_DIR}/platform"
+    COMPILE_DEFINITIONS RECOMP_PORTABLE_MATH
+    COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/fp:precise,-ffp-contract=off>")
 
 if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/

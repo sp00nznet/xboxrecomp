@@ -4006,6 +4006,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
     DWORD old_protect;
     const uint8_t *xbe = (const uint8_t *)xbe_data;
 
+    /* Decide the clock mode, and with it the portable float helpers
+     * (guest_time.c), before any guest code can call recomp_sin. */
+    (void)xbox_GuestTimeVirtual();
+
     if (g_memory_base) {
         fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
         return FALSE;

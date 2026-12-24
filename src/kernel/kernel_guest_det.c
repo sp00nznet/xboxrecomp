@@ -889,6 +889,38 @@ static int device_round(int id)
     return worked;
 }
 
+/* RECOMP_DEBUG=det_pace: hold each vblank step until its due
+ * time on the host clock, one 60 Hz period after the last, so a host that
+ * runs the mode faster than the console plays at the console's speed. The
+ * hold only delays: every guest thread is parked at a step, so no guest
+ * state can depend on it. A host behind by more than DET_PACE_SLIP_NS
+ * starts the schedule again from now instead of racing to catch up (a load,
+ * a stall), which is what a peer in lockstep wants too: the pads, not the
+ * wall clock, decide the frame. */
+#define DET_PACE_PERIOD_NS 16666667ull
+#define DET_PACE_SLIP_NS (6ull * DET_PACE_PERIOD_NS)
+static int s_pace = -1;
+static uint64_t s_pace_due;
+static uint64_t s_pace_held_ns;
+
+static void pace_step(void)
+{
+    uint64_t now;
+
+    if (s_pace < 0)
+        s_pace = recomp_env_on(RENV_DET_PACE);
+    if (!s_pace)
+        return;
+    now = xbox_HostNowNs();
+    if (!s_pace_due || now > s_pace_due + DET_PACE_SLIP_NS)
+        s_pace_due = now;
+    else if (now < s_pace_due) {
+        xbox_HostSleepNs(s_pace_due - now);
+        s_pace_held_ns += s_pace_due - now;
+    }
+    s_pace_due += DET_PACE_PERIOD_NS;
+}
+
 /* Every runnable thread is waiting: the GPU first, which may end a wait on
  * a fence or on GET; when it had nothing to walk, one vblank. */
 static void idle_step(void)
@@ -898,6 +930,7 @@ static void idle_step(void)
         trace_ram('C', s_catchups);
         return;
     }
+    pace_step();
     s_steps++;
     if (device_round(XBOX_DET_DEV_TIMER) < 0)
         xbox_GuestTimeVblank();         /* no timer thread yet */

@@ -68,11 +68,23 @@
 /* The x87 transcendentals (fsin, fcos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1).
  * Hosts' libm need not agree in the last bit, so a project that compares
  * guest state across machines, such as netplay, defines RECOMP_PORTABLE_MATH
- * and links one implementation of these for every host. */
+ * and links one implementation of these for every host.
+ *
+ * The toolkit defines it for every game and links src/kernel/portable_math.c:
+ * there recomp_sin and the rest take the host libm unless
+ * g_recomp_portable_fp is set (the deterministic mode sets it), and then
+ * musl's, built the same on every host. The flag also picks the portable
+ * SSE estimates below (rcpss, rsqrtss). Without RECOMP_PORTABLE_MATH (a
+ * standalone test) there is no switch and the host's helpers stay. */
 #ifdef RECOMP_PORTABLE_MATH
 #ifdef __cplusplus
 extern "C" {
 #endif
+extern int g_recomp_portable_fp;
+void recomp_portable_fp_set(int on);
+/* Counts an SSE NaN the portable path rewrote (arm64), logging the first
+ * and each power of two: a lockstep divergence there shows in the log. */
+void recomp_portable_sse_nan(void);
 double recomp_sin(double x);
 double recomp_cos(double x);
 double recomp_tan(double x);
@@ -84,6 +96,10 @@ double recomp_expm1(double x);
 }
 #endif
 #else
+/* Without the hook (a standalone test or fixture) the host's helpers are the
+ * only ones, and nothing references the switch. */
+#define g_recomp_portable_fp 0
+static inline void recomp_portable_sse_nan(void) {}
 static inline double recomp_sin(double x) { return sin(x); }
 static inline double recomp_cos(double x) { return cos(x); }
 static inline double recomp_tan(double x) { return tan(x); }
@@ -384,7 +400,30 @@ static inline double recomp_fp_round24(double x) {
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
 }
-#define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+/* The NaN an x87 operation makes from numbers (inf - inf, 0 * inf, 0 / 0,
+ * sqrt of a negative) is the "real indefinite", sign set: 0xFFF8...0 as a
+ * double, 0xFFC00000 once stored as a float. An x86 host makes the same;
+ * arm64 makes the positive default NaN 0x7FF8...0, so a Mac and a PC
+ * parted on the sign of every such NaN the title stores (BLiNX 2's
+ * particles overflow to inf and then NaN in a stage intro). With
+ * g_recomp_portable_fp each arithmetic result that is the positive default
+ * NaN becomes the indefinite. A NaN operand propagates unchanged on both
+ * hosts, so the rewrite only goes wrong for a positive default NaN the
+ * title loaded as data, and then the same way on every host. Off, a NaN
+ * costs nothing more than the compare. */
+static inline double recomp_fp_nan(double x) {
+    if (x != x && g_recomp_portable_fp) {
+        uint64_t b;
+        memcpy(&b, &x, sizeof b);
+        if (b == 0x7FF8000000000000ull) {
+            b = 0xFFF8000000000000ull;
+            memcpy(&x, &b, sizeof b);
+        }
+    }
+    return x;
+}
+#define RECOMP_FP_PC(x) \
+    recomp_fp_nan((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -528,28 +567,46 @@ static inline void recomp_x87_sincos_pi66(double x, double *s, double *c) {
 }
 static inline double recomp_x87_sin(double x) {
     double s, c;
-    if (!recomp_x87_reduces(x)) return recomp_sin(x);
+    if (!recomp_x87_reduces(x)) return recomp_fp_nan(recomp_sin(x));
     recomp_x87_sincos_pi66(x, &s, &c);
-    return s;
+    return recomp_fp_nan(s);
 }
 static inline double recomp_x87_cos(double x) {
     double s, c;
-    if (!recomp_x87_reduces(x)) return recomp_cos(x);
+    if (!recomp_x87_reduces(x)) return recomp_fp_nan(recomp_cos(x));
     recomp_x87_sincos_pi66(x, &s, &c);
-    return c;
+    return recomp_fp_nan(c);
 }
 /* Returns the sine; *c is the cosine FSINCOS then pushes. */
 static inline double recomp_x87_sincos(double x, double *c) {
     double s;
-    if (!recomp_x87_reduces(x)) { *c = recomp_cos(x); return recomp_sin(x); }
+    if (!recomp_x87_reduces(x)) {
+        *c = recomp_fp_nan(recomp_cos(x));
+        return recomp_fp_nan(recomp_sin(x));
+    }
     recomp_x87_sincos_pi66(x, &s, c);
-    return s;
+    *c = recomp_fp_nan(*c);
+    return recomp_fp_nan(s);
 }
 static inline double recomp_x87_tan(double x) {
     double s, c;
-    if (!recomp_x87_reduces(x)) return recomp_tan(x);
+    if (!recomp_x87_reduces(x)) return recomp_fp_nan(recomp_tan(x));
     recomp_x87_sincos_pi66(x, &s, &c);
-    return s / c;
+    return recomp_fp_nan(s / c);
+}
+/* FPTAN's second push: 1.0, or for an infinite or NaN operand a NaN, the
+ * indefinite when made from inf. FYL2X and FYL2XP1 (st1 * log2(st0)) make
+ * a NaN from 0 * inf and from a negative logarithm. All three through
+ * recomp_fp_nan, so an arm64 host writes the x87's indefinite as an x86 one
+ * does. */
+static inline double recomp_x87_fptan_push(double a) {
+    return recomp_fp_nan(isfinite(a) ? 1.0 : a - a);
+}
+static inline double recomp_x87_fyl2x(double y, double x) {
+    return recomp_fp_nan(y * recomp_log2(x));
+}
+static inline double recomp_x87_fyl2xp1(double y, double x) {
+    return recomp_fp_nan(y * (recomp_log1p(x) / 0.69314718055994530942));
 }
 
 static inline double recomp_fscale(double value, double scale) {
@@ -586,7 +643,9 @@ static inline double recomp_fprem(double a, double b, int nearest) {
     }
     /* C0/C3/C1 contain quotient bits 2/1/0; C2 says complete. */
     g_fp_cc = (uint16_t)(((q & 4u) << 6) | ((q & 2u) << 13) | ((q & 1u) << 9));
-    return result;
+    /* remquo of inf or by 0 is the host's NaN: the x87 indefinite on every
+     * host with portable floats. */
+    return recomp_fp_nan(result);
 }
 
 /* CVTSS2SI/CVTSD2SI (and the truncating CVTT forms) to a 32-bit integer.
@@ -1089,21 +1148,6 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
  * of the branch below: the scalar .ss forms are lifter output in their own
  * right (rcpss/rsqrtss write one lane), and the packed helpers test the
  * packed forms against exactly these. */
-static inline float recomp_rcpss(float x) {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
-#else
-    return 1.0f / (fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
-#endif
-}
-static inline float recomp_rsqrtss(float x) {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
-#else
-    return 1.0f / sqrtf(fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
-#endif
-}
-
 /* The full SSE compare predicate set, by CMPPS/CMPSS immediate:
  * 0 EQ, 1 LT, 2 LE, 3 UNORD, 4 NEQ, 5 NLT, 6 NLE, 7 ORD. The N forms are
  * the negations, so they are true when either side is NaN. The lifter
@@ -1121,6 +1165,75 @@ static inline int recomp_cmp_pred(float a, float b, int p) {
     case 6:  return !(a <= b);
     default: return !(a != a || b != b);
     }
+}
+
+/* SSE NaNs across hosts. An SSE operation that makes a NaN from numbers
+ * (inf - inf, 0 * inf, 0 / 0, sqrt of a negative) gives the "QNaN
+ * indefinite", sign set (0xFFC00000, 0xFFF8...0); a NaN operand comes back
+ * quieted, the first source's when both are. An x86 host's SSE does the
+ * same, so there these are the plain operations. arm64 makes the positive
+ * default NaN instead, which would part a Mac from a PC in lockstep
+ * (as the x87's recomp_fp_nan); with g_recomp_portable_fp a NaN
+ * made from two numbers becomes the indefinite, and each one is counted.
+ * Propagation already matches (the first operand's NaN, quieted). */
+#if defined(_M_X64) || defined(__x86_64__)
+#define recomp_sse_nan32(r, a, b) (r)
+#define recomp_sse_nan64(r, a, b) (r)
+#else
+static inline float recomp_sse_nan32(float r, float a, float b) {
+    if (r != r && a == a && b == b && g_recomp_portable_fp) {
+        uint32_t u = 0xFFC00000u;
+        memcpy(&r, &u, sizeof r);
+        recomp_portable_sse_nan();
+    }
+    return r;
+}
+static inline double recomp_sse_nan64(double r, double a, double b) {
+    if (r != r && a == a && b == b && g_recomp_portable_fp) {
+        uint64_t u = 0xFFF8000000000000ull;
+        memcpy(&r, &u, sizeof r);
+        recomp_portable_sse_nan();
+    }
+    return r;
+}
+#endif
+/* The scalar forms the lifter emits (addss ... sqrtsd). */
+static inline float recomp_addss(float a, float b) { return recomp_sse_nan32(a + b, a, b); }
+static inline float recomp_subss(float a, float b) { return recomp_sse_nan32(a - b, a, b); }
+static inline float recomp_mulss(float a, float b) { return recomp_sse_nan32(a * b, a, b); }
+static inline float recomp_divss(float a, float b) { return recomp_sse_nan32(a / b, a, b); }
+static inline float recomp_sqrtss(float b) { return recomp_sse_nan32(sqrtf(b), b, b); }
+static inline double recomp_addsd(double a, double b) { return recomp_sse_nan64(a + b, a, b); }
+static inline double recomp_subsd(double a, double b) { return recomp_sse_nan64(a - b, a, b); }
+static inline double recomp_mulsd(double a, double b) { return recomp_sse_nan64(a * b, a, b); }
+static inline double recomp_divsd(double a, double b) { return recomp_sse_nan64(a / b, a, b); }
+static inline double recomp_sqrtsd(double b) { return recomp_sse_nan64(sqrt(b), b, b); }
+
+/* The hardware estimate is the host's: Intel and AMD tables differ, and
+ * arm64 has neither. With g_recomp_portable_fp (the deterministic mode)
+ * every host takes the exact form below, so two machines agree; outside it
+ * an x86 host keeps its fast estimate. */
+static inline float recomp_rcpss_portable(float x) {
+    return 1.0f / (fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
+}
+/* A negative input's root is a NaN made from a number: recomp_sqrtss
+ * writes it as the indefinite on every host, as x86's rsqrtss does. */
+static inline float recomp_rsqrtss_portable(float x) {
+    return 1.0f / recomp_sqrtss(fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
+}
+static inline float recomp_rcpss(float x) {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    if (!g_recomp_portable_fp)
+        return _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
+#endif
+    return recomp_rcpss_portable(x);
+}
+static inline float recomp_rsqrtss(float x) {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    if (!g_recomp_portable_fp)
+        return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+#endif
+    return recomp_rsqrtss_portable(x);
 }
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -1193,8 +1306,22 @@ static inline RecompXmm XMM_CMP_PRED(RecompXmm a, RecompXmm b, int p) {
 }
 /* Packed unary ops; the first argument is unused, as for the binary forms. */
 RECOMP_XMM_INTRIN1(XMM_SQRT,  _mm_sqrt_ps)
-RECOMP_XMM_INTRIN1(XMM_RSQRT, _mm_rsqrt_ps)
-RECOMP_XMM_INTRIN1(XMM_RCP,   _mm_rcp_ps)
+/* The packed estimates follow recomp_rcpss: the host's table outside the
+ * deterministic mode, the portable exact form inside it. */
+static inline RecompXmm XMM_RSQRT(RecompXmm a, RecompXmm b) {
+    (void)a;
+    if (!g_recomp_portable_fp)
+        return RECOMP_XM_FROM128(_mm_rsqrt_ps(RECOMP_XM_B(b)));
+    for (int i = 0; i < 4; i++) b.f[i] = recomp_rsqrtss_portable(b.f[i]);
+    return b;
+}
+static inline RecompXmm XMM_RCP(RecompXmm a, RecompXmm b) {
+    (void)a;
+    if (!g_recomp_portable_fp)
+        return RECOMP_XM_FROM128(_mm_rcp_ps(RECOMP_XM_B(b)));
+    for (int i = 0; i < 4; i++) b.f[i] = recomp_rcpss_portable(b.f[i]);
+    return b;
+}
 
 /** movmskps: the four lane sign bits, packed into the low nibble. */
 static inline uint32_t XMM_MOVEMASK(RecompXmm a) {
@@ -1214,10 +1341,10 @@ RECOMP_XMM_INTRIN2(XMM_UNPACK_HIGH, _mm_unpackhi_ps)
         return r;                                                         \
     }
 
-RECOMP_XMM_LANEWISE(XMM_ADD, a.f[i] + b.f[i])
-RECOMP_XMM_LANEWISE(XMM_SUB, a.f[i] - b.f[i])
-RECOMP_XMM_LANEWISE(XMM_MUL, a.f[i] * b.f[i])
-RECOMP_XMM_LANEWISE(XMM_DIV, a.f[i] / b.f[i])
+RECOMP_XMM_LANEWISE(XMM_ADD, recomp_sse_nan32(a.f[i] + b.f[i], a.f[i], b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_SUB, recomp_sse_nan32(a.f[i] - b.f[i], a.f[i], b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_MUL, recomp_sse_nan32(a.f[i] * b.f[i], a.f[i], b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_DIV, recomp_sse_nan32(a.f[i] / b.f[i], a.f[i], b.f[i]))
 /* MINPS/MAXPS return the second operand when the lanes are unordered or
  * equal -- that is the hardware's tie-break, not a C fmin/fmax. */
 RECOMP_XMM_LANEWISE(XMM_MIN, (a.f[i] < b.f[i]) ? a.f[i] : b.f[i])
@@ -1257,7 +1384,7 @@ static inline RecompXmm XMM_CMP_PRED(RecompXmm a, RecompXmm b, int p) {
     return r;
 }
 /* Packed unary ops; the first argument is unused, as for the binary forms. */
-RECOMP_XMM_LANEWISE(XMM_SQRT,  sqrtf(b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_SQRT,  recomp_sse_nan32(sqrtf(b.f[i]), b.f[i], b.f[i]))
 RECOMP_XMM_LANEWISE(XMM_RSQRT, recomp_rsqrtss(b.f[i]))
 RECOMP_XMM_LANEWISE(XMM_RCP, recomp_rcpss(b.f[i]))
 

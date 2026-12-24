@@ -158,6 +158,20 @@ static void det_file_times(LARGE_INTEGER *c, LARGE_INTEGER *a,
     c->QuadPart = a->QuadPart = w->QuadPart = ch->QuadPart = XBOX_DET_FILETIME;
 }
 
+/* File attributes in the deterministic mode. The host's differ for the same
+ * game file: Windows reports ARCHIVE (0x20), POSIX hosts NORMAL (0x80) or
+ * READONLY when the copy is write-protected (the Deck's game_files), and the
+ * title keeps what it reads on a stack it later hashes into its state (BLiNX
+ * 2's movie open). The mode reports what the RAM cache does: a
+ * directory, else a normal file. */
+static ULONG det_file_attrs(ULONG host)
+{
+    if (!xbox_GuestDetOn())
+        return host;
+    return (host & XBOX_FILE_ATTRIBUTE_DIRECTORY) ? XBOX_FILE_ATTRIBUTE_DIRECTORY
+                                                  : XBOX_FILE_ATTRIBUTE_NORMAL;
+}
+
 /* FileFsSizeInformation in the deterministic mode (kernel_guest_det.c).
  *
  * The free space is the host disk's, which moves as anything on the host
@@ -708,7 +722,7 @@ static NTSTATUS host_NtQueryInformationFile(
             info->ChangeTime = info->LastWriteTime;
             det_file_times(&info->CreationTime, &info->LastAccessTime,
                            &info->LastWriteTime, &info->ChangeTime);
-            info->FileAttributes = fi.dwFileAttributes;
+            info->FileAttributes = det_file_attrs(fi.dwFileAttributes);
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_BASIC_INFORMATION);
             return STATUS_SUCCESS;
@@ -772,7 +786,7 @@ static NTSTATUS host_NtQueryInformationFile(
                            &info->LastWriteTime, &info->ChangeTime);
             info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
             info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
-            info->FileAttributes = fi.dwFileAttributes;
+            info->FileAttributes = det_file_attrs(fi.dwFileAttributes);
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
             return STATUS_SUCCESS;
@@ -996,7 +1010,7 @@ static NTSTATUS host_NtQueryFullAttributesFile(
                    &FileInformation->ChangeTime);
     FileInformation->EndOfFile.QuadPart = ((LONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
     FileInformation->AllocationSize.QuadPart = (FileInformation->EndOfFile.QuadPart + 4095) & ~4095LL;
-    FileInformation->FileAttributes = fad.dwFileAttributes;
+    FileInformation->FileAttributes = det_file_attrs(fad.dwFileAttributes);
     return STATUS_SUCCESS;
 }
 
@@ -1153,7 +1167,7 @@ static NTSTATUS host_NtQueryDirectoryFile(
                    &entry->LastWriteTime, &entry->ChangeTime);
     entry->EndOfFile.QuadPart = ((LONGLONG)ctx->find_data.nFileSizeHigh << 32) | ctx->find_data.nFileSizeLow;
     entry->AllocationSize.QuadPart = (entry->EndOfFile.QuadPart + 4095) & ~4095LL;
-    entry->FileAttributes = ctx->find_data.dwFileAttributes;
+    entry->FileAttributes = det_file_attrs(ctx->find_data.dwFileAttributes);
     entry->FileNameLength = name_len;
     {
         ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
@@ -1677,7 +1691,7 @@ static NTSTATUS host_NtQueryInformationFile(
             info->ChangeTime = info->LastWriteTime;
             det_file_times(&info->CreationTime, &info->LastAccessTime,
                            &info->LastWriteTime, &info->ChangeTime);
-            info->FileAttributes = mode_to_xbox_attrs(st.st_mode);
+            info->FileAttributes = det_file_attrs(mode_to_xbox_attrs(st.st_mode));
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_BASIC_INFORMATION);
             return STATUS_SUCCESS;
@@ -1726,7 +1740,7 @@ static NTSTATUS host_NtQueryInformationFile(
                            &info->LastWriteTime, &info->ChangeTime);
             info->EndOfFile.QuadPart = st.st_size;
             info->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
-            info->FileAttributes = mode_to_xbox_attrs(st.st_mode);
+            info->FileAttributes = det_file_attrs(mode_to_xbox_attrs(st.st_mode));
             IoStatusBlock->Status = STATUS_SUCCESS;
             IoStatusBlock->Information = sizeof(XBOX_FILE_NETWORK_OPEN_INFORMATION);
             return STATUS_SUCCESS;
@@ -1984,7 +1998,7 @@ static NTSTATUS host_NtQueryFullAttributesFile(
                    &FileInformation->ChangeTime);
     FileInformation->EndOfFile.QuadPart = st.st_size;
     FileInformation->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
-    FileInformation->FileAttributes = mode_to_xbox_attrs(st.st_mode);
+    FileInformation->FileAttributes = det_file_attrs(mode_to_xbox_attrs(st.st_mode));
     return STATUS_SUCCESS;
 }
 
@@ -2110,7 +2124,7 @@ static NTSTATUS host_NtQueryDirectoryFile(
                    &entry->LastWriteTime, &entry->ChangeTime);
     entry->EndOfFile.QuadPart = st.st_size;
     entry->AllocationSize.QuadPart = (st.st_size + 4095) & ~4095LL;
-    entry->FileAttributes = mode_to_xbox_attrs(st.st_mode);
+    entry->FileAttributes = det_file_attrs(mode_to_xbox_attrs(st.st_mode));
     entry->FileNameLength = name_len;
 
     ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);

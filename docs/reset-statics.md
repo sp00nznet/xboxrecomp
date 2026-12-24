@@ -458,6 +458,9 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_guest_det.c | - | s_pf_pass0 | file_static | keep | - | det trace, snapshot and profile debug state |
 | src/kernel/kernel_guest_det.c | - | t_pf_kind | tls | keep | - | det trace, snapshot and profile debug state |
 | src/kernel/kernel_guest_det.c | - | t_clock_mark | tls | reset | kernel | per-thread det slot binding and edges |
+| src/kernel/kernel_guest_det.c | - | s_pace | file_static | keep | - | det_pace config from env |
+| src/kernel/kernel_guest_det.c | - | s_pace_due | file_static | keep | - | det_pace host schedule; a stale one restarts itself (slip bound) |
+| src/kernel/kernel_guest_det.c | - | s_pace_held_ns | file_static | keep | - | det_pace stats total |
 
 ### src/kernel/kernel_hal.c
 
@@ -798,6 +801,13 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/nv2a_xbr.c | - | s_tables_done | file_static | keep | - | xBR coverage tables, constant once built |
 | src/kernel/nv2a_xbr.c | - | s_scratch | file_static | keep | - | scratch planes, rewritten by every call |
 | src/kernel/nv2a_xbr.c | - | s_scratch_cap | file_static | keep | - | scratch planes, rewritten by every call |
+
+### src/kernel/portable_math.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/portable_math.c | - | g_recomp_portable_fp | global | keep | - | portable float mode, decided once from env with the det mode |
+| src/kernel/portable_math.c | - | s_sse_nans | file_static | keep | - | count of rewritten SSE NaNs, a log total |
 
 ### src/kernel/recomp_diff.c
 

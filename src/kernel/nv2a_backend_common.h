@@ -2052,6 +2052,7 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
 #else
 #define NV2A_OCC_SETTLE_US_HOST NV2A_OCC_SETTLE_US
 #endif
+#define NV2A_OCC_EXACT_US 2000000u /* one exact settle's bound (2 s) */
 #define NV2A_OCC_NEAR     0x100u    /* "beside": report slots this close */
 #define NV2A_OCC_ORDS     128       /* reports a flip with a count by ordinal */
 
@@ -2160,6 +2161,13 @@ struct nv2a_occ {
      * answer any-samples-passed, or RECOMP_DEBUG=occ_bool on one that
      * counts (what such a backend would hand the title). */
     int      boolean;
+    /* The deterministic mode (nv2a_occ_set_exact): a settle waits for every
+     * pending result, with no frame budget and no fallback count, and
+     * nothing is given up as late. Which of the settle's guesses a report
+     * got, and when a late result amended it, depended on how far behind
+     * the host GPU was: two runs of one record on one PC parted on it.
+     * NV2A_OCC_EXACT_US bounds one settle against a lost GPU. */
+    int      exact;
     /* RECOMP_TRACE=zpass: print the first 64 settles and, in the summary,
      * the age histogram. */
     int      trace;
@@ -2209,6 +2217,14 @@ void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
 void nv2a_occ_set_spin(struct nv2a_occ *o, int on);
 void nv2a_occ_set_boolean(struct nv2a_occ *o, int on);
+void nv2a_occ_set_exact(struct nv2a_occ *o, int on);
+/* Whether visibility results go to the title as visible/hidden only, from
+ * RECOMP_DEBUG=occ_bool (`value`, NULL when unset) and the deterministic
+ * mode (`det`). Unset follows the mode: Metal and D3D11 count the samples
+ * of an edge one apart now and then, so exact counts would part two
+ * lockstep hosts (the co-op decision of 2026-12-24). `=0` or
+ * `=off` keeps the counts, any other value forces visible/hidden. */
+int nv2a_occ_boolean_pick(const char *value, int det);
 /* The running totals under `tag` ("[D3D11]"), and with trace the age
  * histogram: what a run states of its GPU latency. */
 void nv2a_occ_summary(const struct nv2a_occ *o, const char *tag);

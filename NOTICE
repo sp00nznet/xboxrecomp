@@ -108,6 +108,22 @@ MIT and permissive — dsp56300 (XBOXRECOMP_APU_DSP)
   archive's own third-party file, verbatim, with each crate's copyright.
 
 
+MIT and permissive — musl's transcendentals, in every build
+-----------------------------------------------------------
+
+  third_party/musl-math/src/: sin, cos, tan, atan, atan2, log2, log1p,
+  expm1 and their kernels (__sin, __cos, __tan, __rem_pio2,
+  __rem_pio2_large, log2_data) from musl commit 7813e911 (2026-10-14),
+  unmodified; libm.h and features.h there are this project's shims in
+  place of musl's internal headers. src/kernel/portable_math.c uses them
+  for the x87 transcendentals in the deterministic mode, the same bits on
+  every host. https://musl.libc.org, (c) 2005-2020 Rich Felker, et al.
+  MIT; the text is in LICENSES/MIT-musl.txt and
+  third_party/musl-math/COPYRIGHT. The trig and log1p/expm1 files carry
+  Sun Microsystems' fdlibm notice (free use, copy, modify and distribute
+  with the notice kept); log2 is (c) 2018 Arm Limited, MIT.
+
+
 MIT — stb_image_write, in every build
 -------------------------------------
 

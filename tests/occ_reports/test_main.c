@@ -937,6 +937,48 @@ static int case_boolean(void)
     return 0;
 }
 
+/* The deterministic mode settles exactly. A result later than
+ * the frame's budget, and later than NV2A_OCC_LATE_US, is waited for and
+ * written as counted: no stale count, no guess, no amend afterwards, so
+ * what the title reads does not depend on how far behind the GPU is. */
+static int case_exact(void)
+{
+    fresh();
+    nv2a_occ_init(&s_o, &s_ops_wait, (uint8_t *)s_mem);
+    nv2a_occ_set_scale(&s_o, 1);
+    nv2a_occ_set_settle(&s_o, NV2A_OCC_SETTLE_US);
+    nv2a_occ_set_exact(&s_o, 1);
+    vtest(A, 0, 500);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(A) == 500);
+    vtest(A, 3 * NV2A_OCC_SETTLE_US, 700);      /* past the frame budget */
+    nv2a_occ_settle(&s_o);
+    CHECK(count_at(A) == 700 && status_at(A) == 0);
+    vtest(B, NV2A_OCC_LATE_US + 1000, 9);       /* past "late" too */
+    nv2a_occ_poll(&s_o, 0);
+    s_clock += NV2A_OCC_LATE_US + 10;           /* a poll after LATE_US */
+    nv2a_occ_poll(&s_o, 0);
+    CHECK(s_o.npend == 1 && s_o.late == 0);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(B) == 9 && status_at(B) == 0);
+    CHECK(s_o.settled == 0 && s_o.stale == 0 && s_o.first == 0 && s_o.amended == 0);
+    CHECK(drained());
+    return 0;
+}
+
+/* occ_bool unset follows the deterministic mode; =0/off keeps
+ * counts in the mode, any other value forces visible/hidden outside it. */
+static int case_boolean_pick(void)
+{
+    CHECK(nv2a_occ_boolean_pick(NULL, 0) == 0);
+    CHECK(nv2a_occ_boolean_pick(NULL, 1) == 1);
+    CHECK(nv2a_occ_boolean_pick("0", 1) == 0);
+    CHECK(nv2a_occ_boolean_pick("off", 1) == 0);
+    CHECK(nv2a_occ_boolean_pick("1", 0) == 1);
+    CHECK(nv2a_occ_boolean_pick("", 0) == 1);
+    return 0;
+}
+
 int main(void)
 {
     static const struct {
@@ -970,6 +1012,8 @@ int main(void)
         { "boolean results (occ_bool, gles any-samples)", case_boolean },
         { "each query divided by its target's scale", case_target_scale },
         { "alternating scales past the segments keep counting", case_target_scale_full },
+        { "the deterministic mode settles exactly", case_exact },
+        { "occ_bool follows the deterministic mode", case_boolean_pick },
     };
     unsigned i, fail = 0;
     for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {

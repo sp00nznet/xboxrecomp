@@ -4056,22 +4056,16 @@ class Lifter:
             return self._unimplemented(insn, m)
 
         # ── Arithmetic ──
-        if m in ("addss", "addsd"):
+        # Through recomp_addss and the rest (recomp_types.h): on arm64 with
+        # portable floats a NaN made from numbers is the x86 indefinite.
+        if m in ("addss", "addsd", "subss", "subsd", "mulss", "mulsd",
+                 "divss", "divsd"):
             if nops >= 2:
-                return [_sse_write(ops[0], f"{_sse_read(ops[0])} + {_sse_read(ops[1])}") + f" /* {m} */"]
-        if m in ("subss", "subsd"):
-            if nops >= 2:
-                return [_sse_write(ops[0], f"{_sse_read(ops[0])} - {_sse_read(ops[1])}") + f" /* {m} */"]
-        if m in ("mulss", "mulsd"):
-            if nops >= 2:
-                return [_sse_write(ops[0], f"{_sse_read(ops[0])} * {_sse_read(ops[1])}") + f" /* {m} */"]
-        if m in ("divss", "divsd"):
-            if nops >= 2:
-                return [_sse_write(ops[0], f"{_sse_read(ops[0])} / {_sse_read(ops[1])}") + f" /* {m} */"]
+                return [_sse_write(ops[0], f"recomp_{m}({_sse_read(ops[0])}, {_sse_read(ops[1])})")
+                        + f" /* {m} */"]
         if m in ("sqrtss", "sqrtsd"):
             if nops >= 2:
-                fn = "sqrt" if m == "sqrtsd" else "sqrtf"
-                return [_sse_write(ops[0], f"{fn}({_sse_read(ops[1])})") + f" /* {m} */"]
+                return [_sse_write(ops[0], f"recomp_{m}({_sse_read(ops[1])})") + f" /* {m} */"]
         if m in ("minss", "minsd"):
             if nops >= 2:
                 a, b = _sse_read(ops[0]), _sse_read(ops[1])
@@ -4552,17 +4546,18 @@ class Lifter:
             # callers use it as the denominator of a subsequent fdiv.
             # An infinite or NaN operand pushes a NaN, not 1.0.
             return ["if (recomp_fp_trig_in_range(fp_top())) { double _a = fp_top();"
-                    " fp_top() = recomp_x87_tan(_a); fp_push(isfinite(_a) ? 1.0 : _a - _a); } /* fptan */"]
+                    " fp_top() = recomp_x87_tan(_a); fp_push(recomp_x87_fptan_push(_a)); } /* fptan */"]
         if m == "fpatan":
             # st1 = atan2(st1, st0), pop. Argument order is st1 over st0.
             return [f"{{ fp_st1() = recomp_atan2(fp_st1(), fp_top()); fp_pop(); }}"
                     f" /* fpatan */"]
         if m == "fyl2x":
-            # st1 = st1 * log2(st0), pop.
-            return [f"{{ fp_st1() = fp_st1() * recomp_log2(fp_top()); fp_pop(); }}"
+            # st1 = st1 * log2(st0), pop. The helpers (and fptan's push)
+            # write a NaN made from numbers as the x87 indefinite on arm64.
+            return [f"{{ fp_st1() = recomp_x87_fyl2x(fp_st1(), fp_top()); fp_pop(); }}"
                     f" /* fyl2x */"]
         if m == "fyl2xp1":
-            return [f"{{ fp_st1() = fp_st1() * (recomp_log1p(fp_top()) / 0.69314718055994530942); fp_pop(); }}"
+            return [f"{{ fp_st1() = recomp_x87_fyl2xp1(fp_st1(), fp_top()); fp_pop(); }}"
                     f" /* fyl2xp1 */"]
         if m == "f2xm1":
             return ["fp_top() = recomp_expm1(fp_top() * 0.69314718055994530942); /* f2xm1 */"]

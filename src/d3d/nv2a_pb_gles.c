@@ -4822,6 +4822,13 @@ static uint32_t occ_slot(const OccQuery *q)
 
 /* Where the fence goes, picked at the first test (occ_ready_on): the
  * tracker's settle budget is set by then. */
+/* occ_bool, or the deterministic mode's visible/hidden rule
+ * (nv2a_occ_boolean_pick). */
+static int gles_occ_bool(void)
+{
+    return nv2a_occ_boolean_pick(recomp_env(RENV_OCC_BOOL), recomp_env_on(RENV_DETERMINISTIC));
+}
+
 static void occ_fence_pick(uint64_t settle_us)
 {
     const char *e = recomp_env(RENV_GLES_OCC_FENCE);
@@ -5201,9 +5208,10 @@ static int occ_ready_on(void)
         occ_fence_pick(settle);
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
+        nv2a_occ_set_exact(&s_occ, recomp_env_on(RENV_DETERMINISTIC));
         /* RECOMP_DEBUG=occ_bool: the boolean answers on purpose, as on Metal
          * and D3D11. */
-        s_occ_count = gles_host_caps()->frag_ssbo && !recomp_env(RENV_OCC_BOOL);
+        s_occ_count = gles_host_caps()->frag_ssbo && !gles_occ_bool();
         nv2a_occ_set_boolean(&s_occ, !s_occ_count);
         if (s_occ_count)
             fprintf(stderr, LOGP "visibility tests: exact counts (fragment SSBO atomics under"
@@ -5211,7 +5219,7 @@ static int occ_ready_on(void)
         else
             fprintf(stderr, LOGP "visibility tests: boolean (ANY_SAMPLES_PASSED_CONSERVATIVE),"
                     " a visible test reads as fully visible%s\n",
-                    recomp_env(RENV_OCC_BOOL) ? " (occ_bool)" : " (no fragment SSBOs)");
+                    gles_occ_bool() ? " (occ_bool)" : " (no fragment SSBOs)");
     }
     return 1;
 }
@@ -5220,7 +5228,7 @@ int nv2a_pb_gles_occ_counts(void)
 {
     if (s_occ.ops)
         return s_occ_count;
-    return s_up && gles_host_caps()->frag_ssbo && !recomp_env(RENV_OCC_BOOL);
+    return s_up && gles_host_caps()->frag_ssbo && !gles_occ_bool();
 }
 
 static void gles_on_zpass(int enable)

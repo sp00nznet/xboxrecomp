@@ -44,6 +44,19 @@ add_library(xboxrecomp INTERFACE)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/reproducible.cmake)
 xboxrecomp_reproducible(xboxrecomp ${CMAKE_CURRENT_SOURCE_DIR})
 
+# No floating-point contraction anywhere guest state is computed: arm64
+# clang fuses a*b+c into one rounding by default, x86-64 compilers never do
+# without -mfma, so the same lifted code gave a Mac and a PC different bits.
+# Input lockstep (online co-op) and cross-host replays need them equal. On
+# the toolkit's libraries (directory scope, before their add_subdirectory)
+# and, through the interface target, on the game and its generated code. No
+# change on x86-64; MSVC's /fp:precise default contracts nothing.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffp-contract=off>")
+    target_compile_options(xboxrecomp INTERFACE
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffp-contract=off>")
+endif()
+
 # ── Runtime Libraries ─────────────────────────────────────────
 
 # Platform: Win32/NT type vocabulary + POSIX implementation of generic
@@ -227,6 +240,13 @@ if(UNIX AND NOT APPLE)
 else()
     target_link_libraries(xboxrecomp INTERFACE ${XBOXRECOMP_LIBS})
 endif()
+# The generated code calls recomp_sin and the other x87 transcendentals
+# through the kernel library's switchable set (src/kernel/portable_math.c):
+# the host libm by default, one implementation for every host in the
+# deterministic mode. Its float sources are compiled without contraction for
+# the same reason: arm64 clang fuses a*b+c by default, x86-64 compilers
+# without -mfma never do, and lockstep peers must compute the same bits.
+target_compile_definitions(xboxrecomp INTERFACE RECOMP_PORTABLE_MATH)
 
 # ── C regression tests ────────────────────────────────────────
 #

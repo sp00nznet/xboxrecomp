@@ -7,8 +7,10 @@
  */
 #include "kernel.h"
 #include "guest_time.h"
+#include "portable_math.h"
 #include "recomp_env.h"
 #include <stdio.h>
+#include <string.h>
 
 /* ── Virtual time ──
  *
@@ -24,6 +26,24 @@
 #define VT_EPOCH_100NS  127173888000000000ULL   /* 2004-01-01 since 1601 */
 
 static volatile LONG s_mode = -1;               /* -1 unread, 0 real, 1 virtual */
+
+/* The float helpers that must agree across hosts (recomp_types.h,
+ * portable_math.c) follow the mode unless portable_fp says otherwise. Two
+ * peers in lockstep, or a cross-host replay, need the same bits from fsin
+ * and rcpss; a stock run keeps the host's. Decided with the mode, which
+ * xbox_MemoryLayoutInit asks for before any guest code runs. */
+static void portable_fp_decide(int det)
+{
+    const char *v = recomp_env(RENV_PORTABLE_FP);
+    int on = det;
+
+    if (v && *v)
+        on = !(*v == '0' || strcmp(v, "off") == 0);
+    recomp_portable_fp_set(on);
+    if (on)
+        fprintf(stderr, "  [TIME] portable float helpers: musl transcendentals,"
+                        " exact rcp/rsqrt estimates\n");
+}
 static volatile LONGLONG s_vblanks;
 
 /* Only the 64-bit compare-exchange is in the POSIX host's set. */
@@ -47,10 +67,13 @@ int xbox_GuestTimeVirtual(void)
 
     if (m < 0) {
         m = recomp_env_on(RENV_DETERMINISTIC) ? 1 : 0;
-        if (InterlockedCompareExchange(&s_mode, m, -1) == -1 && m) {
-            fprintf(stderr, "  [TIME] virtual guest clock: one 60 Hz period"
-                            " per emulated vblank (deterministic)\n");
-            fflush(stderr);
+        if (InterlockedCompareExchange(&s_mode, m, -1) == -1) {
+            if (m) {
+                fprintf(stderr, "  [TIME] virtual guest clock: one 60 Hz period"
+                                " per emulated vblank (deterministic)\n");
+                fflush(stderr);
+            }
+            portable_fp_decide((int)m);
         }
         m = s_mode;
     }

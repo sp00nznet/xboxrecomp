@@ -689,6 +689,18 @@ void nv2a_occ_set_boolean(struct nv2a_occ *o, int on)
     o->boolean = on;
 }
 
+void nv2a_occ_set_exact(struct nv2a_occ *o, int on)
+{
+    o->exact = on;
+}
+
+int nv2a_occ_boolean_pick(const char *value, int det)
+{
+    if (!value)
+        return det != 0;
+    return strcmp(value, "0") != 0 && strcmp(value, "off") != 0;
+}
+
 uint32_t nv2a_occ_scale_count(uint64_t samples, unsigned scale)
 {
     if (scale > 1 && samples) {
@@ -883,7 +895,7 @@ void nv2a_occ_poll(struct nv2a_occ *o, int flush)
         } else if (occ_ready(o, p, flush, now, &count)) {
             occ_result_in(o, p, now, count);
             occ_finish(o, p, count);
-        } else if (now - p->t0 > NV2A_OCC_LATE_US) {
+        } else if (!o->exact && now - p->t0 > NV2A_OCC_LATE_US) {
             o->late++;
             occ_finish(o, p, NV2A_OCC_VISIBLE);
         } else {
@@ -938,9 +950,10 @@ void nv2a_occ_settle(struct nv2a_occ *o)
     }
     nv2a_occ_poll(o, 1);
     /* One budget a frame, not a walk: a title testing a dozen times a frame
-     * on a host far behind would otherwise wait a dozen times over. */
-    if (o->npend && o->frame_wait_us < o->settle_us) {
-        uint64_t left = o->settle_us - o->frame_wait_us, w, el;
+     * on a host far behind would otherwise wait a dozen times over. The
+     * deterministic mode waits for every result instead (exact). */
+    if (o->npend && (o->exact || o->frame_wait_us < o->settle_us)) {
+        uint64_t left = o->exact ? NV2A_OCC_EXACT_US : o->settle_us - o->frame_wait_us, w, el;
         uint64_t t = o->ops->now_us(o->ops->ctx);
         while (o->npend && (el = o->ops->now_us(o->ops->ctx) - t) < left) {
             /* Wait on the oldest report's last query: reports end in
@@ -961,6 +974,10 @@ void nv2a_occ_settle(struct nv2a_occ *o)
     }
     if (!o->npend)
         return;
+    if (o->exact)
+        fprintf(stderr, "[OCC] deterministic settle: %d result(s) not in after %u ms;"
+                        " settled by guess, so this run is not exact\n",
+                o->npend, NV2A_OCC_EXACT_US / 1000u);
     now = o->ops->now_us(o->ops->ctx);
     for (i = 0; i < o->npend; i++) {
         struct nv2a_occ_report *p = &o->pend[i];
