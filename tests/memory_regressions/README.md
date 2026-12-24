@@ -32,6 +32,7 @@ Each check fails without the change and passes with it.
 | The rest of that block is still available | Not reachable: it went with the first request. |
 | Freeing three neighbours in the order first, second, third merges all three | The third never joins: the merge of the first two left an empty slot that the neighbour search stopped at. |
 | `NtFreeVirtualMemory(MEM_RELEASE)` on memory the heap supplied returns it | `STATUS_UNSUCCESSFUL`. The 32-bit guest slot went to the host `VirtualFree` as a pointer, so nothing came back. |
+| A page taken and freed 70,000 times is the same page, and 70 rounds of 1,000 small blocks that make way for a big one are all still known to the heap | The block table (65,536 slots) fills up with the empty slots merges leave behind. From then on nothing that is allocated can be freed, and the heap runs out. |
 | A page `MEM_DECOMMIT` then `MEM_COMMIT` again reads as zero; its neighbours keep their data | The old contents: both calls were no-ops on heap memory, while the console hands recommitted pages back zeroed. |
 | `MmFreeContiguousMemory` gives a contiguous block back and the next request of that size reuses it | Nothing came back: the address went to the general heap, which does not own it, so a title that frees and reloads a scene runs the 64 MB window out. The default mode pins the old bump allocator. |
 

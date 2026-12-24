@@ -29,6 +29,12 @@
  *   3. NtFreeVirtualMemory(MEM_RELEASE) on memory NtAllocateVirtualMemory took
  *      from the heap gives it back. It handed the 32-bit guest slot to the host
  *      VirtualFree as a pointer, which failed, so none of it ever returned.
+ *   3b. A long session does not fill the block table (65536 slots). A merge
+ *      left an empty slot behind, reused only when that same spot was carved up
+ *      again, so the table filled up. From then on nothing that was allocated
+ *      could be freed. Two ways to fill it: a page-aligned block taken out of
+ *      an unaligned free one (one slot each time), and many small blocks that
+ *      make way for one big one (all their slots).
  *   5. MEM_DECOMMIT then MEM_COMMIT on heap memory gives zeroed pages, as on
  *      the console. Both were no-ops, so the old contents came back.
  *   6. MmFreeContiguousMemory gives a contiguous block back and the next
@@ -391,6 +397,50 @@ int main(int argc, char **argv)
         st = nt_alloc(size, &b2);
         snprintf(d, sizeof d, "got 0x%08X, expected 0x%08X", b2, b1);
         check(st == 0 && b2 == b1, "the next 2 MB request reuses it", d);
+    }
+
+    /* 3b. The block table does not fill up. Once it has, blocks are handed out
+     * without an entry, freeing them does nothing, and the next request gets a
+     * new address instead of the one just freed. */
+    if (reclaim) {
+        enum { TURNS = 70000, ROUNDS = 70, SMALL = 1000 };
+        static uint32_t piece[SMALL];
+        uint32_t odd = xbox_HeapAlloc(48, 16), room = xbox_HeapAlloc(0x8000, 16);
+        uint32_t guard = xbox_HeapAlloc(64, 16), first = 0, va = 0, top;
+        int k, r;
+
+        (void)odd; (void)guard;
+        xbox_HeapFree(room);                 /* free, off a page boundary */
+        for (k = 0; k < TURNS; k++) {
+            va = xbox_HeapAlloc(4096, 4096);
+            if (!k)
+                first = va;
+            if (va != first)
+                break;
+            xbox_HeapFree(va);
+        }
+        snprintf(d, sizeof d, "turn %d got 0x%08X, turn 0 got 0x%08X", k, va, first);
+        check(k == TURNS, "a page taken and freed 70000 times is the same page", d);
+
+        /* Fill the holes left so far, so that each round below takes fresh
+         * memory and the big block fits its small ones exactly. */
+        top = xbox_HeapAlloc(4u << 20, 16);
+        for (uint32_t size = 1u << 20; size >= 64; size /= 2)
+            while (xbox_HeapAlloc(size, 16) < top)
+                ;
+        for (r = 0, k = SMALL; r < ROUNDS && k == SMALL; r++) {
+            for (k = 0; k < SMALL; k++)
+                piece[k] = xbox_HeapAlloc(64, 16);
+            for (k = 0; k < SMALL && xbox_HeapBlockSize(piece[k]) == 64; k++)
+                ;                            /* 0: no entry in the table */
+            for (int j = 0; j < SMALL; j++)
+                xbox_HeapFree(piece[j]);
+            if (xbox_HeapAlloc(64 * SMALL, 16) != piece[0])      /* kept */
+                k = -1;
+        }
+        snprintf(d, sizeof d, "round %d, small block %d is not in the table "
+                 "(-1: the big one went elsewhere)", r, k);
+        check(k == SMALL, "70 rounds of 1000 small blocks, then one big one", d);
     }
 
     /* 5. Decommitted heap memory comes back zeroed. */
