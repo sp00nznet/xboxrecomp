@@ -183,6 +183,10 @@ if(NOT WIN32)
     # one run: the same state as word by word.
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_xf_run
                      ${CMAKE_CURRENT_BINARY_DIR}/pb_xf_run)
+    # And the ARRAY_ELEMENT16 index words it executes as one run: the same
+    # draws as word by word, merge chains included.
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_idx_run
+                     ${CMAKE_CURRENT_BINARY_DIR}/pb_idx_run)
     # And the semaphore release's context DMA base (RAMHT/PRAMIN lookup).
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/pb_semaphore
                      ${CMAKE_CURRENT_BINARY_DIR}/pb_semaphore)

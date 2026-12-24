@@ -6,7 +6,9 @@
  * c[] that does not move the generation would leave stale constants on the
  * GPU. Each kind of c[] writer is fed here and must move it: the
  * TRANSFORM_CONSTANT window, the viewport offset and scale (mirrored into
- * c[58] and c[59]) and the fixed-function matrices. A method that does not
+ * c[58] and c[59]) and the fixed-function matrices; each only when it
+ * changes c[] bit for bit (a NaN payload too): the same words again,
+ * word by word or as a walked run, leave it. A method that does not
  * touch c[] (blend enable, the program window) must leave it, or the skip
  * never fires. Values are checked through nv2a_pb_vsh_state() too, so the
  * test also fails if a writer moves the generation but writes elsewhere.
@@ -14,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 #include "nv2a_pb_state.h"
 #include "xbox_memory_layout.h"
@@ -21,6 +24,8 @@
 #include "nv2a_vsh_ff.h"
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                          const uint32_t *p, uint32_t n);
 
 /* The kernel library expects these from the title's generated code. */
 typedef void (*recomp_func_t)(void);
@@ -112,6 +117,47 @@ int main(void)
     expect("TRANSFORM_CONSTANT: lands in slot 106",
            v->c[106][0] == 2.0f && v->c[106][3] == 5.0f);
 
+    /* The same words again: nothing changed, so a backend may keep its
+     * upload. A change of sign alone (-0.0) still moves it. */
+    M(0x1EA4, 106);
+    g = nv2a_pb_vsh_consts_gen();
+    for (k = 0; k < 4; k++)
+        M(0x0B80 + 4 * k, f2u(2.0f + (float)k));
+    expect("TRANSFORM_CONSTANT, same values again: unchanged",
+           nv2a_pb_vsh_consts_gen() == g && v->c[106][3] == 5.0f);
+    M(0x1EA4, 107);
+    M(0x0B80, f2u(0.0f));
+    g = nv2a_pb_vsh_consts_gen();
+    M(0x1EA4, 107);
+    M(0x0B80, f2u(-0.0f));
+    expect("TRANSFORM_CONSTANT, 0.0 to -0.0: moves it",
+           nv2a_pb_vsh_consts_gen() != g && signbit(v->c[107][0]));
+    /* Compared as bits, not floats: a NaN payload change moves it (a NaN
+     * never compares equal, so a float test would move it on every
+     * write; bits keep an unchanged NaN still). */
+    M(0x1EA4, 107);
+    M(0x0B80, 0x7FC00000u);
+    g = nv2a_pb_vsh_consts_gen();
+    M(0x1EA4, 107);
+    M(0x0B80, 0x7FC00001u);
+    {
+        uint32_t bits;
+        memcpy(&bits, &v->c[107][0], 4);
+        expect("TRANSFORM_CONSTANT, NaN payload 0x7FC00000 to 0x7FC00001: moves it",
+               nv2a_pb_vsh_consts_gen() != g && bits == 0x7FC00001u);
+    }
+    /* A walked run (nv2a_pb_exec_run, as nv2a_pb_scan hands it a header's
+     * words) of the values c[] holds: unchanged. */
+    {
+        const uint32_t row[4] = { f2u(2.0f), f2u(3.0f), f2u(4.0f), f2u(5.0f) };
+        uint32_t ran;
+        M(0x1EA4, 106);
+        g = nv2a_pb_vsh_consts_gen();
+        ran = nv2a_pb_exec_run(0, 0x0B80, 0, row, 4);
+        expect("TRANSFORM_CONSTANT run, same values again: unchanged",
+               ran == 4 && nv2a_pb_vsh_consts_gen() == g);
+    }
+
     g = nv2a_pb_vsh_consts_gen();
     M(0x0A20, f2u(320.0f));                /* SET_VIEWPORT_OFFSET x */
     expect("VIEWPORT_OFFSET: moves it",
@@ -125,6 +171,14 @@ int main(void)
     g = nv2a_pb_vsh_consts_gen();
     M(0x0480, f2u(7.0f));                  /* SET_MODEL_VIEW_MATRIX0[0] */
     expect("fixed-function matrix: moves it", nv2a_pb_vsh_consts_gen() != g);
+
+    /* Re-sent unchanged, as a title does before each batch of a mesh. */
+    g = nv2a_pb_vsh_consts_gen();
+    M(0x0A20, f2u(320.0f));
+    M(0x0AF4, f2u(-240.0f));
+    M(0x0480, f2u(7.0f));
+    expect("viewport and matrix, same values again: unchanged",
+           nv2a_pb_vsh_consts_gen() == g);
 
     /* A method vsh_method turned down once is remembered and skipped
      * (s_not_vsh); it must still land every time, and the transform

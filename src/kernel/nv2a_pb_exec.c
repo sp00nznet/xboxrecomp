@@ -2810,7 +2810,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
 
 /* XfVert and the s_vsh layout: nv2a_pb_state.h. */
 static struct nv2a_pb_vsh s_vsh;
-static uint32_t s_vsh_cgen;   /* nv2a_pb_vsh_consts_gen: every write of s_vsh.c */
+static uint32_t s_vsh_cgen;   /* nv2a_pb_vsh_consts_gen: every change of s_vsh.c */
 
 /* Distinct programs, by hash of the slots from START to FINAL. */
 #define VSH_MAX_PROGS 256
@@ -2825,6 +2825,25 @@ static uint8_t *s_sbuf;                 /* stencil, same extent as s_zbuf */
 static uint32_t s_zbuf_w, s_zbuf_h;
 
 static float u2f(uint32_t u) { union { uint32_t u; float f; } v; v.u = u; return v.f; }
+
+/* A title's word into c[] (SET_TRANSFORM_CONSTANT, the viewport, the
+ * transform-context matrices): the generation moves only when the bits
+ * change. A title re-sends a mesh's matrices and viewport before each of
+ * its batches, the same ones for every batch of a mesh: Auto Modellista
+ * writes c[] before 226 of a race flip's ~320 batches and changes it
+ * before 109.
+ * An unmoved generation is what lets a GPU backend keep its last c[]
+ * upload (gles: the 3 KB ring copy and its uniform-buffer bind).
+ * Compared as bits, so -0.0 and a NaN's payload still count as changes. */
+static void const_store(float *dst, uint32_t param)
+{
+    uint32_t old;
+    memcpy(&old, dst, 4);
+    if (old != param) {
+        memcpy(dst, &param, 4);
+        s_vsh_cgen++;
+    }
+}
 
 static int vsh_enabled(void)
 {
@@ -2865,10 +2884,8 @@ static int vsh_method(uint32_t method, uint32_t param)
     if (method >= NV097_SET_TRANSFORM_CONSTANT_M
             && method < NV097_SET_TRANSFORM_CONSTANT_M + 0x80) {
         uint32_t comp = ((method - NV097_SET_TRANSFORM_CONSTANT_M) / 4) & 3;
-        if (s_vsh.cload < NV2A_VSH_CONSTANTS) {
-            s_vsh.c[s_vsh.cload][comp] = u2f(param);
-            s_vsh_cgen++;
-        }
+        if (s_vsh.cload < NV2A_VSH_CONSTANTS)
+            const_store(&s_vsh.c[s_vsh.cload][comp], param);
         if (comp == 3)
             s_vsh.cload++;
         s_vsh.const_dwords++;
@@ -2894,16 +2911,14 @@ static int vsh_method(uint32_t method, uint32_t param)
     if (method >= NV097_SET_VIEWPORT_OFFSET_M && method < NV097_SET_VIEWPORT_OFFSET_M + 16) {
         uint32_t k = (method - NV097_SET_VIEWPORT_OFFSET_M) / 4;
         s_vsh.vp_off[k] = u2f(param);
-        s_vsh.c[XF_VPOFF][k] = u2f(param);
-        s_vsh_cgen++;
+        const_store(&s_vsh.c[XF_VPOFF][k], param);
         s_vsh.vp_dwords++;
         return 1;
     }
     if (method >= NV097_SET_VIEWPORT_SCALE_M && method < NV097_SET_VIEWPORT_SCALE_M + 16) {
         uint32_t k = (method - NV097_SET_VIEWPORT_SCALE_M) / 4;
         s_vsh.vp_scale[k] = u2f(param);
-        s_vsh.c[XF_VPSCL][k] = u2f(param);
-        s_vsh_cgen++;
+        const_store(&s_vsh.c[XF_VPSCL][k], param);
         s_vsh.vp_dwords++;
         return 1;
     }
@@ -2924,8 +2939,7 @@ static int vsh_method(uint32_t method, uint32_t param)
             if (method >= xf[i].base && method < xf[i].base + xf[i].bytes) {
                 uint32_t slot = (method - xf[i].base) / 4;
                 uint32_t row = xf[i].row + (slot / 16) * xf[i].stride + (slot % 16) / 4;
-                s_vsh.c[row][slot % 4] = u2f(param);
-                s_vsh_cgen++;
+                const_store(&s_vsh.c[row][slot % 4], param);
                 if (i < 4)
                     s_vsh.ff_matrix_dwords++;
                 if (i == 0)
@@ -8531,6 +8545,57 @@ replayed:
     }
 }
 
+/* nv2a_pb_exec_run's ARRAY_ELEMENT16 run: the index words of one
+ * non-incrementing header, two indices each. A heavy Auto Modellista race
+ * flip is ~75k methods, 40% of them these words, and each walked
+ * nv2a_pb_exec_method's prologue, merge checks and switch to store two
+ * uint16s. Taken only inside a batch and with the bring-up
+ * traces off; while a merge chain is held, only as many words as keep it
+ * open (merge_continues: the batch pure and room for both indices), so
+ * the word that ends it goes word by word and flushes there as before. */
+static uint32_t exec_run_idx16(const uint32_t *p, uint32_t n)
+{
+    uint32_t i, c;
+    uint16_t *dst;
+
+    if (!s_gpu.prim || s_diag_prologue)
+        return 0;
+    if (s_mrg.batches) {
+        if (!s_batch_pure || s_gpu.idx_count + 2u > NV2A_MERGE_BATCH_MAX)
+            return 0;
+        if (n > (NV2A_MERGE_BATCH_MAX - s_gpu.idx_count) / 2u)
+            n = (NV2A_MERGE_BATCH_MAX - s_gpu.idx_count) / 2u;
+    }
+    s_perf.methods += n;
+    s_fence_ref_next = 0;
+    if (!s_vsh.ff_ready) {
+        nv2a_ff_init(&s_vsh.ff);
+        s_vsh.ff_ready = 1;
+    }
+    c = s_gpu.idx_count;
+    if (c + 2u * n <= NV_MAX_INDICES) {
+        dst = &s_gpu.idx[c];
+        for (i = 0; i < n; i++) {
+            dst[2 * i] = (uint16_t)(p[i] & 0xFFFFu);
+            dst[2 * i + 1] = (uint16_t)(p[i] >> 16);
+        }
+        s_gpu.idx_count = c + 2u * n;
+        return n;
+    }
+    /* Past NV_MAX_INDICES: as the switch, word by word. */
+    for (i = 0; i < n; i++) {
+        if (s_gpu.idx_count + 2 <= NV_MAX_INDICES) {
+            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] & 0xFFFF);
+            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] >> 16);
+        } else {
+            if (s_gpu.idx_count < NV_MAX_INDICES)
+                s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(p[i] & 0xFFFF);
+            note_idx_overflow();
+        }
+    }
+    return n;
+}
+
 /* A run of parameters to one method header, executed in one call: what
  * nv2a_pb_exec_method does for each of them, word by word, with its
  * per-method prologue done once. Taken only for the transform program and
@@ -8538,15 +8603,21 @@ replayed:
  * which a title re-sends around nearly every draw: about 70% of a heavy
  * BLiNX 1 frame's ~290k methods, each of which walked the prologue, the
  * fixed-function ranges and vsh_method's range chain to store one dword.
- * Returns how many of the n words it executed (stopping where an
- * incrementing run leaves its window), or 0 to leave the run to
- * nv2a_pb_exec_method: any other method or subchannel, before the first
- * call, and while RECOMP_DEBUG=pb_mlog logs the flip method by method. */
+ * Also the index words of a non-incrementing ARRAY_ELEMENT16 header
+ * (exec_run_idx16). Returns how many of the n words it executed (stopping
+ * where an incrementing run leaves its window, or where a held merge chain
+ * would end), or 0 to leave the run to nv2a_pb_exec_method: any other
+ * method or subchannel, before the first call, and while
+ * RECOMP_DEBUG=pb_mlog logs the flip method by method. */
 uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
                           const uint32_t *p, uint32_t n)
 {
     uint32_t i, comp, end;
 
+    /* pb_mlog needs no test here: it sets s_diag_prologue, which
+     * exec_run_idx16 declines. */
+    if (method == NV097_ARRAY_ELEMENT16 && noninc && subch == 0 && n >= 2 && s_exec_inited)
+        return exec_run_idx16(p, n);
     if (!s_exec_inited || subch != 0 || n < 2
             || method < NV097_SET_TRANSFORM_PROGRAM_M
             || method >= NV097_SET_TRANSFORM_CONSTANT_M + 0x80
@@ -8589,10 +8660,8 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
         s_vsh.prog_dwords += n;
     } else {
         for (i = 0; i < n; i++) {
-            if (s_vsh.cload < NV2A_VSH_CONSTANTS) {
-                s_vsh.c[s_vsh.cload][comp] = u2f(p[i]);
-                s_vsh_cgen++;
-            }
+            if (s_vsh.cload < NV2A_VSH_CONSTANTS)
+                const_store(&s_vsh.c[s_vsh.cload][comp], p[i]);
             if (comp == 3)
                 s_vsh.cload++;
             if (!noninc)

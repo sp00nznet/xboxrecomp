@@ -385,10 +385,12 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
              * as the word-by-word walk would stop: at PUT when it lies
              * ahead, at the window's end and at the word limit. Not for a
              * survey, which counts every word. Only Kelvin's transform
-             * program and constant windows (0x0B00-0x0BFF) run, so the
-             * inline arrays and vertex data skip the call per word. */
+             * program and constant windows (0x0B00-0x0BFF) and the
+             * non-incrementing ARRAY_ELEMENT16 index words (0x1800) run,
+             * so the inline arrays and vertex data skip the call per word. */
             else if (exec_on && left > 1 && subch == 0
-                     && method >= 0x0B00 && method < 0x0C00) {
+                     && ((method >= 0x0B00 && method < 0x0C00)
+                         || (method == 0x1800 && noninc))) {
                 uint32_t n = left, room, done;
                 uint64_t t;
                 if (end_va > at && n > (end_va - at) / 4)
