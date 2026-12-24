@@ -2874,6 +2874,8 @@ static void xf_uv_step(const XfTri *T, float l0, float l1, float l2, int axis,
     *v = (m0 * T->uv[0][1] + m1 * T->uv[1][1] + m2 * T->uv[2][1]) / pw;
 }
 
+#include "nv2a_raster_span.h"
+
 /* Rows y0, y0+step, ... < maxy of triangle T. */
 static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
 {
@@ -2882,6 +2884,8 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
     int x, y, k, bilinear, aniso;
 
     tex_filter_config(&bilinear, &aniso);
+    if (span_rows(T, y0, step, cnt))          /* RECOMP_RASTER_SPANS */
+        return;
     for (y = y0; y < T->maxy; y += step) {
         for (x = T->minx; x < T->maxx; x++) {
             float px = (float)x + 0.5f, py = (float)y + 0.5f;
