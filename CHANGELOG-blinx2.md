@@ -9,6 +9,40 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.18.1] - 2026-12-25
+
+### Added
+- `tools/translation_coverage` classifies every byte of a game's code
+  sections (translated, suspect lift, not translated, code not seeded,
+  padding, typed data, residue), lists `RECOMP_UNIMPL` sites per function
+  and proposes seed rows from entry boundaries. Library blocks come from
+  the game's imported XDK names, so the CRT and D3DX code mixed into
+  `.text` counts as library.
+- `tools/ghidra_naming` builds a game's Ghidra project with its function
+  starts seeded and its symbol maps and `names.toml` imported.
+- Mod API v18.
+
+### Fixed
+- D3D11 never wraps its vertex ring inside a batch: a batch too big for
+  one reservation mapped its streams one by one, and a wrap between two
+  orphaned the streams already written, so skinned meshes lost their
+  weights, colours and UVs for a frame and drew as screen-wide slabs
+  (BLiNX 1's ice stages). Each batch now takes one map for all its
+  streams and indices, and a batch larger than the ring grows it. Metal
+  waits for the last committed command buffer before it resets its rings.
+  Debug key `RECOMP_PB_RING_STRESS=N` forces a wrap every Nth batch.
+- Analysis no longer lifts switch-table runs as functions: a jump table
+  after an MSVC filler started a pseudo-function on its words, and an
+  alias seeded as `not_function` could come back from the tail-jump
+  passes. Games lose a few such starts at their next regeneration (BLiNX 2
+  11, BLiNX 1 3, Breakdown 12, Auto Modellista 5, Burnout 3 2, SSX 3 1);
+  no real function is lost or changes its end.
+- `div` and `idiv` are defined for a zero divisor and for `INT_MIN / -1`
+  (the arm64 results), so x86-64 hosts no longer die on SIGFPE there and
+  every host computes the same value. arm64 output is unchanged.
+- Exit hooks gain a begin stage that runs when the window closes, before
+  the presenter stops.
+
 ## [blinx2-v0.18.0] - 2026-12-24
 
 ### Added
