@@ -55,6 +55,7 @@
 #include "d3d8_combiners.h"
 #include "d3d8_swizzle.h"
 #include "nv2a_basic_hlsl.h"
+#include "nv2a_vb_ring.h"
 #include "guest_det_device.h"
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
@@ -311,9 +312,9 @@ static int memo_on(void)
  * the vertex buffers (new offsets every batch) are always set. The pixel
  * stage's SRVs are shadowed apart (srv, srv_gen), under the s_srv_gen rules
  * by SRV_CALL, since the runtime nulls them on a render-target hazard. The
- * index buffer is s_vb (indices in the batch's mapping) or s_ib (the
- * fallback ring), bound at offset 0 with each draw starting at its indices
- * (s_ib_first), so it is shadowed by buffer (ib). Releasing a
+ * index buffer is s_vb (indices at the end of the batch's map), bound at
+ * offset 0 with each draw starting at its indices (s_ib_first), so it is
+ * shadowed by buffer (ib); growing s_vb bumps s_state_gen. Releasing a
  * shader or input layout bumps s_state_gen, since a new object can come
  * back at a released one's address. The output merger's targets need no
  * such bump: the context holds a reference to the views it has bound, so a
@@ -358,14 +359,11 @@ static int sc_on(void)
 }
 static ID3D11Buffer           *s_vb;            /* ring of float4 streams */
 static UINT                    s_vb_size, s_vb_pos;
-static ID3D11Buffer           *s_ib;
-static UINT                    s_ib_size, s_ib_pos;
 static UINT                    s_ib_first;      /* this batch's first index */
 
 static void cc_map(const void *res)
 {
     s_cc[res == (const void *)s_vb ? CC_MAP_VB
-         : res == (const void *)s_ib ? CC_MAP_IB
          : res == (const void *)s_cb_consts ? CC_MAP_CB_CONSTS
          : res == (const void *)s_cb_vp ? CC_MAP_CB_VP
          : res == (const void *)s_cb_ps ? CC_MAP_CB_PS : CC_MAP_OTHER]++;
@@ -744,12 +742,11 @@ static int init(void)
     s_cb_vp     = make_buffer(80, D3D11_BIND_CONSTANT_BUFFER);
     s_cb_ps     = make_buffer(sizeof(PsConsts), D3D11_BIND_CONSTANT_BUFFER);
     s_vb_size   = 8u << 20;
-    /* Also an index buffer: a batch's indices go in its one mapping of the
-     * ring after its streams (d3d11_on_draw), one Map and Unmap fewer. */
+    /* Also the index buffer: a batch's indices go in its one map of the
+     * ring after its streams (d3d11_on_draw). It grows when a batch does
+     * not fit (vb_begin). */
     s_vb        = make_buffer(s_vb_size, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER);
-    s_ib_size   = NV_MAX_INDICES * 3u * 4u;  /* any accepted batch fits */
-    s_ib        = make_buffer(s_ib_size, D3D11_BIND_INDEX_BUFFER);
-    if (!s_cb_consts || !s_cb_vp || !s_cb_ps || !s_vb || !s_ib) {
+    if (!s_cb_consts || !s_cb_vp || !s_cb_ps || !s_vb) {
         fprintf(stderr, LOGP "buffer creation failed\n");
         return 0;
     }
@@ -1546,65 +1543,75 @@ static void *ring_map(ID3D11Buffer *b, UINT size, UINT *pos, UINT need,
                       UINT align)
 {
     D3D11_MAPPED_SUBRESOURCE m;
-    D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
-    UINT at = (*pos + align - 1) / align * align;
+    int wrap;
+    UINT at;
 
     if (need > size)
         return NULL;
-    if (at + need > size) {
-        at = 0;
-        how = D3D11_MAP_WRITE_DISCARD;
-    }
-    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)b, 0, how, 0, &m)))
+    at = nv2a_vb_ring_at(*pos, size, need, align, &wrap);
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)b, 0,
+                   wrap ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)))
         return NULL;
     *pos = at + need;
     return (uint8_t *)m.pData + at;
 }
 
-/* A batch's vertex streams, written through one Map of s_vb: vb_begin
- * reserves an upper bound for all of them, vb_alloc hands out 16-aligned
- * pieces of it, vb_end unmaps and gives back what was not used. Without a
- * reservation (memos off, or the bound too large) each piece is its own
- * ring_map, as before. One mapping also means a wrap's DISCARD cannot land
- * between two streams of the same batch. */
+/* A batch's vertex streams and indices, written through one Map of s_vb
+ * (nv2a_vb_ring.h has the rule and why): vb_begin reserves the upper
+ * bound d3d11_on_draw takes for them, wrapping first when it does not fit
+ * before the end and growing the ring when it does not fit in it at all;
+ * vb_alloc hands out 16-aligned pieces of the reservation; vb_end unmaps.
+ * A wrap can only happen at a batch's one Map, so no draw ever references
+ * a piece an orphaning DISCARD has taken away. */
 static uint8_t *s_vbm_base;
 static UINT     s_vbm_at, s_vbm_used, s_vbm_cap;
+static int      s_ring_stress = -1;   /* RECOMP_PB_RING_STRESS: every Nth batch wraps */
+static uint32_t s_ring_stress_n;
 
-static void vb_begin(UINT bound)
+static int vb_begin(UINT bytes)
 {
     s_vbm_base = NULL;
-    if (!memo_on() || !bound || bound > s_vb_size / 4)
-        return;
-    s_vbm_base = (uint8_t *)ring_map(s_vb, s_vb_size, &s_vb_pos, bound, 16);
-    if (s_vbm_base) {
-        s_vbm_at = s_vb_pos - bound;
-        s_vbm_used = 0;
-        s_vbm_cap = bound;
+    if (!bytes)
+        return 0;
+    if (bytes > s_vb_size) {
+        UINT size = nv2a_vb_ring_grow(s_vb_size, bytes);
+        ID3D11Buffer *b = size ? make_buffer(size, D3D11_BIND_VERTEX_BUFFER
+                                                   | D3D11_BIND_INDEX_BUFFER) : NULL;
+        if (!b)
+            return 0;
+        /* Draws already queued keep the old one: the runtime holds what is
+         * bound and what pending work reads until the GPU is done. */
+        ID3D11Buffer_Release(s_vb);
+        s_vb = b;
+        s_vb_size = size;
+        s_vb_pos = 0;
+        s_state_gen++;      /* s_sc.ib may name the old buffer */
+        fprintf(stderr, LOGP "vertex ring grown to %u MB for a %u-byte batch\n",
+                size >> 20, bytes);
     }
+    if (s_ring_stress < 0) {
+        const char *e = recomp_env(RENV_PB_RING_STRESS);
+        s_ring_stress = e ? atoi(e) : 0;
+    }
+    if (s_ring_stress > 0 && ++s_ring_stress_n % (uint32_t)s_ring_stress == 0)
+        s_vb_pos = s_vb_size - bytes / 2u;   /* too near the end: this map wraps */
+    s_vbm_base = (uint8_t *)ring_map(s_vb, s_vb_size, &s_vb_pos, bytes, 16);
+    if (!s_vbm_base)
+        return 0;
+    s_vbm_at = s_vb_pos - bytes;
+    s_vbm_used = 0;
+    s_vbm_cap = bytes;
+    return 1;
 }
 
 static void *vb_alloc(UINT bytes, UINT *off)
 {
-    void *p;
-    if (s_vbm_base) {
-        UINT o = (s_vbm_used + 15u) & ~15u;
-        if (o + bytes > s_vbm_cap)
-            return NULL;
-        s_vbm_used = o + bytes;
-        *off = s_vbm_at + o;
-        return s_vbm_base + o;
-    }
-    p = ring_map(s_vb, s_vb_size, &s_vb_pos, bytes, 16);
-    if (p)
-        *off = s_vb_pos - bytes;
-    return p;
-}
-
-/* After each piece is written: unmapped now unless it is part of a batch. */
-static void vb_written(void)
-{
-    if (!s_vbm_base)
-        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
+    UINT o;
+    if (!s_vbm_base || !nv2a_vb_ring_sub(s_vbm_used, s_vbm_cap, bytes, &o))
+        return NULL;
+    s_vbm_used = o + bytes;
+    *off = s_vbm_at + o;
+    return s_vbm_base + o;
 }
 
 static void vb_end(void)
@@ -5651,7 +5658,11 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     memset(strides, 0, sizeof strides);
     memset(offs, 0, sizeof offs);
     memset(fmts, 0, sizeof fmts);
-    {   /* the most the streams below can take, each 16-aligned */
+    {   /* The most the streams and indices below can take, so one map holds
+         * the whole batch (nv2a_vb_ring.h). A native block is at most
+         * count * stride + 15 bytes (its streams sit within one stride of
+         * each other, each at most 16 bytes), a float4 stream count * 16,
+         * a stride-0 one 16, and each piece pads up to 15 to align. */
         uint64_t bound = 0;
         for (i = 0; i < NV2A_VS_MAX_INPUTS; i++) {
             const VertexAttr *a = &d->attr[i];
@@ -5661,7 +5672,11 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
                    ? (uint64_t)count * (a->stride > 16 ? a->stride : 16) + 48 : 32;
         }
         bound += (uint64_t)nidx * 4u + 16u;   /* and the indices */
-        vb_begin(bound <= 0xFFFFFFFFu ? (UINT)bound : 0);
+        if (!vb_begin(bound <= NV2A_VB_RING_MAX ? (UINT)bound : 0)) {
+            s_draws_skipped++;
+            skip_note("vertex buffer full", d);
+            return;
+        }
     }
     for (i = 0; i < NV2A_VS_MAX_INPUTS; i++) {
         const VertexAttr *a = &d->attr[i];
@@ -5694,14 +5709,13 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             if (!d->inline_data
                     || (size_t)lo_off + (size_t)lo * a->stride + bytes <= d->inline_bytes) {
                 uint8_t *dst = (uint8_t *)vb_alloc(bytes, &at);
-                if (!dst) {
+                if (!dst) {   /* past the bound: never, but not outside the map */
                     vb_end();
                     s_draws_skipped++;
                     skip_note("vertex buffer full", d);
                     return;
                 }
                 memcpy(dst, base + lo_off + (size_t)lo * a->stride, bytes);
-                vb_written();
                 for (j = i; j < NV2A_VS_MAX_INPUTS; j++) {
                     if (!(group & (1u << j)))
                         continue;
@@ -5736,34 +5750,22 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             strides[i] = 0;
         }
         s_vb_expanded += bytes;
-        vb_written();
         vbs[i] = s_vb;
     }
-    /* The indices: in the batch's mapping of s_vb when it has one (vb_alloc
-     * keeps them 16-aligned, so they start at a whole index), else in their
-     * own ring. */
-    if (s_vbm_base && (p = vb_alloc(nidx * 4u, &at_ib)) != NULL) {
+    /* The indices: the end of the batch's map (vb_alloc keeps them
+     * 16-aligned, so they start at a whole index). */
+    p = vb_alloc(nidx * 4u, &at_ib);
+    if (p)
         memcpy(p, idx, nidx * 4u);
-        ib = s_vb;
-        s_ib_first = at_ib / 4u;
-        vb_end();
-        nv2a_pb_cost_mark(&ct, NV2A_COST_STREAMS);
-    } else {
-        vb_end();
-        nv2a_pb_cost_mark(&ct, NV2A_COST_STREAMS);
-        p = ring_map(s_ib, s_ib_size, &s_ib_pos, nidx * 4u, 4);
-        if (!p) {
-            s_draws_skipped++;
-            skip_note("index ring", d);
-            return;
-        }
-        memcpy(p, idx, nidx * 4u);
-        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_ib, 0);
-        ib = s_ib;
-        /* ring_map keeps the indices 4-aligned, so they start at a whole
-         * index. */
-        s_ib_first = (s_ib_pos - nidx * 4u) / 4u;
+    vb_end();
+    nv2a_pb_cost_mark(&ct, NV2A_COST_STREAMS);
+    if (!p) {
+        s_draws_skipped++;
+        skip_note("vertex buffer full", d);
+        return;
     }
+    ib = s_vb;
+    s_ib_first = at_ib / 4u;
     nv2a_pb_cost_mark(&ct, NV2A_COST_IB);
 
     /* Hor+: which batches are 2D, and their x range (nv2a_aspect_place

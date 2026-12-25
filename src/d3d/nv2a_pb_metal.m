@@ -214,6 +214,8 @@ static int                         s_border;   /* samplers take a border colour 
 /* Vertex and index rings, reset after every wait (flip or overflow). */
 static id<MTLBuffer> s_vb, s_ib;
 static NSUInteger    s_vb_size, s_vb_pos, s_ib_size, s_ib_pos;
+static int           s_ring_stress = -1;   /* RECOMP_PB_RING_STRESS: every Nth batch overflows */
+static uint32_t      s_ring_stress_n;
 
 #define VIS_SLOTS 8192
 
@@ -401,7 +403,14 @@ static void flush(int wait)
 {
     end_encoder();
     if (!s_cmd) {
-        if (wait) {            /* nothing in flight: the rings are free */
+        if (wait) {
+            /* Nothing open, but a flush(0) (an occlusion report's commit,
+             * the AO timing split) may have left the last buffer running,
+             * and it reads the rings: the next batch must not write over
+             * them from 0 until it is done (the D3D11 ring wrap's sibling). Buffers on
+             * one queue complete in order, so the last is enough. */
+            if (s_last_cmd && [s_last_cmd status] < MTLCommandBufferStatusCompleted)
+                [s_last_cmd waitUntilCompleted];
             s_vb_pos = 0;
             s_ib_pos = 0;
             s_flushes++;
@@ -3872,6 +3881,12 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         vbytes = (NSUInteger)count * nf4 * 16u;
         if (vbytes < 16)
             vbytes = 16;
+        if (s_ring_stress < 0) {
+            const char *e = recomp_env(RENV_PB_RING_STRESS);
+            s_ring_stress = e ? atoi(e) : 0;
+        }
+        if (s_ring_stress > 0 && ++s_ring_stress_n % (uint32_t)s_ring_stress == 0)
+            s_vb_pos = s_vb_size - vbytes / 2u;   /* too near the end: this overflows */
         vf = (float *)ring_alloc(s_vb, s_vb_size, &s_vb_pos, vbytes, &vb_off);
         {
             uint64_t fl = s_flushes;

@@ -2090,9 +2090,6 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_vb | file_static | keep | - | host vertex ring buffer object |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vb_size | file_static | keep | - | vertex ring size |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vb_pos | file_static | keep | - | vertex ring position, host transient |
-| src/d3d/nv2a_pb_d3d11.c | - | s_ib | file_static | keep | - | host index ring buffer object |
-| src/d3d/nv2a_pb_d3d11.c | - | s_ib_size | file_static | keep | - | index ring size |
-| src/d3d/nv2a_pb_d3d11.c | - | s_ib_pos | file_static | keep | - | index ring position, host transient |
 | src/d3d/nv2a_pb_d3d11.c | - | s_rs | file_static | keep | - | rasterizer states keyed by cull/winding |
 | src/d3d/nv2a_pb_d3d11.c | - | s_rs_sc | file_static | keep | - | scissored rasterizer states |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ds_off | file_static | keep | - | depth-off state object |
@@ -2158,6 +2155,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_vbm_at | file_static | keep | - | per-batch ring mapping, idle between batches |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vbm_used | file_static | keep | - | per-batch ring mapping, idle between batches |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vbm_cap | file_static | keep | - | per-batch ring mapping, idle between batches |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ring_stress | file_static | keep | - | cached RENV_PB_RING_STRESS read |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ring_stress_n | file_static | keep | - | ring stress batch counter, debug only |
 | src/d3d/nv2a_pb_d3d11.c | vertex_shader | parsed | local_static | keep | - | scratch parse buffer |
 | src/d3d/nv2a_pb_d3d11.c | vertex_shader | hlsl | local_static | keep | - | scratch HLSL buffer |
 | src/d3d/nv2a_pb_d3d11.c | vertex_shader | memo | local_static | reset | renderer.d3d11 | keyed on prog_dwords/start; pgraph counter rewinds at reset |
@@ -2468,6 +2467,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_border | file_static | constant | - | device takes sampler border colours |
 | src/d3d/nv2a_pb_metal.m | - | s_vb | file_static | keep | - | host vertex ring buffer |
 | src/d3d/nv2a_pb_metal.m | - | s_ib | file_static | keep | - | host index ring buffer |
+| src/d3d/nv2a_pb_metal.m | - | s_ring_stress | file_static | keep | - | cached RENV_PB_RING_STRESS read |
+| src/d3d/nv2a_pb_metal.m | - | s_ring_stress_n | file_static | keep | - | ring stress batch counter, debug only |
 | src/d3d/nv2a_pb_metal.m | - | s_vb_size | file_static | keep | - | vertex ring size |
 | src/d3d/nv2a_pb_metal.m | - | s_vb_pos | file_static | keep | - | vertex ring position, rewound after each wait |
 | src/d3d/nv2a_pb_metal.m | - | s_ib_size | file_static | keep | - | index ring size |
