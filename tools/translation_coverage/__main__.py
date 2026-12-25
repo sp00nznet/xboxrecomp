@@ -15,12 +15,15 @@ def main(argv=None):
     ap.add_argument("--seeds", action="append", default=[], help="seed files (counts observed rows)")
     ap.add_argument("--ghidra-functions", help="a Ghidra export functions.json (gap evidence)")
     ap.add_argument("--ghidra-symbols", help="a Ghidra export symbols.json (residue evidence)")
+    ap.add_argument("--library-symbols", action="append", default=[],
+                    help="an imported symbol map of XDK library names (xdklib, xbsdb); bounds the library blocks")
     ap.add_argument("--residue-md", help="write the residue list (markdown) here")
     ap.add_argument("--json", help="write the measurement here")
     ap.add_argument("--seeds-out", help="write seed rows for the gaps classified as code here")
     ap.add_argument("--item", default="", help="a tracker ref for the seeds' source")
     a = ap.parse_args(argv)
-    m = measure(a.root, a.gen, a.logs, a.ghidra_functions, a.seeds, a.ghidra_symbols)
+    m = measure(a.root, a.gen, a.logs, a.ghidra_functions, a.seeds, a.ghidra_symbols,
+                a.library_symbols)
     print(table(m))
     print()
     print(section_table(m))

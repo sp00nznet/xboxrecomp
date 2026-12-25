@@ -283,3 +283,24 @@ def test_filler_between_tables_is_fill():
     got = kinds(cases + index + b"\x8b\xff" + table, a=0x895B8)
     assert got == [(0, 32, "pointer table"), (32, 46, "switch index table"), (46, 48, "fill"),
                    (48, 64, "pointer table")]
+
+
+def test_library_blocks(tmp_path):
+    p = tmp_path / "x.toml"
+    p.write_text('[[symbol]]\naddr = 0x00020100\nname = "xapi_a"\nkind = "function"\n\n'
+                 '[[symbol]]\naddr = 0x00020400\nname = "xapi_b"\nkind = "function"\n\n'
+                 '[[symbol]]\naddr = 0x00031000\nname = "d3d8_c"\nkind = "function"\n\n'
+                 '[[symbol]]\naddr = 0x00020200\nname = "d3d8_g"\nkind = "global"\n')
+    vas = tc.library_functions([str(p)])
+    assert vas == {0x20100, 0x20400, 0x31000}
+    code = [(".text", 0x10000, 0x20000), ("D3D", 0x30000, 0x2000), ("GAME", 0x40000, 0x100)]
+    spans = {0x20400: (0x20400, 0x20480)}
+    assert tc.library_blocks(code, spans, vas) == [
+        (".text", 0x20100, 0x20480, 2), ("D3D", 0x30000, 0x32000, 1)]
+    # Other functions between two library ones: a few are bridged (the
+    # library's statics), more split the .text block (the game's code).
+    spans[0x20300] = (0x20300, 0x20380)
+    assert tc.library_blocks(code, spans, vas)[0] == (".text", 0x20100, 0x20480, 2)
+    assert tc.library_blocks(code, spans, vas, bridge=0)[:2] == [
+        (".text", 0x20100, 0x20101, 1), (".text", 0x20400, 0x20480, 1)]
+    assert tc.residue_guess({"library": "XDK block .text", "detail": ""}).startswith("XDK library")

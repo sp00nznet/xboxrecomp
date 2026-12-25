@@ -26,8 +26,16 @@ Functions whose lift holds an opcode only data decodes to (an XDK section
 read as code from a stray call target) are counted as suspect, not as
 translated, and their RECOMP_UNIMPL sites are listed per function.
 
+XDK library blocks: given the imported XDK library names (the CLI's
+`xdklib` and `xbsdb`, [pipeline] xdk_symbols and imported_symbols), each
+code section with hits gets blocks known to be XDK library: a library
+section (D3D, DSOUND, XPP, ...) whole, and in .text each run of library
+functions, which goes on across at most 8 other function starts, since
+.text mixes the game's code with XAPI, the C runtime and D3DX helpers.
+Residue in a block is library code or data, not game code.
+
     python -m tools.translation_coverage GAME_ROOT [--gen DIR] [--logs DIR]...
-        [--ghidra-functions JSON] [--json OUT] [--seeds-out OUT]
+        [--ghidra-functions JSON] [--library-symbols TOML]... [--json OUT] [--seeds-out OUT]
 """
 
 import bisect
@@ -693,7 +701,61 @@ def xrefs(sections, a, b, limit=8):
     return out
 
 
-def measure(root, gen=None, logs=(), ghidra_functions=None, seeds=None, ghidra_symbols=None):
+def library_functions(paths):
+    """VAs of the functions in imported symbol maps (xdklib's and xbsdb's
+    TOML)."""
+    import tomllib
+
+    out = set()
+    for p in paths or ():
+        with open(p, "rb") as f:
+            for e in tomllib.load(f).get("symbol", []):
+                if e.get("kind") == "function" and isinstance(e.get("addr"), int):
+                    out.add(e["addr"])
+    return out
+
+
+def library_blocks(code, spans, lib_vas, main=".text", bridge=8):
+    """[(section, lo, hi, functions)]: per code section with library hits,
+    the whole section; in the main section, each run of library functions
+    from the first's start to the end of the last's span, a run going on
+    across at most `bridge` other function starts (a library's statics and
+    ties no import names). The game's own code shares .text with the C
+    runtime and the D3DX helpers it links, so one first-to-last block would
+    take the game in too."""
+    out = []
+    for name, va, size in code:
+        hits = sorted(v for v in lib_vas if va <= v < va + size)
+        if not hits:
+            continue
+        if name != main:
+            out.append((name, va, va + size, len(hits)))
+            continue
+        lib = set(hits)
+        run, gap = [], 0
+        for v in sorted(set(spans) | lib):
+            if not va <= v < va + size:
+                continue
+            if v in lib:
+                run.append(v)
+                gap = 0
+                continue
+            gap += 1
+            if run and gap > bridge:
+                out.append(_run_block(name, run, spans, va + size))
+                run = []
+        if run:
+            out.append(_run_block(name, run, spans, va + size))
+    return out
+
+
+def _run_block(name, run, spans, end):
+    hi = max(spans.get(v, (v, v + 1))[1] for v in run)
+    return (name, run[0], min(hi, end), len(run))
+
+
+def measure(root, gen=None, logs=(), ghidra_functions=None, seeds=None, ghidra_symbols=None,
+            library_symbols=()):
     import capstone
 
     ana = os.path.join(root, "analysis")
@@ -863,6 +925,13 @@ def measure(root, gen=None, logs=(), ghidra_functions=None, seeds=None, ghidra_s
             r["kind"], r["method"] = "data", "referenced as data (Ghidra)"
             by_kind["unknown"] -= r["size"]
             by_kind["data"] += r["size"]
+    # XDK library blocks: residue inside one is the library's, not the game's.
+    blocks = library_blocks(code, spans, library_functions(library_symbols))
+    for r in regions:
+        a0 = int(r["start"], 16)
+        for sec, lo, hi, _n in blocks:
+            if sec == r["section"] and lo <= a0 < hi:
+                r["library"] = "XDK block %s 0x%08X-0x%08X" % (sec, lo, hi)
     # Per section: every byte in exactly one class.
     per_section = {}
     for name, va, size in code:
@@ -936,6 +1005,11 @@ def measure(root, gen=None, logs=(), ghidra_functions=None, seeds=None, ghidra_s
                                         ", replaced by hand" if va in by_hand else "")
             for va in sorted(set(starts) - lifted - suspect)],
         "residue": [r for r in regions if r["kind"] == "unknown"],
+        "library_blocks": [
+            {"section": sec, "start": "0x%08X" % lo, "end": "0x%08X" % hi, "functions": n,
+             "residue_bytes": sum(r["size"] for r in regions if r["kind"] == "unknown"
+                                  and r["section"] == sec and lo <= int(r["start"], 16) < hi)}
+            for sec, lo, hi, n in blocks],
         "regions": regions,
         "unimpl": dict(unimpl.most_common()),
         "unimpl_sites": sum(unimpl.values()),
@@ -1010,6 +1084,8 @@ def table(m):
         ("seeds seen at runtime (observed)", "%d" % m["observed_seeds"], ""),
         ("residue: bytes no rule explains (entries)", "%d (%d)" % (g.get("unknown", 0), len(m["residue"])),
          "%.3f" % pct(g.get("unknown", 0), m["code_bytes"])),
+        ("residue inside XDK library blocks", "%d" % sum(b["residue_bytes"] for b in m.get("library_blocks", [])),
+         "%.3f" % pct(sum(b["residue_bytes"] for b in m.get("library_blocks", [])), m["code_bytes"])),
         ("function spans cut at not_function starts", "%d" % m["capped_span_bytes"], ""),
         ("executable-flagged data sections, no code", "%d in %d" % (m["exec_data_bytes"], m["exec_data_sections"]), ""),
         ("dispatch misses in logs (now functions)", "%d (%d)" % (len(m["icall_misses"]), m["icall_misses_now_functions"]), ""),
@@ -1069,12 +1145,22 @@ def residue_md(m, root):
             "| address | size | section | how |", "|---|---:|---|---|"]
     out += ["| %s | %d | %s | %s |" % (r["start"], r["size"], r["section"],
                                        (r["method"] + "; " + r["detail"]).strip("; ")) for r in code] or ["| - | | | |"]
+    blocks = m.get("library_blocks", [])
+    if blocks:
+        out += ["", "## XDK library blocks", "",
+                "Ranges known to be XDK library from the imported XDK names (xdklib, xbsdb)",
+                "(`--library-symbols`): residue inside is the library's, not the game's.", "",
+                "| section | range | library functions found | residue bytes |", "|---|---|---:|---:|"]
+        out += ["| %s | %s-%s | %d | %d |" % (b["section"], b["start"], b["end"], b["functions"],
+                                             b["residue_bytes"]) for b in blocks]
     out += ["", "## Functions found, not translated", ""]
     out += ["- %s" % f for f in m.get("functions_not_translated", [])] or ["- none"]
     return "\n".join(out) + "\n"
 
 
 def residue_guess(r):
+    if r.get("library"):
+        return "XDK library (%s)" % r["library"]
     d, gh = r["detail"] or "", r.get("ghidra") or ""
     if "prologue" in d or "ghidra function start" in d or gh.startswith(("FUN", "LAB")):
         return "code fragment"
