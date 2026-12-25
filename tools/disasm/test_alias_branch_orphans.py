@@ -61,6 +61,7 @@ class _Engine:
 
 def _detector(insns, functions, aliases, returning):
     det = FunctionDetector.__new__(FunctionDetector)
+    det.not_functions = set()
     det.engine = _Engine(insns, returning)
     det.image = _Image()
     det.functions = {s: Function(start=s, end=e, name=f"sub_{s:08X}") for s, e in functions}

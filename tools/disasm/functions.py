@@ -540,7 +540,9 @@ class FunctionDetector:
             if not in_a_gap(nxt):
                 continue                    # an out-of-line tail, not a start
             first = self.engine.get_instruction(nxt)
-            if first and first.end_address in self.engine.jump_tables:
+            if first and (first.end_address in self.engine.jump_tables
+                          or self._owner_dispatches_through(
+                              first.end_address, insn.address, nxt, bodies)):
                 continue                    # alignment before a table, not a prologue
             # A prologue, or a whole small function.
             #
@@ -563,6 +565,34 @@ class FunctionDetector:
                                 "gap_prologue")
             added = True
         return added
+
+    def _owner_dispatches_through(self, tbl: int, ret: int, nxt: int,
+                                  bodies) -> bool:
+        """Is `tbl` an unmeasured switch table of the body that ends at
+        the ret at `ret`, parked right after that ret?
+
+        A table of one or two arms (MSVC's two-level switch on a flag byte)
+        is too short for resync_jump_tables to measure, but the `mov edi,
+        edi` filler in front of one probes as a hot-patch prologue: BLiNX 2
+        had eight such runs of switch tables lifted as functions, three of
+        them full of opcodes only data decodes to.
+
+        Any `jmp [reg*4 + disp]` the sweep decoded names a candidate table,
+        noise from data and out-of-phase decodes included, and the gap
+        starts this would veto are found by nothing else. So the table must
+        be the owner's own: one of its dispatches lies in the body holding
+        the ret, and its first slot points back into that body."""
+        sites = self.engine.jump_table_sites(tbl)
+        if not sites:
+            return False
+        i = bisect.bisect_right(bodies, (ret, float("inf"))) - 1
+        if i < 0 or not (bodies[i][0] <= ret < bodies[i][1]):
+            return False
+        lo = bodies[i][0]
+        if not any(lo <= a < nxt for a, _ in sites):
+            return False
+        slot = self.image.read_u32_at_va(tbl)
+        return slot is not None and lo <= slot < nxt
 
     def _gap_alias_bodies(self, bodies) -> List[Tuple[int, int]]:
         """The code each alias in a gap owns, measured as its own body.
@@ -652,13 +682,26 @@ class FunctionDetector:
             if not (body_start < addr < body_end):
                 continue
             if addr not in self._alias_entries:
-                self._alias_entries[addr] = body_end
+                self._set_alias(addr, body_end)
 
     # Evidence strong enough to keep a start even inside an instruction of
     # the function before it: the bytes there decode as an entry, or a human
     # or the runtime named the address.
     _STRONG_STARTS = ("entry_point", "seed_vtable_thunk", "prologue",
                       "prologue_alt", "gap_prologue")
+
+    def _set_alias(self, addr: int, end: int) -> bool:
+        """Record an alias entry unless a "not_function" seed names `addr`.
+
+        Every alias pass goes through here. The passes take targets from
+        branches the sweep decoded, and in a data blob those are noise: an
+        alias added mid-analysis at a seeded data address would have its
+        body walked by the orphan and closure passes, bringing back what
+        the seed exists to keep out."""
+        if addr in self.not_functions:
+            return False
+        self._alias_entries[addr] = end
+        return True
 
     def _add_candidate(self, addr: int, confidence: float, method: str) -> None:
         """Add a function start candidate, keeping highest confidence."""
@@ -1276,8 +1319,8 @@ class FunctionDetector:
                 if target not in self.engine.instructions:
                     continue
                 if target not in self._alias_entries:
-                    self._alias_entries[target] = bodies[j][1]
-                    added = True
+                    if self._set_alias(target, bodies[j][1]):
+                        added = True
                 continue
 
             # A reachable tail is strong evidence, but only unclaimed bytes
@@ -1543,14 +1586,20 @@ class FunctionDetector:
                         end = shared
             if end <= target:
                 continue
-            self._alias_entries[target] = end
+            seeded_data = not self._set_alias(target, end)
             memo.clear()
             reachable = self.engine.recursive_descent([target], [(target, end)])
-            tails.update(reachable)
             # Every byte, as for immediate callbacks: a later immediate into
-            # an operand byte must not split this body.
+            # an operand byte must not split this body. A "not_function"
+            # seed is no entry, but what its decode reaches is the same data
+            # blob, claimed all the same: unclaimed, the next stray word
+            # into it became the alias instead (BLiNX 2's 0x00310604, inside
+            # libjpeg's aanscales, once 0x003105ED was refused).
             for address in reachable:
                 claimed.update(range(address, self.engine.get_instruction(address).end_address))
+            if seeded_data:
+                continue
+            tails.update(reachable)
             found += 1
 
         if found:
@@ -1657,8 +1706,8 @@ class FunctionDetector:
                 # A conditional tail can share another body's return just as
                 # an unconditional tail can. Keep the enclosing body intact.
                 if target in self.engine.instructions:
-                    self._alias_entries[target] = bodies[j][1]
-                    added = True
+                    if self._set_alias(target, bodies[j][1]):
+                        added = True
                 continue
 
             section = self.image.get_section_at_va(target)
@@ -1684,8 +1733,8 @@ class FunctionDetector:
             k = bisect.bisect_right(starts, target)
             end = starts[k] if k < len(starts) else (section.virtual_addr
                                                     + section.virtual_size)
-            self._alias_entries[target] = end
-            added = True
+            if self._set_alias(target, end):
+                added = True
 
             # Where that jump lands has to be addressable too, or the block we
             # just recovered ends in a call to a stub and nothing is gained.
@@ -1694,7 +1743,7 @@ class FunctionDetector:
             if tail is not None and tail not in self._alias_entries                     and tail not in self._candidates and tail not in self.functions:
                 m = bisect.bisect_right(starts, tail) - 1
                 if m >= 0 and bodies[m][0] < tail < bodies[m][1]:
-                    self._alias_entries[tail] = bodies[m][1]
+                    self._set_alias(tail, bodies[m][1])
 
         if added:
             print("  conditional-branch orphans recovered as alias entries")
@@ -1840,8 +1889,8 @@ class FunctionDetector:
                     k = bisect.bisect_right(all_starts, target)
                     stop = all_starts[k] if k < len(all_starts) else (section.virtual_addr
                                                                      + section.virtual_size)
-                    self._alias_entries[target] = stop
-                    added = True
+                    if self._set_alias(target, stop):
+                        added = True
             if not added:
                 break
             added_any = True
@@ -1870,6 +1919,14 @@ class FunctionDetector:
         real gap function at a data-table hit inside it, turning its own
         branches into calls to stubs.
         """
+        # A "not_function" seed holds for aliases too. The alias passes
+        # take targets from branches the sweep decoded, and in a data blob
+        # those are noise: BLiNX 2's D3DX image-decoder tables (after
+        # zlib's CRC table) became three aliases, each lifted as a body.
+        # Dropped here, before the orphan and closure passes walk their
+        # bodies, nothing reached only through them comes back either.
+        for addr in self.not_functions:
+            self._alias_entries.pop(addr, None)
         bodies = sorted((f.start, f.end) for f in self.functions.values())
         body_starts = [b[0] for b in bodies]
         starts = sorted(set(body_starts) | set(self._alias_entries))

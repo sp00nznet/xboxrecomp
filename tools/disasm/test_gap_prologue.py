@@ -54,6 +54,9 @@ class _Image:
     def read_bytes_at_va(self, addr, n):
         return bytes(self.bytes_at.get(addr + i, 0) for i in range(n))
 
+    def read_u32_at_va(self, addr):
+        return struct.unpack("<I", self.read_bytes_at_va(addr, 4))[0]
+
 
 class _Engine:
     jump_tables = {}
@@ -70,6 +73,11 @@ class _Engine:
         self._prologues = set(prologues)
         self._stub = False
         self.jump_tables = {}
+        # Unmeasured table -> the (start, end) of each jmp naming it.
+        self.jt_sites = {}
+
+    def jump_table_sites(self, tbl):
+        return self.jt_sites.get(tbl, [])
 
     def probes_as_prologue(self, addr):
         return addr in self._prologues
@@ -143,6 +151,38 @@ class GapPrologueTest(unittest.TestCase):
         det.engine.jump_tables = {0x1003: 0x1013}
         self.assertFalse(det._pass_gap_prologues([]))
         self.assertEqual(det.added, [])
+
+    def test_padding_before_a_short_jump_table_is_not_a_function(self):
+        # BLiNX 2 0x0001CE6A: `ret; mov edi, edi`, then a two-arm table a
+        # `jmp [eax*4 + 0x0001CE6C]` names. Two arms are too few for
+        # resync_jump_tables to measure, so jump_tables lacks it, but the
+        # filler still probes as a hot-patch prologue.
+        det = self._short_table(site=0x1C800, slot=0x1C900)
+        self.assertFalse(det._pass_gap_prologues([]))
+        self.assertEqual(det.added, [])
+
+    def _short_table(self, site, slot):
+        insns = [_Insn(0x1CE69, 1, is_ret=True), _Insn(0x1CE6A, 2)]
+        det = _detector(insns, [_Func(0x1C010, 0x1CE6A),
+                                _Func(0x1D000, 0x1D100)], {0x1CE6A})
+        det.engine.jt_sites = {0x1CE6C: [(site, site + 7)]}
+        det.image = _Image()
+        det.image.bytes_at = dict(enumerate(struct.pack("<I", slot), 0x1CE6C))
+        return det
+
+    def test_a_table_dispatched_from_elsewhere_does_not_veto_a_start(self):
+        # Any `jmp [reg*4 + disp]` the sweep decoded names a candidate
+        # table, noise from data included. One whose dispatch lies outside
+        # the body holding the ret is a coincidence, and the start after
+        # the ret is still a function (one nothing else would find).
+        det = self._short_table(site=0x1D020, slot=0x1C900)
+        self.assertTrue(det._pass_gap_prologues([]))
+        self.assertIn((0x1CE6A, "gap_prologue"), det.added)
+
+    def test_a_table_whose_first_arm_leaves_the_owner_does_not_veto(self):
+        det = self._short_table(site=0x1C800, slot=0x1D020)
+        self.assertTrue(det._pass_gap_prologues([]))
+        self.assertIn((0x1CE6A, "gap_prologue"), det.added)
 
     def test_a_non_ret_instruction_starts_nothing(self):
         insns = [_Insn(0x00476EAF, 1, is_ret=False)]

@@ -482,6 +482,11 @@ class DisasmEngine:
         they are still tables."""
         return addr in self._jt_candidates
 
+    def jump_table_sites(self, tbl: int) -> List[Tuple[int, int]]:
+        """The (start, end) of each `jmp [reg*4 + disp]` whose disp is
+        `tbl`, measured as a table or not."""
+        return list(self._jt_sites.get(tbl, ()))
+
     def jump_table_entries(self, tbl: int) -> List[int]:
         """Code pointers held by a resynced jump table, or [] if unknown."""
         tbl = self._jt_base.get(tbl, tbl)
