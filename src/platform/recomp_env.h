@@ -181,6 +181,7 @@ extern "C" {
     X(NET_DIR,           CONFIG, "RECOMP_NET_DIR",           NULL, "netplay: net.dir, the session's scratch disk and its reports (default <hdd root>/netplay); emptied at each session start only when it holds the session marker") \
     X(NET_TIMEOUT,       CONFIG, "RECOMP_NET_TIMEOUT",       NULL, "netplay: net.timeout, seconds to wait for the partner before playing alone (default 300 for the host, 60 for a joiner; 0 waits until the window closes)") \
     X(NET_RELAUNCH,      CONFIG, "RECOMP_NET_RELAUNCH",      NULL, "netplay: set by the Netplay page's Start when it restarts the game into a session (not for scripts): at the session's end the game restarts into normal play") \
+    X(OVERLAY_NET_STATS, CONFIG, "RECOMP_OVERLAY_NET_STATS", NULL, "netplay: overlay.net_stats, the connection line (round trip, input delay, the share of time spent waiting on the partner, a dot for its quality, and a lost link or a desync) in the stats strip's corner while a session runs, under the strip when that is on (1/0, default 1)") \
     X(NET_RELAUNCH_PARENT, CONFIG, "RECOMP_NET_RELAUNCH_PARENT", NULL, "netplay: set by a Windows relaunch (not for scripts): the replaced game's pid and start time, which the new game waits on (15 s at most) before it takes the port")
 #else
 #define RECOMP_ENV_ENHANCE_KEYS(X)

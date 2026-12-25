@@ -752,23 +752,50 @@ static int run(mu_Context *ctx, mu_Font f, const char *s, int len, int x, int y,
 void nv2a_ovl_compose_stats(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
                             const char *line, int spike)
 {
+    nv2a_ovl_compose_strip(ctx, out_w, out_h, line, spike, NULL, -1);
+}
+
+void nv2a_ovl_compose_strip(mu_Context *ctx, uint32_t out_w, uint32_t out_h, const char *line,
+                            int spike, const char *net, int net_level)
+{
     const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(out_h);
     mu_Font f = nv2a_ovl_role_font(OVL_ROLE_SMALL, s, 1);
-    int pad = nv2a_ovl_px(s, t->pad), tw = nv2a_ovl_text_width(f, line, -1);
+    int pad = nv2a_ovl_px(s, t->pad);
     int th = nv2a_ovl_text_height(f), hp = pad * 3 / 4, vp = pad / 3;
-    mu_Rect r = mu_rect((int)out_w - pad - tw - 2 * hp, pad, tw + 2 * hp, th + 2 * vp);
-    const char *mx = strstr(line, "(max "), *mend = mx ? strchr(mx, ')') : NULL;
-    int x = r.x + hp, y = r.y + vp;
+    int radius = nv2a_ovl_px(s, t->radius) / 2 + 2, y0 = pad;
 
-    nv2a_ovl_ui_rrect(ctx, r, nv2a_ovl_px(s, t->radius) / 2 + 2, 1.0f, t->surface);
-    /* The max turns warn on a spike, the rest stays text. */
-    if (spike && mx && mend) {
-        x = run(ctx, f, line, (int)(mx - line), x, y, t->text);
-        x = run(ctx, f, mx, (int)(mend + 1 - mx), x, y, t->warn);
-        run(ctx, f, mend + 1, (int)strlen(mend + 1), x, y, t->text);
-    } else {
-        run(ctx, f, line, (int)strlen(line), x, y, t->text);
+    if (line) {
+        int tw = nv2a_ovl_text_width(f, line, -1);
+        mu_Rect r = mu_rect((int)out_w - pad - tw - 2 * hp, y0, tw + 2 * hp, th + 2 * vp);
+        const char *mx = strstr(line, "(max "), *mend = mx ? strchr(mx, ')') : NULL;
+        int x = r.x + hp, y = r.y + vp;
+
+        nv2a_ovl_ui_rrect(ctx, r, radius, 1.0f, t->surface);
+        /* The max turns warn on a spike, the rest stays text. */
+        if (spike && mx && mend) {
+            x = run(ctx, f, line, (int)(mx - line), x, y, t->text);
+            x = run(ctx, f, mx, (int)(mend + 1 - mx), x, y, t->warn);
+            run(ctx, f, mend + 1, (int)strlen(mend + 1), x, y, t->text);
+        } else {
+            run(ctx, f, line, (int)strlen(line), x, y, t->text);
+        }
+        /* Stacked under the strip, a hair apart, right edges aligned. */
+        y0 = r.y + r.h + vp;
+    }
+    if (net && net[0]) {
+        /* The dot carries the level, so good and fair read at a glance
+         * without the text taking a colour; an alert turns the text too. */
+        mu_Color dc = net_level <= 0 ? t->good : net_level == 1 ? t->warn : t->bad;
+        int dot = th / 2, gap = th / 3, tw = nv2a_ovl_text_width(f, net, -1);
+        mu_Rect r = mu_rect((int)out_w - pad - tw - dot - gap - 2 * hp, y0,
+                            tw + dot + gap + 2 * hp, th + 2 * vp);
+        mu_Rect d = mu_rect(r.x + hp, r.y + vp + (th - dot) / 2, dot, dot);
+
+        nv2a_ovl_ui_rrect(ctx, r, radius, 1.0f, t->surface);
+        nv2a_ovl_ui_rrect(ctx, d, dot / 2, 1.0f, dc);
+        run(ctx, f, net, (int)strlen(net), d.x + dot + gap, r.y + vp,
+            net_level >= 3 ? t->bad : t->text);
     }
 }
 

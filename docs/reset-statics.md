@@ -1247,6 +1247,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_overlay.c | - | s_view_out | file_static | keep | - | menu and overlay UI state, host |
 | src/kernel/nv2a_overlay.c | - | s_presenter | file_static | keep | - | menu and overlay UI state, host |
 | src/kernel/nv2a_overlay.c | - | s_stats_on | file_static | keep | - | menu and overlay UI state, host |
+| src/kernel/nv2a_overlay.c | - | s_net_fn | file_static | keep | - | netplay's connection line source, host |
 | src/kernel/nv2a_overlay.c | - | s_menu_lock | file_static | keep | - | menu and overlay UI state, host |
 | src/kernel/nv2a_overlay.c | - | s_published | file_static | keep | - | menu and overlay UI state, host |
 | src/kernel/nv2a_overlay.c | - | s_wake | file_static | keep | - | menu and overlay UI state, host |
@@ -4417,10 +4418,15 @@ change.
 | src/enhance/enhance_net.c | - | g | file_static | keep | - | netplay session state: one session per run |
 | src/enhance/enhance_net.c | write_report | info | local_static | keep | - | report scratch buffer |
 | src/enhance/enhance_net.c | - | s_cancel_seen | file_static | keep | - | netplay handshake cancel flag |
+| src/enhance/enhance_net.c | - | s_hs_note | file_static | keep | - | netplay handshake note, re-pushed while it waits |
+| src/enhance/enhance_net.c | - | s_hs_note_t | file_static | keep | - | netplay handshake note, re-pushed while it waits |
 | src/enhance/enhance_net.c | - | s_excl_lo | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
 | src/enhance/enhance_net.c | - | s_excl_hi | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
 | src/enhance/enhance_net.c | - | s_excl_mod | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
 | src/enhance/enhance_net.c | - | s_nexcl | file_static | keep | - | mods' render-only hash exclusions (state_exclude) |
+| src/enhance/enhance_net.c | - | s_meter | file_static | keep | - | connection line samples, presenting thread |
+| src/enhance/enhance_net.c | - | s_line_on | file_static | keep | - | overlay.net_stats |
+| src/enhance/enhance_net.c | - | s_line_set | file_static | keep | - | connection line handed to the overlay |
 | src/enhance/enhance_net.c | - | s_old_int | file_static | keep | - | SIGINT handler chained after the netplay BYE |
 | src/enhance/enhance_net.c | - | s_old_term | file_static | keep | - | SIGTERM handler chained after the netplay BYE |
 | src/enhance/enhance_net.c | net_boot | info | local_static | keep | - | handshake scratch buffer |

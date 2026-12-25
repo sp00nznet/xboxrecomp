@@ -25,6 +25,7 @@
 #include "file_browser.h"
 #include "mod.h"
 #include "net_session.h"
+#include "net_stats.h"
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
 #include "pad_script.h"
@@ -143,6 +144,60 @@ static void sleep_ms(unsigned ms)
 #else
     usleep(ms * 1000u);
 #endif
+}
+
+static uint64_t mono_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+/* ── The connection line (coop-net-stats) ──
+ *
+ * The overlay's presenting thread asks for it at 2 Hz; it reads the
+ * session's status (counters under the session's lock, held only for the
+ * copy) and never anything the lockstep or the hash reads, so showing it
+ * changes no frame. g.s is set before the line is handed to the overlay
+ * and the session is never freed while the process runs (exit_hook
+ * leaves, never closes). */
+static struct net_stats_meter s_meter;      /* the presenting thread's */
+static int s_line_on = 1;                   /* atomic: overlay.net_stats */
+static int s_line_set;                      /* atomic: handed to the overlay */
+
+/* The session runs at the det profile's 30 polls/s, as net_session's own
+ * delay advice assumes. */
+#define NET_FRAME_MS 33
+
+static int net_line(char *out, size_t n)
+{
+    struct net_status st;
+    if (!g.s)
+        return NET_Q_NONE;
+    net_session_status(g.s, &st);
+    return net_stats_meter_line(&s_meter, &st, mono_ms(), NET_FRAME_MS, out, n);
+}
+
+static void line_apply(void)
+{
+    int want = __atomic_load_n(&s_line_on, __ATOMIC_ACQUIRE) && g.s
+               && __atomic_load_n(&s_line_set, __ATOMIC_ACQUIRE);
+    nv2a_overlay_set_net(want ? net_line : NULL);
+}
+
+void enhance_net_show_line(int on)
+{
+    __atomic_store_n(&s_line_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    line_apply();
+}
+
+int enhance_net_line_shown(void)
+{
+    return __atomic_load_n(&s_line_on, __ATOMIC_ACQUIRE);
 }
 
 /* ── RECOMP_NET ── */
@@ -1085,9 +1140,30 @@ static void exit_hook(const char *why)
 
 /* ── The handshake, at the end of xbox_path_init ── */
 
+/* The handshake's note ("waiting for a player", "joining"): shown 3 s and
+ * pushed again every 2.5 s while the handshake waits (net_session_open asks
+ * on_cancel every 100 ms), so it goes within 3 s of the session starting
+ * instead of staying up for the whole net.timeout. */
+#define HS_NOTE_MS   3000u
+#define HS_AGAIN_MS  2500u
+static char s_hs_note[160];
+static uint64_t s_hs_note_t;
+
+static void hs_note(const char *text)
+{
+    snprintf(s_hs_note, sizeof s_hs_note, "%s", text);
+    s_hs_note_t = mono_ms();
+    toast(HS_NOTE_MS, "%s", s_hs_note);
+}
+
 static int on_cancel(void *user)
 {
+    uint64_t now = mono_ms();
     (void)user;
+    if (s_hs_note[0] && now - s_hs_note_t >= HS_AGAIN_MS) {
+        s_hs_note_t = now;
+        nv2a_overlay_toast_again_for(HS_NOTE_MS, "%s", s_hs_note);
+    }
     return s_cancel_seen;
 }
 
@@ -1166,13 +1242,17 @@ static void net_boot(void)
         snprintf(g.why, sizeof g.why, "%s", why);
         goto fail;
     }
-    if (g.role == NET_HOST)
-        toast(g.timeout_s ? g.timeout_s * 1000u : 600000u,
-              "Netplay: waiting for a player on port %u...", g.port);
-    else
-        toast(10000, "Netplay: joining %s...", g.peer);
+    {
+        char note[160];
+        if (g.role == NET_HOST)
+            snprintf(note, sizeof note, "Netplay: waiting for a player on port %u...", g.port);
+        else
+            snprintf(note, sizeof note, "Netplay: joining %s...", g.peer);
+        hs_note(note);
+    }
     fflush(stderr);
     g.s = net_session_open(&c, why, sizeof why);
+    s_hs_note[0] = 0;
     if (!g.s) {
         snprintf(g.why, sizeof g.why, "%s", why);
         goto fail;
@@ -1230,6 +1310,8 @@ static void net_boot(void)
             xbox_GuestStateHashExclude(s_excl_lo[i], s_excl_hi[i]);
     st_set(ENET_RUNNING);
     usb_gamepad_set_lockstep(&k_lockstep);
+    __atomic_store_n(&s_line_set, 1, __ATOMIC_RELEASE);
+    line_apply();
     bye_on_signals();
     fprintf(stderr, LOGP "playing with %s as %s (port %d), input delay %d, scratch disk %s\n",
             g.peer_text, g.role == NET_HOST ? "host" : "joiner", g.own + 1,
@@ -1274,6 +1356,8 @@ void enhance_net_configure(void)
     enhance_cfg_bind_env("net.delay", RENV_NET_DELAY);
     enhance_cfg_bind_env("net.dir", RENV_NET_DIR);
     enhance_cfg_bind_env("net.timeout", RENV_NET_TIMEOUT);
+    enhance_cfg_bind_env("overlay.net_stats", RENV_OVERLAY_NET_STATS);
+    __atomic_store_n(&s_line_on, enhance_cfg_bool("overlay.net_stats", 1), __ATOMIC_RELEASE);
     v = enhance_cfg_int("net.port", NET_DEFAULT_PORT);
     port = v >= 1 && v <= 65535 ? (unsigned)v : NET_DEFAULT_PORT;
     if (env && *env) {

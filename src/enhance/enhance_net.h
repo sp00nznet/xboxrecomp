@@ -56,6 +56,12 @@ int  enhance_net_start(int join, const char *addr, int delay, char *why, size_t 
  * already). Before the session starts. */
 int  enhance_net_exclude(uint32_t lo, uint32_t hi, int mod);
 
+/* overlay.net_stats (coop-net-stats): the connection line in the stats
+ * corner while a session runs, on by default; the Netplay page's toggle
+ * sets it live. Any thread. */
+void enhance_net_show_line(int on);
+int  enhance_net_line_shown(void);
+
 /* The page's actions: pause or resume this peer, leave the session. */
 void enhance_net_pause_toggle(void);
 void enhance_net_leave(void);

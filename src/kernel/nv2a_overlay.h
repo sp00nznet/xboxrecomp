@@ -37,6 +37,7 @@
 #ifndef NV2A_OVERLAY_H
 #define NV2A_OVERLAY_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -183,6 +184,19 @@ int nv2a_overlay_layer_armed(enum nv2a_overlay_layer l);
 void nv2a_overlay_set_stats(int on);
 int  nv2a_overlay_stats(void);
 
+/* Netplay's connection line (openspec coop-net-stats, in the BLiNX 2
+ * repo): while fn is set, the STATS layer shows, and each compose (2 Hz,
+ * the presenting thread) calls fn for the line, drawn under the stats
+ * strip when that is on, else alone in its corner. fn fills out and
+ * returns its quality, 0 good, 1 fair, 2 poor, 3 alert (net_stats.h's
+ * NET_Q_*), or -1 for no line (then, with the strip off, the layer hides
+ * until the next set). It runs on the presenting thread and must not
+ * block on the guest. NULL removes it. Arms STATS if needed; a no-op
+ * while disarmed. The kernel keeps only the pointer, so it links no
+ * netplay code. */
+typedef int (*nv2a_ovl_net_line_fn)(char *out, size_t n);
+void nv2a_overlay_set_net(nv2a_ovl_net_line_fn fn);
+
 /* The game's name for the menu's header ("Enhancements · <name>"), UTF-8,
  * cut at 127 bytes: the window's title setters pass it on (a title's own
  * xbox_HostWindowSetTitle, else the XBE certificate's name). The kernel
@@ -294,7 +308,8 @@ int nv2a_overlay_image_set(uint16_t tex, const uint32_t *rgba, int w, int h);
 /* Any thread: a line shown for 2 s at the bottom (at most three at once).
  * It goes to an 8-line ring, the oldest dropped, that the presenting
  * thread drains. Always logged as "[TOAST] <line>"; shown only while the
- * overlay is armed. */
+ * overlay is armed. A line equal to one still shown restarts that one's
+ * time rather than showing twice. */
 void nv2a_overlay_toast(const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 1, 2)))
@@ -303,6 +318,16 @@ void nv2a_overlay_toast(const char *fmt, ...)
 /* nv2a_overlay_toast shown for ms instead of 2 s (0: 2 s), for a line
  * the player must read whole, such as a launch warning. */
 void nv2a_overlay_toast_for(unsigned ms, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+/* nv2a_overlay_toast_for for a line kept up by pushing it again while its
+ * cause lasts (netplay's "waiting for a player"): not logged, and like any
+ * push, a line equal to one still shown restarts that one's time instead
+ * of stacking a second copy. */
+void nv2a_overlay_toast_again_for(unsigned ms, const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 2, 3)))
 #endif

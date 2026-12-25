@@ -7,6 +7,7 @@ add_library(xbox_net STATIC
     net_proto.c
     net_sock.c
     net_session.c
+    net_stats.c
 )
 
 target_include_directories(xbox_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

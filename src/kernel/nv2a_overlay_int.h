@@ -290,6 +290,13 @@ mu_Context *nv2a_ovl_ui_new(void);         /* mu_init and the callbacks */
 struct nv2a_ovl_toast_view { const char *text; };
 void nv2a_ovl_compose_stats(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
                             const char *line, int spike);
+/* The STATS layer whole: the stats line (NULL: off) in the top right
+ * corner, netplay's connection line (NULL: none) under it, or in its place
+ * when it is off, led by a dot in its level's colour (0 good, 1 fair,
+ * 2 poor, 3 alert, which also turns the text). compose_stats is this with
+ * no connection line. */
+void nv2a_ovl_compose_strip(mu_Context *ctx, uint32_t out_w, uint32_t out_h, const char *line,
+                            int spike, const char *net, int net_level);
 void nv2a_ovl_compose_toasts(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
                              const char *const *lines, int n);
 /* The strip's text, from the stats counters. *spike is set when the

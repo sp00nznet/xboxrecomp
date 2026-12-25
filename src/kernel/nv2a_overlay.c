@@ -87,6 +87,7 @@ static uint32_t s_view_seq;
 static uint64_t s_view_rect, s_view_out;
 static const char *s_presenter;     /* atomic */
 static int s_stats_on;              /* atomic */
+static nv2a_ovl_net_line_fn s_net_fn;   /* atomic: netplay's connection line */
 static int s_menu_lock;             /* atomic */
 static int s_published;             /* atomic: a layer published a list */
 static void (*s_wake)(void);        /* atomic: the presenter's wake */
@@ -257,10 +258,18 @@ void nv2a_overlay_set_stats(int on)
         return;
     __atomic_store_n(&s_stats_on, !!on, __ATOMIC_RELAXED);
     nv2a_stats_use(NV2A_STATS_STRIP, on);
-    if (!on)
-        show(NV2A_OVL_STATS, 0);
-    else
-        show(NV2A_OVL_STATS, 1);
+    /* The connection line shares the layer: it stays up alone. */
+    show(NV2A_OVL_STATS, on || __atomic_load_n(&s_net_fn, __ATOMIC_ACQUIRE));
+}
+
+void nv2a_overlay_set_net(nv2a_ovl_net_line_fn fn)
+{
+    if (!nv2a_overlay_armed())
+        return;
+    if (fn && !layer_armed(NV2A_OVL_STATS) && nv2a_overlay_arm(1u << NV2A_OVL_STATS, 1080) < 0)
+        return;
+    __atomic_store_n(&s_net_fn, fn, __ATOMIC_RELEASE);
+    show(NV2A_OVL_STATS, fn || __atomic_load_n(&s_stats_on, __ATOMIC_RELAXED));
 }
 
 /* Written by the window's title setters on the main thread before the
@@ -653,14 +662,15 @@ static void (*s_toast_hook)(const char *line);   /* the ctest's */
 static void (*s_toast_mid)(void);                /* the ctest's */
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 2, 0)))
+__attribute__((format(printf, 3, 0)))
 #endif
-static void toast_push(unsigned ms, const char *fmt, va_list ap)
+static void toast_push(unsigned ms, int log, const char *fmt, va_list ap)
 {
     char line[TOAST_LEN];
     unsigned n, k;
     vsnprintf(line, sizeof line, fmt, ap);
-    fprintf(stderr, "[TOAST] %s\n", line);
+    if (log)
+        fprintf(stderr, "[TOAST] %s\n", line);
     if (!nv2a_overlay_armed() || !layer_armed(NV2A_OVL_TOAST))
         return;
     /* A seqlock per entry: odd while written, so a reader that sees the
@@ -682,7 +692,7 @@ void nv2a_overlay_toast(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    toast_push(TOAST_MS, fmt, ap);
+    toast_push(TOAST_MS, 1, fmt, ap);
     va_end(ap);
 }
 
@@ -690,7 +700,15 @@ void nv2a_overlay_toast_for(unsigned ms, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    toast_push(ms ? ms : TOAST_MS, fmt, ap);
+    toast_push(ms ? ms : TOAST_MS, 1, fmt, ap);
+    va_end(ap);
+}
+
+void nv2a_overlay_toast_again_for(unsigned ms, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    toast_push(ms ? ms : TOAST_MS, 0, fmt, ap);
     va_end(ap);
 }
 
@@ -723,6 +741,15 @@ static int toast_drain(uint64_t now_ms)
         text[TOAST_LEN - 1] = 0;
         if (s_toast_hook)
             s_toast_hook(text);
+        /* The same line still up is kept up, not stacked twice: a note
+         * re-pushed while its cause lasts (netplay's waiting toast). */
+        for (i = 0; i < s_nshown && strcmp(s_shown[i].text, text); i++)
+            ;
+        if (i < s_nshown) {
+            s_shown[i].ms = ms ? ms : TOAST_MS;
+            s_shown[i].t0 = now_ms;
+            continue;
+        }
         if (s_nshown == TOAST_SHOWN) {
             memmove(&s_shown[0], &s_shown[1], sizeof s_shown[0] * (TOAST_SHOWN - 1));
             s_nshown--;
@@ -845,19 +872,35 @@ uint64_t nv2a_overlay_poll(uint64_t now_ms)
     vis = __atomic_load_n(&s_visible, __ATOMIC_ACQUIRE);
     nv2a_overlay_placement(&px, &py, &w, &h);
     if (vis && nv2a_overlay_armed() && w > 0 && h > 0) {
-        /* The strip at 2 Hz, and at once after a resize. */
+        /* The strip at 2 Hz, and at once after a resize. Netplay's
+         * connection line goes under it, or alone in its corner. */
         if ((vis & (1u << NV2A_OVL_STATS)) && layer_armed(NV2A_OVL_STATS)
             && (now_ms - s_stats_t >= 500 || !s_stats_t || (uint32_t)w != s_stats_w
                 || (uint32_t)h != s_stats_h)) {
-            char line[160];
-            int spike;
-            mu_Context *ctx;
-            const char *pres = __atomic_load_n(&s_presenter, __ATOMIC_RELAXED);
-            nv2a_ovl_stats_line(line, sizeof line, pres, &spike);
-            ctx = nv2a_overlay_ui_begin(NV2A_OVL_STATS);
-            nv2a_ovl_compose_stats(ctx, s_layer[NV2A_OVL_STATS].ui_w,
-                                   s_layer[NV2A_OVL_STATS].ui_h, line, spike);
-            nv2a_overlay_ui_publish(NV2A_OVL_STATS);
+            char line[160], net[160];
+            int spike = 0, stats = __atomic_load_n(&s_stats_on, __ATOMIC_RELAXED), nq = -1;
+            nv2a_ovl_net_line_fn fn = __atomic_load_n(&s_net_fn, __ATOMIC_ACQUIRE);
+            if (fn)
+                nq = fn(net, sizeof net);
+            if (!stats && nq < 0) {
+                /* The session's line cleared (an ended session) with the
+                 * strip off: nothing left to draw. */
+                show(NV2A_OVL_STATS, 0);
+                /* The strip turned on between the read and the hide
+                 * shows again, as a toast pushed mid-drain does. */
+                if (__atomic_load_n(&s_stats_on, __ATOMIC_RELAXED))
+                    show(NV2A_OVL_STATS, 1);
+            } else {
+                mu_Context *ctx;
+                const char *pres = __atomic_load_n(&s_presenter, __ATOMIC_RELAXED);
+                if (stats)
+                    nv2a_ovl_stats_line(line, sizeof line, pres, &spike);
+                ctx = nv2a_overlay_ui_begin(NV2A_OVL_STATS);
+                nv2a_ovl_compose_strip(ctx, s_layer[NV2A_OVL_STATS].ui_w,
+                                       s_layer[NV2A_OVL_STATS].ui_h, stats ? line : NULL, spike,
+                                       nq >= 0 ? net : NULL, nq);
+                nv2a_overlay_ui_publish(NV2A_OVL_STATS);
+            }
             s_stats_t = now_ms ? now_ms : 1;
             s_stats_w = (uint32_t)w;
             s_stats_h = (uint32_t)h;
@@ -954,6 +997,7 @@ void nv2a_overlay_reset_for_test(void)
     s_place = 0;
     s_presenter = NULL;
     s_stats_on = 0;
+    s_net_fn = NULL;
     s_menu_lock = 0;
     s_published = 0;
     s_game[0] = 0;

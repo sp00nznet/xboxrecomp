@@ -178,6 +178,7 @@ struct net_session {
     int paused, peer_paused;
     uint32_t waits;
     uint64_t wait_ms;
+    uint64_t t_wait0;           /* when the poll in flight began to wait; 0: none */
     uint8_t last_input_pkt[NET_MAX_DATAGRAM];
     size_t last_input_len;
 
@@ -1296,6 +1297,7 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
         now = now_ms();
         if (!t0) {
             t0 = now;
+            s->t_wait0 = now;
             next_note = now + s->c.wait_note_ms;
             next_lost = s->last_rx + s->c.lost_note_ms;
         }
@@ -1331,6 +1333,7 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
         cv_wait(&s->cv, &s->mx, 20);
     }
     if (t0) {
+        s->t_wait0 = 0;
         s->wait_ms += waited;
         if (waited >= s->c.wait_note_ms)
             s->waits++;
@@ -1394,6 +1397,11 @@ void net_session_status(net_session *s, struct net_status *out)
     out->paused = s->paused;
     out->waits = s->waits;
     out->wait_ms = s->wait_ms;
+    {
+        uint64_t now = now_ms();
+        out->quiet_ms = now > s->last_rx ? (uint32_t)(now - s->last_rx) : 0;
+        out->wait_now_ms = s->t_wait0 && now > s->t_wait0 ? now - s->t_wait0 : 0;
+    }
     snprintf(out->why, sizeof out->why, "%s", s->why);
     mx_unlock(&s->mx);
 }

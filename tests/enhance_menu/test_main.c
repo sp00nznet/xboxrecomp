@@ -3762,11 +3762,12 @@ static void test_pages(void)
      * wheels group is not shown. */
     /* coop-p1-lockstep: the rail's Netplay entry moves every page's
      * section toolbar; Netplay itself is pinned too (index 14, after the
-     * unshown Start and Wheel). */
+     * unshown Start and Wheel). coop-net-stats adds its Connection strip
+     * row to Netplay. */
     static const uint32_t k_sum[15] = {
         0x933B58F1u, 0x0E4F71D9u, 0xAA64681Bu, 0xBC5905C0u, 0xDB7FC15Fu, 0xA9842AD8u,
         0xD96A8876u, 0x2F3BDE1Cu, 0x0DAF2174u, 0x459C781Du, 0x2B0A8512u, 0x67BAC9DDu,
-        0u, 0u, 0x1C0E5884u };
+        0u, 0u, 0x6B7B2D67u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */

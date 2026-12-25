@@ -133,6 +133,8 @@ struct net_status {
     int peer_paused, paused;
     uint32_t waits;             /* polls that waited past wait_note_ms */
     uint64_t wait_ms;           /* time blocked in polls, all told */
+    uint32_t quiet_ms;          /* since the partner's last datagram */
+    uint64_t wait_now_ms;       /* the poll in flight's wait so far (not yet in wait_ms) */
     char why[NET_REASON_MAX + 1];   /* ENDED, FROZEN, FAILED */
     int end_kind;               /* NET_END_*: how an ENDED session ended */
 };

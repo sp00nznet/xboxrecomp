@@ -408,6 +408,19 @@ static const char *get_stats(const struct enhance_item *it, char *b, size_t n)
     return b;
 }
 
+static void set_net_line(const struct enhance_item *it, const char *v)
+{
+    (void)it;
+    enhance_net_show_line(on_text(v));
+}
+
+static const char *get_net_line(const struct enhance_item *it, char *b, size_t n)
+{
+    (void)it;
+    snprintf(b, n, "%s", enhance_net_line_shown() ? "true" : "false");
+    return b;
+}
+
 static const char *get_capture(const struct enhance_item *it, char *b, size_t n)
 {
     xbox_mouse_opts o;
@@ -789,6 +802,11 @@ static struct enhance_item k_items[] = {
       .hi = 8, .step = 1, .def = "2",
       .help = "Pad reads between a press and the game seeing it, on both machines: 2 is "
               "67 ms at 30 fps. Raise it when the game waits for the partner often" },
+    { ITEM("overlay.net_stats", "Connection strip", "Netplay", ENHANCE_ITEM_TOGGLE),
+      .set = set_net_line, .get = get_net_line, .def = "true",
+      .help = "While playing together: the round trip, the input delay and how often the "
+              "game waits for the partner, in the stats corner (under the stats strip when "
+              "that is on). The dot turns yellow or red as the link gets worse" },
     { ITEM("net.pause", "Pause or resume", "Netplay", ENHANCE_ITEM_ACTION),
       .set = set_net_action, .unavailable = net_unavailable,
       .help = "Holds both games until you resume; the partner sees a note" },
@@ -2972,6 +2990,7 @@ static void net_rows(void)
     }
     net_slot("net.status");
     if (live) {
+        net_slot("overlay.net_stats");
         net_slot("net.pause");
         net_slot("net.leave");
         return;
@@ -2992,6 +3011,7 @@ static void net_rows(void)
                       : "Only a joiner types an address; the host tells it theirs");
     }
     net_slot("net.delay");
+    net_slot("overlay.net_stats");
     r = row_add(R_NET, NR_START, 1, join ? "Join" : "Host");
     if (r) {
         r->dim = join && !s_net_peer[0];

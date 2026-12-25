@@ -44,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "nv2a_overlay_glyph.h"
 #include "nv2a_overlay_int.h"
@@ -416,6 +417,30 @@ static void test_toast_for(void)
     CHECK(!(nv2a_overlay_visible() & 1u << NV2A_OVL_TOAST), "the 12 s toast outlived 12 s");
 }
 
+/* A line pushed again while it is shown restarts its time, not a second
+ * copy (netplay's handshake note, nv2a_overlay_toast_again_for). */
+static void test_toast_again(void)
+{
+    const struct nv2a_ovl_list *l;
+    uint32_t one;
+    nv2a_overlay_reset_for_test();
+    CHECK(nv2a_overlay_arm(1u << NV2A_OVL_TOAST, 1080) == 0, "arm");
+    nv2a_overlay_set_placement(0, 0, 1280, 720);
+    nv2a_overlay_toast_for(3000, "waiting");
+    nv2a_overlay_poll(1000);
+    l = nv2a_overlay_acquire(NV2A_OVL_TOAST);
+    one = l ? l->nidx : 0;
+    CHECK(one > 0, "not shown");
+    nv2a_overlay_toast_again_for(3000, "waiting");
+    nv2a_overlay_poll(3500);
+    l = nv2a_overlay_acquire(NV2A_OVL_TOAST);
+    CHECK(l && l->nidx == one, "a second copy: %u indices, one line %u", l ? l->nidx : 0, one);
+    nv2a_overlay_poll(6000);
+    CHECK(nv2a_overlay_visible() & 1u << NV2A_OVL_TOAST, "the refreshed line went at its first time");
+    nv2a_overlay_poll(6600);
+    CHECK(!(nv2a_overlay_visible() & 1u << NV2A_OVL_TOAST), "the line outlived its refresh");
+}
+
 static void test_layers(void)
 {
     const struct nv2a_ovl_list *l;
@@ -495,6 +520,7 @@ static void test_layers(void)
 /* ── Two writers, one reader ── */
 
 static volatile int s_stop;
+static int s_published_n[2];    /* atomic: each writer's publishes */
 
 static void *writer(void *arg)
 {
@@ -522,6 +548,7 @@ static void *writer(void *arg)
         b->cmd[0].count = 6 * k;
         nv2a_overlay_build_publish(l, nv2a_overlay_list_sum(b->vtx, b->nvtx, b->idx, b->nidx,
                                                             b->cmd, b->ncmd));
+        __atomic_add_fetch(&s_published_n[l == NV2A_OVL_MENU ? 0 : 1], 1, __ATOMIC_RELEASE);
         n++;
     }
     return NULL;
@@ -534,8 +561,14 @@ static void test_threads(void)
     nv2a_overlay_reset_for_test();
     CHECK(nv2a_overlay_arm(1u << NV2A_OVL_MENU | 1u << NV2A_OVL_CURSOR, 1080) == 0, "arm");
     s_stop = 0;
+    s_published_n[0] = s_published_n[1] = 0;
     pthread_create(&t[0], NULL, writer, (void *)(intptr_t)NV2A_OVL_MENU);
     pthread_create(&t[1], NULL, writer, (void *)(intptr_t)NV2A_OVL_CURSOR);
+    /* Under load the reader's spins could end before either writer was
+     * scheduled: wait (5 s at most) until both have published once. */
+    for (i = 0; i < 5000 && (!__atomic_load_n(&s_published_n[0], __ATOMIC_ACQUIRE)
+                             || !__atomic_load_n(&s_published_n[1], __ATOMIC_ACQUIRE)); i++)
+        usleep(1000);
     for (i = 0; i < 20000; i++) {
         const struct nv2a_ovl_list *out[NV2A_OVL_COUNT];
         int n = nv2a_overlay_lists(out), j;
@@ -1106,6 +1139,91 @@ static void test_stats(void)
           (unsigned long long)s.pack_misses);
     nv2a_stats_use(NV2A_STATS_TITLE, 0);
     CHECK(!nv2a_stats_enabled(), "flag left on");
+}
+
+/* Netplay's connection line (coop-net-stats): the STATS layer shows for
+ * it alone, in the strip's corner; with the strip on it sits under it,
+ * right edges together; a source with no line and the strip off hides the
+ * layer; compose_stats is compose_strip with no line. */
+static int s_net_q;
+static int net_line_fn(char *out, size_t n)
+{
+    snprintf(out, n, "co-op \xC2\xB7 34 ms \xC2\xB7 delay 2 \xC2\xB7 stall 0%%");
+    if (s_net_q < 0)
+        out[0] = 0;
+    return s_net_q;
+}
+
+static void list_box(const struct nv2a_ovl_list *l, float b[4])
+{
+    uint32_t i;
+    b[0] = b[1] = 1e9f;
+    b[2] = b[3] = -1e9f;
+    for (i = 0; l && i < l->nvtx; i++) {
+        b[0] = l->vtx[i].x < b[0] ? l->vtx[i].x : b[0];
+        b[1] = l->vtx[i].y < b[1] ? l->vtx[i].y : b[1];
+        b[2] = l->vtx[i].x > b[2] ? l->vtx[i].x : b[2];
+        b[3] = l->vtx[i].y > b[3] ? l->vtx[i].y : b[3];
+    }
+}
+
+static void test_net_line(void)
+{
+    const struct nv2a_ovl_list *l;
+    float alone[4], both[4];
+    uint32_t sa, sb;
+    mu_Context *ctx;
+
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_net(net_line_fn);
+    CHECK(!(nv2a_overlay_visible() & (1u << NV2A_OVL_STATS)), "shown while disarmed");
+    CHECK(nv2a_overlay_arm(1u << NV2A_OVL_TOAST, 1080) == 0, "arm");
+    s_net_q = 0;
+    nv2a_overlay_set_net(net_line_fn);
+    CHECK(nv2a_overlay_layer_armed(NV2A_OVL_STATS), "STATS not armed by the line");
+    CHECK(nv2a_overlay_visible() & (1u << NV2A_OVL_STATS), "STATS hidden with the line");
+    nv2a_overlay_set_placement(0, 0, 1280, 720);
+    nv2a_overlay_poll(1);
+    l = nv2a_overlay_acquire(NV2A_OVL_STATS);
+    list_box(l, alone);
+    CHECK(l && l->nvtx > 0, "no list for the line");
+    CHECK(alone[0] > 640 && alone[2] <= 1280 && alone[1] >= 0 && alone[3] < 90,
+          "line alone at %.0f,%.0f-%.0f,%.0f", alone[0], alone[1], alone[2], alone[3]);
+
+    nv2a_overlay_set_stats(1);
+    nv2a_overlay_poll(1000);
+    l = nv2a_overlay_acquire(NV2A_OVL_STATS);
+    list_box(l, both);
+    CHECK(both[1] <= alone[1] + 0.5f && both[3] > alone[3] + 10 && both[0] < alone[0]
+              && both[2] > alone[2] - 0.5f && both[2] < alone[2] + 0.5f,
+          "stacked at %.0f,%.0f-%.0f,%.0f (alone %.0f,%.0f-%.0f,%.0f)", both[0], both[1],
+          both[2], both[3], alone[0], alone[1], alone[2], alone[3]);
+
+    /* The strip off and the line gone: nothing left to draw. */
+    nv2a_overlay_set_stats(0);
+    CHECK(nv2a_overlay_visible() & (1u << NV2A_OVL_STATS), "line hidden with the strip");
+    s_net_q = -1;
+    nv2a_overlay_poll(2000);
+    CHECK(!(nv2a_overlay_visible() & (1u << NV2A_OVL_STATS)), "empty layer shown");
+    nv2a_overlay_set_net(NULL);
+    nv2a_overlay_set_stats(1);
+    CHECK(nv2a_overlay_visible() & (1u << NV2A_OVL_STATS), "strip hidden without the line");
+    nv2a_overlay_set_stats(0);
+    CHECK(!(nv2a_overlay_visible() & (1u << NV2A_OVL_STATS)), "strip shown when off");
+
+    /* compose_stats draws exactly what it drew before the line existed. */
+    ctx = nv2a_overlay_ui_begin(NV2A_OVL_STATS);
+    nv2a_ovl_compose_stats(ctx, 1280, 720, k_line, 1);
+    nv2a_overlay_ui_publish(NV2A_OVL_STATS);
+    l = nv2a_overlay_acquire(NV2A_OVL_STATS);
+    sa = l ? nv2a_overlay_list_sum(l->vtx, l->nvtx, l->idx, l->nidx, l->cmd, l->ncmd) : 0;
+    ctx = nv2a_overlay_ui_begin(NV2A_OVL_STATS);
+    nv2a_ovl_compose_strip(ctx, 1280, 720, k_line, 1, NULL, 0);
+    nv2a_overlay_ui_publish(NV2A_OVL_STATS);
+    l = nv2a_overlay_acquire(NV2A_OVL_STATS);
+    sb = l ? nv2a_overlay_list_sum(l->vtx, l->nvtx, l->idx, l->nidx, l->cmd, l->ncmd) : 1;
+    CHECK(sa == sb, "compose_stats %08x, strip with no line %08x", sa, sb);
+    nv2a_overlay_reset_for_test();
 }
 
 /* overlay.ui_scale (D2): the multiplier over the output's factor, clamped
@@ -2240,11 +2358,13 @@ int main(void)
     test_frames();
     test_layers();
     test_toast_for();
+    test_toast_again();
     test_threads();
     test_toasts();
     test_lock();
     test_cut();
     test_stats();
+    test_net_line();
     test_glyphs();
     test_fit();
     test_contrast();

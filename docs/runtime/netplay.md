@@ -136,6 +136,32 @@ window, and compare the hashes. An occlusion query that has to guess after
 The session does not resync after a desync yet (planned for P2), so a
 desync ends the session.
 
+## The connection line
+
+While a session runs, a line in the stats strip's corner (top right) shows
+how the link is doing:
+
+    co-op · 34 ms · delay 2 · stall 3%
+
+- the round trip (`-- ms` until the first one is measured, and while
+  nothing has come from the partner for a second),
+- the input delay in pad reads,
+- the share of the last two seconds the game spent waiting for the
+  partner's input (a pause is not counted).
+
+A dot before it gives the quality. Green: fine. Yellow: the round trip
+wants a larger delay than the session has (from 68 ms at delay 2), the game
+waited 5% of the time, a read waited past 250 ms, or the round trip is
+over 120 ms. Red: 20% waiting, two long waits, a 250 ms round trip, or a
+second with nothing from the partner. Red text: the link silent for 5 s, a
+desync (the game is held), a failed start, or the end of a lost link. A
+clean end shows for 10 s, then the line goes.
+
+With the stats strip on (`overlay.stats`, F3) the line sits under it;
+with the strip off it takes its place. `overlay.net_stats = false` (or the
+Netplay page's Connection strip toggle) hides it. It only reads the
+session's counters, so showing it changes nothing in either game.
+
 ## Disconnects
 
 - After 5 s with no packet, a note says the connection is lost.
@@ -165,6 +191,7 @@ overlay or a status card) and never touches the guest is safe.
 | `net.delay` | `RECOMP_NET_DELAY` | 2 | input delay in pad reads, 1-8 (the host's counts) |
 | `net.dir` | `RECOMP_NET_DIR` | `<hdd root>/netplay` | the scratch disk and the reports |
 | `net.timeout` | `RECOMP_NET_TIMEOUT` | 300 host, 60 join | seconds to wait for the partner |
+| `overlay.net_stats` | `RECOMP_OVERLAY_NET_STATS` | `true` | the connection line in the stats corner while a session runs |
 | | `RECOMP_NET_RELAUNCH` | | set by the page's restart; the session's end restarts into normal play |
 | | `RECOMP_NET_RELAUNCH_PARENT` | | set by a Windows restart: the new game waits (15 s at most) for the old one to end before it takes the port |
 
