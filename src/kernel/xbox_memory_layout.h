@@ -192,6 +192,11 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 int xbox_Nv2aPgraphTrapOn(void);
 int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data);
 int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms);
+/* 1 while the PFB flush is trapped (RECOMP_NV2A_PFB_TRAP=1, Windows only) and
+ * the thread that plays the GPU waits when it is idle. */
+int xbox_Nv2aPfbTrapOn(void);
+/* End that wait: a vblank may release a held flip. */
+void xbox_Nv2aAckWake(void);
 /* Registered counters the title turned out to move itself (its vblank DPC),
  * which the toolkit has stopped bumping; for the [GPU] report. */
 uint32_t xbox_Nv2aFrameCountersOwned(void);

@@ -3096,6 +3096,7 @@ static void kernel_vblank_count(long long now)
     LARGE_INTEGER q;
 
     InterlockedIncrement(&g_vblank_total);
+    xbox_Nv2aAckWake();
     if (!qf.QuadPart)
         QueryPerformanceFrequency(&qf);
     QueryPerformanceCounter(&q);
@@ -3349,6 +3350,7 @@ static void kernel_vblank_tick(void)
 {
     static long long next_ms, last_ms;
     long long now;
+    LONG total;
 
     if (kernel_vblank_mode() != XBOX_VBLANK_TICK)
         return;
@@ -3361,7 +3363,9 @@ static void kernel_vblank_tick(void)
      * in the same words as the 60 Hz schedule's line. Only a log line. */
     if (!last_ms)
         last_ms = now;              /* so the first line spans 599 vblanks */
-    if (InterlockedIncrement(&g_vblank_total) % 600 == 0) {
+    total = InterlockedIncrement(&g_vblank_total);
+    xbox_Nv2aAckWake();
+    if (total % 600 == 0) {
         fprintf(stderr, "  [NV2A] vblank %ld (tick): last 600 in %lld ms\n",
                 (long)g_vblank_total, now - last_ms);
         fflush(stderr);
