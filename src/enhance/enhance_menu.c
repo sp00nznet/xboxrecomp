@@ -802,6 +802,10 @@ static struct enhance_item k_items[] = {
       .hi = 8, .step = 1, .def = "2",
       .help = "Pad reads between a press and the game seeing it, on both machines: 2 is "
               "67 ms at 30 fps. Raise it when the game waits for the partner often" },
+    { ITEM("net.delay_auto", "Adaptive delay", "Netplay", ENHANCE_ITEM_TOGGLE), .def = "true",
+      .help = "Each game sizes its own input delay from the link while you play: it rises "
+              "when the partner's presses come late and settles back when the link is calm, "
+              "never under Input delay. The host's choice counts for both" },
     { ITEM("overlay.net_stats", "Connection strip", "Netplay", ENHANCE_ITEM_TOGGLE),
       .set = set_net_line, .get = get_net_line, .def = "true",
       .help = "While playing together: the round trip, the input delay and how often the "
@@ -3015,6 +3019,7 @@ static void net_rows(void)
                       : "Only a joiner types an address; the host tells it theirs");
     }
     net_slot("net.delay");
+    net_slot("net.delay_auto");
     net_slot("overlay.net_stats");
     net_slot("net.own_view");
     r = row_add(R_NET, NR_START, 1, join ? "Join" : "Host");

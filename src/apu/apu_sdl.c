@@ -26,6 +26,8 @@
 #include <string.h>
 #include "apu_xaudio2.h"
 #include "apu_vclock.h"
+#include "apu_drc.h"
+#include "apu_guard.h"
 #include "recomp_env.h"
 
 #if !defined(_WIN32)
@@ -62,6 +64,22 @@ static int64_t   g_underrun_logged_ms;
  * frame thread submits and queries, so it needs no lock. */
 static int        g_virtual;
 static apu_vclock g_vclock;
+/* A netplay session's output (xa2_session; openspec coop-pacing D7). The
+ * guard and the counters below it are touched under the stream's lock
+ * (the get callback holds it; submit takes it). The frame thread alone
+ * owns the drc, the ratio and the flag it last saw (apu_drc_follow);
+ * xa2_session only sets g_session. The queue marks and the drop count
+ * are written by the frame thread and read anywhere (__atomic). */
+static int              g_session;          /* __atomic */
+static int              g_session_seen;
+static struct apu_drc   g_drc;
+static double           g_ratio = 1.0;      /* __atomic: xa2_get_stats */
+static unsigned         g_dropped;          /* __atomic */
+static int              g_q_max, g_q_peak;  /* __atomic */
+static struct apu_guard g_guard;
+static int16_t          g_tail[APU_GUARD_TAIL * SDLA_CHANNELS];
+static unsigned         g_tails;
+static uint64_t         g_starved;
 
 #if XBOX_HOST_MOBILE
 /* The app going to the background (host_lifecycle.h): the device stops
@@ -106,6 +124,30 @@ static uint64_t queued_frames(void)
     if (!g_virtual)
         return (uint64_t)SDL_GetAudioStreamQueued(g_dev) / (SDLA_CHANNELS * sizeof(int16_t));
     return apu_vclock_queued(&g_vclock, now_ns());
+}
+
+/* The device thread asks for more than the stream holds: it is starving
+ * now. In a session, the guard's tail goes in first (it fades the last
+ * sound out), and the shortfall is counted. */
+static void SDLCALL on_get(void *user, SDL_AudioStream *stream, int additional, int total)
+{
+    int frames = additional / (SDLA_CHANNELS * (int)sizeof(int16_t));
+
+    (void)user;
+    (void)total;
+    if (frames <= 0 || !__atomic_load_n(&g_frames_written, __ATOMIC_RELAXED)
+            || !__atomic_load_n(&g_session, __ATOMIC_ACQUIRE))
+        return;
+    {
+        int n = apu_guard_tail(&g_guard, g_tail, APU_GUARD_TAIL);
+        if (n > 0) {
+            SDL_PutAudioStreamData(stream, g_tail, n * SDLA_CHANNELS * (int)sizeof(int16_t));
+            g_tails++;
+            frames -= n;
+        }
+    }
+    if (frames > 0)
+        g_starved += (uint64_t)frames;
 }
 
 int xa2_init(void)
@@ -194,6 +236,8 @@ int xa2_init(void)
     }
     if (g_virtual)
         apu_vclock_init(&g_vclock, SDLA_SAMPLE_RATE);
+    else
+        SDL_SetAudioStreamGetCallback(g_dev, on_get, NULL);
     g_initialized = 1;
 #if XBOX_HOST_MOBILE
     xbox_HostLifecycleHook(audio_lifecycle);
@@ -232,21 +276,119 @@ int xa2_is_active(void)
     return g_initialized;
 }
 
+/* The highest queue level since the mark was last cleared. */
+static void note_peak(int *mark, int q)
+{
+    int c = __atomic_load_n(mark, __ATOMIC_RELAXED);
+    while (q > c && !__atomic_compare_exchange_n(mark, &c, q, 1, __ATOMIC_RELAXED,
+                                                 __ATOMIC_RELAXED))
+        ;
+}
+
+static void set_ratio(double r)
+{
+    __atomic_store(&g_ratio, &r, __ATOMIC_RELAXED);
+    if (!g_virtual)
+        SDL_SetAudioStreamFrequencyRatio(g_dev, (float)r);
+}
+
+/* A session's period: the queue ceiling (apu_drc_ceiling), the guard (it
+ * sees, and after a tail fades in, what goes out, under the lock the get
+ * callback holds), then the rate. Returns 0 if SDL refused the data. */
+static int submit_session(const int16_t *samples, int num_samples)
+{
+    unsigned tails = __atomic_load_n(&g_tails, __ATOMIC_RELAXED);
+    int target = apu_drc_target(&g_drc, APU_DRC_TARGET, tails, num_samples);
+    int queued = (int)queued_frames();
+    int act = apu_drc_ceiling(&g_drc, queued, target, 0);
+    double r;
+
+    if (act == APU_DRC_DROP) {
+        __atomic_fetch_add(&g_dropped, 1, __ATOMIC_RELAXED);
+    } else {
+        int16_t buf[256 * SDLA_CHANNELS];
+        for (int done = 0; done < num_samples;) {
+            int n = num_samples - done < 256 ? num_samples - done : 256, ok;
+            memcpy(buf, samples + done * SDLA_CHANNELS,
+                   (size_t)n * SDLA_CHANNELS * sizeof(int16_t));
+            if (act == APU_DRC_FADE_OUT)
+                apu_guard_ramp_out(buf, n, done, num_samples);
+            SDL_LockAudioStream(g_dev);
+            apu_guard_feed(&g_guard, buf, n);
+            ok = SDL_PutAudioStreamData(g_dev, buf, n * SDLA_CHANNELS * (int)sizeof(int16_t));
+            if (act == APU_DRC_FADE_OUT && done + n >= num_samples)
+                apu_guard_faded(&g_guard);
+            SDL_UnlockAudioStream(g_dev);
+            if (!ok) {
+                fprintf(stderr, "[SDL3] SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
+                return 0;
+            }
+            done += n;
+        }
+        g_samples_queued += (uint64_t)num_samples;
+        queued += num_samples;
+    }
+    note_peak(&g_q_max, queued);
+    note_peak(&g_q_peak, queued);
+    r = apu_drc_step(&g_drc, (int)queued_frames(), target);
+    if (r > g_ratio + 0.0005 || r < g_ratio - 0.0005)
+        set_ratio(r);
+    return 1;
+}
+
 /* Hand one EP period to the queue. SDL copies the samples, so the caller's
  * buffer is free on return. Nothing is ever refused by depth: the stream is
- * unbounded and pacing by queue depth holds it at the marks. */
+ * unbounded and pacing by queue depth holds it at the marks; a session has
+ * its own ceiling, which drops with a fade. */
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
+    int session, ramp_in;
+
     if (!g_initialized || !g_dev || num_samples <= 0) return 0;
-    if (g_virtual)
+    session = __atomic_load_n(&g_session, __ATOMIC_ACQUIRE);
+    /* A session that ended while the ceiling was dropping. */
+    ramp_in = !session && g_drc.dropping && g_session_seen;
+    if (apu_drc_follow(&g_drc, &g_session_seen, session,
+                       __atomic_load_n(&g_tails, __ATOMIC_RELAXED))) {
+        if (session) {
+            __atomic_store_n(&g_q_max, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_q_peak, 0, __ATOMIC_RELAXED);
+        }
+        fprintf(stderr, "[SDL3] session audio %s: rate 1.0000 (was %.4f)\n",
+                session ? "on" : "off", g_ratio);
+        if (g_ratio != 1.0)
+            set_ratio(1.0);
+    }
+    if (g_virtual) {
         apu_vclock_submit(&g_vclock, (uint32_t)num_samples, now_ns());
-    else if (!SDL_PutAudioStreamData(g_dev, samples,
-                                     num_samples * SDLA_CHANNELS * (int)sizeof(int16_t))) {
+        g_samples_queued += (uint64_t)num_samples;
+    } else if (session) {
+        if (!submit_session(samples, num_samples))
+            return 0;
+    } else if (ramp_in) {
+        /* The output was faded to zero for the ceiling; outside a session
+         * no guard fades it back in, so this first period does. */
+        int16_t buf[256 * SDLA_CHANNELS];
+        for (int done = 0; done < num_samples;) {
+            int n = num_samples - done < 256 ? num_samples - done : 256;
+            memcpy(buf, samples + done * SDLA_CHANNELS,
+                   (size_t)n * SDLA_CHANNELS * sizeof(int16_t));
+            apu_guard_ramp_in(buf, n, done, num_samples);
+            if (!SDL_PutAudioStreamData(g_dev, buf, n * SDLA_CHANNELS * (int)sizeof(int16_t))) {
+                fprintf(stderr, "[SDL3] SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
+                return 0;
+            }
+            done += n;
+        }
+        g_samples_queued += (uint64_t)num_samples;
+    } else if (!SDL_PutAudioStreamData(g_dev, samples,
+                                       num_samples * SDLA_CHANNELS * (int)sizeof(int16_t))) {
         fprintf(stderr, "[SDL3] SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
         return 0;
+    } else {
+        g_samples_queued += (uint64_t)num_samples;
     }
-    g_frames_written++;
-    g_samples_queued += (uint64_t)num_samples;
+    __atomic_store_n(&g_frames_written, g_frames_written + 1, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -299,6 +441,44 @@ void xa2_expect_drain(void)
 unsigned xa2_underruns(void)
 {
     return g_underruns;
+}
+
+/* May come before xa2_init (a session starts before the APU does): the
+ * flag holds, and the first submit finds it. Called from the netplay
+ * threads, so it only sets the flag (and clears the guard under the
+ * stream's lock); the frame thread resets the rate when it sees the
+ * change (apu_drc_follow). */
+void xa2_session(int on)
+{
+    int up = g_initialized && g_dev;
+    if (up)
+        SDL_LockAudioStream(g_dev);
+    memset(&g_guard, 0, sizeof g_guard);
+    __atomic_store_n(&g_session, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (up)
+        SDL_UnlockAudioStream(g_dev);
+}
+
+int xa2_queue_peak(void)
+{
+    return __atomic_exchange_n(&g_q_peak, 0, __ATOMIC_RELAXED);
+}
+
+void xa2_get_stats(struct xa2_stats *out)
+{
+    memset(out, 0, sizeof *out);
+    out->ratio = 1.0;
+    if (!g_initialized || !g_dev)
+        return;
+    out->underruns = g_underruns;
+    out->queued = (int)queued_frames();
+    out->queued_max = __atomic_load_n(&g_q_max, __ATOMIC_RELAXED);
+    out->dropped = __atomic_load_n(&g_dropped, __ATOMIC_RELAXED);
+    __atomic_load(&g_ratio, &out->ratio, __ATOMIC_RELAXED);
+    SDL_LockAudioStream(g_dev);
+    out->tails = g_tails;
+    out->starved_frames = g_starved;
+    SDL_UnlockAudioStream(g_dev);
 }
 
 /* What the device thread has pulled off the queue; it pulls one device

@@ -17,6 +17,8 @@ add_library(xbox_apu STATIC
     apu_vclock.c
     apu_lockstat.c
     apu_gain.c
+    apu_drc.c
+    apu_guard.c
 )
 
 target_include_directories(xbox_apu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

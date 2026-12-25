@@ -13,7 +13,11 @@
  *     in the window that holds it, and the page vectors name its page;
  *   - a pulled cable: the lost note, then the end, then playing alone;
  *   - BYE ends the partner's session at once;
- *   - pause: the partner waits with "partner paused" and goes on after.
+ *   - pause: the partner waits with "partner paused" and goes on after;
+ *   - paced peers with the adaptive delay and the time sync on (openspec
+ *     coop-pacing): a jittery host, a joiner starting late and hitching
+ *     once; the delay rises, the ahead peer is told to slow and the late
+ *     one to speed up, and both still see the same pair every poll.
  */
 #include "net_proto.h"
 #include "net_session.h"
@@ -24,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_fail, g_checks;
@@ -53,6 +58,13 @@ struct peer {
     int corrupt_at;             /* poll at which one byte is changed; -1 none */
     uint32_t polls;             /* to run */
     uint32_t stop_at;           /* stop polling here (0: run all) */
+    /* Paced runs (coop-pacing): a poll every period_us, stretched by the
+     * session's rate, its debt dropped after a wait (the det pacer's
+     * rebase); jitter_us of noise until poll jitter_until (0: all run);
+     * one hitch of hitch_us at poll hitch_at; start_us before the first.
+     * The run notes the rate's extremes and this peer's own delay. */
+    uint32_t period_us, jitter_us, jitter_until, hitch_at, hitch_us, start_us;
+    int rate_max, rate_min, d_max, d_fell;
     uint8_t (*seen)[2][NET_PAD_BYTES];
     int rc_last, ended, frozen, desync_ev, lost_ev, wait_ev, paused_ev, ended_ev;
     char ended_why[256];
@@ -154,6 +166,69 @@ static void *poll_thread(void *arg)
     return NULL;
 }
 
+static uint64_t mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+/* A paced peer, as the det pacer and enhance_net drive one. */
+static void *paced_thread(void *arg)
+{
+    struct peer *p = (struct peer *)arg;
+    uint8_t loc[NET_PAD_BYTES], out[2][NET_PAD_BYTES];
+    uint32_t rng = 99u + (uint32_t)p->role;
+    uint64_t due;
+
+    usleep(p->start_us);
+    due = mono_us();
+    for (uint32_t g = 0; g < p->polls; g++) {
+        int rc, rate;
+        uint64_t now = mono_us();
+        if (now < due)
+            usleep((useconds_t)(due - now));
+        if (p->hitch_us && g == p->hitch_at)
+            usleep(p->hitch_us);
+        local_state(p->role, g / 7, loc);      /* held states, so a step down can come */
+        rc = net_session_poll(p->s, g, loc, out);
+        p->rc_last = rc;
+        if (rc != NET_POLL_OK) {
+            p->ended = 1;
+            break;
+        }
+        memcpy(p->seen[g], out, sizeof out);
+        step_ram(p, g, out);
+        rate = net_session_pace_rate(p->s);
+        if (rate > p->rate_max)
+            p->rate_max = rate;
+        if (rate < p->rate_min)
+            p->rate_min = rate;
+        {
+            int d = net_session_delay(p->s);
+            if (d < p->d_max)
+                p->d_fell = 1;
+            if (d > p->d_max)
+                p->d_max = d;
+        }
+        rng = rng * 1103515245u + 12345u;
+        /* kernel_guest_det.c's rebase: a wait drops the debt, not the
+         * period in hand. */
+        if (net_session_last_waited(p->s)) {
+            uint64_t t = mono_us();
+            if (t > due)
+                due = t;
+        }
+        /* Zero-mean noise: both peers run the same speed on average. */
+        due += (uint64_t)((int64_t)p->period_us + (int64_t)p->period_us * rate / 1000000
+                          + (p->jitter_us && (!p->jitter_until || g < p->jitter_until)
+                                 ? (int64_t)((rng >> 16) % p->jitter_us)
+                                       - (int64_t)p->jitter_us / 2
+                                 : 0));
+    }
+    return NULL;
+}
+
 static void peer_init(struct peer *p, int role, uint16_t port, const char *info)
 {
     memset(p, 0, sizeof *p);
@@ -234,8 +309,12 @@ static void test_proto(void)
     in.ack = 999;
     in.window = 33;
     in.hash = 0x0123456789ABCDEFull;
+    in.slack_us = -123456;              /* the pace fields (coop-pacing D3, D4) */
+    in.spread_100us = 61;
+    in.delay = 3;
+    in.pace_flags = NET_PACE_F_SLACK;
     n = net_enc_input(buf, sizeof buf, &h, &in);
-    CHECK(n == NET_HDR_BYTES + 5 + 8 * NET_PAD_BYTES + 16, "input size %zu", n);
+    CHECK(n == NET_HDR_BYTES + 5 + 8 * NET_PAD_BYTES + 24, "input size %zu", n);
     CHECK(net_get_hdr(buf, n, &h2) == 0 && h2.type == NET_T_INPUT && h2.flags == NET_F_PAUSED
           && h2.session == h.session && h2.seq == 77, "header round trip");
     CHECK(net_dec_input(buf, n, &in2) == 0 && memcmp(&in, &in2, sizeof in) == 0,
@@ -379,6 +458,97 @@ static void test_lockstep(void)
     net_session_close(h.s, "test");
     peer_free(&h);
     peer_free(&j);
+}
+
+/* One paced run: lockstep is checked every time (CHECK); what depends on
+ * the wall clock (a loaded host can starve the threads) is returned, 1
+ * when it held, with why in why. */
+static int paced_run(int loss_pct, char *why, size_t why_n)
+{
+    struct peer h, j;
+    uint16_t port = free_port();
+    /* With loss the resends keep the arrivals spread, so the delay need not
+     * come down: that run checks the lockstep only, and is shorter. */
+    const uint32_t N = loss_pct ? 700 : 1500;
+    char sh[512], sj[512];
+    pthread_t th, tj;
+    int bad = 0, ok = 1;
+
+    why[0] = 0;
+    peer_init(&h, NET_HOST, port, k_info);
+    peer_init(&j, NET_JOIN, port, k_info);
+    h.c.delay = 1;
+    h.c.delay_auto = 1;
+    if (!open_pair(&h, &j)) {
+        CHECK(0, "paced handshake: '%s' '%s'", h.why, j.why);
+        return 1;
+    }
+    if (loss_pct) {
+        net_session_test_loss(h.s, loss_pct);
+        net_session_test_loss(j.s, loss_pct);
+    }
+    h.polls = j.polls = N;
+    h.seen = calloc(N, sizeof *h.seen);
+    j.seen = calloc(N, sizeof *j.seen);
+    h.period_us = j.period_us = 8000;
+    h.jitter_us = 16000;                    /* the host's frames vary: spread */
+    h.jitter_until = 600;                   /* then calm: the delay comes down */
+    j.start_us = 30000;                     /* the joiner starts behind */
+    j.hitch_at = 400;
+    j.hitch_us = 150000;
+    pthread_create(&th, NULL, paced_thread, &h);
+    pthread_create(&tj, NULL, paced_thread, &j);
+    pthread_join(th, NULL);
+    pthread_join(tj, NULL);
+    CHECK(!h.ended && !j.ended, "paced (loss %d%%): no end (rc %d %d)", loss_pct, h.rc_last,
+          j.rc_last);
+    for (uint32_t g = 0; g < N && bad < 5; g++)
+        if (memcmp(h.seen[g], j.seen[g], sizeof h.seen[0]) != 0) {
+            CHECK(0, "paced (loss %d%%) poll %u: the peers saw different states", loss_pct, g);
+            bad++;
+        }
+    CHECK(memcmp(h.ram, j.ram, sizeof h.ram) == 0, "paced (loss %d%%): the two RAMs end equal",
+          loss_pct);
+    net_session_pace_summary(h.s, sh, sizeof sh);
+    net_session_pace_summary(j.s, sj, sizeof sj);
+    if (getenv("NET_TEST_VERBOSE"))
+        fprintf(stderr, "  loss %d%%: delay max %d fell %d\n  host: %s\n  join: %s\n", loss_pct,
+                j.d_max, j.d_fell, sh, sj);
+    if (loss_pct)
+        ;
+    else if (!(strstr(sj, "auto") && j.d_max > 1))
+        ok = 0, snprintf(why, why_n, "the joiner's delay never rose: %s", sj);
+    else if (!j.d_fell)
+        ok = 0, snprintf(why, why_n, "the joiner's delay never came down: %s", sj);
+    else if (h.rate_max <= 0)
+        ok = 0, snprintf(why, why_n, "the host, ahead, was never slowed: max %d", h.rate_max);
+    else if (j.rate_min >= 0)
+        ok = 0, snprintf(why, why_n, "the joiner, behind, never sped up: min %d", j.rate_min);
+    net_session_close(j.s, "test");
+    net_session_close(h.s, "test");
+    peer_free(&h);
+    peer_free(&j);
+    return ok;
+}
+
+/* Paced peers with adaptive delay: the joiner's delay rises with the
+ * host's jitter and comes back down in the calm after it, the time sync
+ * slows the peer ahead and speeds the one behind, and the pads stay in
+ * step; then a fifth of each side's datagrams lost, with the delay moving
+ * as it will (it is sender-local, so loss cannot split the peers). The
+ * timing checks get a second try: a busy host can starve these threads. */
+static void test_paced(void)
+{
+    static const int loss[2] = { 0, 20 };
+    for (int i = 0; i < 2; i++) {
+        char why[640];
+        int ok = paced_run(loss[i], why, sizeof why);
+        if (!ok) {
+            fprintf(stderr, "  paced (loss %d%%): %s; once more\n", loss[i], why);
+            ok = paced_run(loss[i], why, sizeof why);
+        }
+        CHECK(ok, "paced (loss %d%%): %s", loss[i], why);
+    }
 }
 
 static void test_lossy(void)
@@ -788,6 +958,7 @@ int main(void)
     test_refused();
     test_lockstep();
     test_lossy();
+    test_paced();
     test_desync();
     test_desync_event();
     test_pulled_cable();

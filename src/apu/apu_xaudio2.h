@@ -114,6 +114,27 @@ static inline void xa2_pacing_marks(int buf_samples, int count, int period,
 /* Times the voice ran dry after audio started ([XA2] underrun x%u). */
 unsigned xa2_underruns(void);
 
+/* A netplay session's output (openspec coop-pacing D7): on, the backend
+ * steers its playback rate so the queue holds near APU_DRC_TARGET
+ * (apu_drc.h), and when the device starves it plays a fading tail of the
+ * last sound and fades the next samples in (apu_guard.h). Off (the default
+ * and outside a session): ratio 1, no tail; stock output. Any thread. */
+void xa2_session(int on);
+
+struct xa2_stats {
+    unsigned underruns;         /* dry spells seen by the queue level */
+    unsigned tails;             /* starvation tails played (session) */
+    unsigned refused;           /* buffers a full queue refused (XAudio2) */
+    unsigned dropped;           /* periods the session's ceiling dropped */
+    uint64_t starved_frames;    /* frames the device asked for and did not get */
+    int queued;                 /* frames queued now */
+    int queued_max;             /* the session's highest queue, frames */
+    double ratio;               /* the playback rate in force */
+};
+void xa2_get_stats(struct xa2_stats *out);
+/* The highest queue level (frames) since the last call; clears it. */
+int xa2_queue_peak(void);
+
 /* Samples the device has consumed since init: XAudio2's SamplesPlayed, or
  * on SDL3 everything queued minus what is still queued. Read against the
  * wall clock this is the host-side starvation measure: while the device

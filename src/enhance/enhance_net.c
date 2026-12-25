@@ -9,6 +9,10 @@
 #include <string.h>
 #include <time.h>
 #include <signal.h>
+#if defined(__APPLE__)
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -21,6 +25,8 @@
 #endif
 
 #include "../apu/apu_gain.h"
+#include "../apu/apu_xaudio2.h"
+#include "../kernel/guest_det_device.h"
 #include "enhance_cfg.h"
 #include "file_browser.h"
 #include "mod.h"
@@ -76,6 +82,9 @@ static struct {
     int role;                   /* NET_HOST, NET_JOIN */
     char peer[256];
     unsigned port, delay, timeout_s;
+    int delay_auto;             /* net.delay_auto: each peer sizes its own delay */
+    int trace_pace;             /* RECOMP_TRACE=net_pace: a line per poll */
+    int pace_legacy;            /* RECOMP_DEBUG=net_pace_legacy: the old pacing, for A/B */
     char dir[FB_PATH_MAX];      /* the scratch root */
     net_session *s;
     int state;                  /* ENET_*: the guest, the receive thread and the menu share it;
@@ -617,6 +626,73 @@ static void guest_wait_hold(void)
     __atomic_store_n(&g.held, 0, __ATOMIC_RELEASE);
 }
 
+/* "[NETPACE] polls N: <the session's timing>; audio ...": every minute
+ * and at the end, on each peer (openspec coop-pacing D1). */
+static void pace_summary(const char *what, uint32_t poll)
+{
+    char line[640];
+    struct xa2_stats a;
+
+    if (!g.s)
+        return;
+    net_session_pace_summary(g.s, line, sizeof line);
+    xa2_get_stats(&a);
+    fprintf(stderr, "[NETPACE] %s %u: %s; audio underruns %u, starved %llu ms, tails %u,"
+            " refused %u, dropped %u, queue max %d ms, ratio %.4f\n", what, poll, line,
+            a.underruns, (unsigned long long)(a.starved_frames / 48), a.tails, a.refused,
+            a.dropped, a.queued_max / 48, a.ratio);
+}
+
+/* macOS: AWDL (AirDrop, Handoff) takes the Wi-Fi radio off channel for
+ * 80-90 ms every second or two, longer than the input delay's slack, so a
+ * Mac on Wi-Fi with awdl0 up waits on its partner in a steady rhythm
+ * (openspec coop-pacing D6). One line says so; nothing is changed. */
+static void awdl_note(void)
+{
+#if defined(__APPLE__)
+    struct ifaddrs *all, *i;
+    int up = 0;
+    if (getifaddrs(&all) != 0)
+        return;
+    for (i = all; i; i = i->ifa_next)
+        if (i->ifa_name && !strcmp(i->ifa_name, "awdl0") && (i->ifa_flags & IFF_UP)
+                && (i->ifa_flags & IFF_RUNNING))
+            up = 1;
+    freeifaddrs(all);
+    if (up)
+        fprintf(stderr, LOGP "AirDrop/Handoff Wi-Fi (awdl0) is on: over Wi-Fi it can pause the"
+                             " link for ~80 ms every second or two; a cable or AirDrop off"
+                             " avoids it\n");
+#endif
+}
+
+/* After each port-0 poll: the time sync's rate to the det pacer, and a
+ * fresh schedule after a wait (coop-pacing D2, D3). Host timing only. */
+static void pace_apply(int rc)
+{
+    struct net_pace_last l;
+
+    if (rc != NET_POLL_OK) {
+        xbox_GuestDetPaceRate(0);
+        return;
+    }
+    if (!g.pace_legacy) {
+        xbox_GuestDetPaceRate(net_session_pace_rate(g.s));
+        if (net_session_last_waited(g.s))
+            xbox_GuestDetPaceRebase();
+    }
+    if (g.trace_pace && net_session_pace_last(g.s, &l)) {
+        struct xa2_stats a;
+        xa2_get_stats(&a);
+        fprintf(stderr, "[NETPACE] g %u t %llu iv %.2f wait %.2f slack %.2f peer %.2f"
+                " rate %d d %d aq %d hw %d\n", l.poll,
+                (unsigned long long)mono_ms(), l.interval_us / 1000.0,
+                l.wait_us / 1000.0, l.slack_us / 1000.0,
+                l.peer_slack_us == INT32_MIN ? -999.0 : l.peer_slack_us / 1000.0, l.rate_ppm,
+                l.delay, a.queued, xa2_queue_peak());
+    }
+}
+
 static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
 {
     if (pad == 0)
@@ -642,6 +718,7 @@ static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
         }
         rc = net_session_poll(g.s, poll, local, out);
         g.polls = poll + 1;
+        pace_apply(rc);
         /* One line a minute at 30 polls/s: the long sessions' trail (the
          * LAN gate reads it) without a line per window. */
         if (rc == NET_POLL_OK && poll && poll % 1800 == 0) {
@@ -650,6 +727,7 @@ static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
             fprintf(stderr, LOGP "poll %u: %u checks in step, round trip %d ms, %u waits"
                     " (%llu ms blocked)\n", poll, st.windows_ok, st.rtt_ms, st.waits,
                     (unsigned long long)st.wait_ms);
+            pace_summary("polls", poll);
             fflush(stderr);
         }
         if (rc == NET_POLL_FROZEN) {
@@ -1077,6 +1155,9 @@ static void on_event(void *user, int ev, const char *text)
         toast(2000, "Netplay: %s", text);
         break;
     case NET_EV_ENDED:
+        pace_summary("end, polls", g.polls);
+        xbox_GuestDetPaceRate(0);
+        xa2_session(0);
         st_set(ENET_ENDED);
         snprintf(g.why, sizeof g.why, "%s", text);
         fprintf(stderr, LOGP "session over: %s; %s\n", text,
@@ -1089,9 +1170,6 @@ static void on_event(void *user, int ev, const char *text)
         fprintf(stderr, LOGP "desync: %s\n", text);
         write_report();
         end_start(1);
-        break;
-    case NET_EV_FADE:
-        apu_output_fade(text[0] == '1');
         break;
     case NET_EV_RESUMED:
         fprintf(stderr, LOGP "%s\n", text);
@@ -1253,6 +1331,8 @@ static void net_boot(void)
     c.role = g.role;
     c.port = (uint16_t)g.port;
     c.delay = (int)g.delay;
+    c.delay_auto = g.delay_auto;
+    c.pace_legacy = g.pace_legacy;
     c.info = info;
     c.saves = zip;
     c.saves_len = (uint32_t)zlen;
@@ -1333,6 +1413,7 @@ static void net_boot(void)
     for (int i = 0; i < s_nexcl; i++)
         if (excl_on(i))
             xbox_GuestStateHashExclude(s_excl_lo[i], s_excl_hi[i]);
+    xa2_session(!g.pace_legacy);
     st_set(ENET_RUNNING);
     usb_gamepad_set_lockstep(&k_lockstep);
     __atomic_store_n(&s_line_set, 1, __ATOMIC_RELEASE);
@@ -1341,6 +1422,7 @@ static void net_boot(void)
     fprintf(stderr, LOGP "playing with %s as %s (port %d), input delay %d, scratch disk %s\n",
             g.peer_text, g.role == NET_HOST ? "host" : "joiner", g.own + 1,
             net_session_delay(g.s), hdd);
+    awdl_note();
     toast(4000, "Netplay: connected to %s. You are player %d.", g.peer_text, g.own + 1);
     fflush(stderr);
     return;
@@ -1393,6 +1475,7 @@ void enhance_net_configure(void)
     enhance_cfg_bind_env("net.peer", RENV_NET_PEER);
     enhance_cfg_bind_env("net.port", RENV_NET_PORT);
     enhance_cfg_bind_env("net.delay", RENV_NET_DELAY);
+    enhance_cfg_bind_env("net.delay_auto", RENV_NET_DELAY_AUTO);
     enhance_cfg_bind_env("net.dir", RENV_NET_DIR);
     enhance_cfg_bind_env("net.timeout", RENV_NET_TIMEOUT);
     enhance_cfg_bind_env("overlay.net_stats", RENV_OVERLAY_NET_STATS);
@@ -1432,6 +1515,13 @@ void enhance_net_configure(void)
     snprintf(g.peer, sizeof g.peer, "%s", addr);
     v = enhance_cfg_int("net.delay", 2);
     g.delay = v >= 1 && v <= NET_DELAY_MAX ? (unsigned)v : 2;
+    g.delay_auto = enhance_cfg_bool("net.delay_auto", 1);
+    g.trace_pace = recomp_env_on(RENV_NET_PACE_TRACE);
+    g.pace_legacy = recomp_env_on(RENV_NET_PACE_LEGACY);
+    if (g.pace_legacy) {
+        g.delay_auto = 0;
+        fprintf(stderr, LOGP "net_pace_legacy: the pacing before coop-pacing (A/B)\n");
+    }
     v = enhance_cfg_int("net.timeout", role == NET_HOST ? 300 : 60);
     g.timeout_s = v >= 0 && v <= 86400 ? (unsigned)v : 60;
     snprintf(g.dir, sizeof g.dir, "%s", enhance_cfg_string("net.dir", ""));

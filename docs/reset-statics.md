@@ -462,6 +462,8 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_guest_det.c | - | s_pace_due | file_static | keep | - | det_pace host schedule; a stale one restarts itself (slip bound) |
 | src/kernel/kernel_guest_det.c | - | s_pace_held_ns | file_static | keep | - | det_pace stats total |
 | src/kernel/kernel_guest_det.c | - | s_pace_slip_ns | file_static | keep | - | det_pace slip, from the det_pace key at mode decision |
+| src/kernel/kernel_guest_det.c | - | s_pace_rate_ppm | file_static | keep | - | det_pace netplay rate, set per pad poll by the session (host timing only) |
+| src/kernel/kernel_guest_det.c | - | s_pace_rebase | file_static | keep | - | det_pace netplay rebase request, consumed at the next step |
 
 ### src/kernel/kernel_hal.c
 
@@ -608,6 +610,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_path.c | xbox_path_adopt_legacy_saves | names | local_static | constant | - | fixed legacy save names |
 | src/kernel/kernel_path.c | - | s_init_game_dir | file_static | keep | - | the game dir xbox_path_init was given, for xbox_path_reinit (netplay scratch disk) |
 | src/kernel/kernel_path.c | - | s_init_game_set | file_static | keep | - | the ready hook ran once (netplay handshake) |
+| src/kernel/kernel_path.c | - | s_first_hdd_root | file_static | keep | - | the player's own hdd root from the first path init, so the shader cache stays there across a netplay scratch disk |
 | src/kernel/kernel_path.c | - | s_in_ready_hook | file_static | keep | - | recursion guard for the path-ready hook |
 | src/kernel/kernel_path.c | - | g_xbox_path_ready_hook | global | keep | - | netplay handshake hook, set at enhance init and cleared when it runs |
 
@@ -3074,8 +3077,6 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/apu/apu_gain.c | - | g_master_volume | file_static | keep | - | menu setting (audio.volume), the master volume |
-| src/apu/apu_gain.c | - | g_fade | file_static | keep | - | netplay output fade request, host-side audio only |
-| src/apu/apu_gain.c | - | g_fade_pos | file_static | keep | - | netplay output fade ramp position, host-side audio only |
 
 ### src/apu/apu_lockstat.c
 
@@ -3139,6 +3140,17 @@ change.
 | src/apu/apu_sdl.c | - | g_underrun_logged_ms | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_sdl.c | - | g_virtual | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_sdl.c | - | g_vclock | file_static | keep | - | host audio device and stream stay |
+| src/apu/apu_sdl.c | - | g_session | file_static | keep | - | netplay audio session flag (rate control and tail), host-side audio only |
+| src/apu/apu_sdl.c | - | g_session_seen | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
+| src/apu/apu_sdl.c | - | g_drc | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
+| src/apu/apu_sdl.c | - | g_ratio | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
+| src/apu/apu_sdl.c | - | g_dropped | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_sdl.c | - | g_q_max | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_sdl.c | - | g_q_peak | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_sdl.c | - | g_guard | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
+| src/apu/apu_sdl.c | - | g_tail | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
+| src/apu/apu_sdl.c | - | g_tails | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_sdl.c | - | g_starved | file_static | keep | - | netplay audio counters, host-side audio only |
 
 ### src/apu/apu_shim.h
 
@@ -3206,6 +3218,10 @@ change.
 |---|---|---|---|---|---|---|
 | src/apu/apu_xaudio2.c | - | g_xa2_buf_samples | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_xaudio2.c | - | g_xa2_num_bufs | file_static | keep | - | host audio device and stream stay |
+| src/apu/apu_xaudio2.c | - | g_xa2_stock_bufs | file_static | keep | - | host audio device and stream stay |
+| src/apu/apu_xaudio2.c | - | g_xa2_ring_slots | file_static | keep | - | host audio device and stream stay |
+| src/apu/apu_xaudio2.c | - | g_xa2_shrink | file_static | keep | - | host audio device and stream stay |
+| src/apu/apu_xaudio2.c | - | g_xa2_ramp_in | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_xaudio2.c | - | g_xa2 | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_xaudio2.c | - | g_xa2_master | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_xaudio2.c | - | g_xa2_source | file_static | keep | - | host audio device and stream stay |
@@ -3217,6 +3233,22 @@ change.
 | src/apu/apu_xaudio2.c | - | g_xa2_underrun_logged | file_static | keep | - | host audio device and stream stay |
 | src/apu/apu_xaudio2.c | - | g_xa2_initialized | once | keep | - | no rerun: host audio device stays |
 | src/apu/apu_xaudio2.c | - | g_xa2_frames_written | file_static | keep | - | host audio device and stream stay |
+| src/apu/apu_xaudio2.c | - | g_xa2_drc | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_session | file_static | keep | - | netplay audio session flag (rate control and tail), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_session_seen | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_cs | file_static | keep | - | host lock between the submit thread and the voice callback, never held at a stop point |
+| src/apu/apu_xaudio2.c | - | g_xa2_cs_up | file_static | keep | - | host lock between the submit thread and the voice callback, never held at a stop point |
+| src/apu/apu_xaudio2.c | - | g_xa2_ratio | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_guard | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_tail | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_tails | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_refused | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_dropped | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_q_max | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_q_peak | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_starved | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_cb_vtbl | file_static | constant | - | fixed voice-callback vtable |
+| src/apu/apu_xaudio2.c | - | g_xa2_cb | file_static | keep | - | voice callback object of the host source voice |
 
 ### src/audio/dsound_device.c
 
@@ -3926,6 +3958,7 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/net/net_session.c | now_ms | f | local_static | constant | - | host clock frequency, read once |
+| src/net/net_session.c | now_us | f | local_static | constant | - | host clock frequency, read once |
 | src/net/net_session.c | - | s_random_fail | file_static | keep | - | test seam: the OS random source fails |
 
 ### src/net/net_sock.c

@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define NET_MAGIC         0x4E524258u   /* "XBRN" as the first four bytes */
-#define NET_PROTO_VERSION 1u
+#define NET_PROTO_VERSION 2u   /* 2: INPUT's pace fields, 16 states (coop-pacing) */
 
 /* The largest datagram either side sends: under the 1280 bytes of IPv6's
  * minimum MTU less its headers, so nothing is fragmented on any path the
@@ -34,9 +34,10 @@ extern "C" {
 /* One pad state on the wire: the 20-byte report's bytes 2..19 (buttons,
  * the eight analog buttons, the four stick axes) and a connected byte. */
 #define NET_PAD_BYTES     19
-/* States per INPUT packet: the newest and the 7 before it, so a lost
- * packet is covered by the next one and nothing is ever resent. */
-#define NET_HISTORY       8
+/* States per INPUT packet: every one the partner has not acked, up to 16,
+ * so one packet after a burst of loss (Wi-Fi retries, an 80-90 ms AWDL
+ * off-channel period: three polls) fills every gap (coop-pacing D5). */
+#define NET_HISTORY       16
 
 enum net_type {
     NET_T_HELLO = 1,    /* joiner -> host, repeated until HELLO_ACK */
@@ -79,7 +80,15 @@ struct net_input {
     uint32_t ack;           /* the partner's polls held, contiguous from 0 */
     uint32_t window;        /* the newest finished hash window + 1; 0 none */
     uint64_t hash;          /* its hash */
+    /* Pacing (coop-pacing D3, D4): the sender's slack (the trimmed mean of
+     * how early this side's inputs reached it, us; minus a wait), its
+     * spread (p50 - p5, 0.1 ms units) and the delay of its own inputs. */
+    int32_t  slack_us;
+    uint16_t spread_100us;
+    uint8_t  delay;
+    uint8_t  pace_flags;    /* NET_PACE_F_* */
 };
+#define NET_PACE_F_SLACK  0x01  /* slack_us holds a measurement */
 
 struct net_blob {
     uint8_t  id;            /* NET_BLOB_* */

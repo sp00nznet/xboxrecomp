@@ -2,6 +2,7 @@
  * net_stats.c - see net_stats.h.
  */
 #include "net_stats.h"
+#include "net_pace.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -82,6 +83,10 @@ int net_stats_line(const struct net_status *cur, const struct net_status *old, u
      * frame: under it, every poll waits for the partner's late input. */
     need = cur->rtt_ms >= 0 ? net_delay_for_rtt(cur->rtt_ms, 0, frame_ms > 0 ? frame_ms : 33)
                             : 0;
+    /* An adaptive delay (coop-pacing D4) raises itself: short of its cap,
+     * a round trip it does not cover yet is not the player's to fix. */
+    if (cur->delay_auto && cur->delay < NET_PACE_DELAY_CAP)
+        need = 0;
     if (pct >= 5 || longw >= 1 || need > cur->delay || cur->rtt_ms >= 120)
         level = NET_Q_FAIR;
     if (pct >= 20 || longw >= 2 || cur->rtt_ms >= 250 || cur->quiet_ms >= QUIET_POOR_MS)

@@ -1041,7 +1041,6 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
          * stub's period and the mixer's alike. The dump gets it too, so a
          * capture is what the player hears. Unity returns at once. */
         apu_master_gain_apply(&period[0][0], MIXER_FRAME_SAMPLES * 2);
-        apu_output_fade_apply(&period[0][0], MIXER_FRAME_SAMPLES * 2);
     }
 
     /* A period dropped while pacing is stalled never reaches the device,

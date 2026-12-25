@@ -916,15 +916,39 @@ static int device_round(int id)
  * wall clock, decide the frame. */
 #define DET_PACE_PERIOD_NS 16666667ull
 #define DET_PACE_SLIP_NS (6ull * DET_PACE_PERIOD_NS)
-/* det_pace=net, a netplay session (openspec coop-p1-lockstep D7): behind
- * by up to a second (a load, a shader compile), the host runs unpaced until
- * it is back on schedule instead of starting a new one, so its partner,
- * blocked at its pad poll meanwhile, is not left a frame behind for good. */
+/* det_pace=net, a netplay session (openspec coop-pacing D2): a host that
+ * falls behind on its own (frame-time noise, a heavy scene on a slow
+ * machine) catches up for up to a second, as a lone game would, so it
+ * keeps the console's speed and its sound fed; later than that (a load)
+ * the schedule starts from now. A pad poll that waited for the partner
+ * restarts it too (xbox_GuestDetPaceRebase): catching up a wait against
+ * the wall clock left the waiting peer behind for good, running unpaced
+ * to every poll and blocking there, its frames timed by the partner's
+ * packets. Lining the two peers up is the time sync's job
+ * (xbox_GuestDetPaceRate), not the clock's. A 4-period limit, tried
+ * first, cost a Steam Deck that needs its catch-up 6% of the game's speed
+ * and starved its sound. */
 #define DET_PACE_NET_SLIP_NS (60ull * DET_PACE_PERIOD_NS)
 static int s_pace = -1;
 static uint64_t s_pace_slip_ns = DET_PACE_SLIP_NS;
 static uint64_t s_pace_due;
 static uint64_t s_pace_held_ns;
+static int32_t s_pace_rate_ppm;     /* __atomic: the netplay time sync's */
+static int s_pace_rebase;           /* __atomic */
+
+void xbox_GuestDetPaceRate(int32_t ppm)
+{
+    if (ppm > 500000)
+        ppm = 500000;
+    if (ppm < -100000)
+        ppm = -100000;
+    __atomic_store_n(&s_pace_rate_ppm, ppm, __ATOMIC_RELAXED);
+}
+
+void xbox_GuestDetPaceRebase(void)
+{
+    __atomic_store_n(&s_pace_rebase, 1, __ATOMIC_RELEASE);
+}
 
 static void pace_step(void)
 {
@@ -939,13 +963,26 @@ static void pace_step(void)
     if (!s_pace)
         return;
     now = xbox_HostNowNs();
+    /* A rebase (a pad poll that waited) drops only the debt: a step still
+     * due later keeps its time. Restarting at now dropped the rest of the
+     * period too, so a peer that waited at every poll lost a period per
+     * poll and its time sync's slowdown never held (the fifth PC-Deck
+     * run: the PC at +25% still waited at a third of its polls). */
+    if (__atomic_exchange_n(&s_pace_rebase, 0, __ATOMIC_ACQ_REL) && s_pace_due && now > s_pace_due)
+        s_pace_due = now;
     if (!s_pace_due || now > s_pace_due + s_pace_slip_ns)
         s_pace_due = now;
     else if (now < s_pace_due) {
         xbox_HostSleepNs(s_pace_due - now);
         s_pace_held_ns += s_pace_due - now;
     }
-    s_pace_due += DET_PACE_PERIOD_NS;
+    {
+        /* The rate only stretches the host's sleep: guest state is the
+         * same at any rate (every guest thread is parked at a step). */
+        int64_t ppm = __atomic_load_n(&s_pace_rate_ppm, __ATOMIC_RELAXED);
+        s_pace_due += (uint64_t)((int64_t)DET_PACE_PERIOD_NS
+                                 + (int64_t)DET_PACE_PERIOD_NS * ppm / 1000000);
+    }
 }
 
 /* Every runnable thread is waiting: the GPU first, which may end a wait on

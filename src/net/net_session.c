@@ -19,6 +19,7 @@
 #endif
 
 #include "net_session.h"
+#include "net_pace.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -46,6 +47,17 @@ static uint64_t now_ms(void)
         QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
     return (uint64_t)(c.QuadPart / (f.QuadPart / 1000));
+}
+static uint64_t now_us(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart)
+        QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    /* Whole seconds and the rest apart: QuadPart * 1e6 can overflow. */
+    return (uint64_t)(c.QuadPart / f.QuadPart) * 1000000u
+         + (uint64_t)(c.QuadPart % f.QuadPart) * 1000000u / (uint64_t)f.QuadPart;
 }
 typedef HANDLE net_thread;
 static DWORD WINAPI thread_trampoline(LPVOID p);
@@ -91,6 +103,12 @@ static uint64_t now_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
 typedef pthread_t net_thread;
 #endif
 
@@ -100,6 +118,10 @@ typedef pthread_t net_thread;
 #define WINDOW_SEND     64      /* blob chunks in flight */
 #define RESEND_MS       150     /* a blob chunk or a handshake packet again */
 #define KEEPALIVE_MS    50      /* the latest INPUT again while nothing else went */
+#define WAIT_RESEND_MS  10      /* ...and every 10 ms while a poll waits (coop-pacing D5) */
+#define LONG_WAIT_US    250000  /* a wait this long restarts the slack windows */
+#define SYNC_HOLD_MS    2000    /* ...and the rate stays 0 this long after it */
+#define PEER_PACE_MS    1000    /* the partner's slack goes stale after this */
 #define INPUT_LOG_MAX   (2u << 20)   /* polls kept for the report: 9 hours at 60 Hz */
 
 struct blob_tx {
@@ -200,6 +222,26 @@ struct net_session {
     uint64_t ds_at;
     int ds_reported;
 
+    /* pacing (coop-pacing D1-D5) */
+    struct net_pace pace;
+    uint64_t arr_us[RING];      /* when the partner's state for a poll came in */
+    uint64_t tx_ms[RING];       /* when our state for a poll first went out */
+    uint64_t t_poll_us;         /* the last poll's entry */
+    int64_t poll_ema_us;        /* the poll interval, smoothed (EMA over 32) */
+    struct net_pace_delay dh;   /* dh.d: the live delay of our own inputs */
+    int delay_auto, delay_lo, delay_hi;
+    int peer_slack_ok, peer_delay;
+    int32_t peer_slack_us, peer_spread_us;
+    uint64_t t_peer_pace;       /* ms: the partner's last pace fields */
+    int slack_ok;
+    int32_t slack_us, spread_us;
+    volatile int rate_ppm;
+    struct net_pace_sync sync;
+    int last_waited;
+    uint64_t sync_hold_until;   /* ms */
+    int rtts[16], rtt_n;        /* the last round trips, for the p95 */
+    struct net_pace_last last;
+
     /* the input log */
     uint8_t *log;
     uint32_t log_n, log_cap;
@@ -257,6 +299,14 @@ static void send_small(net_session *s, int type, uint64_t a, uint32_t b)
 
 static uint64_t random64(void);
 
+/* The host's delay as HELLO_ACK and START carry it: D in the low byte, the
+ * adaptive switch above it (coop-pacing D4), so one setting governs both. */
+#define DELAY_AUTO_BIT 0x100u
+static uint32_t delay_word(const net_session *s)
+{
+    return (uint32_t)s->delay | (s->delay_auto ? DELAY_AUTO_BIT : 0);
+}
+
 /* To a candidate, before any peer is pinned, under its own sid. */
 static void send_small_to(net_session *s, const struct net_addr *to, uint64_t sid, int type,
                           uint64_t a, uint32_t b)
@@ -295,6 +345,7 @@ static void go_running_locked(net_session *s)
     s->local_newest = (uint32_t)s->delay;
     s->remote_have = (uint32_t)s->delay;
     s->peer_ack = (uint32_t)s->delay;
+    s->dh.d = s->delay_lo = s->delay_hi = s->delay;
     s->state = NET_S_RUNNING;
     s->hs_step = HS_DONE;
     s->last_rx = now_ms();
@@ -588,6 +639,13 @@ static void send_input_locked(net_session *s)
     in.ack = s->remote_have;
     in.window = s->mine_newest;
     in.hash = s->mine_newest ? s->mine[(s->mine_newest - 1) % NET_WINDOWS_KEPT].hash : 0;
+    in.slack_us = s->slack_ok ? s->slack_us : 0;
+    in.pace_flags = s->slack_ok ? NET_PACE_F_SLACK : 0;
+    in.spread_100us = (uint16_t)(s->spread_us / 100 > 65535 ? 65535 : s->spread_us / 100);
+    in.delay = (uint8_t)s->dh.d;
+    for (uint32_t i = 0; i < n; i++)
+        if (!s->tx_ms[(first + i) % RING])
+            s->tx_ms[(first + i) % RING] = now_ms();
     h = hdr(s, NET_T_INPUT, (s->paused ? NET_F_PAUSED : 0));
     s->last_input_len = net_enc_input(s->last_input_pkt, sizeof s->last_input_pkt, &h, &in);
     send_raw(s, s->last_input_pkt, s->last_input_len);
@@ -597,6 +655,9 @@ static void send_input_locked(net_session *s)
 static void on_input_locked(net_session *s, const struct net_hdr *h, const struct net_input *in)
 {
     uint32_t i;
+    /* A reordered, older packet: its states still count, its pace fields
+     * are older than the ones held. */
+    int stale = in->ack < s->peer_ack;
 
     s->peer_paused = (h->flags & NET_F_PAUSED) != 0;
     if (in->ack > s->peer_ack && in->ack <= s->local_newest)
@@ -608,8 +669,25 @@ static void on_input_locked(net_session *s, const struct net_hdr *h, const struc
         /* Contiguous only: a gap waits for the resend that fills it. */
         if (p == s->remote_have) {
             memcpy(s->remote[p % RING], in->states[i], NET_PAD_BYTES);
+            s->arr_us[p % RING] = now_us();
             s->remote_have++;
         }
+    }
+    if (!stale) {
+        s->peer_slack_ok = (in->pace_flags & NET_PACE_F_SLACK) != 0;
+        s->peer_slack_us = in->slack_us;
+        s->peer_spread_us = (int32_t)in->spread_100us * 100;
+        s->peer_delay = in->delay;
+        s->t_peer_pace = now_ms();
+    }
+    /* The partner still lacks a state of ours that went out longer than a
+     * round trip ago: it was lost, send again now rather than at the next
+     * poll or keepalive (AoE's "a late ack is a resend"; coop-pacing D5). */
+    if (s->state == NET_S_RUNNING && s->peer_ack < s->local_newest && !s->c.pace_legacy) {
+        uint64_t now = now_ms(), sent = s->tx_ms[s->peer_ack % RING];
+        int rtt = s->rtt_ms < 0 ? 50 : s->rtt_ms;
+        if (sent && now - sent > (uint64_t)rtt + 5 && now - s->last_tx_input >= 5)
+            send_input_locked(s);
     }
     if (in->window) {
         struct window *t = &s->theirs[(in->window - 1) % NET_WINDOWS_KEPT];
@@ -734,7 +812,7 @@ static void handle_locked(net_session *s, const struct net_addr *from, const uin
             s->cand[k].t = now_ms();
             s->cand[k].on = 1;
             send_small_to(s, from, s->cand[k].sid, NET_T_HELLO_ACK, s->cand[k].sid,
-                          (uint32_t)s->delay);
+                          delay_word(s));
             return;
         }
         {
@@ -767,16 +845,19 @@ static void handle_locked(net_session *s, const struct net_addr *from, const uin
     switch (h.type) {
     case NET_T_HELLO:
         if (s->c.role == NET_HOST && net_dec_small(p, len, &sm) == 0 && sm.a == s->nonce)
-            send_small(s, NET_T_HELLO_ACK, s->sid, (uint32_t)s->delay);
+            send_small(s, NET_T_HELLO_ACK, s->sid, delay_word(s));
         break;
     case NET_T_HELLO_ACK:
         if (s->c.role == NET_JOIN && s->hs_step == HS_HELLO && net_dec_small(p, len, &sm) == 0) {
-            if (sm.b < 1 || sm.b > NET_DELAY_MAX) {
+            if ((sm.b & 0xFF) < 1 || (sm.b & 0xFF) > NET_DELAY_MAX) {
                 fail_locked(s, "the host sent a bad input delay");
                 break;
             }
             s->sid = sm.a;
-            s->delay = (int)sm.b;
+            s->delay = (int)(sm.b & 0xFF);
+            /* net_pace_legacy keeps a fixed delay on this side too, whatever
+             * the host runs: the A/B's legacy leg is legacy on both. */
+            s->delay_auto = (sm.b & DELAY_AUTO_BIT) != 0 && !s->c.pace_legacy;
             s->hs_step = HS_INFO;
             start_info_tx_locked(s);
         }
@@ -789,6 +870,7 @@ static void handle_locked(net_session *s, const struct net_addr *from, const uin
         if (net_dec_small(p, len, &sm) == 0 && sm.a <= now_ms()) {
             int r = (int)(now_ms() - sm.a);
             s->rtt_ms = s->rtt_ms < 0 ? r : (s->rtt_ms * 3 + r) / 4;
+            s->rtts[s->rtt_n++ % 16] = r;
         }
         break;
     case NET_T_BLOB: {
@@ -885,7 +967,7 @@ static void tick_locked(net_session *s, uint64_t now, int *ended, int *report)
             if (s->me_ready)
                 send_small(s, NET_T_READY, 0, 0);
             if (s->c.role == NET_HOST && s->hs_step == HS_START)
-                send_small(s, NET_T_START, s->sid, (uint32_t)s->delay);
+                send_small(s, NET_T_START, s->sid, delay_word(s));
         }
         if (s->c.role == NET_HOST && s->hs_step == HS_HELLO && s->have_peer) {
             s->hs_step = HS_INFO;
@@ -1056,8 +1138,6 @@ net_session *net_session_open(const struct net_config *c, char *why, size_t n)
     s->c = *c;
     if (!s->c.wait_note_ms)
         s->c.wait_note_ms = 250;
-    if (!s->c.fade_ms)
-        s->c.fade_ms = 100;
     if (!s->c.lost_note_ms)
         s->c.lost_note_ms = 5000;
     if (!s->c.lost_end_ms)
@@ -1090,6 +1170,7 @@ net_session *net_session_open(const struct net_config *c, char *why, size_t n)
             return NULL;
         }
         s->delay = c->delay;
+        s->delay_auto = c->delay_auto != 0;
         s->sid = 0;             /* the pinned candidate's, at the pin */
     } else {
         s->peer = c->peer;
@@ -1198,7 +1279,8 @@ void net_session_close(net_session *s, const char *why)
 }
 
 int net_session_role(const net_session *s) { return s->c.role; }
-int net_session_delay(const net_session *s) { return s->delay; }
+int net_session_delay(const net_session *s) { return s->dh.d ? s->dh.d : s->delay; }
+int net_session_delay_floor(const net_session *s) { return s->delay; }
 uint64_t net_session_id(const net_session *s) { return s->sid; }
 
 const char *net_session_peer_info(const net_session *s)
@@ -1258,11 +1340,117 @@ static void log_pair(net_session *s, uint32_t g, uint8_t pair[2][NET_PAD_BYTES])
     s->log_n++;
 }
 
+/* p95 of the kept round trips, in us; -1 none. */
+static int32_t rtt95_us_locked(const net_session *s)
+{
+    int v[16], n = s->rtt_n < 16 ? s->rtt_n : 16;
+    if (!n)
+        return s->rtt_ms < 0 ? -1 : s->rtt_ms * 1000;
+    memcpy(v, s->rtts, sizeof(int) * (size_t)n);
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) {
+            int t = v[j];
+            v[j] = v[j - 1];
+            v[j - 1] = t;
+        }
+    return v[(n * 95) / 100 < n ? (n * 95) / 100 : n - 1] * 1000;
+}
+
+/* File this poll's local state under poll g + D (the live delay), after a
+ * delay step: a step up repeats the state into the extra slot, a step down
+ * files nothing (the slot it would take holds the same state). */
+static void queue_local_locked(net_session *s, uint32_t g, const uint8_t *local)
+{
+    uint32_t want;
+
+    if (s->delay_auto) {
+        int unchanged = memcmp(s->local[(s->local_newest - 1) % RING], local, NET_PAD_BYTES) == 0;
+        int32_t spread = s->spread_us > s->peer_spread_us ? s->spread_us : s->peer_spread_us;
+        int32_t rtt = rtt95_us_locked(s);
+        int64_t poll = s->poll_ema_us ? s->poll_ema_us : 33333;
+        int target = net_pace_delay_target(spread, rtt < 0 ? 0 : rtt, (int32_t)poll, s->delay,
+                                           NET_PACE_DELAY_CAP);
+        net_pace_delay_step(&s->dh, target, unchanged);
+        if (s->dh.d < s->delay_lo)
+            s->delay_lo = s->dh.d;
+        if (s->dh.d > s->delay_hi)
+            s->delay_hi = s->dh.d;
+    }
+    want = g + (uint32_t)s->dh.d;
+    if (s->local_newest > want)
+        return;
+    while (s->local_newest <= want) {
+        uint32_t k = s->local_newest % RING;
+        memcpy(s->local[k], local, NET_PAD_BYTES);
+        s->tx_ms[k] = 0;
+        s->local_newest++;
+    }
+    send_input_locked(s);
+}
+
+/* After a poll that returned the pair: its timing sample, the slack the
+ * partner gets, and the pacer's rate (coop-pacing D1, D3). */
+static void pace_after_locked(net_session *s, uint32_t g, uint64_t t_need, uint64_t wait_us)
+{
+    int32_t interval = s->t_poll_us ? (int32_t)(t_need - s->t_poll_us) : -1;
+    int64_t slack;
+    uint64_t now = now_ms();
+    int ok = 0;
+
+    s->t_poll_us = t_need;
+    /* The first D polls' states were never sent: no arrival to time. */
+    if (g < (uint32_t)s->delay || !s->arr_us[g % RING])
+        return;
+    slack = (int64_t)t_need - (int64_t)s->arr_us[g % RING];
+    if (slack > 10000000)
+        slack = 10000000;
+    if (slack < -10000000)
+        slack = -10000000;
+    if (s->paused || s->peer_paused) {
+        net_pace_restart(&s->pace);
+        s->sync_hold_until = now + SYNC_HOLD_MS;
+    } else {
+        net_pace_add(&s->pace, interval, (int32_t)wait_us, (int32_t)slack);
+    }
+    if (interval > 0) {
+        int32_t iv = interval > 200000 ? 200000 : interval;
+        s->poll_ema_us = s->poll_ema_us ? s->poll_ema_us + (iv - s->poll_ema_us) / 32 : iv;
+    }
+    if (wait_us >= LONG_WAIT_US) {
+        net_pace_restart(&s->pace);
+        s->sync_hold_until = now + SYNC_HOLD_MS;
+    }
+    s->slack_us = net_pace_slack(&s->pace, NET_PACE_SYNC_N, &ok);
+    s->slack_ok = ok;
+    s->spread_us = net_pace_spread(&s->pace, NET_PACE_SPREAD_N);
+    /* Without both slacks fresh, or in the hold after a long wait, only the
+     * speed difference learned so far applies. */
+    if (ok && s->peer_slack_ok && now - s->t_peer_pace < PEER_PACE_MS) {
+        /* Each slack holds its sender's delay (an input sent D polls ahead
+         * comes D polls early): take it out, or a peer whose partner
+         * raised its own delay would read itself as behind. */
+        int64_t poll = s->poll_ema_us ? s->poll_ema_us : 33333;
+        int64_t me = (int64_t)s->slack_us - (int64_t)s->peer_delay * poll;
+        int64_t them = (int64_t)s->peer_slack_us - (int64_t)s->dh.d * poll;
+        s->rate_ppm = net_pace_sync_step(&s->sync, (int32_t)me, (int32_t)them,
+                                         now < s->sync_hold_until);
+    }
+    else
+        s->rate_ppm = net_pace_sync_step(&s->sync, 0, 0, 1);
+    s->last.poll = g;
+    s->last.interval_us = interval;
+    s->last.wait_us = (int32_t)wait_us;
+    s->last.slack_us = (int32_t)slack;
+    s->last.peer_slack_us = s->peer_slack_ok ? s->peer_slack_us : INT32_MIN;
+    s->last.rate_ppm = s->rate_ppm;
+    s->last.delay = s->dh.d;
+}
+
 int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
                      uint8_t out[2][NET_PAD_BYTES])
 {
-    int role = s->c.role, rc = NET_POLL_OK, ev_wait = 0, ev_fade = 0, ev_lost = 0, faded = 0;
-    uint64_t t0 = 0, waited = 0, next_note = 0, next_lost = 0;
+    int role = s->c.role, rc = NET_POLL_OK, ev_wait = 0, ev_lost = 0;
+    uint64_t t0 = 0, waited = 0, next_note = 0, next_lost = 0, t_need = 0;
     char why[NET_REASON_MAX + 1];
 
     if (s->cur_poll == g + 1) {         /* port 1 of the same poll, or a repeat */
@@ -1277,11 +1465,9 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
         hash_slice(s, g);
 
     mx_lock(&s->mx);
-    if (s->state == NET_S_RUNNING && g + (uint32_t)s->delay == s->local_newest) {
-        memcpy(s->local[s->local_newest % RING], local, NET_PAD_BYTES);
-        s->local_newest++;
-        send_input_locked(s);
-    }
+    t_need = now_us();
+    if (s->state == NET_S_RUNNING)
+        queue_local_locked(s, g, local);
     for (;;) {
         uint64_t now;
         if (s->state == NET_S_FROZEN) {
@@ -1302,10 +1488,11 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
             next_lost = s->last_rx + s->c.lost_note_ms;
         }
         waited = now - t0;
-        if (!faded && waited >= s->c.fade_ms) {
-            faded = 1;
-            ev_fade = 1;
-        }
+        /* Waiting: our ack tells the partner what it still owes; say it
+         * often, so a lost packet costs a round trip, not a keepalive. */
+        if (!s->paused && !s->c.pace_legacy && s->last_input_len
+                && now - s->last_tx_input >= WAIT_RESEND_MS)
+            send_input_locked(s);
         if (now >= next_note) {
             next_note = now + 2000;
             ev_wait = 1;
@@ -1314,24 +1501,23 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
             next_lost = now + 2000;
             ev_lost = 1;
         }
-        if (ev_wait || ev_fade || ev_lost) {
+        if (ev_wait || ev_lost) {
             int pp = s->peer_paused, lp = s->paused;
             uint64_t quiet = now - s->last_rx;
             mx_unlock(&s->mx);
-            if (ev_fade)
-                emit(s, NET_EV_FADE, "1");
             if (ev_lost)
                 emit(s, NET_EV_LOST, "connection lost, waiting (%llu s)",
                      (unsigned long long)(quiet / 1000));
             else if (ev_wait)
                 emit(s, NET_EV_WAITING, "%s", lp ? "paused" : pp ? "partner paused"
                                                             : "waiting for the partner");
-            ev_wait = ev_fade = ev_lost = 0;
+            ev_wait = ev_lost = 0;
             mx_lock(&s->mx);
             continue;
         }
-        cv_wait(&s->cv, &s->mx, 20);
+        cv_wait(&s->cv, &s->mx, WAIT_RESEND_MS);
     }
+    s->last_waited = t0 != 0;
     if (t0) {
         s->t_wait0 = 0;
         s->wait_ms += waited;
@@ -1341,11 +1527,14 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
     if (rc == NET_POLL_OK) {
         memcpy(out[role], s->local[g % RING], NET_PAD_BYTES);
         memcpy(out[1 - role], s->remote[g % RING], NET_PAD_BYTES);
+        pace_after_locked(s, g, t_need, t0 ? now_us() - t_need : 0);
     } else if (rc == NET_POLL_ALONE) {
         memcpy(out[role], local, NET_PAD_BYTES);
         memset(out[1 - role], 0, NET_PAD_BYTES);
+        s->rate_ppm = 0;
     } else {
         memcpy(out, s->cur, sizeof s->cur);
+        s->rate_ppm = 0;
     }
     snprintf(why, sizeof why, "%s", s->why);
     mx_unlock(&s->mx);
@@ -1355,11 +1544,46 @@ int net_session_poll(net_session *s, uint32_t g, const uint8_t *local,
         if (rc == NET_POLL_OK)
             log_pair(s, g, out);
     }
-    if (faded)
-        emit(s, NET_EV_FADE, "0");
     if (t0 && waited >= s->c.wait_note_ms && rc == NET_POLL_OK)
         emit(s, NET_EV_RESUMED, "in step again after %llu ms", (unsigned long long)waited);
     return rc;
+}
+
+int net_session_pace_rate(const net_session *s)
+{
+    return s->rate_ppm;
+}
+
+int net_session_last_waited(const net_session *s)
+{
+    return s->last_waited;
+}
+
+int net_session_pace_summary(net_session *s, char *out, size_t n)
+{
+    int k;
+    mx_lock(&s->mx);
+    k = net_pace_summary(&s->pace, out, n);
+    if (k >= 0 && (size_t)k < n)
+        k += snprintf(out + k, n - (size_t)k,
+                      "; slack %.1f ms (spread %.1f), partner %s%.1f; delay %d (%d-%d)%s;"
+                      " rate %+.1f%%",
+                      s->slack_ok ? s->slack_us / 1000.0 : 0.0, s->spread_us / 1000.0,
+                      s->peer_slack_ok ? "" : "~", s->peer_slack_us / 1000.0, s->dh.d,
+                      s->delay_lo, s->delay_hi, s->delay_auto ? " auto" : "",
+                      s->rate_ppm / 10000.0);
+    mx_unlock(&s->mx);
+    return k;
+}
+
+int net_session_pace_last(net_session *s, struct net_pace_last *out)
+{
+    int ok;
+    mx_lock(&s->mx);
+    *out = s->last;
+    ok = s->t_poll_us != 0;
+    mx_unlock(&s->mx);
+    return ok;
 }
 
 void net_session_desync(net_session *s, const char *reason)
@@ -1388,7 +1612,13 @@ void net_session_status(net_session *s, struct net_status *out)
     memset(out, 0, sizeof *out);
     out->state = s->state;
     out->role = s->c.role;
-    out->delay = s->delay;
+    out->delay = s->dh.d ? s->dh.d : s->delay;
+    out->delay_floor = s->delay;
+    out->delay_auto = s->delay_auto;
+    out->peer_delay = s->peer_delay;
+    out->slack_us = s->slack_ok ? s->slack_us : INT32_MIN;
+    out->peer_slack_us = s->peer_slack_ok ? s->peer_slack_us : INT32_MIN;
+    out->rate_ppm = s->rate_ppm;
     out->poll = s->cur_poll ? s->cur_poll - 1 : 0;
     out->windows_ok = s->windows_ok;
     out->rtt_ms = s->rtt_ms;

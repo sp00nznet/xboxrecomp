@@ -63,7 +63,7 @@ size_t net_enc_input(uint8_t *out, size_t cap, const struct net_hdr *h,
 
     if (in->n < 1 || in->n > NET_HISTORY)
         return 0;
-    need = NET_HDR_BYTES + 5 + (size_t)in->n * NET_PAD_BYTES + 16;
+    need = NET_HDR_BYTES + 5 + (size_t)in->n * NET_PAD_BYTES + 24;
     if (cap < need || !net_put_hdr(out, cap, h))
         return 0;
     o = NET_HDR_BYTES;
@@ -75,6 +75,10 @@ size_t net_enc_input(uint8_t *out, size_t cap, const struct net_hdr *h,
     put32(out + o, in->ack);
     put32(out + o + 4, in->window);
     put64(out + o + 8, in->hash);
+    put32(out + o + 16, (uint32_t)in->slack_us);
+    put16(out + o + 20, in->spread_100us);
+    out[o + 22] = in->delay;
+    out[o + 23] = in->pace_flags;
     return need;
 }
 
@@ -86,7 +90,7 @@ int net_dec_input(const uint8_t *in, size_t len, struct net_input *out)
     if (len < o + 5)
         return -1;
     n = in[o + 4];
-    if (n < 1 || n > NET_HISTORY || len != o + 5 + (size_t)n * NET_PAD_BYTES + 16)
+    if (n < 1 || n > NET_HISTORY || len != o + 5 + (size_t)n * NET_PAD_BYTES + 24)
         return -1;
     memset(out, 0, sizeof *out);
     out->first = get32(in + o);
@@ -97,6 +101,10 @@ int net_dec_input(const uint8_t *in, size_t len, struct net_input *out)
     out->ack = get32(in + o);
     out->window = get32(in + o + 4);
     out->hash = get64(in + o + 8);
+    out->slack_us = (int32_t)get32(in + o + 16);
+    out->spread_100us = get16(in + o + 20);
+    out->delay = in[o + 22];
+    out->pace_flags = in[o + 23];
     /* The connected byte is a flag; anything else is not ours. */
     for (int i = 0; i < n; i++)
         if (out->states[i][NET_PAD_BYTES - 1] > 1)

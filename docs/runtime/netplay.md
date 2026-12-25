@@ -108,9 +108,44 @@ game again into normal play. A session started with `RECOMP_NET` or
   games differ.
 - **Input delay**: a press takes effect `net.delay` pad reads later on both
   machines (default 2, which is 67 ms at 30 fps; range 1-8; the host's value
-  counts). When the partner's pads are late, the game waits. After 250 ms
-  the note "waiting for the partner" shows. The sound fades out while the
-  game waits and fades back in when it goes on.
+  counts). With `net.delay_auto` (on by default, the host's value counts)
+  each machine sizes the delay of its own presses from the round trip and
+  the jitter both sides see: it rises within a second when the link gets
+  worse and comes back down after ten calm seconds, never under
+  `net.delay` and never over 6 (or `net.delay` when that is higher). The two machines may then use different
+  delays; each press is still sent for the pad read it belongs to, so both
+  games get the same pads. When the partner's pads are late, the game
+  waits. After 250 ms the note "waiting for the partner" shows.
+- **Pacing** (openspec coop-pacing): each machine measures how early the
+  partner's pads reach it and sends that along. The machine that is ahead
+  (whose partner's pads only just make it) runs a little slower, and the
+  other a little faster, until both have the same headroom; a machine that
+  stays slower (a GPU at its limit) is matched by the faster one, evenly,
+  up to 25% slower, instead of the faster one waiting at every other pad
+  read. A wait costs its time once: the machine that waited does not race
+  to catch up with the clock afterwards. A machine that falls behind on
+  its own (a heavy frame) still catches up, as it would alone.
+  Guest state never depends on it, only when the host runs each frame.
+- **Sound in a session**: the output's playback rate follows the game's
+  pace (within 5%), so the queue stays about 48 ms deep; on a machine
+  whose frames bunch it grows (to 128 ms at most) after each time it ran
+  dry, and shrinks back in calm. A machine that catches up on its own
+  lateness makes sound faster than it plays: past 150 ms over that depth
+  the extra is cut, faded out and back in, so the sound never trails the
+  game by more. When the game waits longer than the
+  queue, the last moment of sound plays on and fades out, and the sound
+  fades back in when the game goes on: no clicks. Beside a partner that
+  cannot hold the game's speed the sound runs short in places either way;
+  a time-stretch for that is a follow-up.
+- **Hitches**: the D3D11 shader cache stays on your own disk during a
+  session (the scratch disk is emptied each time), so a shader is compiled
+  once, not every session. On a Mac with AirDrop/Handoff on, the log says
+  that Wi-Fi may pause for about 80 ms every second or two; a cable or
+  AirDrop off avoids it.
+- **Pacing numbers**: every minute and at the end each machine logs a
+  `[NETPACE]` line (pad-read intervals p50/p95/p99/max, waits, stalls over
+  50/100/250 ms, the headroom on both sides, the delay, the rate and the
+  audio counters). `RECOMP_TRACE=net_pace` adds one line per pad read.
 - **Pause**: "Pause or resume" holds both games. The partner sees a note.
 - **Own full-screen view** (`net.own_view`, off by default): in the game's
   split screen, the window shows only this machine's player, with that
@@ -162,7 +197,8 @@ how the link is doing:
   partner's input (a pause is not counted).
 
 A dot before it gives the quality. Green: fine. Yellow: the round trip
-wants a larger delay than the session has (from 68 ms at delay 2), the game
+wants a larger delay than the session has (from 68 ms at delay 2; with the
+adaptive delay only once it is at its cap of 6), the game
 waited 5% of the time, a read waited past 250 ms, or the round trip is
 over 120 ms. Red: 20% waiting, two long waits, a 250 ms round trip, or a
 second with nothing from the partner. Red text: the link silent for 5 s, a
@@ -200,7 +236,8 @@ overlay or a status card) and never touches the guest is safe.
 | `net.role` | | `host` | the Netplay page's pick (the page writes it; starts nothing by itself) |
 | `net.peer` | `RECOMP_NET_PEER` | | the host's address, for join |
 | `net.port` | `RECOMP_NET_PORT` | 47960 | the host's UDP port |
-| `net.delay` | `RECOMP_NET_DELAY` | 2 | input delay in pad reads, 1-8 (the host's counts) |
+| `net.delay` | `RECOMP_NET_DELAY` | 2 | input delay in pad reads, 1-8 (the host's counts); the floor with `net.delay_auto` |
+| `net.delay_auto` | `RECOMP_NET_DELAY_AUTO` | `true` | each machine sizes its own delay from the link (the host's counts) |
 | `net.dir` | `RECOMP_NET_DIR` | `<hdd root>/netplay` | the scratch disk and the reports |
 | `net.timeout` | `RECOMP_NET_TIMEOUT` | 300 host, 60 join | seconds to wait for the partner |
 | `overlay.net_stats` | `RECOMP_OVERLAY_NET_STATS` | `true` | the connection line in the stats corner while a session runs |

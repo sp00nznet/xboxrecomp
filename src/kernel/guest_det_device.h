@@ -12,6 +12,8 @@
 #ifndef XBOX_GUEST_DET_DEVICE_H
 #define XBOX_GUEST_DET_DEVICE_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -42,6 +44,14 @@ void xbox_GuestDetDeviceWait(int id);       /* the device thread: until granted 
 /* The same, calling idle (when not NULL) every 100 ms without a grant. */
 void xbox_GuestDetDeviceWaitIdle(int id, void (*idle)(void));
 void xbox_GuestDetDeviceDone(int id, int worked);
+
+/* det_pace's schedule in a netplay session (openspec coop-pacing D2, D3):
+ * the time sync's rate in ppm of the vblank period (positive: longer, the
+ * peer slows), and after a pad poll that waited, a schedule that no longer
+ * owes the time it waited (a step due later keeps its time). Any
+ * thread; no-ops without det_pace. Guest state never depends on either. */
+void xbox_GuestDetPaceRate(int32_t ppm);
+void xbox_GuestDetPaceRebase(void);
 
 /* RECOMP_DEBUG=det_profile=<path>: where the vblanks of a game
  * frame go. The executor's flips, whether a flip was held at the walker's

@@ -46,15 +46,18 @@ enum net_event {
     NET_EV_LOST,            /* no packet for lost_note_ms; repeats every 2 s */
     NET_EV_ENDED,           /* the session is over: playing alone (text: why) */
     NET_EV_DESYNC,          /* frozen; net_session_desync_info has the data */
-    NET_EV_RESUMED,         /* a poll that waited past wait_note_ms moved on */
-    NET_EV_FADE             /* text "1": the poll blocks, fade out; "0": fade in */
+    NET_EV_RESUMED          /* a poll that waited past wait_note_ms moved on */
 };
 
 struct net_config {
     int role;                   /* NET_HOST or NET_JOIN */
     uint16_t port;              /* host: the port to listen on; join: 0 (any) */
     struct net_addr peer;       /* join: the host */
-    int delay;                  /* host: D in polls, 1..NET_DELAY_MAX */
+    int delay;                  /* host: D in polls, 1..NET_DELAY_MAX; with
+                                 * delay_auto the floor of each peer's own */
+    int delay_auto;             /* host: each peer sizes its own inputs' delay
+                                 * from the link (coop-pacing D4); sent with D */
+    int pace_legacy;            /* A/B: no early resends (coop-pacing D5 off) */
     /* Identity and settings, "key=value" lines. Lines starting with '~'
      * are shown, never compared (a host name). */
     const char *info;
@@ -62,7 +65,6 @@ struct net_config {
     uint32_t saves_len;
     uint32_t handshake_ms;      /* 0: wait for a partner until cancelled */
     uint32_t wait_note_ms;      /* 250 */
-    uint32_t fade_ms;           /* 100 */
     uint32_t lost_note_ms;      /* 5000 */
     uint32_t lost_end_ms;       /* 20000 */
     uint32_t window;            /* polls per hash window (30); 0: no hash */
@@ -92,7 +94,14 @@ void net_session_leave(net_session *s, const char *why);
 void net_session_bye_now(net_session *s);
 
 int net_session_role(const net_session *s);       /* any thread */
-int net_session_delay(const net_session *s);      /* any thread */
+/* Any thread: the live delay of this peer's own inputs. With delay_auto it
+ * moves during play and differs per peer (each sizes its own), so it is
+ * host timing: never for anything that reaches guest state. */
+int net_session_delay(const net_session *s);
+/* Any thread: the host's net.delay, the same on both peers once the session
+ * runs (HELLO_ACK) and constant for the session. A lag that reaches guest
+ * state (a fixed-lag feed of one peer's results) counts from this. */
+int net_session_delay_floor(const net_session *s);
 uint64_t net_session_id(const net_session *s);    /* any thread */
 /* Tests only: with on set, the OS random source "fails" (a host answers
  * no HELLO, a joiner's open fails), as it would with no CSPRNG. */
@@ -137,6 +146,11 @@ struct net_status {
     uint64_t wait_now_ms;       /* the poll in flight's wait so far (not yet in wait_ms) */
     char why[NET_REASON_MAX + 1];   /* ENDED, FROZEN, FAILED */
     int end_kind;               /* NET_END_*: how an ENDED session ended */
+    /* Pacing (coop-pacing): delay above is the live one of this peer's
+     * own inputs; delay_floor the host's setting. */
+    int delay_floor, delay_auto, peer_delay;
+    int slack_us, peer_slack_us;    /* trimmed means; INT32_MIN unknown */
+    int rate_ppm;               /* the det pacer's rate: + slower */
 };
 void net_session_status(net_session *s, struct net_status *out);   /* any thread */
 
@@ -155,6 +169,27 @@ int net_session_desync_info(net_session *s, struct net_desync *out);
 /* Every poll's two states so far, in poll order from 0 (2 x NET_PAD_BYTES
  * each); for the report's replay. Valid until the next poll. */
 const uint8_t *net_session_inputs(net_session *s, uint32_t *polls);
+
+/* The det pacer's rate the time sync asks for, in ppm of the vblank
+ * period (positive: slower), from the last poll (any thread). */
+int net_session_pace_rate(const net_session *s);
+/* Whether the poll that last returned waited for the partner (the pacer's
+ * schedule restarts after one: coop-pacing D2). Poll thread. */
+int net_session_last_waited(const net_session *s);
+
+/* The pacing summary: "interval p50 ...; waits ...; slack ... (spread
+ * ...), partner ...; delay d (lo-hi); rate +x%". Any thread (takes the
+ * session lock): the poll thread's minute lines, and the receive or menu
+ * thread's at NET_EV_ENDED. */
+int net_session_pace_summary(net_session *s, char *out, size_t n);
+/* One per-poll trace line's numbers for the last poll (poll thread):
+ * interval, wait and slack in us. 0 when there is none yet. */
+struct net_pace_last {
+    uint32_t poll;
+    int32_t interval_us, wait_us, slack_us, peer_slack_us;
+    int rate_ppm, delay;
+};
+int net_session_pace_last(net_session *s, struct net_pace_last *out);
 
 /* For the ctest: drop this share (0-100) of the datagrams this session
  * would send; 100 is a cable pulled out (no BYE). */

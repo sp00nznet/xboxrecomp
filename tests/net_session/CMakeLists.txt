@@ -12,7 +12,8 @@ if(WIN32)
 endif()
 find_package(Threads REQUIRED)
 add_executable(net_session_test test_main.c
-    ../../src/net/net_proto.c ../../src/net/net_sock.c ../../src/net/net_session.c)
+    ../../src/net/net_proto.c ../../src/net/net_sock.c ../../src/net/net_session.c
+    ../../src/net/net_pace.c)
 target_include_directories(net_session_test PRIVATE ../../src/net)
 target_compile_options(net_session_test PRIVATE -Wall -Wextra)
 target_link_libraries(net_session_test PRIVATE Threads::Threads)

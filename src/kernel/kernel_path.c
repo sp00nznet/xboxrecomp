@@ -1977,6 +1977,13 @@ static char s_init_game_dir[MAX_PATH * 3];
 static int s_init_game_set;
 static int s_in_ready_hook;
 void (*g_xbox_path_ready_hook)(void) = NULL;
+/* The hard disk root of the first init: the player's own. The shader cache
+ * stays there when a netplay session moves the disk to its scratch copy
+ * (openspec coop-pacing D6): that copy is emptied every session, and a
+ * cold cache recompiled every shader each time (D3D11 under Proton: tens
+ * of ms a shader, each one a hitch the partner waited out). The cache is
+ * host state; the guest never reads it. */
+static char s_first_hdd_root[MAX_PATH * 3];
 
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
@@ -1984,6 +1991,8 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     if (game_dir)
         snprintf(s_init_game_dir, sizeof(s_init_game_dir), "%s", game_dir);
     path_init_impl(game_dir, save_dir);
+    if (!s_first_hdd_root[0] && !xbox_path_hdd_root(s_first_hdd_root, sizeof s_first_hdd_root))
+        s_first_hdd_root[0] = 0;
     /* Once the paths are known and before any guest code: a netplay
      * session's handshake runs here (enhance_net.c), and may call
      * xbox_path_reinit. Not again from inside it. */
@@ -2007,7 +2016,11 @@ int xbox_path_shader_cache(char *out, size_t n)
 {
     static const char sub[] = "/ShaderCache";
     size_t l;
-    if (n <= sizeof sub || !xbox_path_hdd_root(out, n - (sizeof sub - 1)))
+    if (n <= sizeof sub)
+        return 0;
+    if (s_first_hdd_root[0] && strlen(s_first_hdd_root) < n - (sizeof sub - 1))
+        snprintf(out, n, "%s", s_first_hdd_root);
+    else if (!xbox_path_hdd_root(out, n - (sizeof sub - 1)))
         return 0;
     for (l = 0; out[l]; l++)
         if (out[l] == '\\')

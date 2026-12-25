@@ -31,15 +31,5 @@ int32_t apu_master_gain_q15(int pct);
 /* Scales n interleaved samples in place, saturating; nothing at 100%. */
 void apu_master_gain_apply(int16_t *s, int n);
 
-/* A netplay session's poll is blocked (coop-p1-lockstep D10): out 1
- * silences every period mixed until out 0, which ramps the next periods
- * back in over about 20 ms, so the output does not click back on a full
- * level after the gap. While the guest waits no period is mixed and the
- * device plays its own silence; the ramp is what the ear would hear. Any
- * thread. */
-void apu_output_fade(int out);
-/* Scales n interleaved samples by the fade (above); nothing when none is
- * running. The APU frame thread, after apu_master_gain_apply. */
-void apu_output_fade_apply(int16_t *s, int n);
 
 #endif

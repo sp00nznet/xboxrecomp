@@ -11,7 +11,7 @@ endif()
 find_package(Threads REQUIRED)
 add_executable(net_stats_test test_main.c
     ../../src/net/net_stats.c ../../src/net/net_proto.c ../../src/net/net_sock.c
-    ../../src/net/net_session.c)
+    ../../src/net/net_session.c ../../src/net/net_pace.c)
 target_include_directories(net_stats_test PRIVATE ../../src/net)
 target_compile_options(net_stats_test PRIVATE -Wall -Wextra)
 target_link_libraries(net_stats_test PRIVATE Threads::Threads)
