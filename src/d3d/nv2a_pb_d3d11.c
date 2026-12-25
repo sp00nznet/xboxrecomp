@@ -59,6 +59,7 @@
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_view.h"
 #include "nv2a_pb_cost.h"
 #include "nv2a_stats.h"
 #include "nv2a_tex_pack.h"
@@ -439,6 +440,7 @@ static uint64_t s_tex_uploads, s_tex_rehash, s_tex_changed;
 static uint64_t s_tex_mip_uploads;   /* uploads with more than one level */
 static uint64_t s_vb_native, s_vb_expanded;  /* vertex bytes copied / made */
 static uint64_t s_draws_prog, s_draws_tex;   /* with a vertex program / a texture */
+static uint64_t s_view_dups;                 /* own view: batches drawn again into the band */
 
 /* ---- render targets: one per guest surface ------------------------------ */
 
@@ -476,11 +478,16 @@ typedef struct {
     uint32_t                copy_flip;  /* the flip of the blit that last filled it */
     int                     full;       /* every pixel set since made or grown (blit_retire) */
     float                   squeeze;    /* hor+: holds the wide frame squeezed, a pad's share (nv2a_rt_squeeze_src) */
+    int                     view_drawn; /* own view: the band below the frame drawn since the last flip */
+    UINT                    band;       /* texture rows per frame row: 2 with the own view's band, 1 (0: 1) */
 } RenderTarget;
 
 typedef struct nv2a_stage Stage;
 static RenderTarget s_rt[RT_MAX];
 static RenderTarget *s_drawn;   /* what the last flip presented */
+/* Own view: the frame-sized copy the present paths get while armed
+ * (view_shown). */
+static RenderTarget s_vshow;
 #ifdef XBOXRECOMP_ENHANCE
 /* The last flip's back buffer before the overlay, kept while the guest
  * runs deterministic with the overlay armed: d3d11_on_idle shows it again
@@ -891,7 +898,7 @@ static int rt_grow(RenderTarget *rt, UINT w, UINT h)
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), s_max_dim, &hw, &hh);
     memset(&td, 0, sizeof td);
     td.Width = hw;
-    td.Height = hh;
+    td.Height = hh * nv2a_host_view_band_for(w, h);   /* the own view's band below (nv2a_view.h) */
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -940,6 +947,7 @@ static int rt_grow(RenderTarget *rt, UINT w, UINT h)
     rt->hh = hh;
     rt->pad = pad;
     rt->n = n;
+    rt->band = nv2a_host_view_band_for(w, h);
     rt->full = 0;   /* the new area is black, not the guest's */
     rt->squeeze = 0.0f;   /* grown, it holds a frame of its own (nv2a_rt_squeeze_src) */
     if (alias_check_on() && rt->pitch)
@@ -999,7 +1007,8 @@ static RenderTarget *zonly_surface(UINT w, UINT h)
         z->n = nv2a_host_size(w + 2u * z->pad, h, n, s_max_dim, &z->hw, &z->hh);
         memset(&td, 0, sizeof td);
         td.Width = z->hw;
-        td.Height = z->hh;
+        z->band = nv2a_host_view_band_for(w, h);
+        td.Height = z->hh * z->band;   /* as tall as the depth buffer */
         td.MipLevels = 1;
         td.ArraySize = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1124,7 +1133,10 @@ static RenderTarget *surface(void)
         D3D11_TEXTURE2D_DESC td;
         memset(&td, 0, sizeof td);
         td.Width = free_rt->hw;
-        td.Height = free_rt->hh;
+        /* Armed for the own view, twice as tall: the band below the frame
+         * (nv2a_host_view_band). Every other path addresses the top hw x hh. */
+        free_rt->band = nv2a_host_view_band_for(w, h);
+        td.Height = free_rt->hh * free_rt->band;
         td.MipLevels = 1;
         td.ArraySize = 1;
         td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1183,6 +1195,7 @@ typedef struct {
     int                     readable;   /* made for render.ao (srv may still
                                          * have failed: then never retried) */
     uint64_t                last_use;
+    UINT                    band;       /* as its colour target's (RenderTarget.band) */
 } DepthTarget;
 
 static DepthTarget s_dt[DT_MAX];
@@ -1219,7 +1232,8 @@ static int depth_alloc(DepthTarget *e, uint32_t zeta, UINT w, UINT h, int readab
     n = nv2a_host_size(w + 2u * e->pad, h, nv2a_host_render_scale(), s_max_dim, &e->hw, &e->hh);
     memset(&td, 0, sizeof td);
     td.Width = e->hw;
-    td.Height = e->hh;
+    e->band = nv2a_host_view_band_for(w, h);
+    td.Height = e->hh * e->band;   /* with the colour's own view band */
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = readable ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
@@ -1427,6 +1441,18 @@ static void clear_region(RenderTarget *rt, const struct nv2a_pb_gpu *g, const fl
     }
     ID3D11DeviceContext1_ClearView(s_ctx1, (ID3D11View *)rt->rtv, c, &r, 1);
     s_partial_clears++;
+    {
+        /* Own view: a clear of the local view clears the band below the
+         * frame, which the view fills (nv2a_view.h). */
+        uint32_t vb[4];
+        if (rt->band > 1u && !is_zonly(rt) && nv2a_view_match(rt->w, rt->h, b, vb)) {
+            r.left = 0;
+            r.top = (LONG)rt->hh;
+            r.right = (LONG)rt->hw;
+            r.bottom = (LONG)(2u * rt->hh);
+            ID3D11DeviceContext1_ClearView(s_ctx1, (ID3D11View *)rt->rtv, c, &r, 1);
+        }
+    }
 }
 
 static void d3d11_on_clear(uint32_t param)
@@ -2898,7 +2924,9 @@ static ID3D11ShaderResourceView *depth_texture(const Stage *t, uint32_t *w, uint
         }
     }
     *w = d->w;
-    *h = d->h;
+    /* Normalised v spans the texture: the own view's band below doubles it
+     * (DepthTarget.band), so the guest rows are its top half. */
+    *h = d->h * (d->band ? d->band : 1u);
     *pad = d->pad;
     return d->srv;
 }
@@ -3124,6 +3152,7 @@ static RenderTarget *rt_self_copy(RenderTarget *rt)
                                      (ID3D11Resource *)rt->tex);
     s_self.offset = rt->offset;
     s_self.pad = rt->pad;   /* the copy has the frame's pads (Metal's s_self too) */
+    s_self.band = rt->band;   /* GetDesc made it as tall as the source */
     s_self.squeeze = rt->squeeze;   /* a feedback pass reads it as it reads the target */
     s_self.addr = rt->addr;
     s_self.last_draw = rt->last_draw;
@@ -3762,7 +3791,9 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
             s_stage_src[n] = src == &s_self ? "render-target(self copy)"
                              : src == &s_win ? "render-target(window copy)"
                                              : "render-target";
-            nv2a_ps_consts_rt(&pc, n, t, src->w, src->h);
+            /* Armed, a target has the own view's band below its frame
+             * (RenderTarget.band); s_win holds the frame's rows alone. */
+            nv2a_ps_consts_rt(&pc, n, t, src->w, src->h * (src->band ? src->band : 1u));
             if (nv2a_rt_no_alpha(nv2a_tex_linear_twin(t->color)))
                 pc.alpha_only[n] = 2;
             srv[n] = src->srv;
@@ -4771,7 +4802,8 @@ static int aspect_flat(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v
  * (nv2a_aspect_fill_map) as metal_on_draw does. */
 static void set_vp(const struct nv2a_pb_vsh *v, const struct nv2a_pb_gpu *g,
                    const RenderTarget *rt, int place, int two_d, int lift,
-                   const uint32_t cb[4], const float *fill_box)
+                   const uint32_t cb[4], const float *fill_box,
+                   const struct nv2a_view_xf *xf)
 {
     static uint8_t vp_shadow[80];
     static int vp_ok;
@@ -4786,6 +4818,12 @@ static void set_vp(const struct nv2a_pb_vsh *v, const struct nv2a_pb_gpu *g,
     nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
     if (fill_box && nv2a_aspect_fill_applies(rt->pad, place))
         nv2a_aspect_fill_map(&vc, fill_box, rt->w, rt->h);
+    if (xf) {
+        /* Own view: the batch again, into the band (view_dup); the caller
+         * sets its viewport and scissor. */
+        nv2a_view_fold(vc.c, xf);
+        nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
+    }
     vc.u[7] = s_ps_w ? 1u : 0u;   /* spec_ctl.w: the epilogue's W mode */
     memcpy(vp, vc.c, sizeof vc.c);
     memcpy(vp + sizeof vc.c, vc.u, sizeof vc.u);
@@ -4798,6 +4836,8 @@ static void set_vp(const struct nv2a_pb_vsh *v, const struct nv2a_pb_gpu *g,
         memcpy(vp_shadow, vp, sizeof vp);
         vp_ok = 1;
     }
+    if (xf)
+        return;
     nv2a_aspect_box(cb, rt->w, rt->h, rt->pad, rt->n, place, two_d, lift, hb);
     sr.left = (LONG)hb[0];
     sr.top = (LONG)hb[1];
@@ -5353,7 +5393,9 @@ static void ao_flip(RenderTarget *shown)
 {
     int was = s_ao_on;
     s_ao_cfg = *nv2a_ao_cfg();
-    s_ao_on = s_ao_cfg.on && !s_ao_bad;
+    /* Its passes read whole targets: not with the own view's band below
+     * the frame (nv2a_host_view_band), whose rows they would mix in. */
+    s_ao_on = s_ao_cfg.on && !s_ao_bad && nv2a_host_view_band() == 1u;
     if (was) {
         const void *fire = nv2a_ao_flip(&s_ao, shown);
         int fired;
@@ -5418,6 +5460,82 @@ static void ao_flip(RenderTarget *shown)
     }
 }
 
+/* Own view (nv2a_view.h): a batch of the local view drawn again into the
+ * band below the frame, remapped to fill it (nv2a_view_xf_scene), or moved,
+ * for a HUD element (nv2a_view_xf_2d). Everything else stays as bound. A
+ * program batch is 2D by nv2a_view_scan, its first vertex alone first, as a
+ * 3D one fails there. */
+static void view_dup(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v,
+                     const struct nv2a_pb_gpu *g, const VsEntry *vs, RenderTarget *rt,
+                     const uint32_t cb[4], const uint32_t view_box[4], uint32_t lo,
+                     uint32_t count, uint32_t nidx, int place, int lift,
+                     const float *fill_box)
+{
+    static float *vf;
+    static size_t vf_cap;
+    struct nv2a_view_xf xf;
+    int slot[NV2A_VS_MAX_INPUTS];
+    unsigned nf4 = 0, i;
+    uint32_t k, n, hb[4];
+    float box[4];
+    int is_2d = 0;
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sr;
+
+    if (d->program) {
+        for (i = 0; i < NV2A_VS_MAX_INPUTS; i++)
+            if (vs->inputs & (1u << i))
+                slot[nf4++] = (int)i;
+    } else {
+        slot[nf4++] = 0;
+    }
+    if ((size_t)count * nf4 * 4u > vf_cap) {
+        float *grown = (float *)realloc(vf, (size_t)count * nf4 * 16u);
+        if (!grown)
+            return;
+        vf = grown;
+        vf_cap = (size_t)count * nf4 * 4u;
+    }
+    /* n = 1 then, still 2D, the rest of the batch. */
+    for (n = 1; count && n <= count; n = n == 1 && count > 1 ? count : count + 1) {
+        for (k = n == 1 ? 0 : 1; k < n; k++)
+            for (i = 0; i < nf4; i++)
+                vtx_input(d, v, (unsigned)slot[i], lo + k, vf + ((size_t)k * nf4 + i) * 4u);
+        is_2d = d->program
+                ? nv2a_view_scan((const uint32_t (*)[4])v->prog, v->start,
+                                 (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, n,
+                                 v->depth_enable, box) == 1
+                : nv2a_view_pass_box(vf, nf4 * 4u, n, box);
+        if (!is_2d)
+            break;
+    }
+    if (is_2d)
+        nv2a_view_xf_2d(view_box, rt->w, rt->h, rt->pad, box, &xf);
+    else
+        nv2a_view_xf_scene(view_box, rt->w, rt->h, &xf);
+    if (!nv2a_view_box(&xf, cb, rt->w, rt->h, rt->pad, rt->n, hb))
+        return;
+    set_vp(v, g, rt, place, is_2d, lift, cb, fill_box, &xf);
+    vp.TopLeftX = 0;
+    vp.TopLeftY = (float)rt->hh;
+    vp.Width = (float)rt->hw;
+    vp.Height = (float)rt->hh;
+    vp.MinDepth = 0;
+    vp.MaxDepth = 1;
+    sr.left = (LONG)hb[0];
+    sr.top = (LONG)(hb[1] + rt->hh);
+    sr.right = (LONG)hb[2];
+    sr.bottom = (LONG)(hb[3] + rt->hh);
+    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sr);
+    ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_first, 0);
+    /* The next draw sets its own: the shadows name the band's. */
+    s_sc.vp = vp;
+    s_sc.sr = sr;
+    rt->view_drawn = 1;
+    s_view_dups++;
+}
+
 static void d3d11_on_draw(const struct nv2a_pb_draw *d)
 {
     /* As Metal's: at most three list entries per index, grown to the
@@ -5432,6 +5550,8 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
     struct aspect_batch hp = {0, 0, NV2A_PLACE_CENTRE, 0, NULL};
     int have_x = 0, tris = 0, flat = 0, lift = 0, wide = 0, scan;
+    int view = 0;                  /* own view: drawn again into the band (view_dup) */
+    uint32_t view_box[4];
     float lo_x = 0, hi_x = 0;      /* hor+: a 2D batch's x range, surface pixels */
     D3D11_PRIMITIVE_TOPOLOGY topo;
     ID3D11Buffer *vbs[NV2A_VS_MAX_INPUTS];
@@ -5902,7 +6022,15 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             aspect_log_post(vs->hash, rt, hp.place);
         if (hp.fill && aspect_trace())
             aspect_log_fill(vs->hash, count, hp.fill_box, rt, hp.place);
-        set_vp(v, g, rt, hp.place, hp.two_d || flat, lift, cb, hp.fill ? hp.fill_box : NULL);
+        set_vp(v, g, rt, hp.place, hp.two_d || flat, lift, cb, hp.fill ? hp.fill_box : NULL,
+               NULL);
+        /* Own view (nv2a_view.h): the clips this frame drew with, and
+         * whether this batch is the local view's. Not while a visibility
+         * test counts: the copy would count too, and the tests are
+         * invisible. */
+        nv2a_view_census(rt->w, rt->h, cb);
+        view = rt->band > 1u && !is_zonly(rt) && !s_occ.en && !s_occ.open
+               && nv2a_view_match(rt->w, rt->h, cb, view_box);
         if (nv2a_tex_dump_on()) {
             /* Its own buffer use comes after the Hor+ scan's, which it never
              * feeds: the dump must not move a frame. */
@@ -5948,6 +6076,9 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         } else {
             ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_first, 0);
         }
+        if (view)
+            view_dup(d, v, g, vs, rt, cb, view_box, lo, count, nidx, hp.place, lift,
+                     hp.fill ? hp.fill_box : NULL);
         nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
     }
     rt->last_draw = ++s_seq;
@@ -6468,8 +6599,8 @@ static void present_extent(RenderTarget *rt, UINT *w, UINT *h)
      * grow it (as a larger clip would) rather than show less than the CPU
      * path, which reads the whole frame from guest memory. A failed grow
      * shows what there is. */
-    if (p->offset && p->offset == rt->offset && p->pitch == rt->pitch && p->w && p->h
-            && (p->w > rt->w || p->h > rt->h))
+    if (rt != &s_vshow && p->offset && p->offset == rt->offset && p->pitch == rt->pitch
+            && p->w && p->h && (p->w > rt->w || p->h > rt->h))
         rt_grow(rt, rt->w > p->w ? rt->w : p->w, rt->h > p->h ? rt->h : p->h);
     *w = rt->w;
     *h = rt->h;
@@ -7770,6 +7901,70 @@ static void idle_frame_keep(void)
 }
 #endif
 
+/* Own view (nv2a_view.h): armed, every target is twice as tall, which no
+ * present path expects; the frame goes to them through s_vshow, a target of
+ * the frame's own size holding the band below the frame when the local
+ * view was drawn there, else the frame. One copy a flip, armed only. */
+static RenderTarget *view_shown(RenderTarget *rt)
+{
+    D3D11_BOX b;
+    UINT cw, ch;
+    int i;
+
+    nv2a_view_flip(rt ? rt->w : 0u, rt ? rt->h : 0u);
+    /* &s_vshow: present_target kept the frame on screen (no target at the
+     * pick); it already holds what was shown. */
+    if (!rt || rt->band <= 1u || is_zonly(rt) || rt == &s_vshow)
+        return rt;
+    /* The display mode's grow (present_extent) on the target itself, before
+     * the copy: the copy then has its size, and present_extent never grows
+     * s_vshow. */
+    present_extent(rt, &cw, &ch);
+    if (s_vshow.tex && (s_vshow.hw != rt->hw || s_vshow.hh != rt->hh)) {
+        if (s_vshow.srv) ID3D11ShaderResourceView_Release(s_vshow.srv);
+        if (s_vshow.rtv) ID3D11RenderTargetView_Release(s_vshow.rtv);
+        ID3D11Texture2D_Release(s_vshow.tex);
+        memset(&s_vshow, 0, sizeof s_vshow);
+    }
+    if (!s_vshow.tex) {
+        D3D11_TEXTURE2D_DESC td;
+        ID3D11Texture2D_GetDesc(rt->tex, &td);
+        td.Height = rt->hh;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_vshow.tex)))
+            return rt;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)s_vshow.tex,
+                                                       NULL, &s_vshow.rtv))) {
+            ID3D11Texture2D_Release(s_vshow.tex);
+            s_vshow.tex = NULL;
+            return rt;
+        }
+    }
+    b.left = 0;
+    b.top = rt->view_drawn ? rt->hh : 0;
+    b.right = rt->hw;
+    b.bottom = b.top + rt->hh;
+    b.front = 0;
+    b.back = 1;
+    ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)s_vshow.tex, 0, 0, 0, 0,
+                                              (ID3D11Resource *)rt->tex, 0, &b);
+    s_vshow.offset = rt->offset;
+    s_vshow.addr = rt->addr;
+    s_vshow.w = rt->w;
+    s_vshow.h = rt->h;
+    s_vshow.hw = rt->hw;
+    s_vshow.hh = rt->hh;
+    s_vshow.pad = rt->pad;
+    s_vshow.n = rt->n;
+    s_vshow.pitch = rt->pitch;
+    s_vshow.fmt = rt->fmt;
+    s_vshow.squeeze = rt->squeeze;
+    s_vshow.last_draw = rt->last_draw;
+    s_vshow.last_clear = rt->last_clear;
+    for (i = 0; i < RT_MAX; i++)
+        s_rt[i].view_drawn = 0;
+    return &s_vshow;
+}
+
 static void d3d11_flip(uint32_t surface_offset, uint32_t pitch)
 {
     HRESULT hr;
@@ -7791,6 +7986,7 @@ static void d3d11_flip(uint32_t surface_offset, uint32_t pitch)
 #ifdef XBOXRECOMP_ENHANCE
     dbg_present(s_drawn);
 #endif
+    s_drawn = view_shown(s_drawn);
     s_dump_rt = 0;
 #ifdef XBOXRECOMP_ENHANCE
     s_ovl_place.w = s_ovl_place.h = 0;     /* no frame: the whole back buffer */
@@ -8062,6 +8258,9 @@ static void scale_drop(void)
     for (i = 0; i < ZONLY_MAX; i++)
         if (s_zonly[i].tex)
             rt_release(&s_zonly[i]);
+    /* The own view's shown copy (view_shown) is of the old scale too. */
+    if (s_vshow.tex)
+        rt_release(&s_vshow);
     for (i = 0; i < DT_MAX; i++) {
         DepthTarget *d = &s_dt[i];
         if (!d->tex)
@@ -8646,6 +8845,7 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
         dst->hh = src->hh;
         dst->pad = src->pad;
         dst->n = src->n;
+        dst->band = src->band;   /* GetDesc made it as tall as the source */
         dst->pitch = b->dst_pitch;
         dst->fmt = src->fmt;
         dst->full = src->full;   /* a whole copy: as covered as its source */

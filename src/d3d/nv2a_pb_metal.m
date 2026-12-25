@@ -88,6 +88,7 @@
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_view.h"
 #include "nv2a_bind_shadow.h"
 #include "nv2a_pb_cost.h"
 #include "nv2a_census.h"
@@ -219,7 +220,8 @@ static NSUInteger    s_vb_size, s_vb_pos, s_ib_size, s_ib_pos;
 static uint64_t s_presents, s_clears, s_draws, s_draws_skipped, s_draws_prog,
                 s_draws_culled, s_draws_tex, s_tex_uploads, s_tex_rehash,
                 s_tex_changed, s_flushes, s_writebacks, s_cmd_errors,
-                s_draws_stretch;   /* hor+: batches placed off-centre (nv2a_aspect_place) */
+                s_draws_stretch,   /* hor+: batches placed off-centre (nv2a_aspect_place) */
+                s_view_dups;       /* own view: batches drawn again into the band */
 
 /* ---- render targets: one per guest surface --------------------------------- */
 
@@ -264,6 +266,7 @@ typedef struct {
     int            copy;       /* made by a 2D blit (metal_on_blit), not drawn since */
     uint32_t       copy_flip;  /* the flip of the blit that last filled it */
     float          squeeze;    /* hor+: holds the wide frame squeezed, a pad's share (nv2a_rt_squeeze_src) */
+    int            view_drawn; /* own view: the band below the frame drawn since the last flip */
 } RenderTarget;
 
 static RenderTarget  s_rt[RT_MAX];
@@ -721,7 +724,9 @@ static int depth_readable(DepthTarget *d)
     if (d->readable)
         return 1;
     td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
-                                                            width:d->hw height:d->hh mipmapped:NO];
+                                                            width:d->hw
+                                                           height:[d->tex height]
+                                                       mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModePrivate;
     nt = [s_dev newTextureWithDescriptor:td];
@@ -780,8 +785,13 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     e->pad = nv2a_host_pad(w, h);
     e->n = nv2a_host_size(w + 2u * e->pad, h, nv2a_host_render_scale(), METAL_MAX_DIM,
                           &e->hw, &e->hh);
+    /* Armed for the own view, the band below the frame needs its own depth
+     * (nv2a_host_view_band): every buffer is made twice as tall, the frame's
+     * depth in its top half as before. */
     td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
-                                                            width:e->hw height:e->hh mipmapped:NO];
+                                                            width:e->hw
+                                                           height:e->hh * nv2a_host_view_band_for(w, h)
+                                                       mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | (readable ? MTLTextureUsageShaderRead : 0);
     td.storageMode = MTLStorageModePrivate;
     e->tex = [s_dev newTextureWithDescriptor:td];
@@ -803,12 +813,15 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     return e;
 }
 
-/* A BGRA8 colour texture of hw x hh host pixels, as every target is made. */
-static id<MTLTexture> rt_texture_new(uint32_t hw, uint32_t hh)
+/* A BGRA8 colour texture of hw x hh host pixels, as every target is made;
+ * band 2 (nv2a_host_view_band_for) makes it twice as tall, the own view's
+ * band below the frame. Every other path addresses the top hw x hh only. */
+static id<MTLTexture> rt_texture_new(uint32_t hw, uint32_t hh, uint32_t band)
 {
     MTLTextureDescriptor *td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                           width:hw height:hh
+                                                           width:hw
+                                                          height:hh * band
                                                        mipmapped:NO];
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     /* Managed only for a discrete GPU (Intel Macs); deprecated on 27. */
@@ -874,7 +887,7 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
     /* An encoder must not outlive its attachment's swap, and the passes
      * below need none open. */
     end_encoder();
-    tex = rt_texture_new(hw, hh);
+    tex = rt_texture_new(hw, hh, nv2a_host_view_band_for(w, h));
     if (!tex) {
         nv2a_host_target_fail("render target", hw, hh, n);
         return 0;
@@ -982,7 +995,7 @@ static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
         static int said;
         z->pad = nv2a_host_pad(w, h);
         z->n = nv2a_host_size(w + 2u * z->pad, h, n, METAL_MAX_DIM, &z->hw, &z->hh);
-        z->tex = rt_texture_new(z->hw, z->hh);
+        z->tex = rt_texture_new(z->hw, z->hh, nv2a_host_view_band_for(w, h));
         if (!z->tex) {
             nv2a_host_target_fail("depth-only surface", z->hw, z->hh, z->n);
             return NULL;
@@ -1097,7 +1110,7 @@ static RenderTarget *surface(void)
     }
     pad = nv2a_host_pad(w, h);
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), METAL_MAX_DIM, &hw, &hh);
-    free_rt->tex = rt_texture_new(hw, hh);
+    free_rt->tex = rt_texture_new(hw, hh, nv2a_host_view_band_for(w, h));
     if (!free_rt->tex) {
         nv2a_host_target_fail("render target", hw, hh, n);
         return NULL;
@@ -1223,6 +1236,21 @@ static void metal_on_clear(uint32_t param)
                 [s_enc setVisibilityResultMode:MTLVisibilityResultModeDisabled
                                         offset:(NSUInteger)s_occ_slot * 8u];
             [s_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            {
+                /* Own view: a clear of the local view clears the band below
+                 * the frame, which the view fills (nv2a_view.h). */
+                uint32_t vb[4];
+                if (nv2a_host_view_band() > 1u && [rt->tex height] > rt->hh
+                        && nv2a_view_match(rt->w, rt->h, b, vb)) {
+                    MTLViewport bvp = {0.0, (double)rt->hh, (double)rt->hw, (double)rt->hh,
+                                       0.0, 1.0};
+                    MTLScissorRect bsr = {0, rt->hh, rt->hw, rt->hh};
+                    [s_enc setViewport:bvp];
+                    [s_enc setScissorRect:bsr];
+                    [s_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0
+                              vertexCount:3];
+                }
+            }
             /* The scissor stays: each draw sets its own (metal_on_draw). */
             if (s_occ_slot >= 0)
                 end_encoder();
@@ -1934,7 +1962,9 @@ static id<MTLTexture> depth_texture(const Stage *t, uint32_t *w, uint32_t *h, ui
         }
     }
     *w = d->w;
-    *h = d->h;
+    /* Normalised v spans the texture: the own view's band below doubles it
+     * (nv2a_host_view_band), so the guest rows are its top half. */
+    *h = d->h * (uint32_t)([d->tex height] / d->hh);
     *pad = d->pad;
     return d->tex;
 }
@@ -2784,6 +2814,14 @@ static uint64_t     s_win_copies;
 
 static int aspect_trace(void);
 
+/* Rows of a target's texture per row of its frame: 2 with the own view's
+ * band below the frame (nv2a_host_view_band), 1 for a copy of the frame alone
+ * (s_win). Normalised v spans the whole texture. */
+static uint32_t tex_band(const RenderTarget *rt)
+{
+    return rt->hh && [rt->tex height] > rt->hh ? (uint32_t)([rt->tex height] / rt->hh) : 1u;
+}
+
 static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, uint32_t x, uint32_t y)
 {
     uint32_t n = rt->n ? rt->n : 1u;
@@ -2901,10 +2939,13 @@ static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
     }
     /* copyFromTexture:toTexture: wants equal sizes: the source's host size. */
     if (!s_self.tex || s_self.w != self->w || s_self.h != self->h
-            || s_self.hw != self->hw || s_self.hh != self->hh) {
+            || s_self.hw != self->hw || s_self.hh != self->hh
+            || [s_self.tex height] != [self->tex height]) {
+        /* The source's whole texture, its own view band included. */
         MTLTextureDescriptor *td = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                         width:self->hw height:self->hh mipmapped:NO];
+                                         width:self->hw height:[self->tex height]
+                                     mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         [s_self.tex release];
@@ -3565,7 +3606,9 @@ static void ao_flip(RenderTarget *shown)
 {
     int was = s_ao_on;
     s_ao_cfg = *nv2a_ao_cfg();
-    s_ao_on = s_ao_cfg.on && !s_ao_bad;
+    /* Its passes read whole targets: not with the own view's band below
+     * the frame (nv2a_host_view_band), whose rows they would mix in. */
+    s_ao_on = s_ao_cfg.on && !s_ao_bad && nv2a_host_view_band() == 1u;
     if (was) {
         const void *fire = nv2a_ao_flip(&s_ao, shown);
         int fired;
@@ -3686,6 +3729,8 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
     int lift = 0, wide = 0;
     int vary_z = 0;     /* a program's 2D batch off one oPos.z (nv2a_aspect_gate) */
     int scan;
+    int view = 0;       /* own view: drawn again into the band (nv2a_view_match) */
+    uint32_t view_box[4], view_clip[4];
     int place = NV2A_PLACE_CENTRE;
     float lo_x = 0, hi_x = 0;   /* hor+: a 2D batch's x range, surface pixels */
     const RenderTarget *srcs[4] = { NULL, NULL, NULL, NULL };
@@ -3998,7 +4043,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     if (yuk >> k & 1u)
                         s_fs_ycvt |= 1u << k;
                     stex[k] = src->tex;
-                    nv2a_ps_consts_rt(&mpc.b, k, t, src->w, src->h);
+                    nv2a_ps_consts_rt(&mpc.b, k, t, src->w, src->h * tex_band(src));
                     if (nv2a_rt_no_alpha(nv2a_tex_linear_twin(t->color)))
                         mpc.b.alpha_only[k] = 2;
                     srcs[k] = src;
@@ -4302,6 +4347,15 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             sr.width = hb[2] - hb[0];
             sr.height = hb[3] - hb[1];
             [s_enc setScissorRect:sr];
+            /* Own view (nv2a_view.h): the clips this frame drew with, and
+             * whether this batch is the local view's. Not while a
+             * visibility test counts: a pass cannot resume its counting,
+             * and the tests are invisible. */
+            nv2a_view_census(rt->w, rt->h, b);
+            view = nv2a_host_view_band() > 1u && !s_occ_q && [rt->tex height] > rt->hh
+                   && nv2a_view_match(rt->w, rt->h, b, view_box);
+            if (view)
+                memcpy(view_clip, b, sizeof view_clip);
         }
         [s_enc setFrontFacingWinding:v->front_face != 0x900
                                      ? MTLWindingCounterClockwise : MTLWindingClockwise];
@@ -4407,6 +4461,44 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                          s_occ_q != NULL);
         [s_enc drawIndexedPrimitives:ptype indexCount:nidx indexType:MTLIndexTypeUInt32
                          indexBuffer:s_ib indexBufferOffset:ib_off];
+        if (view) {
+            /* The same batch again into the band below the frame, remapped
+             * to fill it (nv2a_view_xf_scene), or moved, for a HUD element
+             * (nv2a_view_xf_2d). Pipeline, buffers, textures and the
+             * stock constants stay as bound. */
+            struct nv2a_view_xf xf;
+            struct nv2a_vp_consts dv = vc;
+            MTLViewport bvp = {0.0, (double)rt->hh, (double)rt->hw, (double)rt->hh, 0.0, 1.0};
+            MTLScissorRect bsr;
+            uint32_t hb[4];
+            float box[4];
+            int is_2d = !d->program
+                        ? nf4 > 0 && s_vtx_attr[0] == 0
+                          && nv2a_view_pass_box(vf, nf4 * 4u, count, box)
+                        : nv2a_view_scan((const uint32_t (*)[4])v->prog, v->start,
+                                         (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
+                                         v->depth_enable, box) == 1;
+            if (is_2d)
+                nv2a_view_xf_2d(view_box, rt->w, rt->h, rt->pad, box, &xf);
+            else
+                nv2a_view_xf_scene(view_box, rt->w, rt->h, &xf);
+            nv2a_view_fold(dv.c, &xf);
+            nv2a_vp_tie_fill(&dv, rt->hw, rt->hh);
+            if (nv2a_view_box(&xf, view_clip, rt->w, rt->h, rt->pad, rt->n, hb)) {
+                bsr.x = hb[0];
+                bsr.y = hb[1] + rt->hh;
+                bsr.width = hb[2] - hb[0];
+                bsr.height = hb[3] - hb[1];
+                [s_enc setVertexBytes:&dv length:sizeof dv atIndex:d->program ? 2 : 1];
+                [s_enc setViewport:bvp];
+                [s_enc setScissorRect:bsr];
+                [s_enc drawIndexedPrimitives:ptype indexCount:nidx
+                                   indexType:MTLIndexTypeUInt32 indexBuffer:s_ib
+                           indexBufferOffset:ib_off];
+                rt->view_drawn = 1;
+                s_view_dups++;
+            }
+        }
         nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
         s_draws += d->batches;
     }
@@ -4531,7 +4623,17 @@ static void write_back(RenderTarget *rt, uint32_t addr, uint32_t pitch)
 /* A scaled rt (render.scale > 1) read back once at the flip, hw x hh BGRA8
  * tightly packed: the window shows it as it is and the write-back boxes it
  * down to guest size, so one getBytes serves both. NULL on no memory. */
+static const uint8_t *host_readback_band(RenderTarget *rt, int band);
+
 static const uint8_t *host_readback(RenderTarget *rt)
+{
+    return host_readback_band(rt, 0);
+}
+
+/* band: the own view's band below the frame (nv2a_view.h) instead of the
+ * frame, for the window and the host dump only; the guest's write-back
+ * reads the frame. */
+static const uint8_t *host_readback_band(RenderTarget *rt, int band)
 {
     static uint8_t *px;
     static size_t cap;
@@ -4544,7 +4646,7 @@ static const uint8_t *host_readback(RenderTarget *rt)
         cap = need;
     }
     [rt->tex getBytes:px bytesPerRow:rt->hw * 4u
-           fromRegion:MTLRegionMake2D(0, 0, rt->hw, rt->hh) mipmapLevel:0];
+           fromRegion:MTLRegionMake2D(0, band ? rt->hh : 0, rt->hw, rt->hh) mipmapLevel:0];
     return px;
 }
 
@@ -5397,9 +5499,9 @@ static int host_dump_due(void)
     return prefix && ((s_presents + 1) % (uint64_t)every) == 0;
 }
 
-static void host_dump(RenderTarget *rt, uint32_t hcw, uint32_t hch)
+static void host_dump(RenderTarget *rt, uint32_t hcw, uint32_t hch, int band)
 {
-    const uint8_t *px = host_readback(rt);
+    const uint8_t *px = host_readback_band(rt, band);
     char path[1024];
 
     if (!px || !hcw || !hch)
@@ -5564,6 +5666,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
     uint64_t t_flip0 = prof_on() ? prof_now() : 0, t;
     int always = wb_always(), win = 0, layer = 0, hdump = 0;
     uint32_t cw = 0, ch = 0, hcw = 0, hch = 0;   /* the frame, guest and host */
+    uint32_t band_y = 0;   /* own view: the band's first host row, when it is shown */
 
     guard_open();
     if (init()) {
@@ -5584,6 +5687,15 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
 #ifdef XBOXRECOMP_ENHANCE
                 dbg_present(rt);
 #endif
+                /* Own view: the local player's view, drawn below the frame
+                 * this frame, is what the window shows (nv2a_view.h). */
+                band_y = rt->view_drawn ? rt->hh : 0u;
+            }
+            nv2a_view_flip(rt ? rt->w : 0u, rt ? rt->h : 0u);
+            {
+                int i;
+                for (i = 0; i < RT_MAX; i++)
+                    s_rt[i].view_drawn = 0;
             }
             win = rt && xbox_FramebufferWindowRunning();
             /* Layer mode: the frame goes to the window as a GPU copy into the
@@ -5598,7 +5710,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
             occ_settle(1);
             prof_add(&s_pa.wait, t);
             if (hdump)
-                host_dump(rt, hcw, hch);
+                host_dump(rt, hcw, hch, band_y != 0);
             if (layer) {
                 /* After the wait, in a command buffer of its own that nobody
                  * waits for: the flip's wait never includes the copy, nor a
@@ -5613,7 +5725,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                     ensure_cmd();
                     b = [s_cmd blitCommandEncoder];
                     [b copyFromTexture:rt->tex sourceSlice:0 sourceLevel:0
-                          sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceOrigin:MTLOriginMake(0, band_y, 0)
                             sourceSize:MTLSizeMake(hcw, hch, 1)
                              toTexture:slot destinationSlice:0 destinationLevel:0
                      destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -5699,7 +5811,12 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
      * the backend never drew (guest bytes) goes as the CPU path presents it,
      * in either mode. */
     if (rt && hpx && win) {
-        /* Scaled: the frame's part of the host-size readback above. */
+        /* Scaled: the frame's part of the host-size readback above; the
+         * own view's band read now, after the write-back took the frame. */
+        if (band_y && !(hpx = host_readback_band(rt, 1))) {
+            prof_flip_end(t_flip0);
+            return;
+        }
         t = prof_t();
         xbox_FramebufferWindowPresentPixels(hpx, hcw, hch, rt->hw * 4u, 4u);
         prof_add(&s_pa.winpush, t);
@@ -5721,7 +5838,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
         if (cap >= need) {
             t = prof_t();
             [rt->tex getBytes:px bytesPerRow:cw * 4u
-                   fromRegion:MTLRegionMake2D(0, 0, cw, ch) mipmapLevel:0];
+                   fromRegion:MTLRegionMake2D(0, band_y, cw, ch) mipmapLevel:0];
             prof_add(&s_pa.winrb, t);
             t = prof_t();
             xbox_FramebufferWindowPresentPixels(px, cw, ch, cw * 4u, 4u);
@@ -5891,7 +6008,7 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
                 rt_free(free_rt);
             }
         }
-        free_rt->tex = rt_texture_new(src->hw, src->hh);
+        free_rt->tex = rt_texture_new(src->hw, src->hh, tex_band(src));
         if (!free_rt->tex)
             return 0;
         dst = free_rt;

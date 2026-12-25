@@ -3,6 +3,7 @@
  * do not need the vertex interpreter. */
 #include "nv2a_backend_common.h"
 #include "nv2a_vsh_cpu.h"
+#include "nv2a_view.h"
 #include <math.h>
 #include <string.h>
 
@@ -97,6 +98,50 @@ int nv2a_aspect_batch_2d(const uint32_t prog[][4], uint32_t start, float c[][4],
             z0 = p[2];
         } else if (p[3] != w0 || p[2] != z0) {
             return 0;
+        }
+    }
+    return 1;
+}
+
+/* The own view's 2D test with the box (nv2a_view.h): nv2a_aspect_batch_2d's
+ * rule, every vertex run, so a HUD element's box is its own. */
+int nv2a_view_scan(const uint32_t prog[][4], uint32_t start, float c[][4], const float *vf,
+                   unsigned nf4, const int *slot, uint32_t count, int depth_test,
+                   float box[4])
+{
+    float in[NV2A_VSH_INPUTS][4], w0 = 0.0f, z0 = 0.0f;
+    Nv2aVshOut out;
+    uint32_t j;
+    unsigned k;
+
+    if (!count)
+        return -1;
+    prog = nv2a_vsh_pos_prog(prog, &start);
+    for (j = 0; j < count; j++) {
+        const float *p = out.o[NV2A_VSH_O_POS];
+        memset(in, 0, sizeof in);
+        for (k = 0; k < nf4; k++)
+            if (slot[k] >= 0 && slot[k] < NV2A_VSH_INPUTS)
+                memcpy(in[slot[k]], vf + ((size_t)j * nf4 + k) * 4u, 16);
+        nv2a_vsh_run((const uint32_t (*)[4])prog, start, (float (*)[4])c, 0,
+                     (const float (*)[4])in, &out);
+        if (!out.ok)
+            return -1;
+        out.o[NV2A_VSH_O_POS][3] = nv2a_aspect_draw_w(out.o[NV2A_VSH_O_POS][3]);
+        if (j == 0) {
+            if (!nv2a_aspect_layer_w(p[3]) && (depth_test || !nv2a_aspect_flat_w(p[3])))
+                return 0;
+            w0 = p[3];
+            z0 = p[2];
+            box[0] = box[2] = p[0];
+            box[1] = box[3] = p[1];
+        } else if (p[3] != w0 || p[2] != z0) {
+            return 0;
+        } else {
+            if (p[0] < box[0]) box[0] = p[0];
+            if (p[1] < box[1]) box[1] = p[1];
+            if (p[0] > box[2]) box[2] = p[0];
+            if (p[1] > box[3]) box[3] = p[1];
         }
     }
     return 1;

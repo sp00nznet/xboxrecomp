@@ -112,6 +112,18 @@ game again into normal play. A session started with `RECOMP_NET` or
   the note "waiting for the partner" shows. The sound fades out while the
   game waits and fades back in when it goes on.
 - **Pause**: "Pause or resume" holds both games. The partner sees a note.
+- **Own full-screen view** (`net.own_view`, off by default): in the game's
+  split screen, the window shows only this machine's player, with that
+  player's HUD moved to the window's edges. A top/bottom split or quarters
+  fill the window at its aspect; a left/right split keeps the view's
+  height, so its narrow view sits in the middle with black at the sides. It is render-only: the game still draws its split frame as before,
+  and the backend draws the local view a second time below it, in render
+  targets made twice as tall, for the window alone. The game, its cameras
+  and its visibility tests are untouched, so it is not in the handshake and
+  each player picks for themselves. The view is found from the clips the
+  game draws with (quarters, then halves, top/bottom before left/right);
+  host is the first view, joiner the second. Metal and D3D11 only; it
+  needs a restart, and `render.ao` stays off with it.
 
 ## Desyncs
 
@@ -192,6 +204,7 @@ overlay or a status card) and never touches the guest is safe.
 | `net.dir` | `RECOMP_NET_DIR` | `<hdd root>/netplay` | the scratch disk and the reports |
 | `net.timeout` | `RECOMP_NET_TIMEOUT` | 300 host, 60 join | seconds to wait for the partner |
 | `overlay.net_stats` | `RECOMP_OVERLAY_NET_STATS` | `true` | the connection line in the stats corner while a session runs |
+| `net.own_view` | `RECOMP_NET_OWN_VIEW` | false | the own full-screen view in split screen (this machine only) |
 | | `RECOMP_NET_RELAUNCH` | | set by the page's restart; the session's end restarts into normal play |
 | | `RECOMP_NET_RELAUNCH_PARENT` | | set by a Windows restart: the new game waits (15 s at most) for the old one to end before it takes the port |
 

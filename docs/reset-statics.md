@@ -1195,6 +1195,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_backend_common.c | - | s_pack_seq | file_static | keep | - | count of menu pack loads, must not go back |
 | src/kernel/nv2a_backend_common.c | - | s_host_max_dim | file_static | keep | - | GPU largest texture side, set by the backend at device init |
 | src/kernel/nv2a_backend_common.c | - | s_scale_asked | file_static | keep | - | render.scale the player asked for, host setting |
+| src/kernel/nv2a_backend_common.c | - | s_host_band | file_static | keep | - | own view: targets made twice as tall for the run, set before the first target |
 | src/kernel/nv2a_backend_common.c | scale_fit_device | said_asked | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_backend_common.c | scale_fit_device | said_used | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_backend_common.c | - | s_scale_wh | file_static | keep | - | largest display mode seen, the frame render.scale is fitted to; only grows so the scale cannot swing |
@@ -1757,6 +1758,22 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_pack.c | - | s_stock_top_hits | file_static | keep | - | stock transcode cache (textures.stock), host-side |
 | src/kernel/nv2a_tex_pack.c | - | s_stock_short | file_static | keep | - | stock transcode cache (textures.stock), host-side |
 
+### src/kernel/nv2a_view.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_view.c | - | s_local | file_static | keep | - | the own view's local view: follows the session, one per run |
+| src/kernel/nv2a_view.c | - | s_cw | file_static | keep | - | own-view clip census, counted again every flip |
+| src/kernel/nv2a_view.c | - | s_ch | file_static | keep | - | own-view clip census, counted again every flip |
+| src/kernel/nv2a_view.c | - | s_box | file_static | keep | - | own-view clip census, counted again every flip |
+| src/kernel/nv2a_view.c | - | s_nbox | file_static | keep | - | own-view clip census, counted again every flip |
+| src/kernel/nv2a_view.c | - | s_lw | file_static | keep | - | own-view layout, found again every flip |
+| src/kernel/nv2a_view.c | - | s_lh | file_static | keep | - | own-view layout, found again every flip |
+| src/kernel/nv2a_view.c | - | s_view | file_static | keep | - | own-view layout, found again every flip |
+| src/kernel/nv2a_view.c | - | s_nview | file_static | keep | - | own-view layout, found again every flip |
+| src/kernel/nv2a_view.c | nv2a_view_census | said | local_static | keep | - | log-count guard |
+| src/kernel/nv2a_view.c | nv2a_view_flip | said | local_static | keep | - | log-count guard |
+
 ### src/kernel/nv2a_vsh_cpu.c
 
 | file | scope | name | kind | class | hook | why |
@@ -2087,6 +2104,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_draws_culled | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_d3d11.c | - | s_draws_bconst | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_d3d11.c | - | s_draws_stretch | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_d3d11.c | - | s_view_dups | file_static | keep | - | stats counter (own view) |
+| src/d3d/nv2a_pb_d3d11.c | view_dup | vf | local_static | keep | - | scratch vertex inputs (own view) |
+| src/d3d/nv2a_pb_d3d11.c | view_dup | vf_cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_d3d11.c | - | s_vshow | file_static | keep | - | own view's present copy, filled again at every flip from the target shown |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tex_uploads | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tex_rehash | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tex_changed | file_static | keep | - | stats counter |
@@ -2466,6 +2487,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_cmd_errors | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_cmd_occ_wake | file_static | keep | - | s_cmd has its settle wake handler; ensure_cmd clears it with each new s_cmd |
 | src/d3d/nv2a_pb_metal.m | - | s_draws_stretch | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_metal.m | - | s_view_dups | file_static | keep | - | stats counter (own view) |
 | src/d3d/nv2a_pb_metal.m | - | s_rt | file_static | reset | renderer.metal | render targets keyed by guest surface; drop without write-back |
 | src/d3d/nv2a_pb_metal.m | - | s_enc_rt | file_static | reset | renderer.metal | points into s_rt: encoder target |
 | src/d3d/nv2a_pb_metal.m | - | s_enc_dt | file_static | reset | renderer.metal | points into s_dt: encoder depth |
@@ -2591,8 +2613,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_shown_h | file_static | keep | - | last present extent, host display |
 | src/d3d/nv2a_pb_metal.m | write_back | row | local_static | keep | - | scratch row buffer |
 | src/d3d/nv2a_pb_metal.m | write_back | row_cap | local_static | keep | - | scratch capacity |
-| src/d3d/nv2a_pb_metal.m | host_readback | px | local_static | keep | - | scratch readback buffer |
-| src/d3d/nv2a_pb_metal.m | host_readback | cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_metal.m | host_readback_band | px | local_static | keep | - | scratch readback buffer |
+| src/d3d/nv2a_pb_metal.m | host_readback_band | cap | local_static | keep | - | scratch capacity |
 | src/d3d/nv2a_pb_metal.m | write_back_scaled | row | local_static | keep | - | scratch row buffer |
 | src/d3d/nv2a_pb_metal.m | write_back_scaled | row_cap | local_static | keep | - | scratch capacity |
 | src/d3d/nv2a_pb_metal.m | - | s_guard_always | file_static | keep | - | debug fb guard saw a title read |
@@ -4416,6 +4438,7 @@ change.
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_net.c | - | g | file_static | keep | - | netplay session state: one session per run |
+| src/enhance/enhance_net.c | - | s_own_view | file_static | keep | - | net.own_view for the run's session |
 | src/enhance/enhance_net.c | write_report | info | local_static | keep | - | report scratch buffer |
 | src/enhance/enhance_net.c | - | s_cancel_seen | file_static | keep | - | netplay handshake cancel flag |
 | src/enhance/enhance_net.c | - | s_hs_note | file_static | keep | - | netplay handshake note, re-pushed while it waits |

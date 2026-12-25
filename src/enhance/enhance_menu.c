@@ -807,6 +807,10 @@ static struct enhance_item k_items[] = {
       .help = "While playing together: the round trip, the input delay and how often the "
               "game waits for the partner, in the stats corner (under the stats strip when "
               "that is on). The dot turns yellow or red as the link gets worse" },
+    { ITEM("net.own_view", "Own full-screen view", "Netplay", ENHANCE_ITEM_TOGGLE),
+      .def = "false",
+      .help = "In split screen, show only your own player, full screen. Only your window "
+              "changes: the partner may keep the split screen. Takes effect at Start" },
     { ITEM("net.pause", "Pause or resume", "Netplay", ENHANCE_ITEM_ACTION),
       .set = set_net_action, .unavailable = net_unavailable,
       .help = "Holds both games until you resume; the partner sees a note" },
@@ -3012,6 +3016,7 @@ static void net_rows(void)
     }
     net_slot("net.delay");
     net_slot("overlay.net_stats");
+    net_slot("net.own_view");
     r = row_add(R_NET, NR_START, 1, join ? "Join" : "Host");
     if (r) {
         r->dim = join && !s_net_peer[0];

@@ -3429,8 +3429,22 @@ int nv2a_aspect_full_tris_in(const float (*xy)[2], const uint32_t *idx, uint32_t
 void nv2a_aspect_frame_publish(uint32_t w, uint32_t h);
 int nv2a_aspect_frame(uint32_t *w, uint32_t *h);
 
-/* The largest N in 1..scale with w*N and h*N both within max_dim; 1 when
- * even that does not fit (a target past max_dim at 1x is the guest's). */
+/* The own view (nv2a_view.h): 2 makes every render target and depth
+ * buffer twice as tall, the band below the frame; 1 (the default) is
+ * stock. Set once, before the backend makes its first target, by a session
+ * asked for with net.own_view on or by RECOMP_DEBUG=own_view. The scale is
+ * fitted with the doubled height (nv2a_host_scale_fit). */
+void nv2a_host_set_view_band(unsigned band);
+unsigned nv2a_host_view_band(void);
+/* The factor for a guest w x h target or depth buffer: nv2a_host_view_band
+ * for one at least the display mode's frame size (640x480 before the first
+ * mode), else 1. A depth buffer is sized as its colour target, so the two
+ * agree while the mode stays. */
+unsigned nv2a_host_view_band_for(uint32_t w, uint32_t h);
+
+/* The largest N in 1..scale with w*N and h*N*nv2a_host_view_band() all
+ * within max_dim; 1 when even that does not fit (a target past max_dim at
+ * 1x is the guest's). */
 unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t max_dim);
 /* Host size of a guest w x h target at `scale`: w*N x h*N, N lowered for
  * this target until both fit max_dim. Returns the N used (>= 1). */

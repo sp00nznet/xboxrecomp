@@ -28,6 +28,7 @@
 #include "net_stats.h"
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
+#include "nv2a_view.h"
 #include "pad_script.h"
 #include "pb_backend.h"
 #include "recomp_env.h"
@@ -103,9 +104,32 @@ static int st_get(void)
     return __atomic_load_n(&g.state, __ATOMIC_ACQUIRE);
 }
 
+/* net.own_view for this session (kept apart from g, which configure
+ * clears first). */
+static int s_own_view;
+
+/* The own view follows the session (coop-p4-fullscreen-view D4): this
+ * peer's port while it runs, off once it stops, so a peer playing on alone
+ * sees the split screen the game asks to fill. */
+static void view_follow(void)
+{
+    int st;
+
+    if (!s_own_view)
+        return;
+    /* The session thread and the pad thread both move the state: after the
+     * store, a state that moved on is followed again, so the last store
+     * matches the last state. */
+    do {
+        st = st_get();
+        nv2a_view_set_local(st == ENET_RUNNING ? g.own : -1);
+    } while (st_get() != st);
+}
+
 static void st_set(int st)
 {
     __atomic_store_n(&g.state, st, __ATOMIC_RELEASE);
+    view_follow();
 }
 
 /* The render-only ranges the mods declared (state_exclude), kept apart
@@ -636,6 +660,7 @@ static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
             int run = ENET_RUNNING;
             __atomic_compare_exchange_n(&g.state, &run, ENET_ENDED, 0, __ATOMIC_ACQ_REL,
                                         __ATOMIC_ACQUIRE);
+            view_follow();
         }
         memcpy(g.latch, out, sizeof g.latch);
     }
@@ -1350,7 +1375,21 @@ void enhance_net_configure(void)
     long long v;
 
     memset(&g, 0, sizeof g);
+    s_own_view = 0;
+    {
+        /* RECOMP_DEBUG=own_view=<n>: the view without a session, for tests
+         * (the target bands are made from the first one, so armed now). */
+        const char *ov = recomp_env(RENV_OWN_VIEW);
+        if (ov && *ov && !(pb_backend_is("metal") || pb_backend_is("d3d11"))) {
+            fprintf(stderr, "[VIEW] own_view: Metal and D3D11 only\n");
+        } else if (ov && *ov) {
+            nv2a_host_set_view_band(2u);
+            nv2a_view_set_local(atoi(ov));
+            fprintf(stderr, "[VIEW] own view forced: view %d (own_view)\n", atoi(ov));
+        }
+    }
     enhance_cfg_bind_env("net.mode", RENV_NET_MODE);
+    enhance_cfg_bind_env("net.own_view", RENV_NET_OWN_VIEW);
     enhance_cfg_bind_env("net.peer", RENV_NET_PEER);
     enhance_cfg_bind_env("net.port", RENV_NET_PORT);
     enhance_cfg_bind_env("net.delay", RENV_NET_DELAY);
@@ -1409,6 +1448,20 @@ void enhance_net_configure(void)
     recomp_env_set(RENV_OCC_BOOL, "1");
     recomp_env_set(RENV_DET_PACE, "net");
     recomp_env_set(RENV_RUN_AHEAD, "0");
+    if (enhance_cfg_bool("net.own_view", 0)) {
+        /* Render-only (coop-p4-fullscreen-view D3): not in the handshake.
+         * Armed now, before the backend makes a target; the view follows
+         * the session's state (view_follow). */
+        if (pb_backend_is("metal") || pb_backend_is("d3d11")) {
+            s_own_view = 1;
+            nv2a_host_set_view_band(2u);
+            fprintf(stderr, LOGP "own full-screen view on: the window shows this player's"
+                                 " view in split screen\n");
+        } else {
+            fprintf(stderr, LOGP "own full-screen view: Metal and D3D11 only; the split"
+                                 " screen stays\n");
+        }
+    }
     g_xbox_path_ready_hook = net_boot;
     if (role == NET_HOST)
         fprintf(stderr, LOGP "session asked: host on port %u, input delay %u\n", port, g.delay);

@@ -315,6 +315,18 @@ static int test_scale_fit(void)
     /* A draw takes its target's scale, lowered or not, else the frame's. */
     CHECK(nv2a_host_draw_scale(0) == 19 && nv2a_host_draw_scale(7) == 7);
 
+    /* The own view's band (coop-p4-fullscreen-view): every target twice as
+     * tall, fitted with the doubled height, so 16:9 at 16384 tops out at 17
+     * (960 * 17 = 16320), not 19, and the player's 40 takes 17 instead of
+     * every target failing. Stock again after. */
+    CHECK(nv2a_host_view_band() == 1u);
+    nv2a_host_set_view_band(2u);
+    CHECK(nv2a_host_view_band() == 2u);
+    CHECK(nv2a_host_scale_fit(100, 854, 480, 16384) == 17);
+    CHECK(nv2a_host_scale_max() == 17 && nv2a_host_render_scale() == 17);
+    nv2a_host_set_view_band(1u);
+    CHECK(nv2a_host_scale_max() == 19 && nv2a_host_render_scale() == 19);
+
     /* The top fits the largest display mode set (present_pick, every
      * flip): a 720p title's 1280x720 (no pad at 16:9) takes 12 at 16384,
      * not 640x480's 19. The first mode marks the run live, so from there

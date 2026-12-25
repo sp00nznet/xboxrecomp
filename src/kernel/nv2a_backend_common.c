@@ -1248,6 +1248,9 @@ static void pack_apply_off(unsigned off)
  * limit that arrives later fits again (the log names the player's value). */
 static uint32_t s_host_max_dim;
 static unsigned s_scale_asked;
+/* Rows of a target's texture per row of its frame (nv2a_host_set_view_band):
+ * 2 with the own view's band below the frame, else 1. */
+static atomic_uint s_host_band = 1;
 /* The frame the scale is fitted to (nv2a_host_scale_frame): the largest
  * display mode seen, w << 16 | h, 0 before the first; and whether a flip
  * has run, after which targets may exist at the scale in use. */
@@ -1275,9 +1278,11 @@ static unsigned scale_fit_device(unsigned asked)
         said_used = used;
         uint32_t w, h;
         scale_frame(&w, &h);
-        fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame at that scale is past"
+        fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame%s at that scale is past"
                 " this GPU's %u-texel texture limit; using %u\n", asked,
-                nv2a_host_window_w(w, h, 1), h, nv2a_host_max_dim(), used);
+                nv2a_host_window_w(w, h, 1), h,
+                nv2a_host_view_band() > 1u ? " with the own view's band below" : "",
+                nv2a_host_max_dim(), used);
     }
     return used;
 }
@@ -1364,6 +1369,15 @@ void nv2a_host_scale_frame(uint32_t w, uint32_t h)
         return;
     atomic_store_explicit(&s_scale_wh, nw << 16 | nh, memory_order_relaxed);
     scale_refit();
+}
+
+void nv2a_host_set_view_band(unsigned band)
+{
+    atomic_store_explicit(&s_host_band, band == 2u ? 2u : 1u, memory_order_release);
+    /* Armed before the device exists, as today, nv2a_host_set_max_dim
+     * fits the scale with the band; a later arm fits it again here. */
+    if (s_host_max_dim)
+        scale_refit();
 }
 
 unsigned nv2a_host_scale_max(void)
@@ -1932,9 +1946,32 @@ void nv2a_aspect_box(const uint32_t box[4], uint32_t w, uint32_t h, uint32_t pad
     }
 }
 
+unsigned nv2a_host_view_band(void)
+{
+    return atomic_load_explicit(&s_host_band, memory_order_acquire);
+}
+
+unsigned nv2a_host_view_band_for(uint32_t w, uint32_t h)
+{
+    uint32_t fw = 640u, fh = 480u;
+
+    if (nv2a_host_view_band() == 1u)
+        return 1u;
+    /* Only a target that can hold the shown frame gets the band: a split
+     * screen is drawn into the frame, and the shadow, glow and copy targets
+     * stay one frame tall (the Deck's VRAM). Before the first display mode,
+     * 640x480. */
+    nv2a_aspect_frame(&fw, &fh);
+    return w >= fw && h >= fh ? 2u : 1u;
+}
+
 unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t max_dim)
 {
     unsigned n = scale > 1 ? scale : 1;
+    /* The own view's band doubles every texture's height: fitted with it,
+     * a scale too large for the doubled target drops a step instead of
+     * every target failing. */
+    h *= nv2a_host_view_band();
     /* Divided, not stepped down: the scale has no fixed top, so a loop
      * from it could run for millions of steps. */
     if (w && max_dim / w < n)
