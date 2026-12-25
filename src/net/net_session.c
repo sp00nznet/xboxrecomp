@@ -482,9 +482,13 @@ static int info_diff_one(const char *a, const char *b, const char *an, const cha
             size_t la = len - klen - 1;
             if (!v || vb != la || memcmp(v, va, la) != 0) {
                 static const char cls[] = "render.backend_class";
+                static const char own[] = "render.own_aspect";
                 const char *hint = klen == sizeof cls - 1 && !memcmp(t, cls, klen)
                     ? "one game draws on the GPU and the other with the CPU rasteriser,"
-                      " which do not stay in step; set both to a GPU backend (" : "";
+                      " which do not stay in step; set both to a GPU backend ("
+                    : klen == sizeof own - 1 && !memcmp(t, own, klen)
+                    ? "the two builds differ in whether each player keeps their own"
+                      " aspect; update both players to the same build (" : "";
                 snprintf(out, n, "%s%.*s: %s %.*s, %s %.*s%s", hint, (int)klen, t, an, (int)la,
                          va, bn, v ? (int)vb : 6, v ? v : "(none)", *hint ? ")" : "");
                 return 1;
@@ -530,6 +534,102 @@ int net_info_scales_mixed(const char *a, const char *b)
     if (!aa || !ad || !ba || !bd)
         return 1;
     return aa != ba || ad != bd || ad != aa || bd != ba;
+}
+
+static void net_info_sim_aspect_uncapped(const char *a, const char *b, unsigned *w, unsigned *h);
+
+static int parse_u16(const char *v, size_t n, unsigned *out)
+{
+    unsigned x = 0;
+    if (n == 0 || n > 5)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (v[i] < '0' || v[i] > '9')
+            return 0;
+        x = x * 10u + (unsigned)(v[i] - '0');
+    }
+    if (x > 65535u)
+        return 0;
+    *out = x;
+    return 1;
+}
+
+int net_info_aspect(const char *info, const char *key, unsigned *w, unsigned *h)
+{
+    size_t vl = 0, c;
+    const char *v = info_get(info, key, strlen(key), &vl);
+    unsigned x, y;
+
+    if (!v)
+        return 0;
+    for (c = 0; c < vl && v[c] != ':'; c++)
+        ;
+    if (c == vl || !parse_u16(v, c, &x) || !parse_u16(v + c + 1, vl - c - 1, &y))
+        return 0;
+    if (!x && !y) {
+        x = 4;
+        y = 3;
+    }
+    if (!x || !y)
+        return 0;
+    *w = x;
+    *h = y;
+    return 1;
+}
+
+/* The session's aspect stops at 21:9 (NET_SIM_ASPECT_MAX_W:H): a 32:9
+ * player would otherwise make the partner prepare a scene that wide. A side
+ * past the cap then prepares less than its picture shows, which costs
+ * pop-in at its edges, never a desync. */
+void net_info_sim_aspect(const char *a, const char *b, unsigned *w, unsigned *h)
+{
+    net_info_sim_aspect_uncapped(a, b, w, h);
+    if ((unsigned long long)*w * NET_SIM_ASPECT_MAX_H
+            > (unsigned long long)NET_SIM_ASPECT_MAX_W * *h) {
+        *w = NET_SIM_ASPECT_MAX_W;
+        *h = NET_SIM_ASPECT_MAX_H;
+    }
+}
+
+static void net_info_sim_aspect_uncapped(const char *a, const char *b, unsigned *w, unsigned *h)
+{
+    unsigned aw, ah, bw, bh;
+    int ha = net_info_aspect(a, "~display.aspect", &aw, &ah);
+    int hb = net_info_aspect(b, "~display.aspect", &bw, &bh);
+    /* aw/ah against bw/bh, in integers (65535 squared fits 32 bits). */
+    unsigned long long l, r;
+
+    if (!ha && !hb) {
+        *w = 4;
+        *h = 3;
+        return;
+    }
+    if (!ha || (hb && ((l = (unsigned long long)bw * ah) > (r = (unsigned long long)aw * bh)
+                       || (l == r && bw + bh < aw + ah)))) {
+        *w = bw;
+        *h = bh;
+    } else {
+        *w = aw;
+        *h = ah;
+    }
+}
+
+int net_info_line_differs(const char *a, const char *b, const char *key)
+{
+    size_t kl = strlen(key), la = 0, lb = 0;
+    const char *va = info_get(a, key, kl, &la), *vb = info_get(b, key, kl, &lb);
+
+    return !va || !vb || la != lb || memcmp(va, vb, la) != 0;
+}
+
+int net_info_aspects_mixed(const char *a, const char *b)
+{
+    unsigned aw, ah, bw, bh;
+
+    if (!net_info_aspect(a, "~display.aspect", &aw, &ah)
+            || !net_info_aspect(b, "~display.aspect", &bw, &bh))
+        return 1;
+    return (unsigned long long)aw * bh != (unsigned long long)bw * ah;
 }
 
 int net_info_diff(const char *a, const char *b, const char *an, const char *bn,

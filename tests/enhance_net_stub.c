@@ -34,3 +34,14 @@ int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n
     return -1;
 }
 unsigned enhance_net_sim_scale(void) { return 1; }
+int enhance_net_own_aspect(void) { return 0; }
+void enhance_net_sim_aspect(unsigned *w, unsigned *h)
+{
+    *w = 0;
+    *h = 0;
+}
+int enhance_net_exclude_aspect(uint32_t lo, uint32_t hi)
+{
+    (void)lo; (void)hi;
+    return -1;
+}

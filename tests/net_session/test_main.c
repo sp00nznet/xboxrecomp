@@ -397,6 +397,58 @@ static void test_info(void)
     CHECK(net_info_sim_scale("a=1\n", "b=2\n") == 1
           && net_info_sim_scale("~render.scale=2\n", "b=2\n") == 2,
           "1 when neither says, the one that does otherwise");
+    /* Each player's own aspect, the session's the wider. */
+    {
+        unsigned w = 0, h = 0;
+        CHECK(net_info_aspect("~display.aspect=16:9\n", "~display.aspect", &w, &h) && w == 16
+              && h == 9, "an aspect line reads as W:H");
+        CHECK(net_info_aspect("~display.aspect=0:0\n", "~display.aspect", &w, &h) && w == 4
+              && h == 3, "0:0 (stock) reads as 4:3");
+        CHECK(!net_info_aspect("~display.aspect=16\n", "~display.aspect", &w, &h)
+              && !net_info_aspect("~display.aspect=16:0\n", "~display.aspect", &w, &h)
+              && !net_info_aspect("~display.aspect=16:x\n", "~display.aspect", &w, &h)
+              && !net_info_aspect("~display.aspect=70000:9\n", "~display.aspect", &w, &h)
+              && !net_info_aspect("a=1\n", "~display.aspect", &w, &h),
+              "no colon, a zero side, junk, out of range and no line read as none");
+        net_info_sim_aspect("~display.aspect=4:3\n", "~display.aspect=16:9\n", &w, &h);
+        CHECK(w == 16 && h == 9, "the wider: 16:9 over 4:3");
+        net_info_sim_aspect("~display.aspect=16:9\n", "~display.aspect=4:3\n", &w, &h);
+        CHECK(w == 16 && h == 9, "whichever side has it");
+        net_info_sim_aspect("~display.aspect=32:18\n", "~display.aspect=16:9\n", &w, &h);
+        CHECK(w == 16 && h == 9, "a tie: the smaller numbers");
+        net_info_sim_aspect("~display.aspect=16:9\n", "~display.aspect=32:18\n", &w, &h);
+        CHECK(w == 16 && h == 9, "a tie either way round");
+        net_info_sim_aspect("a=1\n", "b=1\n", &w, &h);
+        CHECK(w == 4 && h == 3, "4:3 when neither says");
+        net_info_sim_aspect("a=1\n", "~display.aspect=21:9\n", &w, &h);
+        CHECK(w == 21 && h == 9, "the one that does otherwise");
+        CHECK(!net_info_aspects_mixed("~display.aspect=16:9\n", "~display.aspect=32:18\n"),
+              "equal ratios are not mixed");
+        CHECK(net_info_aspects_mixed("~display.aspect=16:9\n", "~display.aspect=16:10\n")
+              && net_info_aspects_mixed("~display.aspect=16:10\n", "~display.aspect=16:9\n"),
+              "different ratios are, both ways");
+        CHECK(net_info_aspects_mixed("~display.aspect=16:9\n", "a=1\n")
+              && net_info_aspects_mixed(NULL, NULL), "a missing line counts as mixed");
+        net_info_sim_aspect("~display.aspect=32:9\n", "~display.aspect=16:9\n", &w, &h);
+        CHECK(w == NET_SIM_ASPECT_MAX_W && h == NET_SIM_ASPECT_MAX_H,
+              "the session's aspect stops at %u:%u", NET_SIM_ASPECT_MAX_W, NET_SIM_ASPECT_MAX_H);
+        net_info_sim_aspect("~display.aspect=4:3\n", "~display.aspect=21:9\n", &w, &h);
+        CHECK(w == 21 && h == 9, "21:9 itself is kept");
+        CHECK(!net_info_line_differs("~display.hud_margin=8\n", "x=1\n~display.hud_margin=8\n",
+                                     "~display.hud_margin"),
+              "the same HUD line, wherever it sits, does not differ");
+        CHECK(net_info_line_differs("~display.hud_margin=8\n", "~display.hud_margin=80\n",
+                                    "~display.hud_margin")
+              && net_info_line_differs("~display.hud_margin=8\n", "a=1\n", "~display.hud_margin")
+              && net_info_line_differs("a=1\n", "~display.hud_margin=8\n", "~display.hud_margin")
+              && net_info_line_differs(NULL, NULL, "~display.hud_margin"),
+              "another value, or a missing line on either side, differs");
+    }
+    {
+        char why[256];
+        CHECK(net_info_diff("render.own_aspect=1\n", "a=1\n", "host", "you", why, sizeof why)
+              && strstr(why, "same build") != NULL, "a build without the opt-in gets a plain reason");
+    }
     CHECK(net_info_diff("render.backend_class=gpu\n", "render.backend_class=cpu\n", "host",
                         "joiner", why, sizeof why) == 1
           && strstr(why, "CPU rasteriser") && strstr(why, "host gpu, joiner cpu"),

@@ -150,13 +150,19 @@ static void st_set(int st)
 /* The render-only ranges the mods declared (state_exclude), kept apart
  * from g, which enhance_net_configure clears after the mods' init. */
 static uint32_t s_excl_lo[8], s_excl_hi[8];
-static int s_excl_mod[8];       /* the declaring mod's index; only an ON mod's range counts */
+static int s_excl_mod[8];       /* the declaring mod's index; only an ON mod's range counts;
+                                 * EXCL_ASPECT: enhance_net_exclude_aspect's */
 static int s_nexcl;
 
 /* Range i counts: its mod is on now (a mod switched off live writes
  * nothing there, and its range must not blind the check). */
+#define EXCL_ASPECT (-2)
+static int own_aspect_opt(void);
+
 static int excl_on(int i)
 {
+    if (s_excl_mod[i] == EXCL_ASPECT)
+        return own_aspect_opt();
     return s_excl_mod[i] < 0 || xbox_mod_state(s_excl_mod[i]) == XBOX_MOD_ON;
 }
 
@@ -312,6 +318,72 @@ static int own_scale(void)
     return recomp_env_on(RENV_NET_OWN_SCALE);
 }
 
+/* Whether this game keeps the aspect and the HUD keys out of guest state
+ * in a session. */
+static int own_aspect_opt(void)
+{
+    return recomp_env_on(RENV_NET_OWN_ASPECT);
+}
+
+/* Render keys a game with own_aspect_opt sends as informational lines:
+ * each player's own. */
+static int player_key(const char *key)
+{
+    return own_aspect_opt() && (!strcmp(key, "display.aspect") || !strcmp(key, "display.hud_aspect")
+                                || !strcmp(key, "display.hud_margin"));
+}
+
+/* The session's aspect (enhance_net_sim_aspect): the wider of the two
+ * players', set from the handshake before any guest code, or own_aspect_ab's
+ * for an A/B outside a session. 0:0: neither (display.aspect then). */
+static unsigned s_sim_aw, s_sim_ah;
+static int s_own_aspect = -1;       /* -1: own_aspect_ab not read yet */
+
+static void own_aspect_ab(void)
+{
+    const char *v;
+    unsigned w = 0, h = 0;
+    char line[64];
+
+    if (__atomic_load_n(&s_own_aspect, __ATOMIC_ACQUIRE) >= 0)
+        return;
+    v = recomp_env(RENV_OWN_ASPECT_AB);
+    snprintf(line, sizeof line, "a=%s\n", v ? v : "");
+    if (v && net_info_aspect(line, "a", &w, &h)) {
+        s_sim_aw = w;
+        s_sim_ah = h;
+        fprintf(stderr, LOGP "own_aspect_ab: as in a session that keeps each aspect, at %u:%u\n",
+                w, h);
+        __atomic_store_n(&s_own_aspect, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (v)
+        fprintf(stderr, LOGP "own_aspect_ab=%s: want W:H; ignored\n", v);
+    /* A session sets it again at its handshake (enhance_net_configure
+     * runs first). */
+    __atomic_store_n(&s_own_aspect, 0, __ATOMIC_RELEASE);
+}
+
+int enhance_net_own_aspect(void)
+{
+    own_aspect_ab();
+    return __atomic_load_n(&s_own_aspect, __ATOMIC_ACQUIRE) == 1;
+}
+
+void enhance_net_sim_aspect(unsigned *w, unsigned *h)
+{
+    const struct nv2a_host_opts *o;
+
+    if (enhance_net_own_aspect()) {
+        *w = s_sim_aw;
+        *h = s_sim_ah;
+        return;
+    }
+    o = nv2a_host_opts();
+    *w = o ? o->aspect_w : 0;
+    *h = o ? o->aspect_h : 0;
+}
+
 /* The scale the session's guest state follows (enhance_net_sim_scale):
  * the larger of the two players' render.scale, set from the handshake
  * before any guest code, and kept for the rest of the run (a partner who
@@ -414,10 +486,23 @@ int enhance_net_info(char *out, size_t n)
     for (int i = 0; k_sim_keys[i]; i++)
         appendf(out, n, &at, "sim.%s=%s\n", k_sim_keys[i], enhance_cfg_string(k_sim_keys[i], ""));
     /* A key already under render. is not prefixed twice. */
-    for (int i = 0; k_render_keys[i]; i++)
+    for (int i = 0; k_render_keys[i]; i++) {
+        if (player_key(k_render_keys[i]))
+            continue;
         appendf(out, n, &at, "%s%s=%s\n",
                 strncmp(k_render_keys[i], "render.", 7) ? "render." : "", k_render_keys[i],
                 enhance_cfg_string(k_render_keys[i], ""));
+    }
+    if (own_aspect_opt()) {
+        /* Each player's own: the aspect as the layer took it
+         * (0:0 is stock 4:3), net_info_sim_aspect; the HUD keys shown. The
+         * opt-in itself is compared, so a game without it refuses. */
+        const struct nv2a_host_opts *o = nv2a_host_opts();
+        appendf(out, n, &at, "render.own_aspect=1\n");
+        appendf(out, n, &at, "~display.aspect=%u:%u\n", o ? o->aspect_w : 0, o ? o->aspect_h : 0);
+        appendf(out, n, &at, "~display.hud_aspect=%s\n", enhance_cfg_string("display.hud_aspect", ""));
+        appendf(out, n, &at, "~display.hud_margin=%lld\n", enhance_cfg_int("display.hud_margin", 0));
+    }
     /* The CPU rasteriser and the GPU backends do not compute the same
      * guest RAM (write-backs, occlusion): such a pair desyncs (a headless
      * peer against Metal at hash window 124), so it is refused here. */
@@ -1379,7 +1464,10 @@ static void net_boot(void)
     const char *unsafe;
     uint32_t got_len = 0;
     const uint8_t *got;
-    int mixed = 0;              /* the players' render scales differ */
+    int scale_mixed = 0;        /* the players' render scales may differ (asked, drawn, fit) */
+    int aspect_mixed = 0;       /* their aspects differ as ratios */
+    int hud_mixed = 0;          /* aspect_mixed, or their HUD keys differ */
+    int mixed;                  /* the fixed visibility rule is for different pictures */
 
     g_xbox_path_ready_hook = NULL;
     st_set(ENET_WAITING);
@@ -1516,22 +1604,53 @@ static void net_boot(void)
             unsigned mine = net_info_uint(info, "~render.scale", NET_SCALE_LIMIT);
             unsigned theirs = net_info_uint(peer, "~render.scale", NET_SCALE_LIMIT);
             unsigned sim = net_info_sim_scale(info, peer);
-            mixed = net_info_scales_mixed(info, peer);
+            scale_mixed = net_info_scales_mixed(info, peer);
             __atomic_store_n(&s_sim_scale, sim, __ATOMIC_RELEASE);
             fprintf(stderr, LOGP "render scale: mine %u (drawn %u), the partner's %u (drawn"
                     " %u); the session's guest state follows %u\n", mine, g.drawn0, theirs,
                     net_info_uint(peer, "~render.scale_drawn", NET_SCALE_LIMIT), sim);
         }
+        if (own_aspect_opt()) {
+            unsigned w, h, mw = 4, mh = 3, tw = 4, th = 3;
+            net_info_sim_aspect(info, peer, &w, &h);
+            net_info_aspect(info, "~display.aspect", &mw, &mh);
+            net_info_aspect(peer, "~display.aspect", &tw, &th);
+            s_sim_aw = w;
+            s_sim_ah = h;
+            __atomic_store_n(&s_own_aspect, 1, __ATOMIC_RELEASE);
+            /* Each side draws what its own frame shows, so the two GPUs may
+             * see a flare covered differently: the session's visibility
+             * rule as for mixed scales. The HUD layer's output differs when
+             * the aspects or the HUD keys do (a missing line: differs). */
+            aspect_mixed = net_info_aspects_mixed(info, peer);
+            hud_mixed = aspect_mixed || net_info_line_differs(info, peer, "~display.hud_aspect")
+                        || net_info_line_differs(info, peer, "~display.hud_margin");
+            fprintf(stderr, LOGP "aspect: mine %u:%u, the partner's %u:%u; the session's guest"
+                    " state follows %u:%u\n", mw, mh, tw, th, w, h);
+        } else {
+            /* own_aspect_ab is for runs alone: in a session whose game does
+             * not opt in, display.aspect is compared and the guest follows
+             * it, never the debug key's aspect. */
+            __atomic_store_n(&s_own_aspect, 0, __ATOMIC_RELEASE);
+        }
+        /* Different aspects stay on the fixed rule even with a visibility
+         * rule that does not depend on the scale: the wider picture sees a
+         * flare in its pads that the narrower one clips. Once occ_grid
+         * lands this becomes aspect_mixed || (scale_mixed && !occ_grid)
+         * (coop-indep-settings D4). */
+        mixed = aspect_mixed || scale_mixed;
         g.occ_fixed = net_occ_session_rule(mixed);
         if (g.occ_fixed && mixed)
             fprintf(stderr, LOGP "visibility results: fixed (visible) on both, as the"
-                    " scales differ or one is fitted to its GPU\n");
+                    " two pictures differ (scale, aspect, or a GPU fit)\n");
         else if (g.occ_fixed)
             fprintf(stderr, LOGP "visibility results: fixed by occ_fixed\n");
     }
     g.guesses0 = __atomic_load_n(&nv2a_occ_guesses, __ATOMIC_RELAXED);
+    /* An aspect range is left out only when the two HUD layers can differ
+     * (the info lines list it whenever the game opts in: compared, static). */
     for (int i = 0; i < s_nexcl; i++)
-        if (excl_on(i))
+        if (s_excl_mod[i] == EXCL_ASPECT ? hud_mixed : excl_on(i))
             xbox_GuestStateHashExclude(s_excl_lo[i], s_excl_hi[i]);
     xa2_session(!g.pace_legacy);
     st_set(ENET_RUNNING);
@@ -1546,7 +1665,7 @@ static void net_boot(void)
     /* The one thing a player sees of the mixed scales. */
     mixed = mixed && g.occ_fixed;
     toast(mixed ? 7000 : 4000, "Netplay: connected to %s. You are player %d.%s", g.peer_text,
-          g.own + 1, mixed ? " Your render scales differ: flares show through walls." : "");
+          g.own + 1, mixed ? " Your pictures differ: flares show through walls." : "");
     fflush(stderr);
     return;
 
@@ -1746,6 +1865,11 @@ int enhance_net_exclude(uint32_t lo, uint32_t hi, int mod)
     s_excl_mod[s_nexcl] = mod;
     s_nexcl++;
     return 0;
+}
+
+int enhance_net_exclude_aspect(uint32_t lo, uint32_t hi)
+{
+    return enhance_net_exclude(lo, hi, EXCL_ASPECT);
 }
 
 int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n)

@@ -4491,6 +4491,9 @@ change.
 | src/enhance/enhance_net.c | - | s_old_term | file_static | keep | - | SIGTERM handler chained after the netplay BYE |
 | src/enhance/enhance_net.c | net_boot | info | local_static | keep | - | handshake scratch buffer |
 | src/enhance/enhance_net.c | - | s_sim_scale | file_static | keep | - | the session's canonical render scale, set at the handshake for the run |
+| src/enhance/enhance_net.c | - | s_sim_aw | file_static | keep | - | the session's aspect, set at the handshake for the run |
+| src/enhance/enhance_net.c | - | s_sim_ah | file_static | keep | - | the session's aspect, set at the handshake for the run |
+| src/enhance/enhance_net.c | - | s_own_aspect | file_static | keep | - | each player's own aspect, set at the handshake or by own_aspect_ab for the run |
 | src/enhance/enhance_net.c | drawn_check | said | local_static | keep | - | the drawn-scale change ended the session once |
 
 ### src/enhance/net_occ.c

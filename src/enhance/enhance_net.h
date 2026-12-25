@@ -63,6 +63,26 @@ int  enhance_net_exclude(uint32_t lo, uint32_t hi, int mod);
 #define ENHANCE_NET_SIM_SCALE 1
 unsigned enhance_net_sim_scale(void);
 
+/* Each player's own aspect (RECOMP_NET_OWN_ASPECT): 1 in a
+ * session where display.aspect and the HUD keys are each player's (or under
+ * the own_aspect_ab debug key). Then whatever of the aspect reaches guest
+ * state (wide-screen culling planes, detail restores) follows
+ * enhance_net_sim_aspect: the wider of the two players' aspects, the same
+ * on both (W:H; 0:0 is stock 4:3), so the narrower player's game prepares
+ * a little more than its picture shows. Outside such a session it is
+ * display.aspect as the layer took it. Any thread, once the session has
+ * started. */
+#define ENHANCE_NET_OWN_ASPECT 1
+/* A guest range [lo, hi) that only the player's own aspect or HUD keys
+ * fill and no game logic reads (a 2D sprite queue the GPU draws), left out
+ * of the state hash in a session where each player keeps their own aspect
+ * (the game's RECOMP_NET_OWN_ASPECT) and the two players' aspects or HUD
+ * keys differ, whatever mods are on. Shares
+ * enhance_net_exclude's eight slots; before the session starts. 0, or -1. */
+int  enhance_net_exclude_aspect(uint32_t lo, uint32_t hi);
+int  enhance_net_own_aspect(void);
+void enhance_net_sim_aspect(unsigned *w, unsigned *h);
+
 /* Why a setting cannot change now, or NULL: while a session runs, every
  * key the handshake compared or decided from (render.scale, the sim and
  * render keys, and with mod_row set any row of a mod: its switch and

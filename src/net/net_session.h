@@ -223,6 +223,25 @@ unsigned net_info_sim_scale(const char *a, const char *b);
  * Symmetric and pure, so both peers decide the same. */
 int net_info_scales_mixed(const char *a, const char *b);
 
+/* A line "key=W:H" (an aspect): 1 with *w, *h, or 0 when the
+ * text has none or the value is not two decimals 1..65535 (0:0, the stock
+ * 4:3 with no padding, reads as 4:3). Pure. */
+int net_info_aspect(const char *info, const char *key, unsigned *w, unsigned *h);
+/* The aspect a session's guest state follows: the wider of
+ * the two info texts' ~display.aspect (a tie: the smaller numbers, so the
+ * answer is symmetric), 4:3 when neither has one, at most
+ * NET_SIM_ASPECT_MAX_W:H (21:9). Pure. */
+#define NET_SIM_ASPECT_MAX_W 21u
+#define NET_SIM_ASPECT_MAX_H 9u
+void net_info_sim_aspect(const char *a, const char *b, unsigned *w, unsigned *h);
+/* Whether the line key differs between the two texts as text (a line
+ * only one has, or neither, counts as different: the safe answer). Pure,
+ * symmetric. */
+int net_info_line_differs(const char *a, const char *b, const char *key);
+/* Whether the two texts' ~display.aspect lines differ as ratios (a missing
+ * or junk line counts as different, the safe answer). Pure, symmetric. */
+int net_info_aspects_mixed(const char *a, const char *b);
+
 /* The first line of a that b lacks or holds with another value, as
  * "key: <a's value>, <b's>"; 0 when every compared line agrees. Pure. */
 int net_info_diff(const char *a, const char *b, const char *a_name, const char *b_name,

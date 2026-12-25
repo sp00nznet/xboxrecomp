@@ -53,8 +53,10 @@ game again into normal play. A session started with `RECOMP_NET` or
   - the det keys (`det.occ_fixed` included);
   - the settings that reach game state: `sim.*` keys, which always must
     match (`input.pad_square_left`, `fps.mode`, `system.language`), and
-    `render.*` keys, which must match today because they still reach game
-    state (`display.aspect`, `display.hud_aspect`, `display.hud_margin`);
+    `render.*` keys, which must match because they may reach game state
+    (`display.aspect`, `display.hud_aspect`, `display.hud_margin`), unless
+    the game lets each player keep their own (`RECOMP_NET_OWN_ASPECT`, see
+    below);
   - `render.scale`, unless the game lets each player keep their own
     (`RECOMP_NET_OWN_SCALE`, see below);
   - `render.backend_class`: `gpu` (Metal, D3D11, GLES) or `cpu` (the CPU
@@ -255,6 +257,37 @@ game default (BLiNX 2 does). Then each player keeps their own
   memory. The one exception is a change before the first frame while the
   fixed rule is on: nothing of it reaches the guest.
 
+## Each player's own aspect and HUD
+
+A game whose aspect readers are audited sets `RECOMP_NET_OWN_ASPECT=1` as
+a game default (BLiNX 2 does). Then each player keeps their own
+`display.aspect`, `display.hud_aspect` and `display.hud_margin`:
+
+- **The info lines.** They go as `~` lines, shown and not compared, and
+  `render.own_aspect=1` is compared, so a pair where only one side opts in
+  refuses.
+- **The session's aspect.** Whatever of the aspect reaches guest state
+  (wide-screen culling planes, a detail restore) must read
+  `enhance_net_sim_aspect()`: the wider of the two players' aspects (a
+  tie: the smaller numbers), the same on both, at most 21:9
+  (`net_info_sim_aspect`). A player wider than that prepares less than
+  their picture shows: some pop-in at the edges, never a desync.
+  The narrower player's game prepares a little past its picture. Widening
+  only on the draw path is not enough: a draw path stores levels, node
+  matrices and frame stamps the game reads back (measured in BLiNX 2).
+- **Declared memory.** Memory that only the player's own aspect or HUD
+  keys fill and that only the GPU reads (BLiNX 2's two sprite queues,
+  which hold the vertices the HUD layer moved) is declared with
+  `enhance_net_exclude_aspect()` before the session. It is left out of the
+  state hash only in a session where the two players' aspects or HUD keys
+  differ, whatever mods are on.
+- **Visibility.** Aspects that differ as ratios are two pictures, so they
+  set the fixed visible results, as different scales do. A visibility rule
+  that does not depend on the scale does not change that: the wider
+  picture sees a flare in its side pads that the narrower one clips.
+- For A/B runs, `RECOMP_DEBUG=own_aspect_ab=W:H` runs a single player as
+  in such a session at aspect W:H.
+
 For tests, `RECOMP_DEBUG=occ_fixed=visible|hidden|off` forces a rule,
 `off` keeping the GPU's answer even with mixed scales, and it is compared
 at the handshake. `occ_log=<path>` writes one line per result: vblank,
@@ -284,6 +317,7 @@ overlay or a status card) and never touches the guest is safe.
 | `overlay.net_stats` | `RECOMP_OVERLAY_NET_STATS` | `true` | the connection line in the stats corner while a session runs |
 | `net.own_view` | `RECOMP_NET_OWN_VIEW` | false | the own full-screen view in split screen (this machine only) |
 | | `RECOMP_NET_OWN_SCALE` | game default | 1: each player keeps their own `render.scale` (above) |
+| | `RECOMP_NET_OWN_ASPECT` | game default | 1: each player keeps their own aspect and HUD keys (above) |
 | | `RECOMP_NET_RELAUNCH` | | set by the page's restart; the session's end restarts into normal play |
 | | `RECOMP_NET_RELAUNCH_PARENT` | | set by a Windows restart: the new game waits (15 s at most) for the old one to end before it takes the port |
 
