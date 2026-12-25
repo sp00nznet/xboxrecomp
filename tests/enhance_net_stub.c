@@ -20,6 +20,8 @@ const char *enhance_net_locked(const char *key, int mod_row)
 void enhance_net_status_text(char *out, size_t n) { snprintf(out, n, "Off"); }
 void enhance_net_pause_toggle(void) {}
 void enhance_net_leave(void) {}
+int enhance_net_desynced(void) { return 0; }
+void enhance_net_quit(void) {}
 void enhance_net_show_line(int on) { (void)on; }
 int enhance_net_line_shown(void) { return 1; }
 int enhance_net_exclude(uint32_t lo, uint32_t hi, int mod)

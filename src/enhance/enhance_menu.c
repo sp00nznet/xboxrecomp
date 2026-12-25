@@ -642,6 +642,21 @@ static const char *net_unavailable(const struct enhance_item *it)
     return enhance_net_state() == ENET_RUNNING ? NULL : "No session is running";
 }
 
+/* Quit after a desync (det-apu-wallclock D5): the game plays on alone,
+ * and this is the way out the frozen window used to lack. */
+static void set_net_quit(const struct enhance_item *it, const char *v)
+{
+    (void)it;
+    (void)v;
+    enhance_net_quit();
+}
+
+static const char *net_quit_unavailable(const struct enhance_item *it)
+{
+    (void)it;
+    return enhance_net_desynced() ? NULL : "Only after a session ends out of step";
+}
+
 static const char *prelaunch_unavailable(const struct enhance_item *it)
 {
     (void)it;
@@ -822,6 +837,11 @@ static struct enhance_item k_items[] = {
       .set = set_net_action, .user = (void *)(uintptr_t)1, .unavailable = net_unavailable,
       .help = "Ends the session for both and restarts into normal play; the host's saves "
               "take the session's progress (a backup of the old ones is kept)" },
+    { ITEM("net.quit", "Quit the game", "Netplay", ENHANCE_ITEM_ACTION),
+      .set = set_net_quit, .unavailable = net_quit_unavailable,
+      .help = "The session went out of step: the two games no longer agree, so this one "
+              "plays on alone and the session's saves were not copied to yours. Quits the game; the "
+              "desync report stays in the netplay folder" },
     /* The launch page (enhance_prelaunch.h): read once at start, so a
      * change shows at the next launch. Its rows are placed by hand (the
      * Start and Files sections), never by slot_rows. */
@@ -3009,6 +3029,12 @@ static void net_rows(void)
         s_net_peer_ok = 1;
     }
     net_slot("net.status");
+    if (enhance_net_desynced()) {
+        /* Out of step and playing on alone (D5): the notice is the status
+         * row; the way out comes right under it. */
+        net_slot("net.quit");
+        return;
+    }
     if (live) {
         net_slot("overlay.net_stats");
         net_slot("net.pause");

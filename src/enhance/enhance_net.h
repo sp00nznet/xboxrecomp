@@ -99,6 +99,10 @@ int  enhance_net_line_shown(void);
 
 /* The page's actions: pause or resume this peer, leave the session. */
 void enhance_net_pause_toggle(void);
+/* The session ended out of step and this peer plays on alone (D5). */
+int  enhance_net_desynced(void);
+/* Quit the game (the menu's choice after a desync). Any thread. */
+void enhance_net_quit(void);
 void enhance_net_leave(void);
 
 /* The settings and identity text the handshake compares, built from the

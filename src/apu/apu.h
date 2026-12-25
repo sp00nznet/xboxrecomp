@@ -58,6 +58,12 @@ void mcpx_apu_play_test_tone(MCPXAPUState *d);
  * it (say, while its window is in the background). */
 void mcpx_apu_set_device_muted(int on);
 
+/* Deterministic mode only (a netplay session, a det replay): frames held
+ * because the sequencer read off after rendering, and holds that ran out
+ * into lightweight frames (mcpx_apu_frame_kind). Both decide guest-visible
+ * APU state, so two peers of a session must count the same. */
+void mcpx_apu_det_seq_counts(unsigned *held, unsigned *expired);
+
 /* ============================================================
  * Software mixer - DirectSound buffer bridge
  *

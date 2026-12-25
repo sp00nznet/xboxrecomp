@@ -13,6 +13,7 @@
 #include "apu_wav.h"
 #include "apu_regs.h"
 #include "recomp_env.h"
+#include "kernel/guest_det_device.h"
 
 #include <math.h>
 
@@ -925,6 +926,43 @@ static void frame_kind_case(void)
     free(d);
 }
 
+/* Deterministic mode: the hold counts frames, so whether a
+ * frame is held or lightweight never hangs on the wall time between two
+ * grants, which differs between the peers of a session. */
+static void frame_kind_det_case(void)
+{
+    MCPXAPUState *d = (MCPXAPUState *)calloc(1, sizeof(*d));
+    int held = 0, i;
+
+    if (!d) { failures++; return; }
+    d->regs[NV_PAPU_SECTL] = SECTL_OFF;
+    CHECK("det: off before the VP ever rendered: lightweight",
+          mcpx_apu_frame_kind_det(d) == APU_FRAME_LIGHT);
+    d->regs[NV_PAPU_SECTL] = SECTL_ON;
+    CHECK("det: on: render", mcpx_apu_frame_kind_det(d) == APU_FRAME_RENDER);
+    d->regs[NV_PAPU_SECTL] = SECTL_OFF;
+    while (held < 1000 && mcpx_apu_frame_kind_det(d) == APU_FRAME_HELD)
+        held++;
+    CHECK("det: held for two vblank steps' frames, then lightweight",
+          held == 2 * XBOX_DET_APU_FRAMES_PER_VBLANK);
+    CHECK("det: and stays lightweight", mcpx_apu_frame_kind_det(d) == APU_FRAME_LIGHT);
+    /* A stop the title ends within the hold: rendered again, and a new
+     * stop counts from its own start. */
+    d->regs[NV_PAPU_SECTL] = SECTL_ON;
+    CHECK("det: on again: render", mcpx_apu_frame_kind_det(d) == APU_FRAME_RENDER);
+    d->regs[NV_PAPU_SECTL] = SECTL_OFF;
+    for (i = 0; i < 10; i++)
+        mcpx_apu_frame_kind_det(d);
+    d->regs[NV_PAPU_SECTL] = SECTL_ON;
+    CHECK("det: restarted inside the hold: render", mcpx_apu_frame_kind_det(d) == APU_FRAME_RENDER);
+    d->regs[NV_PAPU_SECTL] = SECTL_OFF;
+    held = 0;
+    while (held < 1000 && mcpx_apu_frame_kind_det(d) == APU_FRAME_HELD)
+        held++;
+    CHECK("det: a new stop holds from its own start", held == 2 * XBOX_DET_APU_FRAMES_PER_VBLANK);
+    free(d);
+}
+
 /* ---- the switches ----
  * The readers against what the ctest set: on with =1 (or the trace-list
  * key), off unset or =0. */
@@ -1032,6 +1070,7 @@ int main(int argc, char **argv)
     frame_pacing_case();
     frame_pacing_stall_case();
     frame_kind_case();
+    frame_kind_det_case();
     switch_case();
     voice_trace_case();                      /* last: they redirect stderr */
     ring_case();

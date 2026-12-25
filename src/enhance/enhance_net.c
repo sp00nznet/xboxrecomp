@@ -24,6 +24,7 @@
 #  include <unistd.h>
 #endif
 
+#include "../apu/apu.h"
 #include "../apu/apu_gain.h"
 #include "../apu/apu_xaudio2.h"
 #include "../kernel/guest_det_device.h"
@@ -48,6 +49,9 @@
 #include "xbr_build_id.h"
 
 #define LOGP "[NET] "
+/* RECOMP_DEBUG=net_desync_exit's exit code: a desync, told apart from a
+ * window closed (0) by a harness that waits on the process. */
+#define NET_DESYNC_EXIT_CODE 3
 
 /* kernel.h's side, declared here as the menu's are: the layer takes no
  * kernel header. */
@@ -97,6 +101,8 @@ static struct {
     unsigned drawn0;            /* the drawn render scale at the handshake */
     int occ_fixed;              /* the session's fixed visibility rule is on */
     int frozen_note;
+    int desynced;               /* atomic: the session ended out of step (D5) */
+    int reported;               /* atomic: the desync report is written (or was skipped) */
     uint32_t polls;
     char why[NET_REASON_MAX + 1];
     char peer_text[96];
@@ -759,12 +765,28 @@ static uint32_t ls_ports(void)
     return 1u << g.own;
 }
 
-/* A desync: the guest must not go on. The window stays, the toast says
- * where the report is; the player closes it. */
-static void freeze_forever(void)
+static void pace_summary(const char *what, uint32_t poll);
+
+/* A desync ends the session the way a partner who left does
+ * (det-apu-wallclock D5): this peer's guest state is whole on
+ * its own, only the two no longer agree, so it plays on alone with the
+ * partner's port unplugged. It used to stop here for good, holding the det
+ * scheduler's token, so both windows froze with no way out but closing
+ * them. The session's saves are not copied (end_work), the report stays,
+ * and the menu's Netplay page offers to quit. Pad thread only. */
+static void leave_desynced(void)
 {
-    for (;;)
-        sleep_ms(1000);
+    int st = st_get();
+
+    if (st == ENET_ENDED)
+        return;
+    __atomic_store_n(&g.desynced, 1, __ATOMIC_RELEASE);
+    pace_summary("desync, polls", g.polls);
+    xbox_GuestDetPaceRate(0);
+    xa2_session(0);
+    st_set(ENET_ENDED);
+    fprintf(stderr, LOGP "out of step: the session is over; playing alone\n");
+    fflush(stderr);
 }
 
 /* The guest's side of the hold (D13): while the session's saves are read
@@ -785,15 +807,18 @@ static void pace_summary(const char *what, uint32_t poll)
 {
     char line[640];
     struct xa2_stats a;
+    unsigned held, expired;
 
     if (!g.s)
         return;
     net_session_pace_summary(g.s, line, sizeof line);
     xa2_get_stats(&a);
+    mcpx_apu_det_seq_counts(&held, &expired);
     fprintf(stderr, "[NETPACE] %s %u: %s; audio underruns %u, starved %llu ms, tails %u,"
-            " refused %u, dropped %u, queue max %d ms, ratio %.4f, tempo %.3f, splices %u\n",
+            " refused %u, dropped %u, queue max %d ms, ratio %.4f, tempo %.3f, splices %u;"
+            " apu seq held %u, expired %u\n",
             what, poll, line, a.underruns, (unsigned long long)(a.starved_frames / 48), a.tails,
-            a.refused, a.dropped, a.queued_max / 48, a.ratio, a.tempo, a.splices);
+            a.refused, a.dropped, a.queued_max / 48, a.ratio, a.tempo, a.splices, held, expired);
 }
 
 /* macOS: AWDL (AirDrop, Handoff) takes the Wi-Fi radio off channel for
@@ -916,8 +941,22 @@ static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
             fflush(stderr);
         }
         if (rc == NET_POLL_FROZEN) {
-            st_set(ENET_FROZEN);
-            freeze_forever();
+            /* The session stays frozen, so every later poll lands here:
+             * the pads are this peer's own and an unplugged partner, as
+             * net_session_poll gives them once a session ended. The first
+             * one waits for the report (the receive thread writes it once
+             * the partner's page hashes come, at most 3 s after the
+             * freeze): this thread holds the det token, so the guest stays
+             * where the window caught it and the page dumps show that
+             * state, not one solo play has moved on. 4 s bounds the wait
+             * under the scheduler's 10 s token warning. */
+            if (!__atomic_load_n(&g.desynced, __ATOMIC_ACQUIRE))
+                for (int t = 0; t < 4000 && !__atomic_load_n(&g.reported, __ATOMIC_ACQUIRE);
+                     t += 10)
+                    sleep_ms(10);
+            leave_desynced();
+            memcpy(out[g.own], local, NET_PAD_BYTES);
+            memset(out[1 - g.own], 0, NET_PAD_BYTES);
         }
         if (rc == NET_POLL_ALONE) {
             int run = ENET_RUNNING;
@@ -1006,7 +1045,8 @@ static void write_report(void)
                 fprintf(f, "  0x%08x %016llx %016llx\n", i << PAGE_SHIFT,
                         (unsigned long long)d.mine[i], (unsigned long long)d.theirs[i]);
             }
-        fprintf(f, "%d page(s) differ\n", differ);
+        fprintf(f, "%d page(s) differ; page-<address>.bin holds this peer's bytes of each"
+                   " (up to 8), to compare with the partner's report\n", differ);
     } else if (d.mine)
         fprintf(f, "\nthe partner's page hashes did not arrive\n");
     {
@@ -1031,6 +1071,24 @@ static void write_report(void)
                 && fb_path_join(dir, "saves.zip", path, sizeof path) == FB_OK)
             fb_write_atomic(path, data, len);
         free(data);
+    }
+    /* This peer's bytes of each page that differs (up to 8), so the two
+     * reports can be compared byte for byte: the hashes name the page, not
+     * the variable. The pad thread waits at its first frozen poll until
+     * this is written (bounded at 4 s), so the guest has not run past that
+     * poll; it may still be a window or so past the one that differed. */
+    if (d.mine && d.theirs) {
+        int kept = 0;
+        for (uint32_t i = 0; i < d.pages && kept < 8; i++) {
+            char pn[32];
+            if (d.mine[i] == d.theirs[i])
+                continue;
+            snprintf(pn, sizeof pn, "page-%08x.bin", i << PAGE_SHIFT);
+            if (fb_path_join(dir, pn, path, sizeof path) == FB_OK
+                    && fb_write_atomic(path, (const char *)(uintptr_t)g_xbox_mem_offset
+                                       + ((size_t)i << PAGE_SHIFT), (size_t)1 << PAGE_SHIFT) == 0)
+                kept++;
+        }
     }
     fprintf(stderr, LOGP "desync report: %s (%d page(s) differ)\n", dir, differ);
     toast(15000, "Netplay: out of step (%s). Report: %s", d.reason, dir);
@@ -1241,6 +1299,8 @@ static void relaunch_normal(void)
     }
 }
 
+#define DESYNC_ALONE " Playing on alone; Netplay > Quit the game ends it."
+
 /* Off the receive thread (which must not wait) and the guest's: copy the
  * saves back on a clean end, say how it ended, then go back to normal
  * play when the session came from the page. */
@@ -1254,8 +1314,9 @@ static void end_work(int desync)
         clean = st.end_kind == NET_END_LEFT || st.end_kind == NET_END_BYE;
     }
     /* The guest stops writing the scratch disk for the copy, and stays
-     * stopped until the relaunch when one follows. */
-    if ((g.role == NET_HOST && clean) || g.relaunch)
+     * stopped until the relaunch when one follows. A desync copies nothing,
+     * so the game plays on alone until its relaunch instead (D5). */
+    if ((g.role == NET_HOST && clean) || (g.relaunch && !desync))
         guest_hold(2000);
     if (g.role == NET_HOST) {
         if (clean) {
@@ -1272,13 +1333,25 @@ static void end_work(int desync)
                     " session keeps them in netplay-backups\n",
                     desync ? "a desync" : "the link was lost");
             toast(10000, "Netplay: %s. Not saved to your games: the next session keeps them in"
-                  " netplay-backups", g.why);
+                   " netplay-backups.%s", g.why, desync && !g.relaunch ? DESYNC_ALONE : "");
         }
     } else {
-        toast(8000, "Netplay: %s.", g.why);
+        toast(8000, "Netplay: %s.%s", g.why, desync && !g.relaunch ? DESYNC_ALONE : "");
     }
     fflush(stderr);
+    /* Nothing is copied on a desync, so the work is done here: netplay's
+     * own exit hook (run below) must not wait for it. */
     __atomic_store_n(&g.end_done, 1, __ATOMIC_RELEASE);
+    if (desync && recomp_env_on(RENV_NET_DESYNC_EXIT)) {
+        /* RECOMP_DEBUG=net_desync_exit: a harness's run ends here, the
+         * report written, with its own exit code. TerminateProcess, as the
+         * window's close: the guest threads still run. */
+        fprintf(stderr, LOGP "net_desync_exit: exiting (%d)\n", NET_DESYNC_EXIT_CODE);
+        recomp_exit_hook_run("netplay desync");
+        fflush(stdout);
+        fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), NET_DESYNC_EXIT_CODE);
+    }
     exiting = __atomic_load_n(&g.exiting, __ATOMIC_ACQUIRE);
     if (g.relaunch && !exiting) {
         sleep_ms(desync ? 20000 : 6000);
@@ -1351,10 +1424,21 @@ static void on_event(void *user, int ev, const char *text)
         end_start(0);
         break;
     case NET_EV_DESYNC:
-        st_set(ENET_FROZEN);
+        /* The pad thread may already have played on alone (D5). */
+        {
+            int run = ENET_RUNNING;
+            /* The CAS sets the state: a second store could put FROZEN
+             * back over the pad thread's ENDED. */
+            if (__atomic_compare_exchange_n(&g.state, &run, ENET_FROZEN, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                nv2a_host_scale_lock(1);
+                view_follow();
+            }
+        }
         snprintf(g.why, sizeof g.why, "%s", text);
         fprintf(stderr, LOGP "desync: %s\n", text);
         write_report();
+        __atomic_store_n(&g.reported, 1, __ATOMIC_RELEASE);
         end_start(1);
         break;
     case NET_EV_RESUMED:
@@ -1832,7 +1916,9 @@ void enhance_net_status_text(char *out, size_t n)
         return;
     }
     net_session_status(g.s, &st);
-    if (st_get() == ENET_ENDED)
+    if (st_get() == ENET_ENDED && __atomic_load_n(&g.desynced, __ATOMIC_ACQUIRE))
+        snprintf(out, n, "Out of step, playing alone: %s", g.why);
+    else if (st_get() == ENET_ENDED)
         snprintf(out, n, "Over: %s", g.why);
     else if (st_get() == ENET_FROZEN)
         snprintf(out, n, "Out of step: %s", g.why);
@@ -1841,6 +1927,23 @@ void enhance_net_status_text(char *out, size_t n)
                  g.role == NET_HOST ? "Hosting" : "Joined", g.peer_text, g.own + 1, st.delay,
                  st.rtt_ms, st.windows_ok,
                  st.paused ? ", paused" : st.peer_paused ? ", partner paused" : "");
+}
+
+int enhance_net_desynced(void)
+{
+    return __atomic_load_n(&g.desynced, __ATOMIC_ACQUIRE);
+}
+
+void enhance_net_quit(void)
+{
+    /* The window closes as its close button does, on its own thread; with
+     * no window (or a refused post) the run ends from here. */
+    if (recomp_quit_post("netplay quit"))
+        return;
+    recomp_exit_hook_run("netplay quit");
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
 }
 
 void enhance_net_pause_toggle(void)

@@ -24,6 +24,7 @@
 #include "recomp_env.h"
 #include "apu.h"
 #include "fpconv.h"
+#include "../kernel/guest_det_device.h"     /* xbox_GuestDetOn */
 #include <stdarg.h>
 
 static float (*volatile s_powf)(float, float);
@@ -2159,6 +2160,16 @@ static void vp_hold_locked_voices(MCPXAPUState *d)
         if (!any) {
             if (woke)
                 d->vp.hold_wakes++;
+            break;
+        }
+        /* Deterministic mode grants the frame with every guest thread
+         * parked: no unlock can come during the wait, which always ran to
+         * the bound and exempted the voices. The same at once, without
+         * the bound's wall time on every peer. */
+        if (xbox_GuestDetOn()) {
+            for (int w = 0; w < 4; w++)
+                d->vp.hold_exempt[w] |= held[w];
+            d->vp.hold_timeouts++;
             break;
         }
         if (!start_us) {

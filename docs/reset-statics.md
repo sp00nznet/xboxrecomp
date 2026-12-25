@@ -3025,6 +3025,8 @@ change.
 | src/apu/apu_core.c | - | g_state | global | keep | - | device struct pointer; apu hook resets contents |
 | src/apu/apu_core.c | - | g_mixer_voices | file_static | reset | dsound | holds pcm pointers into guest DSound buffers |
 | src/apu/apu_core.c | - | g_mixer_active_count | file_static | reset | dsound | HLE mixer voice count |
+| src/apu/apu_core.c | - | s_det_seq_held | file_static | keep | - | det-mode count of sequencer-held frames for the netplay summary; a run total, never guest state |
+| src/apu/apu_core.c | - | s_det_seq_expired | file_static | keep | - | det-mode count of sequencer holds that ran out; a run total, never guest state |
 | src/apu/apu_core.c | - | g_mixer_cs | file_static | keep | - | host lock |
 | src/apu/apu_core.c | - | g_mixer_initialized | once | keep | - | no rerun: inits mixer lock; hook clears voices |
 | src/apu/apu_core.c | - | g_dbg | global | reset | apu | per-voice debug holds guest ebo/cbo/ba |

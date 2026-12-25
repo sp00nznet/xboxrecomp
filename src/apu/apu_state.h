@@ -568,6 +568,7 @@ struct MCPXAPUState {
                                  * stayed off (mcpx_apu_frame_kind) */
     bool seq_off;               /* the sequencer reads off; since seq_off_us */
     int64_t seq_off_us;
+    int seq_off_frames;         /* frames held since (deterministic mode) */
 
     struct {
         struct {
@@ -652,6 +653,9 @@ enum {
     APU_FRAME_LIGHT,
 };
 int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us);
+/* The same in deterministic mode: the sequencer hold counts frames, so the
+ * decision is the same on every run and every peer. */
+int mcpx_apu_frame_kind_det(MCPXAPUState *d);
 
 /* The GP and EP clock at about 160 MHz: one APU frame (32 samples at
  * 48 kHz) is about this many DSP cycles. */

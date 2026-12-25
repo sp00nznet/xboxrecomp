@@ -172,14 +172,25 @@ Every 30 pad reads, both machines hash the guest RAM, spread over the
 window, and compare the hashes. An occlusion query that has to guess after
 2 s also counts as a desync. On a desync:
 
-- both games freeze, with a note;
+- the session ends, as when the partner leaves: each game plays on alone
+  with its own state (the partner's port unplugged), the session's saves
+  are not copied, and a note says so. The menu's Netplay page shows the
+  game as out of step and offers Quit the game. A session started from the
+  launch page plays on alone for 20 s, then goes back to normal play. With
+  `RECOMP_DEBUG=net_desync_exit` the game exits with code 3 once the report
+  is written instead (for harnesses);
 - each machine writes a report under `<net dir>/reports/desync-<session>-<role>/`:
   - `report.txt`: the reason, the first window that differs, the 64 KB
     pages that differ (with both hashes), and both machines' handshake
     texts;
   - `inputs.pad`: both pads for the whole session, as a pad script on the
     poll clock;
-  - `saves.zip`: the saves the session started from.
+  - `saves.zip`: the saves the session started from;
+  - `page-<address>.bin`: this machine's bytes of each page that differs
+    (up to 8), to compare byte for byte with the partner's report. The
+    game waits (up to 4 s) at its first poll after the freeze until they
+    are written, so they show the state near the window that differed, not
+    after solo play moved on.
 
   With these files the session can be replayed on one machine. The report
   stays on the machine; nothing is sent anywhere.
@@ -208,7 +219,7 @@ adaptive delay only once it is at its cap of 6), the game
 waited 5% of the time, a read waited past 250 ms, or the round trip is
 over 120 ms. Red: 20% waiting, two long waits, a 250 ms round trip, or a
 second with nothing from the partner. Red text: the link silent for 5 s, a
-desync (the game is held), a failed start, or the end of a lost link. A
+desync, a failed start, or the end of a lost link. A
 clean end shows for 10 s, then the line goes.
 
 With the stats strip on (`overlay.stats`, F3) the line sits under it;

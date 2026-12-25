@@ -1438,8 +1438,25 @@ static void se_frame(MCPXAPUState *d)
  * it) gets lightweight frames as before, so the software mixer and the test
  * tone keep running, and is not held again until the VP has rendered. */
 #define APU_SEQ_HOLD_US 5000
+/* In deterministic mode the hold counts granted frames, not microseconds:
+ * a held frame and a lightweight one leave different guest-visible state
+ * (the EP's frame counter, seq_ran and with them the DSP's phase and the
+ * VP's offsets), and the wall time between two grants differs between the
+ * peers of a session and between runs. A vblank step's frames
+ * all run with the guest parked, so the title can start the sequencer
+ * again only between steps: two steps' frames always reach the next one,
+ * wherever in a step the stop was seen. */
+#define APU_SEQ_HOLD_DET_FRAMES (2 * XBOX_DET_APU_FRAMES_PER_VBLANK)
 
-int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
+static unsigned s_det_seq_held, s_det_seq_expired;     /* __atomic */
+
+void mcpx_apu_det_seq_counts(unsigned *held, unsigned *expired)
+{
+    *held = __atomic_load_n(&s_det_seq_held, __ATOMIC_RELAXED);
+    *expired = __atomic_load_n(&s_det_seq_expired, __ATOMIC_RELAXED);
+}
+
+static int frame_kind(MCPXAPUState *d, int64_t now_us, int det)
 {
     int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
                             NV_PAPU_SECTL_XCNTMODE);
@@ -1451,8 +1468,10 @@ int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
         if (!d->seq_off) {
             d->seq_off = true;
             d->seq_off_us = now_us;
+            d->seq_off_frames = 0;
         }
-        if (now_us - d->seq_off_us < APU_SEQ_HOLD_US)
+        if (det ? d->seq_off_frames++ < APU_SEQ_HOLD_DET_FRAMES
+                : now_us - d->seq_off_us < APU_SEQ_HOLD_US)
             return APU_FRAME_HELD;
         d->seq_ran = false;
         return APU_FRAME_LIGHT;
@@ -1466,6 +1485,16 @@ int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
         return APU_FRAME_TRAPPED;
     d->seq_ran = true;
     return APU_FRAME_RENDER;
+}
+
+int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
+{
+    return frame_kind(d, now_us, 0);
+}
+
+int mcpx_apu_frame_kind_det(MCPXAPUState *d)
+{
+    return frame_kind(d, 0, 1);
 }
 
 /* ============================================================
@@ -1652,9 +1681,16 @@ static void *mcpx_apu_frame_thread(void *arg)
          * stalls polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
 
-        int kind = mcpx_apu_frame_kind(d, qemu_clock_get_us(QEMU_CLOCK_REALTIME));
+        bool was_held = d->seq_off && d->seq_ran;
+        int kind = det ? mcpx_apu_frame_kind_det(d)
+                       : mcpx_apu_frame_kind(d, qemu_clock_get_us(QEMU_CLOCK_REALTIME));
         bool fe_trapped = kind == APU_FRAME_TRAPPED;
         bool seq_held = kind == APU_FRAME_HELD;
+
+        if (det && seq_held)
+            __atomic_fetch_add(&s_det_seq_held, 1, __ATOMIC_RELAXED);
+        else if (det && was_held && kind == APU_FRAME_LIGHT)
+            __atomic_fetch_add(&s_det_seq_expired, 1, __ATOMIC_RELAXED);
 
         hs_trap(fe_trapped || seq_held);
         gap.trapped += fe_trapped;

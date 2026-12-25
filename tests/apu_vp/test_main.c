@@ -50,6 +50,9 @@
  *     on an idle voice, beside the ISR taking that voice out of its list.
  *   - self_linked_*: an idle voice the ISR had linked to itself but left
  *     reachable took every trap, and the idle voices after it never got one.
+ *   - det_hold_*: in deterministic mode the voice-lock hold waited out its
+ *     2 ms wall-clock bound with every guest thread parked, so no unlock
+ *     could come; it gives up at once there, with the same outcome.
  *
  * Run with: ctest --test-dir <build> */
 #include "../../src/apu/apu_vp.c"
@@ -106,6 +109,8 @@ void apu_lockstat_hold_begin(int who) { (void)who; }
 void apu_lockstat_lock(MCPXAPUState *d, int who) { (void)who; qemu_mutex_lock(&d->lock); }
 void apu_lockstat_unlock(MCPXAPUState *d, int who) { (void)who; qemu_mutex_unlock(&d->lock); }
 ApuIrqStats apu_irq_stats;
+static int s_det;
+int xbox_GuestDetOn(void) { return s_det; }
 
 #define CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "FAIL line %d: ", __LINE__); \
@@ -1111,6 +1116,27 @@ static void self_linked_idle_voice_is_cut_out(void)
           "0x13 still links to the self-linked 0x17");
 }
 
+static void det_hold_gives_up_at_once(void)
+{
+    static MCPXAPUState d;
+
+    memset(&d, 0, sizeof(d));
+    d.vp.voice_work_dispatch.queue_len = 1;
+    d.vp.voice_work_dispatch.queue[0].voice = 0x45;
+    d.vp.voice_locked[1] = 1ULL << 5;
+    s_det = 1;
+    vp_hold_locked_voices(&d);
+    s_det = 0;
+    CHECK(d.vp.hold_timeouts == 1, "det: the hold did not give up (%llu)",
+          (unsigned long long)d.vp.hold_timeouts);
+    CHECK(d.vp.hold_exempt[1] == 1ULL << 5, "det: the locked voice is not exempt");
+    CHECK(d.vp.hold_count == 0 && d.vp.hold_max_us == 0, "det: the hold waited");
+    CHECK(d.vp.hold_waiting == 0, "det: hold_waiting left set");
+    /* Exempt now, so the next frame does not hold it again. */
+    vp_hold_locked_voices(&d);
+    CHECK(d.vp.hold_timeouts == 1, "det: an exempt voice held again");
+}
+
 int main(void)
 {
     s_ram = (uint8_t *)calloc(1, RAM_SIZE);
@@ -1140,6 +1166,7 @@ int main(void)
     ssl_empty_list_passes_on();
     fe_methods_wait_while_trapped();
     self_linked_idle_voice_is_cut_out();
+    det_hold_gives_up_at_once();
 
     free(s_ram);
     if (s_failures) {
