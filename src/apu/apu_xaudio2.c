@@ -13,6 +13,7 @@
 #include "apu_xaudio2.h"
 #include "apu_drc.h"
 #include "apu_guard.h"
+#include "apu_stretch.h"
 #include "recomp_env.h"
 #include "host_time.h"
 
@@ -100,16 +101,45 @@ static double           g_xa2_ratio = 1.0;  /* __atomic: xa2_get_stats */
 static unsigned         g_xa2_dropped;      /* __atomic */
 static int              g_xa2_q_max, g_xa2_q_peak; /* __atomic */
 static struct apu_guard g_xa2_guard;
+/* The session's time stretch (openspec coop-audio), the frame thread's;
+ * audio_stretch=0 (debug) steers the voice's ratio instead. */
+static struct apu_stretch g_xa2_stretch;
+static int              g_xa2_stretch_on = -1;
+static double           g_xa2_tempo = 1.0;  /* __atomic: xa2_get_stats */
+static unsigned         g_xa2_splices;      /* __atomic */
 static int16_t          g_xa2_tail[APU_GUARD_TAIL][2];
 static unsigned         g_xa2_tails, g_xa2_refused;
+/* Buffers on the voice, the playing one included: each submit adds one,
+ * OnBufferEnd takes one off. The pass-start callback's BytesRequired is
+ * not enough to call a starvation: Wine's XAudio2 (FAudio) reports bytes
+ * at passes where the voice still holds 20 buffers (the Steam Deck's
+ * sessions), and a tail queued there lands after them, a fade
+ * out and back in heard in the middle of the sound. */
+static int              g_xa2_inflight;     /* __atomic */
+/* audio_out_raw (debug): what goes to the voice, in order; the frame
+ * thread's buffers and the callback's tails, under g_xa2_cs. */
+static FILE            *g_xa2_out_raw;
+
+static void out_raw(const void *p, int frames)
+{
+    if (g_xa2_out_raw) {
+        fwrite(p, (size_t)frames * XA2_CHANNELS * sizeof(int16_t), 1, g_xa2_out_raw);
+        fflush(g_xa2_out_raw);
+    }
+}
 static uint64_t         g_xa2_starved;
 
 static void STDMETHODCALLTYPE cb_pass_start(IXAudio2VoiceCallback *This, UINT32 bytes)
 {
     int frames = (int)(bytes / (XA2_CHANNELS * sizeof(int16_t)));
     (void)This;
+    /* The frame thread counts a buffer just before it submits it, so a
+     * pass in that window with the voice really dry skips one tail: one
+     * pass of silence, then the buffer lands. */
     if (frames <= 0 || !__atomic_load_n(&g_xa2_frames_written, __ATOMIC_RELAXED) || !g_xa2_source
-            || !__atomic_load_n(&g_xa2_session, __ATOMIC_ACQUIRE))
+            || !__atomic_load_n(&g_xa2_session, __ATOMIC_ACQUIRE)
+            || !apu_guard_starving(__atomic_load_n(&g_xa2_inflight, __ATOMIC_ACQUIRE),
+                                   XA2_BUF_SAMPLES, frames))
         return;
     EnterCriticalSection(&g_xa2_cs);
     {
@@ -119,9 +149,13 @@ static void STDMETHODCALLTYPE cb_pass_start(IXAudio2VoiceCallback *This, UINT32 
             memset(&xbuf, 0, sizeof xbuf);
             xbuf.AudioBytes = (UINT32)(n * XA2_CHANNELS * sizeof(int16_t));
             xbuf.pAudioData = (const BYTE *)g_xa2_tail;
+            __atomic_fetch_add(&g_xa2_inflight, 1, __ATOMIC_ACQ_REL);
             if (SUCCEEDED(IXAudio2SourceVoice_SubmitSourceBuffer(g_xa2_source, &xbuf, NULL))) {
+                out_raw(g_xa2_tail, n);
                 g_xa2_tails++;
                 frames -= n;
+            } else {
+                __atomic_fetch_sub(&g_xa2_inflight, 1, __ATOMIC_ACQ_REL);
             }
         }
         if (frames > 0)
@@ -141,8 +175,14 @@ static void STDMETHODCALLTYPE cb_err(IXAudio2VoiceCallback *This, void *ctx, HRE
     (void)ctx;
     (void)hr;
 }
+static void STDMETHODCALLTYPE cb_buffer_end(IXAudio2VoiceCallback *This, void *ctx)
+{
+    (void)This;
+    (void)ctx;
+    __atomic_fetch_sub(&g_xa2_inflight, 1, __ATOMIC_ACQ_REL);
+}
 static IXAudio2VoiceCallbackVtbl g_xa2_cb_vtbl = {
-    cb_pass_start, cb_void, cb_void, cb_ptr, cb_ptr, cb_ptr, cb_err
+    cb_pass_start, cb_void, cb_void, cb_ptr, cb_buffer_end, cb_ptr, cb_err
 };
 static IXAudio2VoiceCallback g_xa2_cb = { &g_xa2_cb_vtbl };
 
@@ -201,6 +241,9 @@ int xa2_init(void)
         InitializeCriticalSection(&g_xa2_cs);
         g_xa2_cs_up = 1;
     }
+    __atomic_store_n(&g_xa2_inflight, 0, __ATOMIC_RELEASE);
+    if (!g_xa2_out_raw && recomp_env(RENV_AUDIO_OUT_RAW) && *recomp_env(RENV_AUDIO_OUT_RAW))
+        g_xa2_out_raw = fopen(recomp_env(RENV_AUDIO_OUT_RAW), "wb");
     /* The callback does nothing outside a session (xa2_session). */
     hr = IXAudio2_CreateSourceVoice(g_xa2, &g_xa2_source,
         &wfx, 0, XAUDIO2_DEFAULT_FREQ_RATIO, &g_xa2_cb, NULL, NULL);
@@ -279,12 +322,41 @@ static void set_ratio(double r)
 /* The frame thread sees a session start or end (apu_drc_follow): the
  * drc starts over and the ratio goes back to 1; a session's voice takes
  * up to XA2_NUM_BUFS_MAX buffers, and after it the stock count again. */
+static int submit_frames(const int16_t *samples, int num_samples, int session);
+
 static void follow_session(int session)
 {
     int dropping = g_xa2_drc.dropping;
+    double one = 1.0;
     if (!apu_drc_follow(&g_xa2_drc, &g_xa2_session_seen, session,
                         __atomic_load_n(&g_xa2_tails, __ATOMIC_RELAXED)))
         return;
+    {
+        /* What the stretch still holds goes out unstretched, so the sound
+         * carries on from its last sequence; not while the ceiling drops
+         * (that output is faded to zero, and ramp_in fades back in). The
+         * stock path refuses a buffer once the voice is full, and a
+         * session's queue can sit at its ceiling: the flush takes only
+         * the room left, a buffer kept free, and a cut end fades out. */
+        static int16_t buf[APU_STRETCH_CAP + APU_STRETCH_SEQ][2];
+        int n = apu_stretch_flush(&g_xa2_stretch, buf[0], APU_STRETCH_CAP + APU_STRETCH_SEQ);
+        if (n > 0 && !dropping && !session) {
+            XAUDIO2_VOICE_STATE state;
+            int room;
+            IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+            room = (XA2_NUM_BUFS - 1 - (int)state.BuffersQueued) * XA2_BUF_SAMPLES - g_xa2_fill;
+            if (room < 0)
+                room = 0;
+            if (n > room) {
+                int fade = room < APU_GUARD_FADEIN ? room : APU_GUARD_FADEIN;
+                n = room;
+                apu_guard_ramp_out(buf[n - fade], fade, 0, fade);
+            }
+            if (n > 0)
+                submit_frames(buf[0], n, 0);
+        }
+        __atomic_store(&g_xa2_tempo, &one, __ATOMIC_RELAXED);
+    }
     if (session) {
         __atomic_store_n(&g_xa2_q_max, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_xa2_q_peak, 0, __ATOMIC_RELAXED);
@@ -299,8 +371,22 @@ static void follow_session(int session)
         if (g_xa2_num_bufs > g_xa2_stock_bufs)
             g_xa2_shrink = 1;
     }
-    fprintf(stderr, "[XA2] session audio %s: rate 1.0000 (was %.4f), %d buffers\n",
-            session ? "on" : "off", g_xa2_ratio, g_xa2_num_bufs);
+    {
+        /* The own count against the voice's: only init resets the count,
+         * so a drift would hide starvations (apu_guard_starving) without
+         * a trace. They may differ by the one buffer a submit is between
+         * its count and the voice. */
+        XAUDIO2_VOICE_STATE state;
+        int own = __atomic_load_n(&g_xa2_inflight, __ATOMIC_ACQUIRE);
+        IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        fprintf(stderr, "[XA2] session audio %s: rate 1.0000 (was %.4f), %d buffers, %s;"
+                " on the voice %d (own count %d%s)\n",
+                session ? "on" : "off", g_xa2_ratio, g_xa2_num_bufs,
+                g_xa2_stretch_on ? "time stretch" : "rate control",
+                (int)state.BuffersQueued, own,
+                own - (int)state.BuffersQueued > 1 || (int)state.BuffersQueued - own > 1
+                    ? ", DRIFT" : "");
+    }
     if (g_xa2_ratio != 1.0)
         set_ratio(1.0);
 }
@@ -314,18 +400,14 @@ static void follow_session(int session)
  * a session the queue ceiling (apu_drc_ceiling) drops whole periods with a
  * fade before the voice can fill: its cap leaves a buffer free after the
  * period, so nothing is refused. */
-int xa2_submit_samples(const int16_t *samples, int num_samples)
+static int submit_frames(const int16_t *samples, int num_samples, int session)
 {
     XAUDIO2_VOICE_STATE state;
     XAUDIO2_BUFFER xbuf;
     int idx, n, ok = 1, num_samples_in = num_samples, target = 0;
-    int session = __atomic_load_n(&g_xa2_session, __ATOMIC_ACQUIRE);
     int act = APU_DRC_KEEP;
     HRESULT hr;
 
-    if (!g_xa2_initialized || !g_xa2_source) return 0;
-
-    follow_session(session);
     if (session) {
         int queued;
         target = apu_drc_target(&g_xa2_drc, APU_DRC_TARGET,
@@ -393,15 +475,25 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
         memset(&xbuf, 0, sizeof(xbuf));
         xbuf.AudioBytes = XA2_BUF_SAMPLES * XA2_CHANNELS * sizeof(int16_t);
         xbuf.pAudioData = (const BYTE *)g_xa2_bufs[idx];
+        __atomic_fetch_add(&g_xa2_inflight, 1, __ATOMIC_ACQ_REL);
         hr = IXAudio2SourceVoice_SubmitSourceBuffer(g_xa2_source, &xbuf, NULL);
-        if (FAILED(hr)) { ok = 0; continue; }
+        if (FAILED(hr)) {
+            __atomic_fetch_sub(&g_xa2_inflight, 1, __ATOMIC_ACQ_REL);
+            ok = 0;
+            continue;
+        }
+        if (g_xa2_out_raw) {
+            EnterCriticalSection(&g_xa2_cs);
+            out_raw(g_xa2_bufs[idx], XA2_BUF_SAMPLES);
+            LeaveCriticalSection(&g_xa2_cs);
+        }
 
         g_xa2_next_buf = (idx + 1) % XA2_RING;
         __atomic_store_n(&g_xa2_frames_written, g_xa2_frames_written + 1, __ATOMIC_RELAXED);
     }
     if (!session)
         g_xa2_ramp_in = 0;
-    if (session) {
+    if (session && !g_xa2_stretch_on) {
         double r;
         IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
         r = apu_drc_step(&g_xa2_drc, (int)state.BuffersQueued * XA2_BUF_SAMPLES + g_xa2_fill,
@@ -410,6 +502,51 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
             set_ratio(r);
     }
     return ok;
+}
+
+/* The voice's queue: whole buffers plus the staged fill (apu_drc.h). */
+static int voice_queued(void)
+{
+    XAUDIO2_VOICE_STATE state;
+    IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    return (int)state.BuffersQueued * XA2_BUF_SAMPLES + g_xa2_fill;
+}
+
+int xa2_submit_samples(const int16_t *samples, int num_samples)
+{
+    int session = __atomic_load_n(&g_xa2_session, __ATOMIC_ACQUIRE);
+
+    if (!g_xa2_initialized || !g_xa2_source) return 0;
+    if (g_xa2_stretch_on < 0) {
+        const char *v = recomp_env(RENV_AUDIO_STRETCH);
+        g_xa2_stretch_on = !(v && (v[0] == '0' || !strcmp(v, "off")));
+        apu_stretch_reset(&g_xa2_stretch);
+    }
+    follow_session(session);
+    if (session && g_xa2_stretch_on) {
+        /* Through the time stretch: the tempo from the input's rate and
+         * the level (apu_drc_tempo), then what the stretch gives goes out
+         * in periods under the session's ceiling and guard. The voice's
+         * ratio stays 1. */
+        int16_t buf[256][2];
+        int target = apu_drc_target(&g_xa2_drc, APU_DRC_TARGET,
+                                    __atomic_load_n(&g_xa2_tails, __ATOMIC_RELAXED), 0);
+        double tempo = apu_drc_tempo(&g_xa2_drc, voice_queued() + apu_stretch_pending(&g_xa2_stretch),
+                                     target + APU_DRC_STRETCH_HELD, num_samples,
+                                     (int64_t)(xbox_HostNowNs() / 1000));
+        int ok = 1, n;
+        apu_stretch_set_tempo(&g_xa2_stretch, tempo);
+        __atomic_store(&g_xa2_tempo, &tempo, __ATOMIC_RELAXED);
+        for (int done = 0; done < num_samples;) {
+            done += apu_stretch_put(&g_xa2_stretch, samples + done * XA2_CHANNELS,
+                                    num_samples - done);
+            while ((n = apu_stretch_get(&g_xa2_stretch, buf[0], 256)) > 0)
+                ok &= submit_frames(buf[0], n, 1);
+        }
+        __atomic_store_n(&g_xa2_splices, g_xa2_stretch.splices, __ATOMIC_RELAXED);
+        return ok;
+    }
+    return submit_frames(samples, num_samples, session);
 }
 
 int xa2_get_buffer_size(void)
@@ -488,6 +625,7 @@ void xa2_get_stats(struct xa2_stats *out)
 {
     memset(out, 0, sizeof *out);
     out->ratio = 1.0;
+    out->tempo = 1.0;
     if (!g_xa2_initialized || !g_xa2_source)
         return;
     out->underruns = g_xa2_underruns;
@@ -502,6 +640,8 @@ void xa2_get_stats(struct xa2_stats *out)
     out->queued_max = __atomic_load_n(&g_xa2_q_max, __ATOMIC_RELAXED);
     out->dropped = __atomic_load_n(&g_xa2_dropped, __ATOMIC_RELAXED);
     __atomic_load(&g_xa2_ratio, &out->ratio, __ATOMIC_RELAXED);
+    __atomic_load(&g_xa2_tempo, &out->tempo, __ATOMIC_RELAXED);
+    out->splices = __atomic_load_n(&g_xa2_splices, __ATOMIC_RELAXED);
     EnterCriticalSection(&g_xa2_cs);
     out->tails = g_xa2_tails;
     out->starved_frames = g_xa2_starved;

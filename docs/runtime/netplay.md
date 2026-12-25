@@ -129,17 +129,20 @@ game again into normal play. A session started with `RECOMP_NET` or
   to catch up with the clock afterwards. A machine that falls behind on
   its own (a heavy frame) still catches up, as it would alone.
   Guest state never depends on it, only when the host runs each frame.
-- **Sound in a session**: the output's playback rate follows the game's
-  pace (within 5%), so the queue stays about 48 ms deep; on a machine
-  whose frames bunch it grows (to 128 ms at most) after each time it ran
-  dry, and shrinks back in calm. A machine that catches up on its own
-  lateness makes sound faster than it plays: past 150 ms over that depth
-  the extra is cut, faded out and back in, so the sound never trails the
-  game by more. When the game waits longer than the
-  queue, the last moment of sound plays on and fades out, and the sound
-  fades back in when the game goes on: no clicks. Beside a partner that
-  cannot hold the game's speed the sound runs short in places either way;
-  a time-stretch for that is a follow-up.
+- **Sound in a session**: the sound plays at the game's pace with its
+  pitch kept: a time stretch (WSOLA, as SoundTouch) follows the speed the
+  game makes sound at, so beside a partner that holds 70% of the speed the
+  music plays at 70% tempo, not 30% short. At full speed it is the sound
+  sample for sample. The queue stays about 48 ms deep (plus the stretch's
+  30 ms); on a machine whose frames bunch it grows (to 128 ms at most)
+  after each time it ran dry, and shrinks back in calm. After a stall (a
+  load, a wait for the partner) the game catches up faster than real
+  time: past 150 ms over that depth the extra is cut, faded out and back
+  in, so the sound never trails the game by more. When the game waits
+  longer than the queue, the last moment of sound plays on and fades out,
+  and the sound fades back in when the game goes on: no clicks.
+  `RECOMP_DEBUG=audio_stretch=0` steers the playback rate instead (5%,
+  which moves the pitch), for comparison.
 - **Hitches**: the D3D11 shader cache stays on your own disk during a
   session (the scratch disk is emptied each time), so a shader is compiled
   once, not every session. On a Mac with AirDrop/Handoff on, the log says

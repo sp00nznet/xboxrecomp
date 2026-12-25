@@ -130,6 +130,8 @@ struct xa2_stats {
     int queued;                 /* frames queued now */
     int queued_max;             /* the session's highest queue, frames */
     double ratio;               /* the playback rate in force */
+    double tempo;               /* the session's time stretch (apu_stretch), 1 without */
+    unsigned splices;           /* sequences the stretch spliced */
 };
 void xa2_get_stats(struct xa2_stats *out);
 /* The highest queue level (frames) since the last call; clears it. */

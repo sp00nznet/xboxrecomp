@@ -44,6 +44,17 @@ void apu_guard_feed(struct apu_guard *g, int16_t *s, int frames);
  * its length; 0 when there is no history or a tail is already out. */
 int apu_guard_tail(struct apu_guard *g, int16_t *out, int max);
 
+/* Whether a pass that asks for `frames` frames is a starvation, given the
+ * buffers the backend counts on the voice (`inflight`, the playing one
+ * included, each `buf_frames` long). The device's own figure is not
+ * enough: Wine's XAudio2 (FAudio) asks at passes where the voice still
+ * holds about 20 buffers, and a tail queued there lands after
+ * them, a fade out and in mid-sound. It starves when what is queued behind
+ * the playing buffer does not cover the request; counting frames, not
+ * buffers, keeps buffers shorter than a pass (native XAudio2 rightly asks
+ * with two or three of them queued) a starvation. Pure. */
+int apu_guard_starving(int inflight, int buf_frames, int frames);
+
 /* A period faded out on purpose (apu_drc_ceiling): frames [at, at + n) of
  * a total-frame period are scaled down a linear ramp that reaches zero at
  * its end. Pure; call before apu_guard_feed on the same samples. */

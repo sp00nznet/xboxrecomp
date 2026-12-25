@@ -791,9 +791,9 @@ static void pace_summary(const char *what, uint32_t poll)
     net_session_pace_summary(g.s, line, sizeof line);
     xa2_get_stats(&a);
     fprintf(stderr, "[NETPACE] %s %u: %s; audio underruns %u, starved %llu ms, tails %u,"
-            " refused %u, dropped %u, queue max %d ms, ratio %.4f\n", what, poll, line,
-            a.underruns, (unsigned long long)(a.starved_frames / 48), a.tails, a.refused,
-            a.dropped, a.queued_max / 48, a.ratio);
+            " refused %u, dropped %u, queue max %d ms, ratio %.4f, tempo %.3f, splices %u\n",
+            what, poll, line, a.underruns, (unsigned long long)(a.starved_frames / 48), a.tails,
+            a.refused, a.dropped, a.queued_max / 48, a.ratio, a.tempo, a.splices);
 }
 
 /* macOS: AWDL (AirDrop, Handoff) takes the Wi-Fi radio off channel for
@@ -838,11 +838,13 @@ static void pace_apply(int rc)
         struct xa2_stats a;
         xa2_get_stats(&a);
         fprintf(stderr, "[NETPACE] g %u t %llu iv %.2f wait %.2f slack %.2f peer %.2f"
-                " rate %d d %d aq %d hw %d\n", l.poll,
+                " rate %d d %d aq %d hw %d ar %.4f tails %u starved %llu drop %u tempo %.3f"
+                " spl %u\n", l.poll,
                 (unsigned long long)mono_ms(), l.interval_us / 1000.0,
                 l.wait_us / 1000.0, l.slack_us / 1000.0,
                 l.peer_slack_us == INT32_MIN ? -999.0 : l.peer_slack_us / 1000.0, l.rate_ppm,
-                l.delay, a.queued, xa2_queue_peak());
+                l.delay, a.queued, xa2_queue_peak(), a.ratio, a.tails,
+                (unsigned long long)a.starved_frames, a.dropped, a.tempo, a.splices);
     }
 }
 

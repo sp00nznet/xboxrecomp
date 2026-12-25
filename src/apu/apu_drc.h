@@ -15,6 +15,8 @@
 #ifndef APU_DRC_H
 #define APU_DRC_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -45,6 +47,17 @@ struct apu_drc {
     int calm;                       /* frames since the last starvation */
     unsigned starves;               /* the device's starvation count, last seen */
     int dropping;                   /* apu_drc_ceiling: dropping periods */
+    /* apu_drc_tempo */
+    double rate;                    /* input frames a second, smoothed */
+    double tempo;                   /* the tempo in force */
+    int64_t win_us;                 /* the rate window's start */
+    int win_frames;                 /* input frames in it */
+    int64_t last_us;                /* the last call, to see a stall */
+    int64_t hold_us;                /* the rate holds until then, after a stall */
+    double wins[5], win_len[5];     /* the last windows' frames and lengths */
+    unsigned win_at;
+    int ff;                         /* the rate is far enough off 48 kHz to feed forward */
+    double integ;                   /* the queue error's integral */
 };
 
 /* The frame thread owns the drc and the playback ratio; session on and off
@@ -57,6 +70,22 @@ int apu_drc_follow(struct apu_drc *d, int *seen, int session, unsigned starves);
 
 /* One step: queued frames now, the target. Returns the ratio to play at. */
 double apu_drc_step(struct apu_drc *d, int queued, int target);
+
+/* The time stretch's tempo (apu_stretch: input frames per output frame)
+ * for a session, in place of apu_drc_step's ratio: the sound keeps its
+ * pitch, so the range can cover what det mode makes it do. The input's
+ * own rate (frames the APU made per wall second, over ~0.4 s) is the feed
+ * forward: a game running at 70% gives 0.7. The queue's distance from
+ * the target trims it, so the level comes back after a wait or a burst.
+ * frames_in is what this submit brought, now_us the host's clock. */
+#define APU_DRC_TEMPO_GAIN  0.1
+/* The level the tempo steers is the device's queue plus what the stretch
+ * holds (apu_stretch_pending): the stretch takes input in periods and
+ * gives output a sequence at a time, so each alone saws by a sequence,
+ * and their sum does not. The target over it adds what the stretch holds
+ * on average, so the device keeps the queue it had without the stretch. */
+#define APU_DRC_STRETCH_HELD 1440
+double apu_drc_tempo(struct apu_drc *d, int queued, int target, int frames_in, int64_t now_us);
 
 /* The target to hold now: base plus what starvation taught. starves is
  * the device side's running count of starvations (tails played); frames

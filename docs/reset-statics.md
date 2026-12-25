@@ -3151,6 +3151,11 @@ change.
 | src/apu/apu_sdl.c | - | g_q_max | file_static | keep | - | netplay audio counters, host-side audio only |
 | src/apu/apu_sdl.c | - | g_q_peak | file_static | keep | - | netplay audio counters, host-side audio only |
 | src/apu/apu_sdl.c | - | g_guard | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
+| src/apu/apu_sdl.c | - | g_stretch | file_static | keep | - | netplay time stretch (apu_stretch), host-side audio only |
+| src/apu/apu_sdl.c | - | g_stretch_on | file_static | keep | - | audio_stretch debug key, read once; host-side audio only |
+| src/apu/apu_sdl.c | - | g_tempo | file_static | keep | - | netplay time stretch's tempo, host-side audio only |
+| src/apu/apu_sdl.c | - | g_splices | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_sdl.c | stretch_flush | buf | local_static | keep | - | scratch for the session-end flush, host-side audio only |
 | src/apu/apu_sdl.c | - | g_tail | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
 | src/apu/apu_sdl.c | - | g_tails | file_static | keep | - | netplay audio counters, host-side audio only |
 | src/apu/apu_sdl.c | - | g_starved | file_static | keep | - | netplay audio counters, host-side audio only |
@@ -3243,6 +3248,13 @@ change.
 | src/apu/apu_xaudio2.c | - | g_xa2_cs_up | file_static | keep | - | host lock between the submit thread and the voice callback, never held at a stop point |
 | src/apu/apu_xaudio2.c | - | g_xa2_ratio | file_static | keep | - | netplay output rate control (apu_drc), host-side audio only |
 | src/apu/apu_xaudio2.c | - | g_xa2_guard | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_stretch | file_static | keep | - | netplay time stretch (apu_stretch), host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_stretch_on | file_static | keep | - | audio_stretch debug key, read once; host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_tempo | file_static | keep | - | netplay time stretch's tempo, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_splices | file_static | keep | - | netplay audio counters, host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_inflight | file_static | keep | - | buffers on the voice, reset at init; host-side audio only |
+| src/apu/apu_xaudio2.c | - | g_xa2_out_raw | file_static | keep | - | audio_out_raw debug file, opened once; host-side audio only |
+| src/apu/apu_xaudio2.c | follow_session | buf | local_static | keep | - | scratch for the session-end flush, host-side audio only |
 | src/apu/apu_xaudio2.c | - | g_xa2_tail | file_static | keep | - | netplay starvation tail history (apu_guard), host-side audio only |
 | src/apu/apu_xaudio2.c | - | g_xa2_tails | file_static | keep | - | netplay audio counters, host-side audio only |
 | src/apu/apu_xaudio2.c | - | g_xa2_refused | file_static | keep | - | netplay audio counters, host-side audio only |

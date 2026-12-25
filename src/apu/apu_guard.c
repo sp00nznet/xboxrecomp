@@ -84,6 +84,13 @@ int apu_guard_tail(struct apu_guard *g, int16_t *out, int max)
     return len;
 }
 
+int apu_guard_starving(int inflight, int buf_frames, int frames)
+{
+    if (frames <= 0)
+        return 0;
+    return inflight <= 1 || (int64_t)(inflight - 1) * buf_frames < frames;
+}
+
 void apu_guard_ramp_out(int16_t *s, int n, int at, int total)
 {
     if (total < 1)

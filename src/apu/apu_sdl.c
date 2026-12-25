@@ -28,6 +28,7 @@
 #include "apu_vclock.h"
 #include "apu_drc.h"
 #include "apu_guard.h"
+#include "apu_stretch.h"
 #include "recomp_env.h"
 
 #if !defined(_WIN32)
@@ -77,6 +78,14 @@ static double           g_ratio = 1.0;      /* __atomic: xa2_get_stats */
 static unsigned         g_dropped;          /* __atomic */
 static int              g_q_max, g_q_peak;  /* __atomic */
 static struct apu_guard g_guard;
+/* The session's time stretch (openspec coop-audio): the frame thread's.
+ * It plays det mode's sound at the game's speed without changing its
+ * pitch; audio_stretch=0 (debug) steers the playback ratio instead, as
+ * before it. */
+static struct apu_stretch g_stretch;
+static int              g_stretch_on = -1;
+static double           g_tempo = 1.0;      /* __atomic: xa2_get_stats */
+static unsigned         g_splices;          /* __atomic */
 static int16_t          g_tail[APU_GUARD_TAIL * SDLA_CHANNELS];
 static unsigned         g_tails;
 static uint64_t         g_starved;
@@ -330,10 +339,49 @@ static int submit_session(const int16_t *samples, int num_samples)
     }
     note_peak(&g_q_max, queued);
     note_peak(&g_q_peak, queued);
+    if (g_stretch_on)
+        return 1;
     r = apu_drc_step(&g_drc, (int)queued_frames(), target);
     if (r > g_ratio + 0.0005 || r < g_ratio - 0.0005)
         set_ratio(r);
     return 1;
+}
+
+/* A session's period through the time stretch: the tempo from the input's
+ * rate and the level (apu_drc_tempo), then whatever the stretch gives
+ * goes out as submit_session's periods, under the same ceiling and guard.
+ * The playback ratio stays 1. */
+static int submit_stretched(const int16_t *samples, int num_samples)
+{
+    int16_t buf[256 * SDLA_CHANNELS];
+    unsigned tails = __atomic_load_n(&g_tails, __ATOMIC_RELAXED);
+    int target = apu_drc_target(&g_drc, APU_DRC_TARGET, tails, 0), n, ok = 1;
+    double tempo = apu_drc_tempo(&g_drc, (int)queued_frames() + apu_stretch_pending(&g_stretch),
+                                 target + APU_DRC_STRETCH_HELD, num_samples, now_ns() / 1000);
+
+    apu_stretch_set_tempo(&g_stretch, tempo);
+    __atomic_store(&g_tempo, &tempo, __ATOMIC_RELAXED);
+    for (int done = 0; done < num_samples;) {
+        done += apu_stretch_put(&g_stretch, samples + done * SDLA_CHANNELS, num_samples - done);
+        /* A refused piece is lost, but the rest of the period still goes
+         * into the stretch, so the sound after it stays in order. */
+        while ((n = apu_stretch_get(&g_stretch, buf, 256)) > 0)
+            ok &= submit_session(buf, n);
+    }
+    __atomic_store_n(&g_splices, g_stretch.splices, __ATOMIC_RELAXED);
+    return ok;
+}
+
+/* The session ended (or the stretch is reset): what the stretch still
+ * holds goes out unstretched, so the sound carries on from its last
+ * sequence. Not while the ceiling drops: that output is faded to zero. */
+static void stretch_flush(int dropping)
+{
+    static int16_t buf[(APU_STRETCH_CAP + APU_STRETCH_SEQ) * SDLA_CHANNELS];
+    int n = apu_stretch_flush(&g_stretch, buf, APU_STRETCH_CAP + APU_STRETCH_SEQ);
+    if (n > 0 && !dropping && !g_virtual
+            && SDL_PutAudioStreamData(g_dev, buf, n * SDLA_CHANNELS * (int)sizeof(int16_t)))
+        g_samples_queued += (uint64_t)n;
 }
 
 /* Hand one EP period to the queue. SDL copies the samples, so the caller's
@@ -346,24 +394,36 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
 
     if (!g_initialized || !g_dev || num_samples <= 0) return 0;
     session = __atomic_load_n(&g_session, __ATOMIC_ACQUIRE);
+    if (g_stretch_on < 0) {
+        const char *v = recomp_env(RENV_AUDIO_STRETCH);
+        g_stretch_on = !(v && (v[0] == '0' || !strcmp(v, "off")));
+        apu_stretch_reset(&g_stretch);
+    }
     /* A session that ended while the ceiling was dropping. */
     ramp_in = !session && g_drc.dropping && g_session_seen;
-    if (apu_drc_follow(&g_drc, &g_session_seen, session,
-                       __atomic_load_n(&g_tails, __ATOMIC_RELAXED))) {
-        if (session) {
-            __atomic_store_n(&g_q_max, 0, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_q_peak, 0, __ATOMIC_RELAXED);
+    {
+        int dropping = g_drc.dropping;
+        if (apu_drc_follow(&g_drc, &g_session_seen, session,
+                           __atomic_load_n(&g_tails, __ATOMIC_RELAXED))) {
+            double one = 1.0;
+            stretch_flush(dropping || session);
+            __atomic_store(&g_tempo, &one, __ATOMIC_RELAXED);
+            if (session) {
+                __atomic_store_n(&g_q_max, 0, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_q_peak, 0, __ATOMIC_RELAXED);
+            }
+            fprintf(stderr, "[SDL3] session audio %s: rate 1.0000 (was %.4f), %s\n",
+                    session ? "on" : "off", g_ratio,
+                    g_stretch_on ? "time stretch" : "rate control");
+            if (g_ratio != 1.0)
+                set_ratio(1.0);
         }
-        fprintf(stderr, "[SDL3] session audio %s: rate 1.0000 (was %.4f)\n",
-                session ? "on" : "off", g_ratio);
-        if (g_ratio != 1.0)
-            set_ratio(1.0);
     }
     if (g_virtual) {
         apu_vclock_submit(&g_vclock, (uint32_t)num_samples, now_ns());
         g_samples_queued += (uint64_t)num_samples;
     } else if (session) {
-        if (!submit_session(samples, num_samples))
+        if (!(g_stretch_on ? submit_stretched : submit_session)(samples, num_samples))
             return 0;
     } else if (ramp_in) {
         /* The output was faded to zero for the ceiling; outside a session
@@ -468,6 +528,7 @@ void xa2_get_stats(struct xa2_stats *out)
 {
     memset(out, 0, sizeof *out);
     out->ratio = 1.0;
+    out->tempo = 1.0;
     if (!g_initialized || !g_dev)
         return;
     out->underruns = g_underruns;
@@ -475,6 +536,8 @@ void xa2_get_stats(struct xa2_stats *out)
     out->queued_max = __atomic_load_n(&g_q_max, __ATOMIC_RELAXED);
     out->dropped = __atomic_load_n(&g_dropped, __ATOMIC_RELAXED);
     __atomic_load(&g_ratio, &out->ratio, __ATOMIC_RELAXED);
+    __atomic_load(&g_tempo, &out->tempo, __ATOMIC_RELAXED);
+    out->splices = __atomic_load_n(&g_splices, __ATOMIC_RELAXED);
     SDL_LockAudioStream(g_dev);
     out->tails = g_tails;
     out->starved_frames = g_starved;

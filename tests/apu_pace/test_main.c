@@ -281,6 +281,25 @@ static void test_ceiling(void)
     }
 }
 
+/* openspec coop-audio D5: a pass's request is a starvation only when
+ * what is queued behind the playing buffer does not cover it. */
+static void test_starving(void)
+{
+    /* Wine (FAudio): asks for a 480-frame pass with 20 512-frame buffers
+     * still on the voice; not a starvation. */
+    CHECK(!apu_guard_starving(20, 512, 480), "Wine's request with 20 buffers queued");
+    /* Native, default buffers: asks only with the last one playing, or
+     * after it ended. */
+    CHECK(apu_guard_starving(1, 512, 480) && apu_guard_starving(0, 512, 480),
+          "the last buffer playing, or none");
+    CHECK(!apu_guard_starving(2, 512, 480), "one full buffer behind the playing one");
+    /* Native, buffers shorter than a pass (RECOMP_AUDIO_BUF_SAMPLES=128):
+     * two or three queued do not cover it, four do. */
+    CHECK(apu_guard_starving(3, 128, 480), "two 128-frame buffers behind: short");
+    CHECK(!apu_guard_starving(5, 128, 480), "four 128-frame buffers behind: covered");
+    CHECK(!apu_guard_starving(1, 512, 0), "no request");
+}
+
 int main(void)
 {
     test_drc();
@@ -288,6 +307,7 @@ int main(void)
     test_tail();
     test_follow();
     test_ceiling();
+    test_starving();
     if (g_fail) {
         fprintf(stderr, "apu_pace: %d of %d checks failed\n", g_fail, g_checks);
         return 1;

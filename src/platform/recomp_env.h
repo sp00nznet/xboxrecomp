@@ -465,6 +465,8 @@ extern "C" {
     X(D3D11_DUMP,        DEBUG, "d3d11_dump",      "RECOMP_D3D11_DUMP",        "=prefix: D3D11 present dump at flips 60k+1") \
     X(FMV_DUMP,          DEBUG, "fmv_dump",        "RECOMP_FMV_DUMP",          "=prefix: two movie frames") \
     X(AUDIO_WAV,         DEBUG, "audio_wav",       "RECOMP_AUDIO_WAV",         "=path: WAV of the audio output") \
+    X(AUDIO_OUT_RAW,     DEBUG, "audio_out_raw",   NULL,                       "=path: raw s16 stereo 48 kHz of what the XAudio2 backend hands the voice, in order (after a session's stretch, ceiling and guard, its tails included; SDL hosts use SDL's disk driver instead)") \
+    X(AUDIO_STRETCH,     DEBUG, "audio_stretch",   NULL,                       "netplay A/B: =0 steers a session's playback ratio (5%, moves the pitch) instead of the time stretch (openspec coop-audio); default on") \
     X(AUDIO_WAV_SECS,    DEBUG, "audio_wav_secs",  "RECOMP_AUDIO_WAV_SECS",    "=s: audio_wav length cap") \
     X(AUDIO_THREAD_TC,   DEBUG, "audio_thread_tc", NULL,                       "lets RECOMP_AUDIO_THREAD_PRIORITY=time_critical through (measurement only)") \
     X(WATCH,             DEBUG, "watch",           "RECOMP_WATCH",             "=spec: write watchpoint on a guest address") \

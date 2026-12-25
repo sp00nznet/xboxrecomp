@@ -24,6 +24,7 @@ add_executable(apu_sdl_quit_test
     ${XR_SRC}/apu/apu_vclock.c
     ${XR_SRC}/apu/apu_drc.c
     ${XR_SRC}/apu/apu_guard.c
+    ${XR_SRC}/apu/apu_stretch.c
     ${XR_SRC}/platform/recomp_env.c
     ${XR_SRC}/platform/recomp_fatal.c)
 target_include_directories(apu_sdl_quit_test PRIVATE ${XR_SRC}/apu ${XR_SRC}/video
