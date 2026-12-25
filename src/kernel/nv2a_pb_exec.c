@@ -6455,9 +6455,9 @@ static void get_report(uint32_t param)
 {
     static int fixed_set = -1;
     static uint32_t fixed = 0x10000;
-    uint32_t va, value, phys;
+    uint32_t va, value, phys, fixed_now;
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-    int took = 0;
+    int took = 0, use_fixed;
 
     if (fixed_set < 0) {
         const char *e = recomp_env(RENV_ZPASS_FIXED);
@@ -6465,6 +6465,10 @@ static void get_report(uint32_t param)
         if (e)
             fixed = (uint32_t)strtoul(e, NULL, 0);
     }
+    /* A netplay session's fixed result (nv2a_report_force) is
+     * zpass_fixed's path: written here, no query. */
+    fixed_now = fixed;
+    use_fixed = fixed_set || nv2a_report_forced(&fixed_now);
     if ((param >> 24) != 1) {
         note_unhandled(NV097_GET_REPORT, param);
         return;
@@ -6476,7 +6480,7 @@ static void get_report(uint32_t param)
         note_unhandled(NV097_GET_REPORT, param);
         return;
     }
-    if (!fixed_set && s_backend->on_report) {
+    if (!use_fixed && s_backend->on_report) {
         uint64_t t = nv2a_pb_cost_start();
         took = s_backend->on_report(va);
         nv2a_pb_cost_add(t, NV2A_COST_D_REPORT);
@@ -6489,7 +6493,7 @@ static void get_report(uint32_t param)
         s_report_owed = 1;
         return;
     }
-    value = (fixed_set || s_backend != &s_cpu_backend) ? fixed : s_zpass_count;
+    value = (use_fixed || s_backend != &s_cpu_backend) ? fixed_now : s_zpass_count;
     s_reports++;
     s_reports_zero += value == 0;
     if (recomp_env(RENV_ZPASS_TRACE) && s_reports <= 64)

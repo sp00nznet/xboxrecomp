@@ -199,6 +199,30 @@ void net_session_test_loss(net_session *s, int pct);
  * frame_ms: ceil((rtt/2 + jitter) / frame) + 1, at least 1. */
 int net_delay_for_rtt(int rtt_ms, int jitter_ms, int frame_ms);
 
+/* The largest render scale an info text may say: the toolkit's
+ * NV2A_HOST_SCALE_LIMIT (enhance_net.c checks they agree). */
+#define NET_SCALE_LIMIT     65535u
+/* The top of the scale a session's guest state follows: a peer saying
+ * more cannot make both keep top detail everywhere (a slowdown, not a
+ * desync, but one player's choice). */
+#define NET_SIM_SCALE_MAX   8u
+
+/* The decimal value of the line "key=<n>" in an info text, 0 when the
+ * text has no such line or the value is not 1..max. Pure. */
+unsigned net_info_uint(const char *info, const char *key, unsigned max);
+/* The render scale a session's guest state follows: the larger
+ * of the two info texts' ~render.scale, at most NET_SIM_SCALE_MAX, 1 when
+ * neither has one. Both peers get the same answer from the same pair of
+ * texts. Pure. */
+unsigned net_info_sim_scale(const char *a, const char *b);
+/* Whether the two players' GPUs may answer visibility tests differently,
+ * so the session fixes every result: the asked scales
+ * (~render.scale) differ, the drawn ones (~render.scale_drawn) differ, or
+ * either side draws below what it asked (a device fit, which may fit again
+ * later). A text missing either line counts as mixed: the safe answer.
+ * Symmetric and pure, so both peers decide the same. */
+int net_info_scales_mixed(const char *a, const char *b);
+
 /* The first line of a that b lacks or holds with another value, as
  * "key: <a's value>, <b's>"; 0 when every compared line agrees. Pure. */
 int net_info_diff(const char *a, const char *b, const char *a_name, const char *b_name,

@@ -619,6 +619,22 @@ void nv2a_wdepth_consts_fill(const struct nv2a_pb_vsh *v, uint32_t prim,
 }
 
 uint32_t (*volatile nv2a_report_hook)(uint32_t va, uint32_t count);
+static atomic_int s_report_force_on;
+static atomic_uint s_report_force_val;
+
+void nv2a_report_force(int on, uint32_t value)
+{
+    atomic_store_explicit(&s_report_force_val, value, memory_order_relaxed);
+    atomic_store_explicit(&s_report_force_on, on ? 1 : 0, memory_order_release);
+}
+
+int nv2a_report_forced(uint32_t *v)
+{
+    if (!atomic_load_explicit(&s_report_force_on, memory_order_acquire))
+        return 0;
+    *v = atomic_load_explicit(&s_report_force_val, memory_order_relaxed);
+    return 1;
+}
 
 void nv2a_report_write(uint8_t *mem, uint32_t va, uint32_t count)
 {
@@ -879,7 +895,10 @@ static void occ_poll_retired(struct nv2a_occ *o, uint64_t now)
         uint32_t count;
         if (occ_ready(o, p, 0, now, &count)) {
             occ_result_in(o, p, now, count);
-            if (p->amend && count != p->settled && occ_amend(o, p, count))
+            /* Not under a hook: the settled count in memory is the
+             * hook's, and a raw late count would land on one peer only. */
+            if (p->amend && !nv2a_report_hook && count != p->settled
+                    && occ_amend(o, p, count))
                 o->amended++;
             occ_put_all(o, p);
         } else if (now - p->t0 > NV2A_OCC_LATE_US) {
@@ -1339,6 +1358,18 @@ uint32_t nv2a_host_max_dim(void)
     return s_host_max_dim ? s_host_max_dim : NV2A_HOST_MAX_DIM_DEFAULT;
 }
 
+int nv2a_host_scale_live(void)
+{
+    return atomic_load_explicit(&s_scale_live, memory_order_acquire);
+}
+
+static atomic_int s_scale_lock;
+
+void nv2a_host_scale_lock(int on)
+{
+    atomic_store_explicit(&s_scale_lock, on ? 1 : 0, memory_order_release);
+}
+
 unsigned nv2a_host_render_scale_asked(void)
 {
     return s_scale_asked;
@@ -1415,6 +1446,13 @@ void nv2a_host_opts_request(const struct nv2a_host_opts *o, unsigned mask)
 {
     if (!o || !mask)
         return;
+    if ((mask & NV2A_OPT_SCALE) && atomic_load_explicit(&s_scale_lock, memory_order_acquire)) {
+        fprintf(stderr, "[ENHANCE] render.scale=%u refused: the online session fixed the"
+                " scale when it started\n", o->render_scale);
+        mask &= ~NV2A_OPT_SCALE;
+        if (!mask)
+            return;
+    }
     req_lock();
     if (mask & NV2A_OPT_SCALE)
         s_req_opts.render_scale = o->render_scale;

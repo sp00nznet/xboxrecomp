@@ -113,7 +113,7 @@ target_sources(xbox_enhance PRIVATE enhance_prelaunch.c enhance_prelaunch_rows.c
 # the reports and the Netplay page. Its handshake compares the commits the
 # exe was built from: xbr_build_id rewrites a header with them at every
 # build (only when they changed), the game's from the top-level source dir.
-target_sources(xbox_enhance PRIVATE enhance_net.c)
+target_sources(xbox_enhance PRIVATE enhance_net.c net_occ.c)
 target_link_libraries(xbox_enhance PUBLIC xbox_net)
 add_custom_target(xbr_build_id
     COMMAND ${CMAKE_COMMAND} -DTOOLKIT_DIR=${PROJECT_SOURCE_DIR}

@@ -12,6 +12,11 @@ void enhance_net_configure(void) {}
 void enhance_net_wait_parent(void) {}
 int enhance_net_wanted(void) { return 0; }
 int enhance_net_state(void) { return ENET_OFF; }
+const char *enhance_net_locked(const char *key, int mod_row)
+{
+    (void)key; (void)mod_row;
+    return NULL;
+}
 void enhance_net_status_text(char *out, size_t n) { snprintf(out, n, "Off"); }
 void enhance_net_pause_toggle(void) {}
 void enhance_net_leave(void) {}
@@ -28,3 +33,4 @@ int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n
     snprintf(why, n, "netplay is not in this build");
     return -1;
 }
+unsigned enhance_net_sim_scale(void) { return 1; }

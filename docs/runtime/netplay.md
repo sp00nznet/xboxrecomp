@@ -50,12 +50,13 @@ game again into normal play. A session started with `RECOMP_NET` or
   setup. Both sides compare these things:
   - the toolkit commit and the game commit the exe was built from;
   - the XBE's hash, the title id and the RAM size;
-  - the det keys;
+  - the det keys (`det.occ_fixed` included);
   - the settings that reach game state: `sim.*` keys, which always must
     match (`input.pad_square_left`, `fps.mode`, `system.language`), and
     `render.*` keys, which must match today because they still reach game
-    state (`render.scale`, `display.aspect`, `display.hud_aspect`,
-    `display.hud_margin`);
+    state (`display.aspect`, `display.hud_aspect`, `display.hud_margin`);
+  - `render.scale`, unless the game lets each player keep their own
+    (`RECOMP_NET_OWN_SCALE`, see below);
   - `render.backend_class`: `gpu` (Metal, D3D11, GLES) or `cpu` (the CPU
     rasteriser, and a headless run). The two do not compute the same game
     state, so a GPU game and a CPU game refuse each other with a message
@@ -219,6 +220,46 @@ session's counters, so showing it changes nothing in either game.
 - Leaving from the page, closing the window, or stopping the game with
   SIGTERM or SIGINT (Ctrl-C) tells the partner at once.
 
+## Each player's own render scale
+
+A game whose scale readers are audited sets `RECOMP_NET_OWN_SCALE=1` as a
+game default (BLiNX 2 does). Then each player keeps their own
+`render.scale`:
+
+- **The info lines.** The handshake sends `~render.scale` (as asked) and
+  `~render.scale_drawn` (after the device fit) as informational lines,
+  which it shows but does not compare. A game without the opt-in compares
+  `render.scale`, so a pair where only one side opts in refuses.
+- **The session's scale.** Both peers follow the larger asked scale, at
+  most 8 (`net_info_sim_scale`). A mod that turns the scale into guest
+  state must read `enhance_net_sim_scale()` (enhance_net.h), never
+  `nv2a_host_render_scale()`: outside a session they are the same, in a
+  session it is the same on both peers. BLiNX 2's detail table does this.
+- **Visibility.** At different resolutions two GPUs disagree on a few
+  visibility tests (a sliver of the sun past an edge). So when the asked
+  scales differ, the drawn scales differ, or either side draws below what
+  it asked, every result is fixed visible on both (`net_info_scales_mixed`,
+  `net_occ`). The result is written at GET_REPORT, with no GPU query, as
+  `zpass_fixed` does. The cost is that flares show through walls. The
+  connect toast says so. A later phase applies the host's results on both
+  at a fixed lag instead.
+- **Locked in a session.** While a session runs, the menu shows
+  `render.scale`, the compared keys and every mod row (switch and settings)
+  as locked: "Can't change during an online session". A scale request from
+  any other path is refused with a line. Players pick their own before
+  they connect.
+- **A refit ends the session.** If the device fit lowers the drawn scale
+  during the session (the frame grew past the GPU's texture limit), the
+  session ends as a desync and says why. The other GPU may then answer
+  differently, and Metal and GLES write the old targets back into guest
+  memory. The one exception is a change before the first frame while the
+  fixed rule is on: nothing of it reaches the guest.
+
+For tests, `RECOMP_DEBUG=occ_fixed=visible|hidden|off` forces a rule,
+`off` keeping the GPU's answer even with mixed scales, and it is compared
+at the handshake. `occ_log=<path>` writes one line per result: vblank,
+address, the count measured, the count written.
+
 ## Mods
 
 A mod that is on must declare `XBOX_MOD_LOCKSTEP_SAFE` (mod API v18).
@@ -242,6 +283,7 @@ overlay or a status card) and never touches the guest is safe.
 | `net.timeout` | `RECOMP_NET_TIMEOUT` | 300 host, 60 join | seconds to wait for the partner |
 | `overlay.net_stats` | `RECOMP_OVERLAY_NET_STATS` | `true` | the connection line in the stats corner while a session runs |
 | `net.own_view` | `RECOMP_NET_OWN_VIEW` | false | the own full-screen view in split screen (this machine only) |
+| | `RECOMP_NET_OWN_SCALE` | game default | 1: each player keeps their own `render.scale` (above) |
 | | `RECOMP_NET_RELAUNCH` | | set by the page's restart; the session's end restarts into normal play |
 | | `RECOMP_NET_RELAUNCH_PARENT` | | set by a Windows restart: the new game waits (15 s at most) for the old one to end before it takes the port |
 
@@ -253,8 +295,11 @@ overlay or a status card) and never touches the guest is safe.
 ## For later: each player's own view
 
 The aim is that each player keeps their own render scale and aspect, with
-a full-screen view of their own character. P1 leaves three hooks for it:
-`state_exclude` (mod API v18) for render-only guest memory,
-`nv2a_report_hook` as the one path of every visibility result (to be fed
-by a canonical source), and the `sim.*`/`render.*` split of the
-handshake's keys.
+a full-screen view of their own character. The scale is done (above). The
+plan for the rest, in BLiNX 2's `openspec/changes/coop-indep-settings`:
+
+- **A2:** the host's visibility results applied on both peers at a fixed
+  lag, so flares hide again with mixed scales.
+- **B:** the aspect and HUD keys, through `state_exclude` (mod API v18)
+  for render-only guest memory, and widening on the draw path instead of
+  in the guest's view planes.

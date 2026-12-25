@@ -1937,12 +1937,23 @@ void nv2a_wdepth_consts_fill(const struct nv2a_pb_vsh *v, uint32_t prim,
  * The count is stored before the status, with a fence between, so a title
  * polling the status from another core never reads a stale count. */
 /* Every visibility result the guest gets passes here first:
- * a netplay session may one day replace the local GPU's count with a
- * canonical one (the host's, sent with the inputs, or a CPU test) so two
- * players can draw at their own render scale. NULL (always, today): the
- * count as the backend measured it. Called on the ack thread. */
+ * a netplay session whose players draw at different render scales
+ * replaces the local GPU's count (src/enhance/net_occ.c), and occ_log
+ * records it. NULL outside those: the count as the backend measured it.
+ * Called from the walker (the CPU backend's GET_REPORT, a forced result)
+ * and from the GPU backends' settle and poll, on the walker or the ack
+ * thread; set before the first pushbuffer method and not changed after. */
 extern uint32_t (*volatile nv2a_report_hook)(uint32_t va, uint32_t count);
 void nv2a_report_write(uint8_t *mem, uint32_t va, uint32_t count);
+
+/* A fixed result for every report, written at GET_REPORT time on the
+ * walker, as RECOMP_ZPASS_FIXED does, with no query on the GPU: both
+ * peers of a mixed-scale session see it at the same point of the
+ * stream, and the higher-scale peer no longer waits for its own GPU.
+ * Set before the first pushbuffer method. nv2a_report_forced: 1 with the
+ * value in *v while on. */
+void nv2a_report_force(int on, uint32_t value);
+int nv2a_report_forced(uint32_t *v);
 
 /* Mark a report pending: status 0xFFFFFFFF, which GetVisibilityTestResult
  * reads as D3DERR_TESTINCOMPLETE. */
@@ -2402,6 +2413,13 @@ void nv2a_host_target_fail(const char *what, uint32_t hw, uint32_t hh, unsigned 
  * device fit: what a caller that sets the options again hands back, so a
  * later device limit fits the player's value, not an earlier fit. */
 unsigned nv2a_host_render_scale_asked(void);
+/* Whether a flip has run, after which targets may exist at the scale in
+ * use (a later change drops them, and Metal and GLES write them back). */
+int nv2a_host_scale_live(void);
+/* While on, a render.scale request from any path (the menu, a config
+ * reload, opts_at) is refused with a line: a netplay session fixes the
+ * scale at its handshake. The device refit still runs. */
+void nv2a_host_scale_lock(int on);
 
 /* present.vsync: whether a present waits for the display. Each
  * presenter has its own stock answer, which it still works out from

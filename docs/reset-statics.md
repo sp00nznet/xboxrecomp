@@ -1181,7 +1181,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_backend_common.c | - | s_rt_hashes | file_static | keep | - | render-target hash counter stat |
-| src/kernel/nv2a_backend_common.c | - | nv2a_report_hook | global | keep | - | visibility result hook; NULL today |
+| src/kernel/nv2a_backend_common.c | - | nv2a_report_hook | global | keep | - | visibility result hook: net_occ's fixed rule and occ_log, set before the first method |
+| src/kernel/nv2a_backend_common.c | - | s_report_force_on | file_static | keep | - | a session's fixed result at GET_REPORT is on, set for the run |
+| src/kernel/nv2a_backend_common.c | - | s_report_force_val | file_static | keep | - | that fixed result's value |
+| src/kernel/nv2a_backend_common.c | - | s_scale_lock | file_static | keep | - | scale requests refused while a netplay session runs |
 | src/kernel/nv2a_backend_common.c | - | s_rt_hash_bytes | file_static | keep | - | render-target hash bytes stat |
 | src/kernel/nv2a_backend_common.c | - | s_rt_hash_ns | file_static | keep | - | render-target hash time stat |
 | src/kernel/nv2a_backend_common.c | - | nv2a_rt_own_cost_on | global | keep | - | cached RECOMP_TRACE=pb_cost read (nv2a_pb_cost_init) |
@@ -4487,6 +4490,16 @@ change.
 | src/enhance/enhance_net.c | - | s_old_int | file_static | keep | - | SIGINT handler chained after the netplay BYE |
 | src/enhance/enhance_net.c | - | s_old_term | file_static | keep | - | SIGTERM handler chained after the netplay BYE |
 | src/enhance/enhance_net.c | net_boot | info | local_static | keep | - | handshake scratch buffer |
+| src/enhance/enhance_net.c | - | s_sim_scale | file_static | keep | - | the session's canonical render scale, set at the handshake for the run |
+| src/enhance/enhance_net.c | drawn_check | said | local_static | keep | - | the drawn-scale change ended the session once |
+
+### src/enhance/net_occ.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/net_occ.c | - | s_log | file_static | keep | - | occ_log debug file, for the run |
+| src/enhance/net_occ.c | - | s_fixed | file_static | keep | - | the session's visibility rule (or occ_fixed), for the run |
+| src/enhance/net_occ.c | - | s_forced | file_static | keep | - | occ_fixed given, for the run |
 
 ### src/enhance/enhance_osk.c
 

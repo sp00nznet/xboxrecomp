@@ -495,6 +495,43 @@ static int info_diff_one(const char *a, const char *b, const char *an, const cha
     return 0;
 }
 
+unsigned net_info_uint(const char *info, const char *key, unsigned max)
+{
+    size_t kl = strlen(key), vl = 0;
+    const char *v = info_get(info, key, kl, &vl);
+    unsigned long long x = 0;
+    size_t i;
+
+    if (!v || vl == 0 || vl > 10)
+        return 0;
+    for (i = 0; i < vl; i++) {
+        if (v[i] < '0' || v[i] > '9')
+            return 0;
+        x = x * 10u + (unsigned)(v[i] - '0');
+    }
+    return x >= 1 && x <= max ? (unsigned)x : 0u;
+}
+
+unsigned net_info_sim_scale(const char *a, const char *b)
+{
+    unsigned x = net_info_uint(a, "~render.scale", NET_SCALE_LIMIT);
+    unsigned y = net_info_uint(b, "~render.scale", NET_SCALE_LIMIT);
+    unsigned s = x > y ? x : y;
+    return s ? (s < NET_SIM_SCALE_MAX ? s : NET_SIM_SCALE_MAX) : 1u;
+}
+
+int net_info_scales_mixed(const char *a, const char *b)
+{
+    unsigned aa = net_info_uint(a, "~render.scale", NET_SCALE_LIMIT);
+    unsigned ad = net_info_uint(a, "~render.scale_drawn", NET_SCALE_LIMIT);
+    unsigned ba = net_info_uint(b, "~render.scale", NET_SCALE_LIMIT);
+    unsigned bd = net_info_uint(b, "~render.scale_drawn", NET_SCALE_LIMIT);
+
+    if (!aa || !ad || !ba || !bd)
+        return 1;
+    return aa != ba || ad != bd || ad != aa || bd != ba;
+}
+
 int net_info_diff(const char *a, const char *b, const char *an, const char *bn,
                   char *out, size_t n)
 {

@@ -72,6 +72,9 @@ extern "C" {
  * D(GR_CALLBACKS, "1") under this test, since its public pin may predate
  * the row. */
 #define RECOMP_ENV_HAVE_GR_CALLBACKS_ROW 1
+/* NET_OWN_SCALE: a game whose scale consumers read
+ * enhance_net_sim_scale gives D(NET_OWN_SCALE, "1") under this test. */
+#define RECOMP_ENV_HAVE_NET_OWN_SCALE_ROW 1
 
 #ifdef RECOMP_ENV_HAVE_GAME_KEYS
 #include "recomp_env_game.h"
@@ -181,6 +184,7 @@ extern "C" {
     X(NET_DELAY_AUTO,    CONFIG, "RECOMP_NET_DELAY_AUTO",    NULL, "netplay: net.delay_auto, the host's switch: on (default), each peer sizes the delay of its own inputs from the round trip and both sides' jitter, net.delay as the floor, 6 at most; off keeps net.delay (openspec coop-pacing D4)") \
     X(NET_DIR,           CONFIG, "RECOMP_NET_DIR",           NULL, "netplay: net.dir, the session's scratch disk and its reports (default <hdd root>/netplay); emptied at each session start only when it holds the session marker") \
     X(NET_TIMEOUT,       CONFIG, "RECOMP_NET_TIMEOUT",       NULL, "netplay: net.timeout, seconds to wait for the partner before playing alone (default 300 for the host, 60 for a joiner; 0 waits until the window closes)") \
+    X(NET_OWN_SCALE,     CONFIG, "RECOMP_NET_OWN_SCALE",     NULL, "netplay: 1 when every reader of render.scale that reaches guest state reads enhance_net_sim_scale() instead, so each player keeps their own scale in a session (a game default: BLiNX 2 sets it). Unset or 0: render.scale is compared at the handshake. Compared too (a ~render.scale line against a render.scale one refuses)") \
     X(NET_OWN_VIEW,      CONFIG, "RECOMP_NET_OWN_VIEW",      NULL, "netplay: net.own_view, each player sees only their own view, full screen, instead of the game's split screen (1/0, default 0). Render-only: the guest frame is drawn as stock and the local view drawn again below it for the window (Metal and D3D11), so either peer may use it. Read when the run starts") \
     X(NET_RELAUNCH,      CONFIG, "RECOMP_NET_RELAUNCH",      NULL, "netplay: set by the Netplay page's Start when it restarts the game into a session (not for scripts): at the session's end the game restarts into normal play") \
     X(OVERLAY_NET_STATS, CONFIG, "RECOMP_OVERLAY_NET_STATS", NULL, "netplay: overlay.net_stats, the connection line (round trip, input delay, the share of time spent waiting on the partner, a dot for its quality, and a lost link or a desync) in the stats strip's corner while a session runs, under the strip when that is on (1/0, default 1)") \
@@ -404,6 +408,8 @@ extern "C" {
     X(OCC_SETTLE_US,     DEBUG, "occ_settle_us",   NULL,                       "=us: per-frame wait for pending visibility results before settling them at a walk end, semaphore release or flip (8000, Android 0; 0 none)") \
     X(OCC_SETTLE_SPIN,   DEBUG, "occ_settle_spin", NULL,                       "poll every pending visibility query in a loop during occ_settle_us instead of waiting on the GPU's fence or completion (the old settle, for an A/B)") \
     X(OWN_VIEW,          DEBUG, "own_view",        NULL,                       "=n: the own full-screen view (net.own_view) without a session, view n of the game's split screen (0 the first: top or left); for tests and screenshots. Armed, metal_host_dump, d3d11_dump and the D3D11 HUD capture show the own view; fb_dump shows the game's split frame") \
+    X(OCC_LOG,           DEBUG, "occ_log",         NULL,                       "=path: one line per visibility result the title gets (vblank, report address, the count asked, the value written), for finding which queries a setting changes") \
+    X(OCC_FIXED,         DEBUG, "occ_fixed",       NULL,                       "=visible|hidden|off: every visibility result reaches the title as visible (0x10000) or hidden (0), whatever the GPU counted, written at GET_REPORT with no GPU query (zpass_fixed's path, for these two values) and again through the report hook; a netplay session whose peers may draw at different scales sets visible itself, off keeps the GPU's answer there. Compared at the handshake (det.occ_fixed)") \
     X(OCC_BOOL,          DEBUG, "occ_bool",        NULL,                       "every visibility result reaches the title as visible (0x10000) or 0, never a count, as a GLES backend's any-samples queries will (gles-backend D8); an A/B for what a title does with the counts. Unset follows the deterministic mode (on there: Metal and D3D11 counts differ by a sample now and then); =0/off keeps counts") \
     X(GLES_CAPS,         DEBUG, "gles_caps",       NULL,                       "=mali|floor: the GLES backend masks its driver's caps to the phone's measured set (no clip control: the 2z - w epilogue) or to bare OpenGL ES 3.0 (no copy image, border clamp, clip control or SSBOs), so Mesa runs the narrow paths (gles-backend D2)") \
     X(GLES_PRESENT,      DEBUG, "gles_present",    NULL,                       "=sync: the GLES backend reads the flipped frame back for the window at its own flip, waiting for it, instead of a frame later (gles-backend D9); =pbo: a frame later through two pixel buffers even where a CPU-readable image exists (Android, P4); =readback: a frame later through the CPU-readable images; any value keeps a readback instead of Android's window images, which the presenter samples itself; for A/B and bring-up") \

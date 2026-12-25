@@ -31,6 +31,7 @@
 #include "file_browser.h"
 #include "mod.h"
 #include "net_session.h"
+#include "net_occ.h"
 #include "net_stats.h"
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
@@ -93,6 +94,8 @@ static struct {
     uint8_t latch[2][NET_PAD_BYTES];
     uint32_t desync_at;         /* net_desync_at + 1; 0 none */
     uint32_t guesses0;
+    unsigned drawn0;            /* the drawn render scale at the handshake */
+    int occ_fixed;              /* the session's fixed visibility rule is on */
     int frozen_note;
     uint32_t polls;
     char why[NET_REASON_MAX + 1];
@@ -138,6 +141,9 @@ static void view_follow(void)
 static void st_set(int st)
 {
     __atomic_store_n(&g.state, st, __ATOMIC_RELEASE);
+    /* The scale is fixed at the handshake: no request from
+     * any path while the session runs. */
+    nv2a_host_scale_lock(st == ENET_RUNNING || st == ENET_FROZEN);
     view_follow();
 }
 
@@ -277,17 +283,63 @@ int enhance_net_wanted(void) { return g.want; }
  *
  * Sim keys change what the game computes and must always match. Render
  * keys only change the picture in principle, but today they reach guest
- * state (the LOD table scales with render.scale, occlusion counts with the
- * target size, the HUD layer with the aspect), so they must match too; once
- * their guest memory is excluded from the hash (state_exclude) and the
- * occlusion results come from one source (nv2a_report_hook), each player
- * may keep their own. */
+ * state (the HUD layer with the aspect, the Hor+ side planes the game's
+ * logic culls read), so they must match too; once their guest memory is
+ * excluded from the hash (state_exclude) or made canonical, each player
+ * may keep their own.
+ *
+ * render.scale is the first one each player keeps, in a
+ * game that says so (RECOMP_NET_OWN_SCALE, BLiNX 2): it reaches guest
+ * state only through what a mod computes from it (BLiNX 2's detail table),
+ * and occlusion with the session's visible/hidden rule. It goes out as the
+ * informational ~render.scale and ~render.scale_drawn lines (net_info_diff
+ * skips '~' keys), and a mod that turns the scale into guest state reads
+ * enhance_net_sim_scale(), the same on both peers, instead. Another game
+ * compares render.scale until its scale readers are audited. */
 static const char *const k_sim_keys[] = {
     "input.pad_square_left", "fps.mode", "system.language", NULL
 };
 static const char *const k_render_keys[] = {
-    "render.scale", "display.aspect", "display.hud_aspect", "display.hud_margin", NULL
+    "display.aspect", "display.hud_aspect", "display.hud_margin", NULL
 };
+
+_Static_assert(NET_SCALE_LIMIT == NV2A_HOST_SCALE_LIMIT,
+               "net_session's scale bound is the toolkit's");
+
+/* Whether this game lets each player keep their own render.scale. */
+static int own_scale(void)
+{
+    return recomp_env_on(RENV_NET_OWN_SCALE);
+}
+
+/* The scale the session's guest state follows (enhance_net_sim_scale):
+ * the larger of the two players' render.scale, set from the handshake
+ * before any guest code, and kept for the rest of the run (a partner who
+ * leaves changes nothing the guest has computed). 0: no session yet. */
+static unsigned s_sim_scale;
+
+const char *enhance_net_locked(const char *key, int mod_row)
+{
+    int st = st_get();
+
+    if (!key || (st != ENET_RUNNING && st != ENET_FROZEN))
+        return NULL;
+    if (mod_row || !strcmp(key, "render.scale"))
+        return "Can't change during an online session";
+    for (int i = 0; k_sim_keys[i]; i++)
+        if (!strcmp(key, k_sim_keys[i]))
+            return "Can't change during an online session";
+    for (int i = 0; k_render_keys[i]; i++)
+        if (!strcmp(key, k_render_keys[i]))
+            return "Can't change during an online session";
+    return NULL;
+}
+
+unsigned enhance_net_sim_scale(void)
+{
+    unsigned s = __atomic_load_n(&s_sim_scale, __ATOMIC_ACQUIRE);
+    return s ? s : nv2a_host_render_scale();
+}
 
 static int appendf(char *out, size_t n, size_t *at, const char *fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
@@ -354,6 +406,10 @@ int enhance_net_info(char *out, size_t n)
         appendf(out, n, &at, "det.portable_fp=%s\n", v ? v : "");
         v = recomp_env(RENV_OCC_BOOL);
         appendf(out, n, &at, "det.occ_bool=%s\n", v ? v : "");
+        /* A debug rule on one side only parts the pair at its first
+         * differing result. */
+        v = recomp_env(RENV_OCC_FIXED);
+        appendf(out, n, &at, "det.occ_fixed=%s\n", v ? v : "");
     }
     for (int i = 0; k_sim_keys[i]; i++)
         appendf(out, n, &at, "sim.%s=%s\n", k_sim_keys[i], enhance_cfg_string(k_sim_keys[i], ""));
@@ -366,6 +422,18 @@ int enhance_net_info(char *out, size_t n)
      * guest RAM (write-backs, occlusion): such a pair desyncs (a headless
      * peer against Metal at hash window 124), so it is refused here. */
     appendf(out, n, &at, "render.backend_class=%s\n", backend_class());
+    {
+        /* The scale as asked (the detail table follows it) and as drawn
+         * (the GPU's visibility answers follow that, and a device fit may
+         * lower it): net_info_sim_scale, net_info_scales_mixed. */
+        unsigned asked = nv2a_host_render_scale_asked() ? nv2a_host_render_scale_asked() : 1u;
+        if (own_scale()) {
+            appendf(out, n, &at, "~render.scale=%u\n", asked);
+            appendf(out, n, &at, "~render.scale_drawn=%u\n", nv2a_host_render_scale());
+        } else {
+            appendf(out, n, &at, "render.scale=%u\n", asked);
+        }
+    }
     for (int i = 0, k = 0; i < s_nexcl; i++)
         if (excl_on(i))
             appendf(out, n, &at, "exclude.%d=%08x-%08x\n", k++, (unsigned)s_excl_lo[i],
@@ -693,6 +761,34 @@ static void pace_apply(int rc)
     }
 }
 
+/* The drawn scale moved while the session runs: only the device refit can
+ * do that (requests are refused, R1), when the frame grows past the GPU's
+ * texture limit. Without the fixed visibility rule the two GPUs may now
+ * answer differently; after the first flip, the targets dropped at the old
+ * scale are written back into guest memory on Metal and GLES. Neither can
+ * be agreed with the partner at a common frame (each side sees its refit
+ * at its own time), so the session ends as a desync, saying why. Before
+ * the first flip under the fixed rule, nothing of it reaches the guest. */
+static void drawn_check(void)
+{
+    static int said;
+    unsigned now = nv2a_host_render_scale();
+
+    if (now == g.drawn0 || said)
+        return;
+    if (g.occ_fixed && !nv2a_host_scale_live()) {
+        fprintf(stderr, LOGP "drawn render scale %u -> %u before the first frame; the fixed"
+                " visibility rule covers it\n", g.drawn0, now);
+        g.drawn0 = now;
+        return;
+    }
+    said = 1;
+    fprintf(stderr, LOGP "drawn render scale %u -> %u during the session (the frame grew past"
+            " this GPU's texture limit)\n", g.drawn0, now);
+    net_session_desync(g.s, "this player's render scale was lowered to fit the GPU during the"
+                            " session; pick a scale the GPU takes and connect again");
+}
+
 static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
 {
     if (pad == 0)
@@ -711,6 +807,8 @@ static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
             fprintf(stderr, LOGP "net_desync_at: guest RAM's last byte flipped at poll %u\n",
                     poll);
         }
+        if (st_get() == ENET_RUNNING)
+            drawn_check();
         if (guesses != g.guesses0 && st_get() == ENET_RUNNING) {
             g.guesses0 = guesses;
             net_session_desync(g.s, "an occlusion result was guessed (the GPU did not answer"
@@ -736,8 +834,9 @@ static int ls_exchange(int pad, uint8_t report[20], uint32_t poll)
         }
         if (rc == NET_POLL_ALONE) {
             int run = ENET_RUNNING;
-            __atomic_compare_exchange_n(&g.state, &run, ENET_ENDED, 0, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_ACQUIRE);
+            if (__atomic_compare_exchange_n(&g.state, &run, ENET_ENDED, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE))
+                nv2a_host_scale_lock(0);
             view_follow();
         }
         memcpy(g.latch, out, sizeof g.latch);
@@ -1280,6 +1379,7 @@ static void net_boot(void)
     const char *unsafe;
     uint32_t got_len = 0;
     const uint8_t *got;
+    int mixed = 0;              /* the players' render scales differ */
 
     g_xbox_path_ready_hook = NULL;
     st_set(ENET_WAITING);
@@ -1409,6 +1509,26 @@ static void net_boot(void)
     }
     free(zip);
     g.own = g.role == NET_HOST ? 0 : 1;
+    {
+        const char *peer = net_session_peer_info(g.s);
+        g.drawn0 = nv2a_host_render_scale();
+        if (own_scale()) {
+            unsigned mine = net_info_uint(info, "~render.scale", NET_SCALE_LIMIT);
+            unsigned theirs = net_info_uint(peer, "~render.scale", NET_SCALE_LIMIT);
+            unsigned sim = net_info_sim_scale(info, peer);
+            mixed = net_info_scales_mixed(info, peer);
+            __atomic_store_n(&s_sim_scale, sim, __ATOMIC_RELEASE);
+            fprintf(stderr, LOGP "render scale: mine %u (drawn %u), the partner's %u (drawn"
+                    " %u); the session's guest state follows %u\n", mine, g.drawn0, theirs,
+                    net_info_uint(peer, "~render.scale_drawn", NET_SCALE_LIMIT), sim);
+        }
+        g.occ_fixed = net_occ_session_rule(mixed);
+        if (g.occ_fixed && mixed)
+            fprintf(stderr, LOGP "visibility results: fixed (visible) on both, as the"
+                    " scales differ or one is fitted to its GPU\n");
+        else if (g.occ_fixed)
+            fprintf(stderr, LOGP "visibility results: fixed by occ_fixed\n");
+    }
     g.guesses0 = __atomic_load_n(&nv2a_occ_guesses, __ATOMIC_RELAXED);
     for (int i = 0; i < s_nexcl; i++)
         if (excl_on(i))
@@ -1423,7 +1543,10 @@ static void net_boot(void)
             g.peer_text, g.role == NET_HOST ? "host" : "joiner", g.own + 1,
             net_session_delay(g.s), hdd);
     awdl_note();
-    toast(4000, "Netplay: connected to %s. You are player %d.", g.peer_text, g.own + 1);
+    /* The one thing a player sees of the mixed scales. */
+    mixed = mixed && g.occ_fixed;
+    toast(mixed ? 7000 : 4000, "Netplay: connected to %s. You are player %d.%s", g.peer_text,
+          g.own + 1, mixed ? " Your render scales differ: flares show through walls." : "");
     fflush(stderr);
     return;
 
@@ -1458,6 +1581,7 @@ void enhance_net_configure(void)
 
     memset(&g, 0, sizeof g);
     s_own_view = 0;
+    net_occ_configure();
     {
         /* RECOMP_DEBUG=own_view=<n>: the view without a session, for tests
          * (the target bands are made from the first one, so armed now). */

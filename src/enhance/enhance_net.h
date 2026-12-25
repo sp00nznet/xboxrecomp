@@ -56,6 +56,21 @@ int  enhance_net_start(int join, const char *addr, int delay, char *why, size_t 
  * already). Before the session starts. */
 int  enhance_net_exclude(uint32_t lo, uint32_t hi, int mod);
 
+/* The render scale a mod turns into guest state (BLiNX 2's detail table)
+ * must be read here, not from render.scale: in a session it is the larger
+ * of the two players' scales, the same on both, so each player may draw at
+ * their own. Outside a session, render.scale. Any thread. */
+#define ENHANCE_NET_SIM_SCALE 1
+unsigned enhance_net_sim_scale(void);
+
+/* Why a setting cannot change now, or NULL: while a session runs, every
+ * key the handshake compared or decided from (render.scale, the sim and
+ * render keys, and with mod_row set any row of a mod: its switch and
+ * settings) stays as the session started: one side
+ * changing it alone would part the pair. The menu shows the row locked.
+ * Any thread. */
+const char *enhance_net_locked(const char *key, int mod_row);
+
 /* overlay.net_stats (coop-net-stats): the connection line in the stats
  * corner while a session runs, on by default; the Netplay page's toggle
  * sets it live. Any thread. */

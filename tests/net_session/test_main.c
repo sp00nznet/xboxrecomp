@@ -357,6 +357,46 @@ static void test_info(void)
     CHECK(net_info_diff("a=1\n", "a=1\nmods.speed=on\n", "host", "you", why, sizeof why) == 1
           && strstr(why, "mods.speed") && strstr(why, "(none)"), "a key only one side has: '%s'",
           why);
+    /* Each player's own render scale; the session's guest state
+     * follows the larger, the same answer on both sides. */
+    CHECK(net_info_diff("a=1\n~render.scale=1\n", "a=1\n~render.scale=3\n", "host", "you",
+                        why, sizeof why) == 0, "the scale is not compared");
+    CHECK(net_info_uint("a=1\n~render.scale=3\nb=2\n", "~render.scale", 65535) == 3,
+          "the scale line is read");
+    CHECK(net_info_uint("~render.scale=\n", "~render.scale", 65535) == 0
+          && net_info_uint("~render.scale=2x\n", "~render.scale", 65535) == 0
+          && net_info_uint("~render.scale=0\n", "~render.scale", 65535) == 0
+          && net_info_uint("~render.scale=70000\n", "~render.scale", 65535) == 0
+          && net_info_uint("~render.scale.x=4\n", "~render.scale", 65535) == 0
+          && net_info_uint(NULL, "~render.scale", 65535) == 0,
+          "empty, junk, 0, out-of-range, a longer key and no text read as none");
+    CHECK(net_info_sim_scale("~render.scale=1\n", "~render.scale=3\n") == 3
+          && net_info_sim_scale("~render.scale=3\n", "~render.scale=1\n") == 3,
+          "the larger scale, whichever side has it");
+    CHECK(net_info_sim_scale("~render.scale=12\n", "~render.scale=2\n") == NET_SIM_SCALE_MAX,
+          "the session's scale stops at %u", NET_SIM_SCALE_MAX);
+    /* R2: the visibility rule reads the asked and the drawn scales. */
+    {
+        static const char eq[] = "~render.scale=2\n~render.scale_drawn=2\n";
+        CHECK(!net_info_scales_mixed(eq, eq), "same asked, same drawn: the GPUs' answers");
+        CHECK(net_info_scales_mixed(eq, "~render.scale=3\n~render.scale_drawn=3\n")
+              && net_info_scales_mixed("~render.scale=3\n~render.scale_drawn=3\n", eq),
+              "asked differ, both ways");
+        CHECK(net_info_scales_mixed("~render.scale=4\n~render.scale_drawn=3\n",
+                                    "~render.scale=4\n~render.scale_drawn=4\n"),
+              "asked equal, drawn differ (one fitted to its GPU)");
+        CHECK(net_info_scales_mixed("~render.scale=4\n~render.scale_drawn=3\n",
+                                    "~render.scale=4\n~render.scale_drawn=3\n"),
+              "both fitted the same: a later refit may still part them");
+        CHECK(net_info_scales_mixed(eq, "~render.scale=2\n")
+              && net_info_scales_mixed("a=1\n", eq)
+              && net_info_scales_mixed(eq, "~render.scale=2\n~render.scale_drawn=x\n")
+              && net_info_scales_mixed(NULL, NULL),
+              "a missing or junk line counts as mixed");
+    }
+    CHECK(net_info_sim_scale("a=1\n", "b=2\n") == 1
+          && net_info_sim_scale("~render.scale=2\n", "b=2\n") == 2,
+          "1 when neither says, the one that does otherwise");
     CHECK(net_info_diff("render.backend_class=gpu\n", "render.backend_class=cpu\n", "host",
                         "joiner", why, sizeof why) == 1
           && strstr(why, "CPU rasteriser") && strstr(why, "host gpu, joiner cpu"),

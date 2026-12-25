@@ -1118,6 +1118,23 @@ static void slot_read(struct slot *s)
         cfg_value(s->it, s->key, s->cur, sizeof s->cur);
 }
 
+/* Why the slot is read only now, if it is. Asked again at each open: a
+ * session that started or ended since changes the answer. */
+static void slot_off(struct slot *s)
+{
+    const struct enhance_item *it = s->it;
+    s->off = !s->env && it->unavailable ? it->unavailable(it) : NULL;
+    /* An option the OpenGL ES backend does not draw yet is read only and
+     * says so, rather than a switch that does nothing (its caps grow with
+     * gles-backend P6). The CPU path keeps its notes (ao_items). */
+    if (!s->off && !s->env && pb_backend_is("gles"))
+        s->off = enhance_backend_ignores(s->key, pb_backend_caps(), "gles");
+    /* The settings a netplay session fixed at its start:
+     * players pick their own before they connect. */
+    if (!s->off && !s->env)
+        s->off = enhance_net_locked(s->key, s->mod >= 0);
+}
+
 static struct slot *slot_add(const struct enhance_item *it, int page, int mod)
 {
     struct slot *s;
@@ -1131,12 +1148,7 @@ static struct slot *slot_add(const struct enhance_item *it, int page, int mod)
     s->page = page;
     s->mod = mod;
     s->env = enhance_cfg_source_of(s->key) == ENHANCE_SRC_ENV;
-    s->off = !s->env && it->unavailable ? it->unavailable(it) : NULL;
-    /* An option the OpenGL ES backend does not draw yet is read only and
-     * says so, rather than a switch that does nothing (its caps grow with
-     * gles-backend P6). The CPU path keeps its notes (ao_items). */
-    if (!s->off && !s->env && pb_backend_is("gles"))
-        s->off = enhance_backend_ignores(s->key, pb_backend_caps(), "gles");
+    slot_off(s);
     slot_read(s);
     memcpy(s->base, s->cur, sizeof s->base);
     return s;
@@ -7958,6 +7970,7 @@ int enhance_menu_open(uint64_t now_ms)
      * shows as it is now; a change of the menu's own waits for Save. */
     for (int i = 0; i < s_nslot; i++) {
         struct slot *s = &s_slot[i];
+        slot_off(s);
         if (!slot_unsaved(s)) {
             slot_read(s);
             memcpy(s->base, s->cur, sizeof s->base);
