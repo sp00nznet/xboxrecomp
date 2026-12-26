@@ -9,6 +9,16 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+### Fixed
+- A render scale past the screen's now smooths edges: on D3D11 and Metal,
+  under `present.surface = "window"` (the default outside gamescope), a
+  frame larger than its place on the screen (a 4:3 frame at scale 4 or
+  more on a 1440-line screen) is averaged down instead of sampled once a
+  pixel, which skipped host rows and drew 4x, 5x and 6x with the same
+  jaggies, only slower. Under `"internal"` (gamescope, the Deck's Game
+  Mode) the compositor still scales the frame with its own filter. Scale
+  1 is unchanged.
+
 ## [blinx2-v0.18.1] - 2026-12-25
 
 ### Added

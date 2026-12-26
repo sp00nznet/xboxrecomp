@@ -6540,14 +6540,15 @@ static void dump_frame(void)
         snprintf(path, sizeof path, "%sflip_%05u%s", prefix,
                  (unsigned)s_presents, img_dump_ext());
         dump_back_buffer(path);
-#ifdef XBOXRECOMP_ENHANCE
-        /* What present.shader put on screen, the overlay not yet drawn. */
-        if (s_chained) {
+        /* What present.shader or the scaling blit put on screen, the
+         * overlay not yet drawn: the window's picture, where the flip_
+         * file stays the frame (the blit's filter and down taps show
+         * only here). */
+        if (s_dump_rt) {
             snprintf(path, sizeof path, "%spresent_%05u%s", prefix, (unsigned)s_presents,
                      img_dump_ext());
             dump_texture(s_back, path);
         }
-#endif
     }
 }
 
@@ -6708,15 +6709,27 @@ static const char s_blit_vs_src[] =
     "    o.t = o.t * uv_scale.xy + uv_scale.zw;\n"
     "    return o;\n"
     "}\n";
+/* down: a shrunk frame above 1x (nv2a_present_down_taps) averages zw taps
+ * xy apart in uv, centred on the pixel, over the host pixels it covers;
+ * zw of 1 x 1 is the one tap it always was. Metal's fs_blit matches. */
 static const char s_blit_ps_src[] =
     "Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+    "cbuffer C : register(b0) { float4 uv_scale; float4 down; };\n"
     "float4 main(float4 p : SV_Position, float2 t : TEXCOORD0) : SV_Target {\n"
-    "    return float4(t0.Sample(s0, t).rgb, 1);\n"
+    "    int nx = (int)down.z, ny = (int)down.w;\n"
+    "    if (nx * ny <= 1)\n"
+    "        return float4(t0.Sample(s0, t).rgb, 1);\n"
+    "    float3 c = 0;\n"
+    "    float2 o = t - (float2(nx, ny) - 1) * 0.5 * down.xy;\n"
+    "    for (int j = 0; j < ny; j++)\n"
+    "        for (int i = 0; i < nx; i++)\n"
+    "            c += t0.SampleLevel(s0, o + float2(i, j) * down.xy, 0).rgb;\n"
+    "    return float4(c / (nx * ny), 1);\n"
     "}\n";
 static ID3D11VertexShader *s_blit_vs;
 static ID3D11PixelShader  *s_blit_ps;
 static ID3D11SamplerState *s_blit_smp[2];   /* point, linear */
-static ID3D11Buffer       *s_blit_cb;       /* b0: the share of the target shown */
+static ID3D11Buffer       *s_blit_cb;       /* b0: the share of the target shown, the down taps */
 static int                 s_blit_failed;
 
 static int blit_init(void)
@@ -6747,7 +6760,7 @@ static int blit_init(void)
         if (!s_blit_smp[k])
             return 0;
     }
-    s_blit_cb = make_buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    s_blit_cb = make_buffer(32, D3D11_BIND_CONSTANT_BUFFER);
     if (!s_blit_ps || !s_blit_cb)
         return 0;
     s_blit_failed = 0;
@@ -6915,6 +6928,7 @@ static void present_blit(RenderTarget *rt, int filter, unsigned overscan, int in
     D3D11_VIEWPORT vp;
     UINT cw, ch, hcw, hch;
     struct nv2a_crop c;
+    unsigned tx, ty;
     int whole;
 
     if (!s_back || !blit_init())
@@ -6937,9 +6951,16 @@ static void present_blit(RenderTarget *rt, int filter, unsigned overscan, int in
         r.h = (int32_t)s_back_h;
         whole = 1;
     }
+    /* A shrunk frame above 1x averages the host pixels each output pixel
+     * covers; the blit's viewport is r, so a tap step is that
+     * pixel's share of the shown uv over the taps. */
+    nv2a_present_down_taps(c.w, c.h, r.w, r.h, rt->n, &tx, &ty);
     {
         D3D11_MAPPED_SUBRESOURCE m;
-        float uv[4] = {c.u_scale, c.v_scale, c.u_off, c.v_off};
+        float uv[8] = {c.u_scale, c.v_scale, c.u_off, c.v_off,
+                       r.w > 0 ? c.u_scale / (float)r.w / (float)tx : 0.0f,
+                       r.h > 0 ? c.v_scale / (float)r.h / (float)ty : 0.0f,
+                       (float)tx, (float)ty};
         if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_blit_cb, 0,
                                            D3D11_MAP_WRITE_DISCARD, 0, &m)))
             return;
@@ -6963,11 +6984,12 @@ static void present_blit(RenderTarget *rt, int filter, unsigned overscan, int in
     ID3D11DeviceContext_VSSetShader(s_ctx, s_blit_vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(s_ctx, 0, 1, &s_blit_cb);
     ID3D11DeviceContext_PSSetShader(s_ctx, s_blit_ps, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_blit_cb);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &rt->srv);
-    /* Point for nearest and whole multiples; linear for linear and for an
-     * integer frame that had to shrink to fit. */
+    /* Point for nearest and whole multiples; linear for linear, for an
+     * integer frame that had to shrink to fit, and for the down taps. */
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1,
-        &s_blit_smp[filter == NV2A_PRESENT_LINEAR
+        &s_blit_smp[filter == NV2A_PRESENT_LINEAR || tx * ty > 1
                     || (filter == NV2A_PRESENT_INTEGER && !whole)]);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);

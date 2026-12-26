@@ -132,9 +132,21 @@ static const char s_blit_msl[] =
     "    o.t = o.t * crop.xy + crop.zw;\n"
     "    return o;\n"
     "}\n"
+    /* down: a shrunk frame above 1x (nv2a_present_down_taps) averages zw
+     * taps xy apart in uv over the host pixels each output pixel covers;
+     * 1 x 1 is the one tap (D3D11's s_blit_ps_src). */
     "fragment float4 fs_blit(VO i [[stage_in]], texture2d<float> t [[texture(0)]],\n"
-    "                        sampler s [[sampler(0)]]) {\n"
-    "    return float4(t.sample(s, i.t).rgb, 1);\n"
+    "                        sampler s [[sampler(0)]],\n"
+    "                        constant float4 &down [[buffer(0)]]) {\n"
+    "    int nx = int(down.z), ny = int(down.w);\n"
+    "    if (nx * ny <= 1)\n"
+    "        return float4(t.sample(s, i.t).rgb, 1);\n"
+    "    float3 c = 0;\n"
+    "    float2 o = i.t - (float2(nx, ny) - 1) * 0.5 * down.xy;\n"
+    "    for (int y = 0; y < ny; y++)\n"
+    "        for (int x = 0; x < nx; x++)\n"
+    "            c += t.sample(s, o + float2(x, y) * down.xy, level(0)).rgb;\n"
+    "    return float4(c / float(nx * ny), 1);\n"
     "}\n"
     /* present.shader's resolve to the guest's lines: each row the mean of
      * its n host rows, at the whole host width (D3D11's s_lrs_res_src). */
@@ -946,10 +958,12 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
                 } else {
                     /* Same size, so nearest copies it texel for texel. */
                     MTLViewport vp = { r.x, r.y, r.w, r.h, 0.0, 1.0 };
+                    float one[4] = { 0, 0, 1, 1 };
                     [enc setRenderPipelineState:s_pso];
                     [enc setViewport:vp];
                     [enc setFragmentTexture:s_chain_out atIndex:0];
                     [enc setFragmentSamplerState:s_smp[0] atIndex:0];
+                    [enc setFragmentBytes:one length:sizeof one atIndex:0];
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 }
                 chained = 1;
@@ -959,8 +973,21 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
             if (r.w > 0 && r.h > 0) {
 #endif
                 MTLViewport vp = { r.x, r.y, r.w, r.h, 0.0, 1.0 };
-                int lin = filter == NV2A_PRESENT_LINEAR
-                          || (filter == NV2A_PRESENT_INTEGER && !whole);
+                /* A shrunk frame above 1x averages the host pixels each
+                 * output pixel covers (D3D11's present_blit);
+                 * under internal r is the drawable, 1:1, so one tap. */
+                float sw = ov ? c.w : (float)fw, sh = ov ? c.h : (float)fh;
+                float us = ov ? c.u_scale : 1.0f, vs = ov ? c.v_scale : 1.0f;
+                unsigned tx, ty;
+                float down[4];
+                int lin;
+                nv2a_present_down_taps(sw, sh, r.w, r.h, n, &tx, &ty);
+                down[0] = us / (float)r.w / (float)tx;
+                down[1] = vs / (float)r.h / (float)ty;
+                down[2] = (float)tx;
+                down[3] = (float)ty;
+                lin = filter == NV2A_PRESENT_LINEAR || tx * ty > 1
+                      || (filter == NV2A_PRESENT_INTEGER && !whole);
                 if (ov) {
                     float crop[4] = { c.u_scale, c.v_scale, c.u_off, c.v_off };
                     [enc setRenderPipelineState:s_pso_crop];
@@ -971,6 +998,7 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
                 [enc setViewport:vp];
                 [enc setFragmentTexture:s_slot[k] atIndex:0];
                 [enc setFragmentSamplerState:s_smp[lin] atIndex:0];
+                [enc setFragmentBytes:down length:sizeof down atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }

@@ -2145,6 +2145,32 @@ int nv2a_present_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t d
     return 0;
 }
 
+static unsigned down_taps(float src, int32_t dst)
+{
+    float k;
+    unsigned t;
+
+    /* src * 256 <= dst * 257: the 1/256 rule nv2a_present_rect stretches
+     * by; a blur there would soften a frame that is really 1:1. */
+    if (dst <= 0 || !(src > 0.0f) || src * 256.0f <= (float)dst * 257.0f)
+        return 1;
+    k = src / (float)dst;
+    t = (unsigned)k;
+    if ((float)t < k)
+        t++;
+    return t < NV2A_PRESENT_DOWN_TAPS_MAX ? t : NV2A_PRESENT_DOWN_TAPS_MAX;
+}
+
+void nv2a_present_down_taps(float src_w, float src_h, int32_t dst_w, int32_t dst_h,
+                            unsigned n, unsigned *tx, unsigned *ty)
+{
+    *tx = *ty = 1;
+    if (n <= 1)
+        return;
+    *tx = down_taps(src_w, dst_w);
+    *ty = down_taps(src_h, dst_h);
+}
+
 int nv2a_present_chain_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
                             int filter, int surface_internal, struct nv2a_rect *r)
 {

@@ -3630,6 +3630,20 @@ struct nv2a_rect { int32_t x, y, w, h; };
 int nv2a_present_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
                       int filter, struct nv2a_rect *r);
 
+/* The scaling blit's taps per axis for a frame drawn at render scale n
+ * whose shown part (src_w x src_h host px, display.overscan's crop) goes
+ * into a dst_w x dst_h rectangle (nv2a_present_rect's). Above 1x, where
+ * the frame is larger than its rectangle, each output pixel averages a
+ * tx x ty grid of bilinear taps over the host pixels it covers: one tap
+ * per pixel, nearest or bilinear, skips host rows and columns, so a scale
+ * past the screen's (3 on a 1440-line screen for a 4:3 frame) drew the
+ * same jaggies slower. An axis shrunk by under 1/256 (hor+'s
+ * whole-column rounding) or not at all, and every axis at scale 1 (stock),
+ * get 1; at most NV2A_PRESENT_DOWN_TAPS_MAX. */
+#define NV2A_PRESENT_DOWN_TAPS_MAX 8u
+void nv2a_present_down_taps(float src_w, float src_h, int32_t dst_w, int32_t dst_h,
+                            unsigned n, unsigned *tx, unsigned *ty);
+
 /* present.shader: the rectangle the chain fills, the one the stock present
  * shows on the screen. Under present.surface=window that is
  * nv2a_present_rect's; under internal the stock frame goes whole to the

@@ -245,6 +245,44 @@ int main(void)
         CHECK(w == 1536 && h == 960);
     }
 
+    /* The scaling blit's down taps: a 4:3 frame on a
+     * 2560x1440 screen fits 1920x1440, so from scale 4 up each output
+     * pixel covers more than one host pixel and must average them; one
+     * tap drew 4x, 5x and 6x with the same jaggies. */
+    {
+        struct nv2a_rect fr;
+        unsigned tx, ty, k;
+
+        for (k = 1; k <= 8; k++) {
+            unsigned want = k <= 3 ? 1 : (k * 480 + 1439) / 1440;
+            nv2a_present_rect(640 * k, 480 * k, 2560, 1440, NV2A_PRESENT_NEAREST, &fr);
+            CHECK(rect_is(&fr, 320, 0, 1920, 1440));
+            nv2a_present_down_taps((float)(640 * k), (float)(480 * k), fr.w, fr.h, k, &tx, &ty);
+            CHECK(tx == want && ty == want);
+        }
+        /* 2x in a 1280x800 window (present.surface=window): 1067x800
+         * from 1280x960, 2 taps an axis. */
+        nv2a_present_down_taps(1280.0f, 960.0f, 1067, 800, 2, &tx, &ty);
+        CHECK(tx == 2 && ty == 2);
+        /* Scale 1 is stock: one tap even in a small window. */
+        nv2a_present_down_taps(640.0f, 480.0f, 320, 240, 1, &tx, &ty);
+        CHECK(tx == 1 && ty == 1);
+        /* Growing, or a hor+ frame two columns over (2562 into 2560): one. */
+        nv2a_present_down_taps(1920.0f, 1440.0f, 2560, 1920, 3, &tx, &ty);
+        CHECK(tx == 1 && ty == 1);
+        nv2a_present_down_taps(2562.0f, 1440.0f, 2560, 1440, 3, &tx, &ty);
+        CHECK(tx == 1 && ty == 1);
+        /* One axis shrunk only (a crop's shape, a stretched window). */
+        nv2a_present_down_taps(2560.0f, 1920.0f, 2560, 960, 4, &tx, &ty);
+        CHECK(tx == 1 && ty == 2);
+        /* Capped: 19x of 640 into 320 columns would be 38. */
+        nv2a_present_down_taps(12160.0f, 9120.0f, 320, 240, 19, &tx, &ty);
+        CHECK(tx == NV2A_PRESENT_DOWN_TAPS_MAX && ty == NV2A_PRESENT_DOWN_TAPS_MAX);
+        /* An empty rectangle: one tap, nothing divided by zero. */
+        nv2a_present_down_taps(1280.0f, 960.0f, 0, 0, 2, &tx, &ty);
+        CHECK(tx == 1 && ty == 1);
+    }
+
     printf("present_crop: ok\n");
     return 0;
 }
