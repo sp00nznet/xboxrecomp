@@ -4020,6 +4020,12 @@ change.
 |---|---|---|---|---|---|---|
 | src/net/net_sock.c | wsa_ready | state | local_static | keep | - | Winsock started once per process |
 
+### src/net/net_discover.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/net/net_discover.c | wsa_ready | state | local_static | keep | - | Winsock started once per process |
+
 ### src/video/fb_present.c
 
 | file | scope | name | kind | class | hook | why |
@@ -4277,6 +4283,8 @@ change.
 | src/enhance/enhance_menu.c | - | s_page_intro | file_static | keep | - | page intro texts |
 | src/enhance/enhance_menu.c | - | s_net_peer | file_static | keep | - | Netplay page's typed host address |
 | src/enhance/enhance_menu.c | - | s_net_peer_ok | file_static | keep | - | Netplay page's address loaded from config |
+| src/enhance/enhance_menu.c | - | s_found | file_static | keep | - | Netplay page's LAN hosts as last drawn (net-lan-discovery) |
+| src/enhance/enhance_menu.c | - | s_nfound | file_static | keep | - | Netplay page's LAN hosts as last drawn (net-lan-discovery) |
 | src/enhance/enhance_menu.c | - | s_pack_off | file_static | keep | - | menu's texture-pack off bits |
 | src/enhance/enhance_menu.c | - | s_pack_name | file_static | keep | - | pack picker's listed file names, host files |
 | src/enhance/enhance_menu.c | - | s_pack_choice | file_static | keep | - | pack picker's choice list, host files |
@@ -4545,6 +4553,15 @@ change.
 | src/enhance/enhance_net.c | - | s_sim_ah | file_static | keep | - | the session's aspect, set at the handshake for the run |
 | src/enhance/enhance_net.c | - | s_own_aspect | file_static | keep | - | each player's own aspect, set at the handshake or by own_aspect_ab for the run |
 | src/enhance/enhance_net.c | drawn_check | said | local_static | keep | - | the drawn-scale change ended the session once |
+| src/enhance/enhance_net.c | - | s_disc_on | file_static | keep | - | net.discover (LAN discovery) |
+| src/enhance/enhance_net.c | - | s_disc_name | file_static | keep | - | net.name, the host's name in discovery replies |
+| src/enhance/enhance_net.c | - | s_resp | file_static | keep | - | the waiting host's discovery responder, before guest code |
+| src/enhance/enhance_net.c | disc_info | instance | local_static | keep | - | this process's discovery instance id |
+| src/enhance/enhance_net.c | - | s_browse_mx | file_static | keep | - | host lock for the Netplay page's discovery browser, never held at a stop point |
+| src/enhance/enhance_net.c | - | s_browser | file_static | keep | - | the Netplay page's discovery browser (menu state) |
+| src/enhance/enhance_net.c | - | s_browsing | file_static | keep | - | the Netplay page's discovery browser (menu state) |
+| src/enhance/enhance_net.c | - | s_browse_err | file_static | keep | - | the Netplay page's discovery browser (menu state) |
+| src/enhance/enhance_net.c | - | s_browse_dbg_s | file_static | keep | - | net_browse (debug): seconds to browse from boot, for the run |
 
 ### src/enhance/net_occ.c
 

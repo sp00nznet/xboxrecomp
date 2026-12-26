@@ -6,8 +6,9 @@ machines must compute the same game from the same pads. A Mac, a Windows
 PC and a Linux box can play together.
 
 Code: `src/net/` (the session: wire format, sockets, handshake, lockstep,
-desync detection) and `src/enhance/enhance_net.c` (the run's side: start,
-pad hooks, reports, the Netplay page). The design is
+desync detection; `net_discover.c`, LAN host discovery) and
+`src/enhance/enhance_net.c` (the run's side: start, pad hooks, reports,
+the Netplay page). The design is
 `openspec/changes/coop-p1-lockstep/` in the BLiNX 2 repository.
 
 ## Starting a session
@@ -33,12 +34,64 @@ From the game, open the menu's Netplay page:
    keyboard, or the on-screen keyboard on a pad).
 3. Set the **Input delay**, then press **Host** or **Join**.
 
+### Finding a host on the network
+
+**Find games on this network** (`net.discover`) is on by default, an
+exception to the rule that enhancements are opt-in. While the Netplay page
+is open it lists, under **Games on this network**, the games on the same
+network that wait for a player (openspec `net-lan-discovery` in the BLiNX 2
+repository). Each row shows the host's name (`net.name`, by default the
+computer's name) and its address. Press one to join it: the same as typing
+its address and pressing Join, except that `net.peer` keeps the address
+you typed (a friend's on another network). A host whose game or build
+differs from yours is shown greyed with the reason
+("another build: host 1a2b3c, you 4d5e6f"); settings and mods are still
+compared at the handshake, which names the first that differs. Typing an
+address still works, for a host on another network or with discovery off.
+Pressing Host or Join keeps the toggle as it is on the page, saved or not,
+for the session and the next launch, as it keeps Play as and Input delay.
+
+- On by default does not mean a socket in normal play. A host answers
+  only while it waits for a player, and stops as soon as a player joins;
+  the page probes only while it is open. A run with no session that
+  never opens the Netplay page (goldens included) opens no discovery
+  socket.
+- A host answers only probes from LAN addresses: private (10/8,
+  172.16/12, 192.168/16), link-local (169.254/16), loopback and CGNAT
+  (100.64/10). Other sources get no reply, so a host with a public
+  address or a forwarded port does not tell the internet its name and
+  build.
+- The page sends a probe about once a second: an IPv4 broadcast to
+  255.255.255.255, to each network interface's own broadcast address, and
+  to 127.0.0.1 (a second game on the same machine). A host that stops
+  answering leaves the list after 3.5 s.
+- Discovery uses UDP port 47961 on the host, whatever its `net.port`. A
+  firewall that lets the game host (UDP 47960) by program lets this
+  through too; one that opens ports by number needs 47961 as well.
+- A host whose `net.port` is 47961 does not answer: the discovery socket
+  shares its port, so the session's own socket could not bind it. Hosting
+  works and the log says why it is not found; the joiner types the
+  address. For two hosts on one machine, give the second another port
+  (47962). A second game hosting on 47961 while another game on the
+  machine waits for a player cannot bind either, for the same reason.
+- Only replies to the page's last few probes count (they carry its
+  nonce), so a datagram nobody asked for lists nothing.
+- `net.discover = false` turns both sides off.
+- Scripted session runs (test harnesses, A/B pairs) set
+  `RECOMP_NET_DISCOVER=0`: a waiting host would otherwise answer any
+  game browsing on the LAN, and a page left open would probe it.
+
 The game saves these settings (`net.role`, `net.peer`, `net.delay`) and
 restarts itself straight into the session: the same program, arguments and
 folder, on macOS (the `.app` too), Windows and Linux. When the session
 ends (Leave, the partner leaves, the link is lost, a desync after its
 report, or the handshake fails), a session started this way restarts the
-game again into normal play. A session started with `RECOMP_NET` or
+game again into normal play. That restart clears the `RECOMP_NET_DELAY`
+and `RECOMP_NET_DISCOVER` the session's restart set, so normal play reads
+both from the config again. It unsets them even when they came from the
+environment the game was first launched with, so a launch-time
+`RECOMP_NET_DELAY` or `RECOMP_NET_DISCOVER` lasts only until the first
+session ends; set the config key to keep it. A session started with `RECOMP_NET` or
 `net.mode` does not restart: the run goes on alone, as before.
 
 ## What a session does
@@ -355,6 +408,8 @@ hidden mod without the flag still refuses the session, named.
 | `net.delay_auto` | `RECOMP_NET_DELAY_AUTO` | `true` | each machine sizes its own delay from the link (the host's counts) |
 | `net.dir` | `RECOMP_NET_DIR` | `<hdd root>/netplay` | the scratch disk and the reports |
 | `net.timeout` | `RECOMP_NET_TIMEOUT` | 300 host, 60 join | seconds to wait for the partner |
+| `net.discover` | `RECOMP_NET_DISCOVER` | `true` | LAN discovery: a waiting host answers on UDP 47961, the Netplay page lists hosts |
+| `net.name` | `RECOMP_NET_NAME` | the computer's name | the name a waiting host shows to others (LAN discovery) |
 | `overlay.net_stats` | `RECOMP_OVERLAY_NET_STATS` | `true` | the connection line in the stats corner while a session runs |
 | `net.own_view` | `RECOMP_NET_OWN_VIEW` | false | the own full-screen view in split screen (this machine only) |
 | | `RECOMP_NET_OWN_SCALE` | game default | 1: each player keeps their own `render.scale` (above) |

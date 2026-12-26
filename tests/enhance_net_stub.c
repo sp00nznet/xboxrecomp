@@ -39,6 +39,20 @@ int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n
     snprintf(why, n, "netplay is not in this build");
     return -1;
 }
+int enhance_net_join_found(const char *addr, int delay, char *why, size_t n)
+{
+    (void)addr; (void)delay;
+    snprintf(why, n, "netplay is not in this build");
+    return -1;
+}
+int enhance_net_browse(struct enhance_net_found *out, int max)
+{
+    (void)out; (void)max;
+    return -1;
+}
+void enhance_net_browse_stop(void) {}
+void enhance_net_set_discover(int on) { (void)on; }
+int enhance_net_discover_on(void) { return 0; }
 unsigned enhance_net_sim_scale(void) { return 1; }
 int enhance_net_own_aspect(void) { return 0; }
 void enhance_net_sim_aspect(unsigned *w, unsigned *h)

@@ -46,7 +46,10 @@ enum net_event {
     NET_EV_LOST,            /* no packet for lost_note_ms; repeats every 2 s */
     NET_EV_ENDED,           /* the session is over: playing alone (text: why) */
     NET_EV_DESYNC,          /* frozen; net_session_desync_info has the data */
-    NET_EV_RESUMED          /* a poll that waited past wait_note_ms moved on */
+    NET_EV_RESUMED,         /* a poll that waited past wait_note_ms moved on */
+    NET_EV_PEER             /* host: a joiner is pinned, the handshake goes on
+                             * with it (text: its address); LAN discovery
+                             * stops answering (net_discover.h) */
 };
 
 struct net_config {

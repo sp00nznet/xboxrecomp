@@ -421,6 +421,19 @@ static const char *get_net_line(const struct enhance_item *it, char *b, size_t n
     return b;
 }
 
+static void set_net_discover(const struct enhance_item *it, const char *v)
+{
+    (void)it;
+    enhance_net_set_discover(on_text(v));
+}
+
+static const char *get_net_discover(const struct enhance_item *it, char *b, size_t n)
+{
+    (void)it;
+    snprintf(b, n, "%s", enhance_net_discover_on() ? "true" : "false");
+    return b;
+}
+
 static const char *get_capture(const struct enhance_item *it, char *b, size_t n)
 {
     xbox_mouse_opts o;
@@ -809,6 +822,10 @@ static struct enhance_item k_items[] = {
      * and restarts the game into the session (coop-p1-lockstep D11). */
     { ITEM("net.status", "Session", "Netplay", ENHANCE_ITEM_INFO), .get = get_net_status,
       .help = "This run's session: who you play with, the input delay and the round trip" },
+    { ITEM("net.discover", "Find games on this network", "Netplay", ENHANCE_ITEM_TOGGLE),
+      .set = set_net_discover, .get = get_net_discover, .def = "true",
+      .help = "Lists the games waiting for a player on your network, each joined with one "
+              "press, and lets others find yours while you host. Off: type the address" },
     { ITEM("net.role", "Play as", "Netplay", ENHANCE_ITEM_CHOICE), .choices = k_net_role,
       .def = "host",
       .help = "Host waits for a player and plays on your saves; join connects to the host's "
@@ -3013,9 +3030,51 @@ static void name_end(void)
  * the same row), the input delay, then Start: it keeps them and restarts
  * the game straight into the session. A running session shows Pause and
  * Leave instead; leaving restarts into normal play. */
-enum { NR_PEER, NR_START };
+enum { NR_PEER, NR_START, NR_FOUND };    /* NR_FOUND + i: the i-th host found */
 static char s_net_peer[256];
 static int s_net_peer_ok;
+/* The hosts LAN discovery found, as the rows last showed them: a press
+ * joins the one the player saw (net-lan-discovery). */
+#define NET_FOUND_MAX 8
+static struct enhance_net_found s_found[NET_FOUND_MAX];
+static int s_nfound;
+
+static void net_slot(const char *key);
+
+/* The found hosts' rows, refreshed at each draw (the page redraws every
+ * LIVE_DRAW_MS; the browser probes about once a second). */
+static void net_found_rows(void)
+{
+    struct row *r;
+    if (!enhance_net_discover_on()) {
+        enhance_net_browse_stop();
+        s_nfound = 0;
+        net_slot("net.discover");
+        return;
+    }
+    header("Games on this network");
+    s_nfound = enhance_net_browse(s_found, NET_FOUND_MAX);
+    if (s_nfound < 0) {
+        info("Search", "%s", s_found[0].why[0] ? s_found[0].why : "not available");
+        s_nfound = 0;
+    } else if (s_nfound == 0) {
+        info("Search", "looking for hosts...");
+    }
+    for (int i = 0; i < s_nfound; i++) {
+        const struct enhance_net_found *f = &s_found[i];
+        r = row_add(R_NET, NR_FOUND + i, 1, f->name);
+        if (!r)
+            break;
+        snprintf(r->value, sizeof r->value, "%s", f->ok ? f->addr : f->why);
+        r->dim = !f->ok;
+        if (f->ok)
+            snprintf(r->help, sizeof r->help, "Joins %s at %s: restarts the game into the "
+                     "session", f->name, f->addr);
+        else
+            snprintf(r->help, sizeof r->help, "Cannot be joined: %s", f->why);
+    }
+    net_slot("net.discover");
+}
 
 static void net_slot(const char *key)
 {
@@ -3042,11 +3101,14 @@ static void net_rows(void)
         return;
     }
     if (live) {
+        enhance_net_browse_stop();
+        s_nfound = 0;
         net_slot("overlay.net_stats");
         net_slot("net.pause");
         net_slot("net.leave");
         return;
     }
+    net_found_rows();
     net_slot("net.role");
     r = row_add(R_NET, NR_PEER, 1, "Host address");
     if (r) {
@@ -3084,6 +3146,20 @@ static void net_row_press(int ref)
     if (ref == NR_PEER) {
         if (!s_name_on && join)
             name_begin(NAME_NETPEER, s_net_peer);
+        return;
+    }
+    if (ref >= NR_FOUND) {
+        const struct enhance_net_found *f;
+        if (ref - NR_FOUND >= s_nfound)
+            return;
+        f = &s_found[ref - NR_FOUND];
+        if (!f->ok) {
+            status("Netplay: %s cannot be joined: %s", f->name, f->why);
+            return;
+        }
+        if (enhance_net_join_found(f->addr, di >= 0 ? atoi(s_slot[di].cur) : 2, why,
+                                   sizeof why) != 0)
+            status("Netplay: %s", why);
         return;
     }
     if (enhance_net_start(join, s_net_peer, di >= 0 ? atoi(s_slot[di].cur) : 2, why,
@@ -3867,8 +3943,21 @@ static int rows_split(void)
     return 0;
 }
 
-static int row_is(int i, int type, int ref, const char *label)
+/* A found host's instance, or 0 when row i is not one. */
+static uint32_t found_id(int i)
 {
+    if (i < 0 || i >= s_nrow || s_row[i].type != R_NET || s_row[i].ref < NR_FOUND
+            || s_row[i].ref - NR_FOUND >= s_nfound)
+        return 0;
+    return s_found[s_row[i].ref - NR_FOUND].id;
+}
+
+/* fid: the found host's instance when the row was one (its ref is only its
+ * place in the list, which moves as hosts come and go). */
+static int row_is(int i, int type, int ref, uint32_t fid, const char *label)
+{
+    if (fid)
+        return found_id(i) == fid;
     return i >= 0 && i < s_nrow && s_row[i].type == type && s_row[i].ref == ref
         && !strcmp(s_row[i].label, label);
 }
@@ -4422,10 +4511,18 @@ static void build_rows(void)
             && s_built_sh == s_sh_sub && s_built_fb == s_fb_page
             && !strcmp(s_built_joy, s_joy_key) && s_built_tv == s_touch_view;
     int was = s_sel[s_page], split = same && rows_split(), id_type = 0, id_ref = 0;
+    uint32_t id_found = 0;
     char id_label[sizeof s_row[0].label] = "";
+    /* The Netplay page's found hosts sit above Play as and Start and come
+     * and go with each 250 ms redraw: by index, the selection would slide
+     * onto another host (a press joins it, restarting the game) or the
+     * discovery toggle. */
+    if (s_page == PAGE_NETPLAY)
+        split = same;
     if (same && was >= 0 && was < s_nrow) {
         id_type = s_row[was].type;
         id_ref = s_row[was].ref;
+        id_found = found_id(was);
         memcpy(id_label, s_row[was].label, sizeof id_label);
     } else {
         same = 0;
@@ -4699,12 +4796,18 @@ static void build_rows(void)
     default:
         break;
     }
-    if (same && (split || rows_split()) && !row_is(was, id_type, id_ref, id_label)) {
+    if (same && (split || rows_split()) && !row_is(was, id_type, id_ref, id_found, id_label)) {
         /* The row that was selected, the nearest if more than one is. */
         int best = -1;
         for (int i = 0; i < s_nrow; i++)
-            if (row_is(i, id_type, id_ref, id_label)
+            if (row_is(i, id_type, id_ref, id_found, id_label)
                 && (best < 0 || abs(i - was) < abs(best - was)))
+                best = i;
+        /* A selected host that left: the Host address row, whose press only
+         * starts typing, rather than whatever row slid under the cursor (a
+         * press there could join another host). */
+        for (int i = 0; best < 0 && id_found && i < s_nrow; i++)
+            if (s_row[i].type == R_NET && s_row[i].ref == NR_PEER)
                 best = i;
         if (best >= 0) {
             s_sel[s_page] = best;
@@ -12371,6 +12474,9 @@ void enhance_menu_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint6
     default:
         break;
     }
+    /* LAN discovery browses only while the Netplay page shows. */
+    if (s_state != ST_OPEN || s_page != PAGE_NETPLAY)
+        enhance_net_browse_stop();
     /* A view the editor opened: the edit ended under it (the controls
      * turned off), so the menu closes. */
     if (s_state == ST_OPEN && s_touch_from_edit

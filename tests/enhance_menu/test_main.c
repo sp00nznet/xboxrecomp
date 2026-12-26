@@ -3833,11 +3833,13 @@ static void test_pages(void)
      * unshown Start and Wheel). coop-net-stats adds its Connection strip
      * row to Netplay, coop-p4-fullscreen-view its Own full-screen view row,
      * coop-pacing its Adaptive delay row; Debug gains coop-pacing's
-     * `net_pace` channel. */
+     * `net_pace` channel. net-lan-discovery adds the Find games on this
+     * network row (the stub's discovery is off, so no host list); its
+     * default off (review round 1) drops the row's changed mark. */
     static const uint32_t k_sum[15] = {
         0x933B58F1u, 0x0E4F71D9u, 0xAA64681Bu, 0xBC5905C0u, 0xDB7FC15Fu, 0xA9842AD8u,
         0xD96A8876u, 0x2F3BDE1Cu, 0xCFA49530u, 0x459C781Du, 0x2B0A8512u, 0x67BAC9DDu,
-        0u, 0u, 0xEAD33C91u };
+        0u, 0u, 0x3E169088u };
     /* Files shows Open exports folder only off Game Mode. Pack with a pack
      * loaded: with none it names the packs folder, an absolute path that
      * moves with the build folder. */

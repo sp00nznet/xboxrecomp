@@ -31,6 +31,7 @@
 #include "enhance_cfg.h"
 #include "file_browser.h"
 #include "mod.h"
+#include "net_discover.h"
 #include "net_session.h"
 #include "net_occ.h"
 #include "net_stats.h"
@@ -45,6 +46,7 @@
 #include "recomp_relaunch.h"
 #include "saves_store.h"
 #include "saves_zip.h"
+#include "shader_profile.h"
 #include "usb_gamepad.h"
 #include "xbr_build_id.h"
 
@@ -1301,7 +1303,11 @@ static void exit_hooks_now(void)
 static void relaunch_normal(void)
 {
     char parent[80], log[1100];
-    const char *env[] = { "RECOMP_NET=off", "RECOMP_NET_RELAUNCH", parent, log, NULL };
+    /* No '=' unsets: the session's delay and Find games pick would
+     * otherwise outrank config for the rest of this process lineage, and a
+     * Saved change to either would not survive the game restarting itself. */
+    const char *env[] = { "RECOMP_NET=off", "RECOMP_NET_RELAUNCH", "RECOMP_NET_DELAY",
+                          "RECOMP_NET_DISCOVER", parent, log, NULL };
     char why[256];
     parent_env(parent, sizeof parent);
     stdio_log_env(log, sizeof log);
@@ -1412,6 +1418,11 @@ static void end_start(int desync)
 #endif
 }
 
+/* LAN discovery's state (its code is with the handshake, below). */
+static int s_disc_on = 1;               /* atomic: net.discover (on by default) */
+static char s_disc_name[64];            /* net.name, or the computer's */
+static net_disc_responder *s_resp;      /* atomic: the waiting host's responder */
+
 /* ── Events from the session ── */
 
 static void on_event(void *user, int ev, const char *text)
@@ -1458,6 +1469,16 @@ static void on_event(void *user, int ev, const char *text)
         break;
     case NET_EV_RESUMED:
         fprintf(stderr, LOGP "%s\n", text);
+        break;
+    case NET_EV_PEER:
+        /* The session has its player: no more answers to LAN probes (the
+         * responder itself stops when the handshake returns). s_resp cannot
+         * be freed under this load: disc_host_stop runs only once
+         * net_session_open returns, and this event comes from the receive
+         * thread inside it. On success the handshake still needs datagrams
+         * from this same thread; on failure the session joins its receive
+         * thread before net_session_open returns. */
+        net_disc_responder_quiet(__atomic_load_n(&s_resp, __ATOMIC_ACQUIRE));
         break;
     default:
         break;
@@ -1524,6 +1545,240 @@ static void exit_hook(const char *why)
             fprintf(stderr, LOGP "closing before the copy back finished; the next session"
                     " keeps the saves in netplay-backups\n");
     }
+}
+
+/* ── LAN discovery (openspec net-lan-discovery) ──
+ *
+ * A host answers probes from net_boot until its partner is pinned
+ * (NET_EV_PEER) and stops at the handshake's end; the Netplay page browses
+ * while it shows. net.discover is on by default (an exception to
+ * opt-in), yet no socket opens in plain play: the responder
+ * lives only while a host waits, the browser only while the page shows.
+ * Both off with net.discover = false. */
+
+void enhance_net_set_discover(int on)
+{
+    __atomic_store_n(&s_disc_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (!on)
+        enhance_net_browse_stop();
+}
+
+int enhance_net_discover_on(void) { return __atomic_load_n(&s_disc_on, __ATOMIC_ACQUIRE); }
+
+/* This build as a reply says it: the lines the handshake compares first
+ * (proto, toolkit, game, xbe, title) and who to show. */
+static void disc_info(struct net_disc_info *d, unsigned port)
+{
+    /* Set once, from the boot thread or the menu's, whichever is first;
+     * never 0, which found_id reads as "not a found row". */
+    static uint32_t instance;
+    uint32_t id = __atomic_load_n(&instance, __ATOMIC_ACQUIRE);
+    memset(d, 0, sizeof *d);
+    if (!id) {
+        uint32_t want = (uint32_t)(mono_ms() * 2654435761u) ^ (uint32_t)(uintptr_t)&instance
+                        ^ (uint32_t)time(NULL);
+        if (!want)
+            want = 1;
+        if (__atomic_compare_exchange_n(&instance, &id, want, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            id = want;
+    }
+    d->instance = id;
+    d->proto = (uint8_t)NET_PROTO_VERSION;
+    d->open = 1;
+    d->slots = 2;
+    d->port = (uint16_t)port;
+    d->title = xbox_path_title_id();
+    d->xbe = xbox_XbeContentHash();
+    if (!shader_profile_slug(xbox_path_title_name() ? xbox_path_title_name() : "", d->slug,
+                             sizeof d->slug))
+        snprintf(d->slug, sizeof d->slug, "%08x", (unsigned)d->title);
+    snprintf(d->toolkit, sizeof d->toolkit, "%s", XBR_TOOLKIT_COMMIT);
+    snprintf(d->game, sizeof d->game, "%s", XBR_GAME_COMMIT);
+    snprintf(d->name, sizeof d->name, "%s", s_disc_name);
+}
+
+static void disc_configure(void)
+{
+    const char *nm;
+    enhance_cfg_bind_env("net.discover", RENV_NET_DISCOVER);
+    enhance_cfg_bind_env("net.name", RENV_NET_NAME);
+    __atomic_store_n(&s_disc_on, enhance_cfg_bool("net.discover", 1), __ATOMIC_RELEASE);
+    nm = enhance_cfg_string("net.name", "");
+    if (nm && *nm)
+        snprintf(s_disc_name, sizeof s_disc_name, "%s", nm);
+    else
+        net_disc_default_name(s_disc_name, sizeof s_disc_name);
+}
+
+static void disc_host_start(void)
+{
+    struct net_disc_info d;
+    char why[160];
+    net_disc_responder *r;
+    if (g.role != NET_HOST || !enhance_net_discover_on())
+        return;
+    disc_info(&d, g.port);
+    r = net_disc_host_responder(NET_DISC_PORT, &d, why, sizeof why);
+    if (!r) {
+        /* Joiners can still type the address. */
+        fprintf(stderr, LOGP "LAN discovery off: %s\n", why);
+        return;
+    }
+    __atomic_store_n(&s_resp, r, __ATOMIC_RELEASE);
+    fprintf(stderr, LOGP "answering LAN discovery on UDP %u as \"%s\"\n", NET_DISC_PORT, d.name);
+}
+
+static void disc_host_stop(void)
+{
+    net_disc_responder *r = __atomic_exchange_n(&s_resp, NULL, __ATOMIC_ACQ_REL);
+    net_disc_responder_stop(r);
+}
+
+#ifdef _WIN32
+static SRWLOCK s_browse_mx = SRWLOCK_INIT;
+static void browse_lock(void) { AcquireSRWLockExclusive(&s_browse_mx); }
+static void browse_unlock(void) { ReleaseSRWLockExclusive(&s_browse_mx); }
+#else
+static pthread_mutex_t s_browse_mx = PTHREAD_MUTEX_INITIALIZER;
+static void browse_lock(void) { pthread_mutex_lock(&s_browse_mx); }
+static void browse_unlock(void) { pthread_mutex_unlock(&s_browse_mx); }
+#endif
+static net_disc_browser *s_browser;     /* under s_browse_mx */
+static int s_browsing;                  /* atomic: s_browser is open (the cheap stop test) */
+static char s_browse_err[128];          /* the socket's failure, said once per page visit */
+
+int enhance_net_browse(struct enhance_net_found *out, int max)
+{
+    struct net_disc_host h[NET_DISC_HOSTS_MAX];
+    struct net_disc_info mine;
+    int n;
+
+    /* Every -1 says why in out[0], so a previous host's reason never
+     * stands in for the search line. */
+    if (max > 0)
+        out[0].why[0] = '\0';
+    if (!enhance_net_discover_on())
+        return -1;
+    browse_lock();
+    if (!s_browser && !s_browse_err[0]) {
+        char why[128];
+        s_browser = net_disc_browser_open(NET_DISC_PORT, why, sizeof why);
+        if (!s_browser) {
+            snprintf(s_browse_err, sizeof s_browse_err, "%s", why);
+            fprintf(stderr, LOGP "LAN discovery: %s\n", why);
+        }
+        __atomic_store_n(&s_browsing, 1, __ATOMIC_RELEASE);
+    }
+    if (!s_browser) {
+        if (max > 0)
+            snprintf(out[0].why, sizeof out[0].why, "%s", s_browse_err);
+        browse_unlock();
+        return -1;
+    }
+    net_disc_browser_tick(s_browser, mono_ms());
+    n = net_disc_browser_list(s_browser, h, NET_DISC_HOSTS_MAX);
+    browse_unlock();
+    disc_info(&mine, 0);
+    if (n > max)
+        n = max;
+    for (int i = 0; i < n; i++) {
+        struct enhance_net_found *f = &out[i];
+        memset(f, 0, sizeof *f);
+        snprintf(f->name, sizeof f->name, "%s", h[i].info.name[0] ? h[i].info.name : "?");
+        net_addr_format(&h[i].addr, f->addr, sizeof f->addr);
+        f->id = h[i].info.instance;
+        f->ok = net_disc_compat(&mine, &h[i].info, f->why, sizeof f->why);
+    }
+    return n;
+}
+
+void enhance_net_browse_stop(void)
+{
+    if (!__atomic_load_n(&s_browsing, __ATOMIC_ACQUIRE))
+        return;
+    browse_lock();
+    net_disc_browser_close(s_browser);
+    s_browser = NULL;
+    s_browse_err[0] = 0;
+    __atomic_store_n(&s_browsing, 0, __ATOMIC_RELEASE);
+    browse_unlock();
+}
+
+/* RECOMP_DEBUG=net_browse=<s>: the Netplay page's browse without the page,
+ * for live LAN tests from scripts (no menu to drive). From xbox_path_init,
+ * so the title and XBE the compat check reads are known; each host is
+ * logged once, when it first answers, with the time it took. */
+#define NET_FOUND_DBG_MAX 16
+static unsigned s_browse_dbg_s;
+
+static void browse_dbg_work(void)
+{
+    struct enhance_net_found f[NET_FOUND_DBG_MAX];
+    uint32_t seen[NET_FOUND_DBG_MAX];
+    int nseen = 0;
+    uint64_t t0 = mono_ms(), end = t0 + (uint64_t)s_browse_dbg_s * 1000u;
+    fprintf(stderr, LOGP "net_browse: browsing for %u s\n", s_browse_dbg_s);
+    /* No exit hook in a run without a session: exit ends the detached
+     * thread with the process. */
+    while (mono_ms() < end) {
+        int n = enhance_net_browse(f, NET_FOUND_DBG_MAX);
+        if (n < 0) {
+            fprintf(stderr, LOGP "net_browse: %s\n", f[0].why[0] ? f[0].why : "discovery off");
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            int k = 0;
+            while (k < nseen && seen[k] != f[i].id)
+                k++;
+            if (k < nseen || nseen == NET_FOUND_DBG_MAX)
+                continue;
+            seen[nseen++] = f[i].id;
+            fprintf(stderr, LOGP "net_browse: found \"%s\" at %s after %llu ms (%s)\n",
+                    f[i].name, f[i].addr, (unsigned long long)(mono_ms() - t0),
+                    f[i].ok ? "joinable" : f[i].why);
+        }
+        sleep_ms(100);
+    }
+    enhance_net_browse_stop();
+    fprintf(stderr, LOGP "net_browse: done, %d host(s) found\n", nseen);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI browse_dbg_thread(LPVOID arg)
+{
+    (void)arg;
+    browse_dbg_work();
+    return 0;
+}
+#else
+static void *browse_dbg_thread(void *arg)
+{
+    (void)arg;
+    browse_dbg_work();
+    return NULL;
+}
+#endif
+
+static void browse_dbg_boot(void)
+{
+    int ok;
+    g_xbox_path_ready_hook = NULL;     /* once, as net_boot */
+#ifdef _WIN32
+    HANDLE h = CreateThread(NULL, 0, browse_dbg_thread, NULL, 0, NULL);
+    ok = h != NULL;
+    if (h)
+        CloseHandle(h);
+#else
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    ok = pthread_create(&t, &at, browse_dbg_thread, NULL) == 0;
+    pthread_attr_destroy(&at);
+#endif
+    if (!ok)
+        fprintf(stderr, LOGP "net_browse: no thread; not browsing\n");
 }
 
 /* ── The handshake, at the end of xbox_path_init ── */
@@ -1649,8 +1904,10 @@ static void net_boot(void)
             snprintf(note, sizeof note, "Netplay: joining %s...", g.peer);
         hs_note(note);
     }
+    disc_host_start();
     fflush(stderr);
     g.s = net_session_open(&c, why, sizeof why);
+    disc_host_stop();
     s_hs_note[0] = 0;
     if (!g.s) {
         snprintf(g.why, sizeof g.why, "%s", why);
@@ -1827,9 +2084,17 @@ void enhance_net_configure(void)
         }
     }
     bind_keys();
+    disc_configure();
     __atomic_store_n(&s_line_on, enhance_cfg_bool("overlay.net_stats", 1), __ATOMIC_RELEASE);
-    if ((role = asked_role(0, addr, sizeof addr, &port)) < 0)
+    s_browse_dbg_s = 0;
+    if ((role = asked_role(0, addr, sizeof addr, &port)) < 0) {
+        v = recomp_env_int(RENV_NET_BROWSE_DEBUG, 0);
+        if (v > 0) {
+            s_browse_dbg_s = v < 3600 ? (unsigned)v : 3600u;
+            g_xbox_path_ready_hook = browse_dbg_boot;
+        }
         return;
+    }
     g.want = 1;
     g.relaunch = recomp_env_on(RENV_NET_RELAUNCH);
     g.role = role;
@@ -2047,13 +2312,21 @@ int enhance_net_exclude_aspect(uint32_t lo, uint32_t hi)
     return enhance_net_exclude(lo, hi, EXCL_ASPECT);
 }
 
-int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n)
+/* save_peer 0: a discovered host's address is not the one the player
+ * typed, so net.peer is left as it was. */
+static int net_start(int join, const char *addr, int delay, int save_peer, char *why, size_t n)
 {
-    static const char *const keys[] = { "net.role", "net.peer", "net.delay" };
+    static const char *const keys[] = { "net.role", "net.delay", "net.discover", "net.peer" };
     char q_role[16], q_peer[300], q_delay[16], env_net[300], env_delay[32];
-    const char *vals[3] = { q_role, q_peer, q_delay };
+    const char *disc = enhance_net_discover_on() ? "true" : "false";
+    const char *vals[4] = { q_role, q_delay, disc, q_peer };
     char parent[80], log[1100];
-    const char *env[6] = { env_net, env_delay, "RECOMP_NET_RELAUNCH=1", parent, log, NULL };
+    /* The page's discovery toggle is an unsaved menu change until Save,
+     * and the relaunched host reads net.discover afresh: without it here
+     * a host the player made findable would answer no probes. */
+    const char *env_disc =
+        enhance_net_discover_on() ? "RECOMP_NET_DISCOVER=1" : "RECOMP_NET_DISCOVER=0";
+    const char *env[7] = { env_net, env_delay, env_disc, "RECOMP_NET_RELAUNCH=1", parent, log, NULL };
     const char *path = enhance_cfg_user_path();
     unsigned port = (unsigned)enhance_cfg_int("net.port", NET_DEFAULT_PORT);
     char err[512];
@@ -2081,7 +2354,7 @@ int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n
     snprintf(q_delay, sizeof q_delay, "%d", delay);
     /* The page's picks, kept for next time; never net.mode, which would
      * start a session at every launch. */
-    if (path && enhance_cfg_patch(path, keys, vals, 3, err, sizeof err) != 0)
+    if (path && enhance_cfg_patch(path, keys, vals, save_peer ? 4 : 3, err, sizeof err) != 0)
         fprintf(stderr, LOGP "keeping the Netplay page's settings failed: %s\n", err);
     if (join)
         snprintf(env_net, sizeof env_net, "RECOMP_NET=join:%s", addr);
@@ -2099,4 +2372,14 @@ int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n
         return -1;
     }
     return 0;
+}
+
+int enhance_net_start(int join, const char *addr, int delay, char *why, size_t n)
+{
+    return net_start(join, addr, delay, 1, why, n);
+}
+
+int enhance_net_join_found(const char *addr, int delay, char *why, size_t n)
+{
+    return net_start(1, addr, delay, 0, why, n);
 }

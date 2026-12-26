@@ -1162,6 +1162,7 @@ static void recv_loop(net_session *s)
     while (!s->stop) {
         int n = net_sock_recv(s->sock, &from, buf, sizeof buf, 10);
         int ended = 0, report = 0;
+        int had_peer = __atomic_load_n(&s->have_peer, __ATOMIC_ACQUIRE);
         char why[NET_REASON_MAX + 1];
         /* Once pinned, another source's packets never take the lock: a
          * flood from elsewhere cannot stall the poll. */
@@ -1174,6 +1175,13 @@ static void recv_loop(net_session *s)
         tick_locked(s, now_ms(), &ended, &report);
         snprintf(why, sizeof why, "%s", s->why);
         mx_unlock(&s->mx);
+        if (!had_peer && s->c.role == NET_HOST
+                && __atomic_load_n(&s->have_peer, __ATOMIC_ACQUIRE)) {
+            /* Pinned by this datagram: told outside the lock, once. */
+            char a[80];
+            net_addr_format(&from, a, sizeof a);
+            emit(s, NET_EV_PEER, "%s", a);
+        }
         if (ended)
             emit(s, NET_EV_ENDED, "%s", why);
         if (report)

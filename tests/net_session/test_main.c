@@ -66,7 +66,7 @@ struct peer {
     uint32_t period_us, jitter_us, jitter_until, hitch_at, hitch_us, start_us;
     int rate_max, rate_min, d_max, d_fell;
     uint8_t (*seen)[2][NET_PAD_BYTES];
-    int rc_last, ended, frozen, desync_ev, lost_ev, wait_ev, paused_ev, ended_ev;
+    int rc_last, ended, frozen, desync_ev, lost_ev, wait_ev, paused_ev, ended_ev, peer_ev;
     char ended_why[256];
     pthread_mutex_t m;
 };
@@ -84,6 +84,7 @@ static void on_event(void *user, int ev, const char *text)
     switch (ev) {
     case NET_EV_DESYNC: p->desync_ev++; break;
     case NET_EV_LOST: p->lost_ev++; break;
+    case NET_EV_PEER: p->peer_ev++; break;
     case NET_EV_WAITING:
         p->wait_ev++;
         if (strstr(text, "partner paused"))
@@ -257,13 +258,27 @@ static void peer_free(struct peer *p)
     p->seen = NULL;
 }
 
+/* An ephemeral port the host can bind on the wildcard address. The kernel
+ * may hand out a port another process holds on one interface address only
+ * (a server bound to one LAN address does that), which the host's own
+ * wildcard bind then refuses; so bind the port as the host will, and draw
+ * again when that fails. */
 static uint16_t free_port(void)
 {
     char why[128];
-    net_sock *s = net_sock_open(0, why, sizeof why);
-    uint16_t port = s ? net_sock_port(s) : 47999;
-    net_sock_close(s);
-    return port;
+    for (int tries = 0; tries < 32; tries++) {
+        net_sock *s = net_sock_open(0, why, sizeof why);
+        uint16_t port = s ? net_sock_port(s) : 0;
+        net_sock_close(s);
+        if (!port)
+            continue;
+        net_sock *t = net_sock_open(port, why, sizeof why);
+        if (t) {
+            net_sock_close(t);
+            return port;
+        }
+    }
+    return 47999;
 }
 
 static int open_pair(struct peer *h, struct peer *j)
@@ -482,6 +497,9 @@ static void test_handshake_and_saves(void)
         CHECK(net_session_id(h.s) == net_session_id(j.s), "one session id");
         CHECK(net_session_delay(j.s) == 2, "the joiner takes the host's delay");
         CHECK(strstr(net_session_peer_info(j.s), "~host=mac") != NULL, "peer info");
+        /* LAN discovery goes quiet on it (net-lan-discovery). */
+        CHECK(h.peer_ev == 1 && j.peer_ev == 0, "the pinned joiner told once, to the host"
+              " (host %d, joiner %d)", h.peer_ev, j.peer_ev);
     }
     net_session_close(j.s, "test");
     net_session_close(h.s, "test");

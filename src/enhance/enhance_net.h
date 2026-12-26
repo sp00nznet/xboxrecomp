@@ -54,6 +54,33 @@ void enhance_net_status_text(char *out, size_t n);
  * session, marked RECOMP_NET_RELAUNCH so its end restarts into normal
  * play. Returns only on failure: -1 with why. */
 int  enhance_net_start(int join, const char *addr, int delay, char *why, size_t n);
+/* Join a host LAN discovery found: as enhance_net_start(1, addr, ...) but
+ * net.peer keeps the address the player typed (a remote friend's), as
+ * net.role and net.delay are kept. */
+int  enhance_net_join_found(const char *addr, int delay, char *why, size_t n);
+
+/* LAN discovery (openspec net-lan-discovery): a host that waits for a
+ * player answers probes; the Netplay page lists the hosts that answer.
+ * net.discover (default off) turns both on; net.name is the name a host
+ * shows (default: the computer's name). */
+struct enhance_net_found {
+    char name[64];          /* the host's display name */
+    char addr[80];          /* "192.0.2.20:47960": what Join is given */
+    char why[128];          /* why it cannot be joined, "" when it can */
+    uint32_t id;            /* the host's instance: its row keeps the selection */
+    int ok;
+};
+/* The page's list: call at each draw while the Netplay page shows and no
+ * session runs. The first call starts browsing (a probe about once a
+ * second); returns how many hosts are listed (<= max), -1 when discovery
+ * is off or its socket failed (why in out[0].why when max > 0). */
+int  enhance_net_browse(struct enhance_net_found *out, int max);
+/* The page closed or a session shows: stop browsing (cheap when idle).
+ * Any thread. */
+void enhance_net_browse_stop(void);
+/* net.discover live (the page's toggle) and as read. Any thread. */
+void enhance_net_set_discover(int on);
+int  enhance_net_discover_on(void);
 
 /* A render-only guest range [lo, hi) the state hash leaves out (the mod
  * API's state_exclude), declared by mod index mod (-1: always
