@@ -684,6 +684,8 @@ void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale)
     o->nret = 0;
     o->scale = scale;
     o->target = 0;
+    if (o->settle_auto)
+        o->settle_us = nv2a_occ_settle_for_scale(o->settle_base, scale);
 }
 
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us)
@@ -694,6 +696,24 @@ void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us)
 void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us)
 {
     o->settle_us = us;
+    o->settle_auto = 0;
+}
+
+uint64_t nv2a_occ_settle_for_scale(uint64_t base, unsigned scale)
+{
+    uint64_t us;
+    uint64_t cap = base > NV2A_OCC_SETTLE_US_MAX ? base : NV2A_OCC_SETTLE_US_MAX;
+    if (scale <= 1)
+        return base;
+    us = base * scale;
+    return us > cap ? cap : us;
+}
+
+void nv2a_occ_set_settle_auto(struct nv2a_occ *o, uint64_t base)
+{
+    o->settle_base = base;
+    o->settle_auto = 1;
+    o->settle_us = nv2a_occ_settle_for_scale(base, o->scale);
 }
 
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on)

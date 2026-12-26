@@ -2076,6 +2076,20 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
 #else
 #define NV2A_OCC_SETTLE_US_HOST NV2A_OCC_SETTLE_US
 #endif
+/* Above 1x the default budget grows with render.scale, to at most
+ * NV2A_OCC_SETTLE_US_MAX (nv2a_occ_settle_for_scale). The host draws n*n
+ * samples per guest pixel, so its results land later: BLiNX 1 at 6x on an
+ * RTX-class PC spent the 8 ms on the first few walk ends of a frame
+ * (results ~2 ms behind each), and every later test of the frame settled
+ * by guess, 2-14 ms old. About one guess in nine was wrong when its result
+ * came in, and a wrong "visible" drew an object its test had culled for
+ * that frame: the huge translucent planes and white bands at 4-2 and on
+ * the ice stages (occ_fixed=visible draws them every frame). With
+ * 32 ms nothing settled by guess there, and the flip rate held. One frame
+ * of a 30 fps title is the cap: a host further behind than that is
+ * GPU-bound, and waiting longer would only stop the walker. 1x keeps
+ * 8 ms, and Android 0 at any scale. */
+#define NV2A_OCC_SETTLE_US_MAX 32000u
 #define NV2A_OCC_EXACT_US 2000000u /* one exact settle's bound (2 s) */
 /* Under det_pace=net (a netplay session): a guess ends the session as a
  * desync, and a first-run shader compile can stall the GPU past 2 s, so
@@ -2183,6 +2197,10 @@ struct nv2a_occ {
      * settles of one frame wait up to settle_us in all for results (0: no
      * wait; NV2A_OCC_SETTLE_US from nv2a_occ_init). */
     uint64_t delay_us, settle_us;
+    /* nv2a_occ_set_settle_auto's base, and 1 while settle_us follows the
+     * scale. */
+    uint64_t settle_base;
+    int      settle_auto;
     /* RECOMP_DEBUG=occ_settle_spin: poll in a loop even with a wait op. */
     int      spin;
     /* Results are visible or not, never a count: a backend whose queries
@@ -2251,6 +2269,13 @@ void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n);
 int nv2a_occ_can_pause(const struct nv2a_occ *o);
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us);
+/* The default budget at a render scale: base (NV2A_OCC_SETTLE_US_HOST) at
+ * 1x, base * scale above, capped at NV2A_OCC_SETTLE_US_MAX (or base, if
+ * larger); 0 stays 0. A scale of 0 (unset, guest size) counts as 1x. */
+uint64_t nv2a_occ_settle_for_scale(uint64_t base, unsigned scale);
+/* occ_settle_us unset: the budget is nv2a_occ_settle_for_scale(base,
+ * scale), and follows nv2a_occ_set_scale. nv2a_occ_set_settle ends that. */
+void nv2a_occ_set_settle_auto(struct nv2a_occ *o, uint64_t base);
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
 void nv2a_occ_set_spin(struct nv2a_occ *o, int on);
 void nv2a_occ_set_boolean(struct nv2a_occ *o, int on);

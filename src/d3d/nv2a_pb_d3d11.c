@@ -8838,8 +8838,10 @@ static int occ_ready_on(void)
     if (!s_occ.ops) {
         nv2a_occ_init(&s_occ, &s_occ_ops, (uint8_t *)xbox_GetMemoryOffset());
         nv2a_occ_set_delay(&s_occ, occ_env_us(RENV_OCC_DELAY_US, 0));
-        nv2a_occ_set_settle(&s_occ, occ_env_us(RENV_OCC_SETTLE_US,
-                                               NV2A_OCC_SETTLE_US_HOST));
+        if (recomp_env(RENV_OCC_SETTLE_US))
+            nv2a_occ_set_settle(&s_occ, occ_env_us(RENV_OCC_SETTLE_US, 0));
+        else
+            nv2a_occ_set_settle_auto(&s_occ, NV2A_OCC_SETTLE_US_HOST);
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
         nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
         nv2a_occ_set_exact(&s_occ, recomp_env_on(RENV_DETERMINISTIC));

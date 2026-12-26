@@ -1008,6 +1008,47 @@ static int case_exact(void)
     return 0;
 }
 
+/* With occ_settle_us unset the budget grows with render.scale
+ * (base * n, at most NV2A_OCC_SETTLE_US_MAX) and follows a live scale
+ * change; 1x and a zero base keep theirs, and an explicit budget stays put.
+ * At 6x a result 20 ms late is waited for where 8 ms would guess. */
+static int case_settle_scale(void)
+{
+    CHECK(nv2a_occ_settle_for_scale(8000, 0) == 8000);
+    CHECK(nv2a_occ_settle_for_scale(8000, 1) == 8000);
+    CHECK(nv2a_occ_settle_for_scale(8000, 2) == 16000);
+    CHECK(nv2a_occ_settle_for_scale(8000, 3) == 24000);
+    CHECK(nv2a_occ_settle_for_scale(8000, 6) == NV2A_OCC_SETTLE_US_MAX);
+    CHECK(nv2a_occ_settle_for_scale(0, 6) == 0);                    /* Android */
+    CHECK(nv2a_occ_settle_for_scale(50000, 2) == 50000);           /* never below base */
+
+    fresh();
+    s_wait_can = 1;
+    nv2a_occ_init(&s_o, &s_ops_wait, (uint8_t *)s_mem);
+    nv2a_occ_set_scale(&s_o, 1);
+    nv2a_occ_set_settle_auto(&s_o, NV2A_OCC_SETTLE_US);
+    CHECK(s_o.settle_us == NV2A_OCC_SETTLE_US);
+    nv2a_occ_set_scale(&s_o, 6);
+    CHECK(s_o.settle_us == NV2A_OCC_SETTLE_US_MAX);
+    vtest(A, 20000, 11 * 36);           /* 11 guest samples at 6x, 20 ms late */
+    nv2a_occ_flip(&s_o);
+    CHECK(s_o.settled == 0 && count_at(A) == 11);
+    nv2a_occ_set_scale(&s_o, 1);
+    CHECK(s_o.settle_us == NV2A_OCC_SETTLE_US);
+    vtest(B, 20000, 7);                 /* the same lag at 1x: guessed */
+    nv2a_occ_flip(&s_o);
+    CHECK(s_o.settled == 1);
+    nv2a_occ_set_settle(&s_o, 5000);    /* named: no longer follows */
+    nv2a_occ_set_scale(&s_o, 4);
+    CHECK(s_o.settle_us == 5000);
+    nv2a_occ_set_settle(&s_o, 0);       /* a named 0 (no wait) stays 0 */
+    nv2a_occ_set_scale(&s_o, 6);
+    CHECK(s_o.settle_us == 0);
+    s_wait_can = 0;
+    CHECK(drained());
+    return 0;
+}
+
 /* occ_bool unset follows the deterministic mode; =0/off keeps
  * counts in the mode, any other value forces visible/hidden outside it. */
 static int case_boolean_pick(void)
@@ -1057,6 +1098,7 @@ int main(void)
         { "occ_grid's stencil writers: the second draw is not counted", case_grid_split },
         { "the deterministic mode settles exactly", case_exact },
         { "occ_bool follows the deterministic mode", case_boolean_pick },
+        { "the default budget follows render.scale", case_settle_scale },
     };
     unsigned i, fail = 0;
     for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
