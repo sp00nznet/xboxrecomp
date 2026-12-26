@@ -194,6 +194,9 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | thread_set_os_name | set_desc | local_static | constant | - | host SetThreadDescription pointer lookup |
 | src/kernel/kernel_bridge.c | thread_set_os_name | resolved | local_static | constant | - | host SetThreadDescription pointer lookup |
 | src/kernel/kernel_bridge.c | xbox_log_thread_role | main_tid | local_static | keep | - | host main thread id for role logs |
+| src/kernel/kernel_bridge.c | - | s_place_mu | file_static | keep | - | host lock for the placement retries, never held at a stop point |
+| src/kernel/kernel_bridge.c | - | s_place_retry | file_static | keep | - | host thread placements refused, retried at resume; a thread that ended is dropped by its name |
+| src/kernel/kernel_bridge.c | - | s_place_retrying | file_static | keep | - | a placement retry thread is running (host thread, ends on its own) |
 | src/kernel/kernel_bridge.c | xbox_log_ms | t0 | local_static | keep | - | log timestamp origin |
 | src/kernel/kernel_bridge.c | - | s_thobj_va | file_static | reset | kernel | guest thread objects carved from contiguous memory |
 | src/kernel/kernel_bridge.c | - | s_thobj_refs | file_static | reset | kernel | guest thread objects carved from contiguous memory |

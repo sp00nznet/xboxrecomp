@@ -25,6 +25,9 @@
  *   different parameter layouts (pointer vs value), so each needs its own bridge.
  */
 
+#if defined(__ANDROID__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* sched_setaffinity, CPU_SET: thread placement retries */
+#endif
 #include "kernel.h"
 #include "kernel_missing.h"
 #include "kernel_pacing.h"
@@ -49,6 +52,9 @@
 #include "usb_gamepad.h"   /* usb_gamepad_file_open: pad anchors */
 #if defined(__ANDROID__)
 #include "host_lifecycle.h" /* the timer waits while the app is away */
+#include <errno.h>
+#include <sched.h>
+#include <unistd.h>         /* gettid */
 #endif
 #include <stdio.h>
 #ifndef _WIN32
@@ -626,6 +632,142 @@ static void host_cpus_from_env(void)
  * guest-worker:little without; nothing elsewhere. */
 #define THREAD_PLACE_LOCKED "guest-main:big0+guest-worker:big0+apu-frame:big1"
 
+#if defined(__ANDROID__)
+/* A placement refused because the app runs in the background cpuset (it
+ * started behind the lock screen) is tried again at each resume until it
+ * holds (thread_place.h, struct thread_place_retry). The table is filled
+ * by the threads as they start and emptied after a resume. Android moves
+ * the process from the background cpuset to top-app on its own schedule,
+ * not before onResume, so the first try at resume can still be refused:
+ * a short-lived thread then tries every PLACE_RETRY_MS for PLACE_RETRY_TRIES
+ * tries while rows remain and the app stays in the foreground. */
+#define PLACE_RETRY_MS     200
+#define PLACE_RETRY_TRIES  15
+static pthread_mutex_t s_place_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct thread_place_retry s_place_retry;
+
+/* The thread's OS name (what thread_set_os_name gave it, or the process
+ * comm on the initial thread); 0 when the thread is gone. */
+static int task_comm(long tid, char *out, size_t n)
+{
+    char path[48];
+    FILE *f;
+    size_t len;
+
+    snprintf(path, sizeof path, "/proc/self/task/%ld/comm", tid);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (!fgets(out, (int)n, f))
+        out[0] = 0;
+    fclose(f);
+    len = strlen(out);
+    if (len && out[len - 1] == '\n')
+        out[len - 1] = 0;
+    return 1;
+}
+
+static int place_apply(long tid, uintptr_t set, const char *name, void *user)
+{
+    char comm[16];
+    cpu_set_t cs;
+    int i;
+
+    (void)user;
+    if (!task_comm(tid, comm, sizeof comm) || strcmp(comm, name))
+        return THREAD_PLACE_GONE;
+    CPU_ZERO(&cs);
+    for (i = 0; i < (int)(8 * sizeof set) && i < CPU_SETSIZE; i++)
+        if (set & ((uintptr_t)1 << i))
+            CPU_SET(i, &cs);
+    if (sched_setaffinity((pid_t)tid, sizeof cs, &cs) == 0) {
+        fprintf(stderr, "[THREAD] thread_place %s: cpus 0x%lX at resume\n", name,
+                (unsigned long)set);
+        return THREAD_PLACE_DONE;
+    }
+    return errno == ESRCH ? THREAD_PLACE_GONE : THREAD_PLACE_KEEP;
+}
+
+static int s_place_retrying;    /* 1 while place_retry_thread runs (atomic) */
+
+/* Tries the table once; 1 when rows remain. */
+static int place_retry_once(void)
+{
+    int left;
+
+    pthread_mutex_lock(&s_place_mu);
+    thread_place_retry_all(&s_place_retry, place_apply, NULL);
+    left = s_place_retry.n;
+    pthread_mutex_unlock(&s_place_mu);
+    fflush(stderr);
+    return left;
+}
+
+static void *place_retry_thread(void *arg)
+{
+    int i, left = 1;
+
+    (void)arg;
+    for (i = 0; i < PLACE_RETRY_TRIES && left && !xbox_HostSuspended(); i++) {
+        usleep(PLACE_RETRY_MS * 1000);
+        left = place_retry_once();
+    }
+    if (left)
+        fprintf(stderr, "[THREAD] thread_place: %d still refused %d ms after resume; "
+                        "again at the next resume\n", left, PLACE_RETRY_MS * PLACE_RETRY_TRIES);
+    __atomic_store_n(&s_place_retrying, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void place_resume_hook(int suspend, uint64_t deadline_ns)
+{
+    pthread_t th;
+    pthread_attr_t at;
+
+    (void)deadline_ns;
+    if (suspend || !place_retry_once())
+        return;
+    if (__atomic_exchange_n(&s_place_retrying, 1, __ATOMIC_ACQ_REL))
+        return;     /* a retry thread from an earlier resume is still trying */
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, place_retry_thread, NULL) != 0)
+        __atomic_store_n(&s_place_retrying, 0, __ATOMIC_RELEASE);
+    pthread_attr_destroy(&at);
+}
+
+/* For a full table: drops the rows of threads that ended. */
+static int place_prune(long tid, uintptr_t set, const char *name, void *user)
+{
+    char comm[16];
+
+    (void)set;
+    (void)user;
+    return task_comm(tid, comm, sizeof comm) && !strcmp(comm, name) ? THREAD_PLACE_KEEP
+                                                                    : THREAD_PLACE_GONE;
+}
+
+/* 1 when the calling thread's placement will be tried again at resume. */
+static int place_defer(uintptr_t set)
+{
+    long tid = (long)gettid();
+    char comm[16];
+    int ok;
+
+    /* The hook first, so a row in the table always has one to retry it. */
+    if (!task_comm(tid, comm, sizeof comm) || !xbox_HostLifecycleHook(place_resume_hook))
+        return 0;
+    pthread_mutex_lock(&s_place_mu);
+    ok = thread_place_defer(&s_place_retry, tid, set, comm);
+    if (!ok) {
+        thread_place_retry_all(&s_place_retry, place_prune, NULL);
+        ok = thread_place_defer(&s_place_retry, tid, set, comm);
+    }
+    pthread_mutex_unlock(&s_place_mu);
+    return ok;
+}
+#endif
+
 static void thread_place(const char *role, uint32_t routine)
 {
 #if defined(__linux__)
@@ -658,7 +800,12 @@ static void thread_place(const char *role, uint32_t routine)
     else if (got == THREAD_PLACE_NO_NTH)
         fprintf(stderr, "[THREAD] thread_place %s: fewer big cores here; unplaced\n", role);
     else if (!SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)set))
+#if defined(__ANDROID__)
+        fprintf(stderr, "[THREAD] thread_place %s: refused%s\n", role,
+                place_defer(set) ? "; tried again at resume" : "");
+#else
         fprintf(stderr, "[THREAD] thread_place %s: refused\n", role);
+#endif
     else
         fprintf(stderr, "[THREAD] thread_place %s: cpus 0x%lX (%s)\n", role,
                 (unsigned long)set, big ? "big" : "little");

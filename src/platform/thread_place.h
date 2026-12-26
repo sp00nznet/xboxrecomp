@@ -64,4 +64,76 @@ static inline int thread_place_pick(const char *spec, const char *role, uintptr_
     return THREAD_PLACE_NO_NTH;
 }
 
+/* Placements the host refused, tried again when the app comes back to the
+ * foreground (kernel_bridge.c). Android runs an app started behind the
+ * lock screen in the background cpuset (the little cores only), so a big
+ * core placement made at thread start is refused, and nothing placed the
+ * thread again once the app came to the front: AM's guest threads stayed
+ * on the little cores for the whole session. A row is
+ * a thread by its kernel id and its OS name at the refusal: a thread id
+ * the kernel hands to a new thread after the old one ended has another
+ * name, and is dropped, not placed. */
+#define THREAD_PLACE_RETRY_MAX 64
+
+struct thread_place_retry {
+    int n;
+    struct {
+        long tid;
+        uintptr_t set;
+        char name[16];
+    } row[THREAD_PLACE_RETRY_MAX];
+};
+
+/* Notes a refused placement. 0 when the table is full (the thread stays
+ * unplaced, as before this table). A thread already in it gets the newer
+ * set. */
+static inline int thread_place_defer(struct thread_place_retry *r, long tid, uintptr_t set,
+                                     const char *name)
+{
+    int i;
+
+    for (i = 0; i < r->n && r->row[i].tid != tid; i++)
+        ;
+    if (i == r->n) {
+        if (r->n == THREAD_PLACE_RETRY_MAX)
+            return 0;
+        r->n++;
+    }
+    r->row[i].tid = tid;
+    r->row[i].set = set;
+    strncpy(r->row[i].name, name, sizeof r->row[i].name - 1);
+    r->row[i].name[sizeof r->row[i].name - 1] = 0;
+    return 1;
+}
+
+/* What a retry's apply callback reports for one row. */
+enum {
+    THREAD_PLACE_KEEP = 0,  /* refused again: try at the next resume */
+    THREAD_PLACE_DONE = 1,  /* placed */
+    THREAD_PLACE_GONE = -1  /* the thread ended, or the id is another's */
+};
+
+/* Tries every row with apply(tid, set, name, user) and keeps only the ones
+ * it refuses again. Returns how many it placed. */
+static inline int thread_place_retry_all(struct thread_place_retry *r,
+                                         int (*apply)(long tid, uintptr_t set, const char *name,
+                                                      void *user),
+                                         void *user)
+{
+    int i, kept = 0, placed = 0;
+
+    for (i = 0; i < r->n; i++) {
+        int got = apply(r->row[i].tid, r->row[i].set, r->row[i].name, user);
+        if (got == THREAD_PLACE_DONE)
+            placed++;
+        if (got != THREAD_PLACE_KEEP)
+            continue;
+        if (kept != i)
+            r->row[kept] = r->row[i];
+        kept++;
+    }
+    r->n = kept;
+    return placed;
+}
+
 #endif
