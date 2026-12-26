@@ -861,13 +861,26 @@ static int alias_check_on(void)
     return on;
 }
 
+/* The alias check's bytes: on det.pipe's render half only what the
+ * hand-off's copy holds (NULL otherwise, and the check is skipped: the
+ * target counts as not rewritten). Waiting for the next grant instead would
+ * stall the pipe at every flip on the frame buffers. Either way the answer
+ * is fixed by the stream, not by when this thread gets here. */
+static const uint8_t *rt_check_bytes(uint32_t addr, uint32_t pitch, uint32_t h)
+{
+    uint64_t len = (uint64_t)pitch * h;
+    return nv2a_pb_pipe_held_base(addr, len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)len);
+}
+
 /* Drop rt when the title has rewritten its memory; 1 if it was dropped. */
 static int rt_drop_if_stale(RenderTarget *rt, const char *why)
 {
     static int said;
+    const uint8_t *mem;
     if (!alias_check_on() || !rt->tex || !rt->pitch
-            || !nv2a_rt_own_stale(&rt->own, (const uint8_t *)xbox_GetMemoryOffset(),
-                                  rt->addr, rt->pitch, rt->h, (uint32_t)s_presents))
+            || !(mem = rt_check_bytes(rt->addr, rt->pitch, rt->h))
+            || !nv2a_rt_own_stale(&rt->own, mem, rt->addr, rt->pitch, rt->h,
+                                  (uint32_t)s_presents))
         return 0;
     s_stale_drops++;
     if (said++ < 20)
@@ -949,9 +962,12 @@ static int rt_grow(RenderTarget *rt, UINT w, UINT h)
     rt->band = nv2a_host_view_band_for(w, h);
     rt->full = 0;   /* the new area is black, not the guest's */
     rt->squeeze = 0.0f;   /* grown, it holds a frame of its own (nv2a_rt_squeeze_src) */
-    if (alias_check_on() && rt->pitch)
-        nv2a_rt_own_reset(&rt->own, (const uint8_t *)xbox_GetMemoryOffset(),
-                          rt->addr, rt->pitch, h, (uint32_t)s_presents);
+    if (alias_check_on() && rt->pitch) {
+        const uint8_t *mem = rt_check_bytes(rt->addr, rt->pitch, h);
+        if (mem)
+            nv2a_rt_own_reset(&rt->own, mem, rt->addr, rt->pitch, h,
+                              (uint32_t)s_presents);
+    }
     /* The draw path's state shadow may name the released view. */
     s_sc_init = 0;
     return 1;
@@ -1163,9 +1179,12 @@ static RenderTarget *surface(void)
     free_rt->fmt = g->format;
     free_rt->last_use = s_tick;
     free_rt->full = 0;
-    if (alias_check_on() && free_rt->pitch)
-        nv2a_rt_own_reset(&free_rt->own, (const uint8_t *)xbox_GetMemoryOffset(),
-                          free_rt->addr, free_rt->pitch, h, (uint32_t)s_presents);
+    if (alias_check_on() && free_rt->pitch) {
+        const uint8_t *mem = rt_check_bytes(free_rt->addr, free_rt->pitch, h);
+        if (mem)
+            nv2a_rt_own_reset(&free_rt->own, mem, free_rt->addr, free_rt->pitch, h,
+                              (uint32_t)s_presents);
+    }
     nv2a_rt_own_drawn(&free_rt->own, (uint32_t)s_presents);
     if (free_rt->hw != w)
         fprintf(stderr, LOGP "surface 0x%08X: %ux%u render target (%ux%u host)\n",
@@ -1499,7 +1518,7 @@ static int fetch(const struct nv2a_pb_draw *d, const VertexAttr *a,
     } else {
         if (!a->offset)
             return 0;
-        p = (const uint8_t *)xbox_GetMemoryOffset() + a->offset
+        p = (d->vtx_mem ? d->vtx_mem : (const uint8_t *)xbox_GetMemoryOffset()) + a->offset
           + (size_t)index * a->stride;
     }
     return nv2a_vtx_decode(a->type, a->size, p, out);
@@ -2155,6 +2174,17 @@ static uint32_t tex_extent(const Stage *t, int cube)
     return nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels);
 }
 
+/* The base t's guest bytes and palette are read from: guest memory, or on
+ * det.pipe's render half the copy taken at the hand-off when it holds them
+ * (nv2a_pb_pipe_read_base2). As Metal's. */
+static const uint8_t *tex_read_mem(const Stage *t, int cube)
+{
+    uint32_t bytes = cube ? nv2a_stage_cube_extent(t)
+                          : nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels);
+    return nv2a_pb_pipe_read_base2(t->offset, bytes, t->palette,
+                                   t->color == NV2A_TEX_P8 ? t->pal_len * 4u : 0);
+}
+
 /* The signed channels (nv2a_tex_filter_signed) the next tex_bind uploads
  * biased: the stage's, set by setup_pixel's stage loop for a combiner
  * draw, whose shader key says how to read them back; 0 for everything
@@ -2167,7 +2197,8 @@ static int s_tex_sgn;
  * map), each nv2a_stage_face_stride on from the last, one after another. */
 static int decode_texture(const Stage *t, uint32_t faces)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset() + t->offset;
+    const uint8_t *base = tex_read_mem(t, faces > 1);
+    const uint8_t *mem = base + t->offset;
     size_t n = nv2a_tex_texels(t->width, t->height, t->levels);
     const uint32_t *pal = NULL;
     uint32_t f, stride = faces > 1 ? nv2a_stage_face_stride(t) : 0;
@@ -2180,8 +2211,7 @@ static int decode_texture(const Stage *t, uint32_t faces)
         s_texels_cap = n * faces;
     }
     if (t->color == NV2A_TEX_P8)
-        pal = (const uint32_t *)((const uint8_t *)xbox_GetMemoryOffset()
-                                 + t->palette);
+        pal = (const uint32_t *)(base + t->palette);
     if (s_tex_sgn & NV2A_TEX_YUV_RAW) {   /* YUV is linear 2D: one face */
         nv2a_tex_decode_yuv_raw(mem, t->color, t->width, t->height, t->pitch, s_texels);
         return 1;
@@ -2258,7 +2288,7 @@ static int tex_upload(TexEntry *e, const Stage *t, uint64_t hash)
     uint32_t l, f;
     int bc = XRTP_BC_NONE;
     struct nv2a_tex_pack_entry *pe = NULL;
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint8_t *mem = tex_read_mem(t, e->cube);
     if (e->cube) {
         /* No pack entry is a cube map: the six faces go up from the guest.
          * tex_dump writes face 0, the first texels decoded. */
@@ -2408,7 +2438,7 @@ static ID3D11ShaderResourceView *tex_bind(const Stage *t, int cube)
 static ID3D11ShaderResourceView *tex_bind_body(const Stage *t, int cube)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint8_t *mem = tex_read_mem(t, cube);
     uint32_t bytes = tex_extent(t, cube), i;
     TexEntry *e = NULL, *victim = &s_tc[0];
     uint32_t slot;
@@ -5902,7 +5932,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             uint32_t lo_off = a->offset, hi_end = a->offset + esz, group = 0, j;
             const uint8_t *base = d->inline_data
                 ? (const uint8_t *)d->inline_buf
-                : (const uint8_t *)xbox_GetMemoryOffset();
+                : d->vtx_mem ? d->vtx_mem : (const uint8_t *)xbox_GetMemoryOffset();
             for (j = i; j < NV2A_VS_MAX_INPUTS; j++) {
                 const VertexAttr *b = &d->attr[j];
                 UINT bsz;
@@ -8998,6 +9028,8 @@ static int blit_write_back(RenderTarget *rt, uint32_t x, uint32_t y, uint32_t w,
             || !nv2a_surf_pack_row(rt->fmt, NULL, 0, NULL)
             || rt->pitch < rt->w * bpp || (rt->pad + rt->w) * n > rt->hw || rt->h * n > rt->hh)
         return 0;
+    /* det_pipe: the guest bytes change only with every guest thread parked. */
+    nv2a_pb_pipe_guest_write();
     if (row_cap < w) {
         uint32_t *nr = (uint32_t *)realloc(row, (size_t)w * 4u);
         if (!nr)

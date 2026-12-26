@@ -129,6 +129,8 @@ static int surface_hits_image(uint32_t base, uint32_t bytes)
  * in ordinary RAM (Wreckless renders to the tiled alias of physical
  * 0x01954000) keep the first path and are unaffected.
  */
+static int on_render_half(void);
+
 static uint32_t dma_resolve(uint32_t offset)
 {
     extern uint32_t xbox_ContiguousAllocatedBytes(void);
@@ -147,7 +149,10 @@ static uint32_t dma_resolve(uint32_t offset)
      * black straight through the guest heap -- which faulted the title three
      * frames later on a pointer that had been overwritten, while the real
      * framebuffer at 0x80A6C000 stayed untouched and the screen stayed black. */
-    if (offset < xbox_ContiguousAllocatedBytes())
+    /* The render half resolves with the mark at its hand-off, as a stock
+     * walk would in the grant, not with what the running guest has since
+     * allocated (nv2a_pb_scan.c, det.pipe). */
+    if (offset < (on_render_half() ? nv2a_pb_pipe_contig() : xbox_ContiguousAllocatedBytes()))
         return XBOX_CONTIG_BASE + offset;
     if (!surface_hits_image(offset, 1))
         return offset;
@@ -321,6 +326,30 @@ static int ctxdma_place(struct ctxdma_bind *b, const char *what,
 }
 
 static struct ctxdma_bind s_sema_bind, s_report_bind;
+
+/* det.pipe (openspec det-pipe): in the deterministic mode with
+ * fixed visibility results, a segment is walked twice. The ack thread walks
+ * it in the grant as the visible half (PIPE_LIGHT): only what the title can
+ * see -- semaphore releases, reports, the PGRAPH clear-value mirror, the
+ * swap's notify and frame counters, the flip hold -- at the same point of
+ * guest progress as a stock walk, and copies the words. The pipe thread
+ * then runs the copy as the render half (PIPE_FULL): everything else, the
+ * backend's draws and present among them, while the guest runs on. The two
+ * never run at once (nv2a_pb_scan.c drains the pipe at every grant), and
+ * each half owns its state: the visible half the semaphore and report
+ * binds, the fence pairing, the flip hold and its clock; the render half
+ * the rest. Thread-local, so a stock walk on either thread is PIPE_STOCK. */
+enum { PIPE_STOCK, PIPE_LIGHT, PIPE_FULL };
+static XBOX_THREAD_LOCAL int t_pipe_role;
+static int on_render_half(void) { return t_pipe_role == PIPE_FULL; }
+/* The flips the visible half has counted: the pad's flip clock
+ * (usb_gamepad_flip) is the title's to see, s_gpu.flips the render half's. */
+static uint32_t s_lt_flips;
+/* RECOMP_TRACE=pacing's batch count, drawn by the render half and reported
+ * at the visible half's flip. */
+static uint32_t s_pipe_pacing_batches;
+
+void nv2a_pb_exec_pipe_role(int role) { t_pipe_role = role; }
 
 static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what)
 {
@@ -669,6 +698,8 @@ void nv2a_pb_exec_put_read(uint32_t vbl, uint32_t put)
 
 void nv2a_pb_exec_walk_begin(void)
 {
+    if (t_pipe_role == PIPE_FULL)
+        return;                     /* the visible half took it in the grant */
     s_walk_vbl = nv2a_pb_exec_flip_vblanks();
     /* The stamp after the count: seeing a catch-up vblank's count without
      * its stamp (arm64 may load them out of order) would take the late
@@ -3022,7 +3053,8 @@ static int vsh_method(uint32_t method, uint32_t param)
         /* Also PGRAPH's copy: D3D's InsertCallback carries the callback
          * pointer in it, read back by the notify's handler. */
         s_vsh.zclear = param;
-        xbox_Nv2aGrMirrorClear(1, param);
+        if (t_pipe_role != PIPE_FULL)
+            xbox_Nv2aGrMirrorClear(1, param);
         return 1;
     case NV097_SET_STENCIL_TEST_ENABLE_M: s_vsh.stencil_enable = param != 0; return 1;
     case NV097_SET_STENCIL_MASK_M:      s_vsh.stencil_wmask = param & 0xFFu; return 1;
@@ -6389,8 +6421,12 @@ static int sema_release_defers(uint32_t va, uint32_t value)
 /* nv2a_pb_scan, at the end of each walk, before GET is stored. */
 void nv2a_pb_exec_walk_end(void)
 {
-    merge_flush();
-    reports_settle();
+    /* The visible half holds no batch; the render half owes no report
+     * (det_pipe runs only with fixed results). */
+    if (t_pipe_role != PIPE_LIGHT)
+        merge_flush();
+    if (t_pipe_role != PIPE_FULL)
+        reports_settle();
 }
 
 /* The same before a run-ahead checkpoint stores GET mid-walk
@@ -6500,6 +6536,63 @@ static void get_report(uint32_t param)
         fprintf(stderr, "  [GPU] GET_REPORT 0x%08X -> 0x%08X count %u\n",
                 param, va, value);
     nv2a_report_write(mem, va, value);
+}
+
+/* BACK_END_WRITE_SEMAPHORE_RELEASE: the stock walk's and det_pipe's
+ * visible half's (the render half skips it). */
+static void sema_release(uint32_t method, uint32_t param, int fence_paired)
+{
+    /* The semaphore offset is an offset inside the semaphore's context
+     * DMA object, whose base and limit were read from instance memory
+     * when it was bound (ctxdma_bind); base plus offset is then a
+     * physical address like every other one here and goes through the
+     * same resolution. The first release is logged. */
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t va, phys;
+    int queued;
+
+    if (!s_gpu.sema_offset_set) {
+        /* No offset yet: nowhere honest to write. */
+        note_unhandled(method, param);
+        return;
+    }
+    if (!ctxdma_place(&s_sema_bind, "semaphore", s_gpu.sema_offset, 4,
+                      &phys))
+        return;
+    va = dma_resolve(phys);
+    if (surface_hits_image(va, 4)) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "  [GPU] REFUSING semaphore release to 0x%08X"
+                    " (offset 0x%08X): inside the loaded image\n",
+                    va, s_gpu.sema_offset);
+        return;
+    }
+    /* The release orders after the reports: settled now, or queued
+     * behind the ones still on the GPU (occ_sema_defer). */
+    queued = sema_release_defers(va, param);
+    if (!queued) {
+        reports_settle();
+        *(volatile uint32_t *)(mem + va) = param;
+        s_sema_written_value = param;
+    }
+    s_sema_last_va = va;
+    s_sema_last_value = param;
+    fence_shift_learn(fence_paired, param);
+    if (!queued) {
+        uint64_t t = nv2a_pb_cost_start();
+        xbox_SpinWake();   /* a fence wait may be sleeping on this word */
+        nv2a_pb_cost_add(t, NV2A_COST_D_WAKE);
+    }
+    if (s_sema_releases++ == 0 || recomp_env(RENV_PB_SEMA_TRACE)) {
+        static unsigned shown;
+        if (shown++ < 16) {
+            fprintf(stderr, "  [GPU] semaphore release 0x%08X -> 0x%08X"
+                    " (dma 0x%08X offset 0x%08X)\n", param, va,
+                    s_gpu.sema_dma, s_gpu.sema_offset);
+            fflush(stderr);
+        }
+    }
 }
 
 /* RECOMP_PB_BACKEND=null: the walker and its decode, drawing nothing. Times
@@ -6844,6 +6937,45 @@ static void vsh_note_gpu(void)
  * question is what space attribute 0 arrives in: a title running a vertex
  * program hands over object-space positions that mean nothing without running
  * it, while pre-transformed screen-space coordinates can be drawn directly. */
+/* det.pipe's render half: the base the draw's vertex arrays read from --
+ * the copy the hand-off took (nv2a_pipe_track.h) when it holds every array
+ * over the draw's index range, else guest memory. One base for all of
+ * them, so a backend's interleaved reads stay in one buffer. */
+static const uint8_t *draw_vtx_mem(void)
+{
+    const uint8_t *live = (const uint8_t *)xbox_GetMemoryOffset(), *b = NULL;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0, i;
+
+    if (t_pipe_role != PIPE_FULL || s_gpu.inline_active || !s_gpu.idx_count)
+        return live;
+    for (i = 0; i < s_gpu.idx_count; i++) {
+        if (s_gpu.idx[i] < lo) lo = s_gpu.idx[i];
+        if (s_gpu.idx[i] > hi) hi = s_gpu.idx[i];
+    }
+    for (i = 0; i < NV_VERTEX_ATTRS; i++) {
+        const VertexAttr *a = &s_gpu.attr[i];
+        uint32_t comp;
+        uint64_t first, len;
+        const uint8_t *r;
+        if (!a->size || !a->offset)
+            continue;
+        first = a->stride ? (uint64_t)lo * a->stride : 0;
+        len = (a->stride ? (uint64_t)(hi - lo) * a->stride : 0)
+            + nv2a_vtx_bytes(a->type, a->size, &comp);
+        /* Past the 4 GB space no copy holds it: a length that runs off the
+         * end makes read_base wait for the next grant and answer guest
+         * memory. */
+        if ((uint64_t)a->offset + first + len > 0xFFFFFFFFull)
+            r = nv2a_pb_pipe_read_base(a->offset, 0xFFFFFFFFu);
+        else
+            r = nv2a_pb_pipe_read_base((uint32_t)(a->offset + first), (uint32_t)len);
+        if (r == live || (b && r != b))
+            return live;
+        b = r;
+    }
+    return b ? b : live;
+}
+
 static void draw_primitive(void)
 {
     float v[4];
@@ -6894,6 +7026,7 @@ static void draw_primitive(void)
         int timed = perf_draw_on();
         uint64_t t0 = timed ? rt_now() : 0;
         struct nv2a_pb_draw d;
+        d.vtx_mem      = draw_vtx_mem();
         d.prim         = s_gpu.prim;
         d.attr         = s_gpu.attr;
         d.idx          = s_gpu.idx;
@@ -7623,6 +7756,8 @@ void nv2a_pb_blit_guest(const struct nv2a_pb_blit *b)
     uint64_t dx = nv2a_2d_extent(b->out_x, b->out_y, b->w, b->h, b->dst_pitch, b->bpp);
     uint32_t lo = b->dst + b->out_y * b->dst_pitch;
 
+    /* det_pipe: the guest bytes change only with every guest thread parked. */
+    nv2a_pb_pipe_guest_write();
     nv2a_2d_copy((uint8_t *)xbox_GetMemoryOffset(), b, s_2d.beta);
     /* The CPU texture cache rechecks a texture over these bytes at its
      * next bind, as after a draw into them. */
@@ -7779,6 +7914,109 @@ static void exec_diag_prologue(uint32_t subch, uint32_t method, uint32_t param)
     }
 }
 
+/* det_pipe's visible half (PIPE_LIGHT): what a stock walk of the method
+ * does that the title can see, in the same order and with the same state,
+ * and nothing else. The fence pairing ends at every method, as the stock
+ * prologue's does. */
+static void pipe_light_method(uint32_t subch, uint32_t method, uint32_t param)
+{
+    int fence_paired = s_fence_ref_next;
+
+    s_fence_ref_next = 0;
+    if (subch != 0) {
+        if (method == NV_FENCE_REF_METHOD) {
+            s_fence_ref = param;
+            s_fence_ref_next = 1;
+        }
+        return;
+    }
+    switch (method) {
+    case NV097_SET_CONTEXT_DMA_REPORT:
+        ctxdma_bind(&s_report_bind, "report", param);
+        return;
+    case NV097_GET_REPORT:
+        get_report(param);
+        nv2a_pb_pipe_mark(NV2A_PIPE_MARK_REPORT);
+        return;
+    case NV097_SET_CONTEXT_DMA_SEMAPHORE:
+        s_gpu.sema_dma = param;
+        ctxdma_bind(&s_sema_bind, "semaphore", param);
+        return;
+    case NV097_SET_SEMAPHORE_OFFSET:
+        s_gpu.sema_offset = param;
+        s_gpu.sema_offset_set = 1;
+        return;
+    case NV097_BACK_END_WRITE_SEMAPHORE_RELEASE:
+        sema_release(method, param, fence_paired);
+        nv2a_pb_pipe_mark(NV2A_PIPE_MARK_FENCE);
+        return;
+    case NV097_NO_OPERATION:
+        if (param) {
+            extern int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param);
+            xbox_FlipHoldSwap(&s_flip_hold, param);
+            (void)xbox_Nv2aGrNotify(subch, param);
+            nv2a_pb_pipe_mark(NV2A_PIPE_MARK_NOTIFY);
+        }
+        return;
+    case NV097_FLIP_INCREMENT_WRITE:
+        usb_gamepad_flip(++s_lt_flips);
+        nv2a_pb_pipe_mark(NV2A_PIPE_MARK_FLIP);
+        return;
+    case NV097_FLIP_STALL: {
+        uint64_t stall_ns = flip_now_ns();
+        int clock_ok;
+        uint32_t stall_vbl = s_walk_vbl;
+        extern void nv2a_pb_pipe_note_flip(void);
+        (void)flip_clock(stall_ns, &clock_ok);
+        xbox_Nv2aFrameCounterFlip();
+        /* RECOMP_TRACE=pacing on the ack thread, the walker it describes
+         * (its flip report reads the hold, its kick report this thread's
+         * CPU time); the batches are the render half's, as far as it has
+         * drawn (the last segment's). */
+        xbox_PacingFlip(s_lt_flips,
+                        (uint32_t)__atomic_exchange_n(&s_pipe_pacing_batches, 0,
+                                                      __ATOMIC_RELAXED));
+        nv2a_pb_pipe_note_flip();
+        nv2a_pb_pipe_mark(NV2A_PIPE_MARK_FLIP);
+        if (nv2a_pb_exec_flip_pacing()) {
+            extern int nv2a_pb_scan_in_call(void);
+            xbox_FlipHoldStall(&s_flip_hold, stall_vbl, stall_ns,
+                               clock_ok && !nv2a_pb_scan_in_call());
+        }
+        return;
+    }
+    case NV097_SET_COLOR_CLEAR_VALUE:
+        xbox_Nv2aGrMirrorClear(0, param);
+        return;
+    case NV097_SET_ZSTENCIL_CLEAR_VALUE_M:
+        xbox_Nv2aGrMirrorClear(1, param);
+        return;
+    default:
+        return;
+    }
+}
+
+/* Whether det_pipe may split this segment: a GPU backend that draws into
+ * its own targets (Metal, D3D11; null draws nothing), no survey, and
+ * visibility results the GPU does not decide (zpass_fixed, or a forced
+ * result: occ_fixed=visible|hidden, a session's fixed rule). The CPU
+ * rasteriser writes guest memory at every draw and GLES keeps its context
+ * on the ack thread, so they stay stock. */
+int nv2a_pb_exec_pipe_ok(void)
+{
+    static int capable = -1;
+    uint32_t v;
+
+    if (!s_exec_inited)
+        return 0;                   /* the backend is chosen at the first method */
+    if (capable < 0)
+        capable = s_backend != &s_cpu_backend
+               && (pb_backend_is("metal") || pb_backend_is("d3d11") || pb_backend_is("null"));
+    if (!capable)
+        return 0;
+    return recomp_env(RENV_ZPASS_FIXED) != NULL || nv2a_report_forced(&v);
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     int fence_paired;
@@ -7899,6 +8137,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                        || recomp_env(RENV_PB_EXEC_VERBOSE) != NULL
                        || recomp_env(RENV_SURF_TRACE) != NULL;
     }
+    if (t_pipe_role == PIPE_LIGHT) {
+        pipe_light_method(subch, method, param);
+        return;
+    }
     if (s_mrg_replay)
         goto replayed;
     s_perf.methods++;
@@ -7921,7 +8163,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             merge_flush();
         } else if (!merge_continues(subch, method, param)) {
             if (merge_defer(subch, method, param)) {
-                s_fence_ref_next = 0;
+                if (t_pipe_role != PIPE_FULL)
+                    s_fence_ref_next = 0;
                 return;
             }
             merge_why_note(subch, s_mrg_defer_n ? s_mrg_defer[0].method : method);
@@ -7929,12 +8172,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         }
     }
 replayed:
-    fence_paired = s_fence_ref_next;
-    s_fence_ref_next = 0;
+    /* The render half never reads the pairing: the visible half owns it,
+     * and reading it here would race the ack thread's writes. */
+    if (t_pipe_role != PIPE_FULL) {
+        fence_paired = s_fence_ref_next;
+        s_fence_ref_next = 0;
+    } else
+        fence_paired = 0;
     if (s_diag_prologue && !s_mrg_replay)
         exec_diag_prologue(subch, method, param);
     if (subch != 0) {          /* Kelvin is on 0; the 2D objects elsewhere */
-        if (method == NV_FENCE_REF_METHOD) {
+        if (method == NV_FENCE_REF_METHOD && t_pipe_role != PIPE_FULL) {
             s_fence_ref = param;
             s_fence_ref_next = 1;
         }
@@ -7981,7 +8229,8 @@ replayed:
         /* Also PGRAPH's copy: D3D's InsertCallback carries the callback's
          * context in it, read back by the notify's handler. */
         s_gpu.clear_color = param;
-        xbox_Nv2aGrMirrorClear(0, param);
+        if (t_pipe_role != PIPE_FULL)
+            xbox_Nv2aGrMirrorClear(0, param);
         break;
     case NV097_SET_CLEAR_RECT_HORIZONTAL:
         s_gpu.clear_rect_h = param;
@@ -8137,7 +8386,8 @@ replayed:
         break;
 
     case NV097_SET_CONTEXT_DMA_REPORT:
-        ctxdma_bind(&s_report_bind, "report", param);
+        if (t_pipe_role != PIPE_FULL)
+            ctxdma_bind(&s_report_bind, "report", param);
         return;
     case NV097_CLEAR_REPORT_VALUE:
         s_zpass_count = 0;
@@ -8150,73 +8400,28 @@ replayed:
             s_backend->on_zpass(s_zpass_enable);
         return;
     case NV097_GET_REPORT:
-        get_report(param);
+        if (t_pipe_role != PIPE_FULL)
+            get_report(param);
         return;
 
     case NV097_SET_CONTEXT_DMA_SEMAPHORE:
+        if (t_pipe_role == PIPE_FULL)
+            return;
         s_gpu.sema_dma = param;
         ctxdma_bind(&s_sema_bind, "semaphore", param);
         return;
 
     case NV097_SET_SEMAPHORE_OFFSET:
+        if (t_pipe_role == PIPE_FULL)
+            return;
         s_gpu.sema_offset = param;
         s_gpu.sema_offset_set = 1;
         return;
 
-    case NV097_BACK_END_WRITE_SEMAPHORE_RELEASE: {
-        /* The semaphore offset is an offset inside the semaphore's context
-         * DMA object, whose base and limit were read from instance memory
-         * when it was bound (ctxdma_bind); base plus offset is then a
-         * physical address like every other one here and goes through the
-         * same resolution. The first release is logged. */
-        uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
-        uint32_t va, phys;
-        int queued;
-
-        if (!s_gpu.sema_offset_set) {
-            /* No offset yet: nowhere honest to write. */
-            note_unhandled(method, param);
-            return;
-        }
-        if (!ctxdma_place(&s_sema_bind, "semaphore", s_gpu.sema_offset, 4,
-                          &phys))
-            return;
-        va = dma_resolve(phys);
-        if (surface_hits_image(va, 4)) {
-            static int said;
-            if (!said++)
-                fprintf(stderr, "  [GPU] REFUSING semaphore release to 0x%08X"
-                        " (offset 0x%08X): inside the loaded image\n",
-                        va, s_gpu.sema_offset);
-            return;
-        }
-        /* The release orders after the reports: settled now, or queued
-         * behind the ones still on the GPU (occ_sema_defer). */
-        queued = sema_release_defers(va, param);
-        if (!queued) {
-            reports_settle();
-            *(volatile uint32_t *)(mem + va) = param;
-            s_sema_written_value = param;
-        }
-        s_sema_last_va = va;
-        s_sema_last_value = param;
-        fence_shift_learn(fence_paired, param);
-        if (!queued) {
-            uint64_t t = nv2a_pb_cost_start();
-            xbox_SpinWake();   /* a fence wait may be sleeping on this word */
-            nv2a_pb_cost_add(t, NV2A_COST_D_WAKE);
-        }
-        if (s_sema_releases++ == 0 || recomp_env(RENV_PB_SEMA_TRACE)) {
-            static unsigned shown;
-            if (shown++ < 16) {
-                fprintf(stderr, "  [GPU] semaphore release 0x%08X -> 0x%08X"
-                        " (dma 0x%08X offset 0x%08X)\n", param, va,
-                        s_gpu.sema_dma, s_gpu.sema_offset);
-                fflush(stderr);
-            }
-        }
+    case NV097_BACK_END_WRITE_SEMAPHORE_RELEASE:
+        if (t_pipe_role != PIPE_FULL)
+            sema_release(method, param, fence_paired);
         return;
-    }
 
     case NV097_NO_OPERATION:
         /* Non-zero, it is one of D3D's software methods, which the GPU traps
@@ -8224,7 +8429,7 @@ replayed:
          * the flip hold's (nv2a_flip_hold.h); BlockOnTime's event and
          * InsertCallback's callbacks are raised as the PGRAPH notify
          * (nv2a_gr_notify.h); the rest stays a no-op. */
-        if (param) {
+        if (param && t_pipe_role != PIPE_FULL) {
             extern int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param);
             xbox_FlipHoldSwap(&s_flip_hold, param);
             /* The walk stalls in it, as PFIFO does on the console, until
@@ -8250,7 +8455,10 @@ replayed:
                          ? (s_gpu.flip_write + 1) % s_gpu.flip_modulo
                          : s_gpu.flip_write + 1;
         s_gpu.flips++;
-        usb_gamepad_flip(s_gpu.flips);
+        if (t_pipe_role != PIPE_FULL) {
+            s_lt_flips = s_gpu.flips;
+            usb_gamepad_flip(s_gpu.flips);
+        }
         vsh_const_dump_flip();
         return;
 
@@ -8259,26 +8467,38 @@ replayed:
          * walk's start, s_walk_vbl); the hold's clock starts here, before
          * the backend's present: a vsynced present can hold this thread for
          * a host frame, and that time counts against the hold. */
-        uint64_t stall_ns = flip_now_ns();
+        uint64_t stall_ns = 0;
         uint64_t cost_t = nv2a_pb_cost_start();
-        int clock_ok;
-        uint32_t stall_vbl;
-        (void)flip_clock(stall_ns, &clock_ok);
-        stall_vbl = s_walk_vbl;
+        int clock_ok = 0, full = t_pipe_role == PIPE_FULL;
+        uint32_t stall_vbl = 0;
+        /* det_pipe's render half: the hold, its clock and the frame
+         * counters were the visible half's (pipe_flip_stall). */
+        if (!full) {
+            stall_ns = flip_now_ns();
+            (void)flip_clock(stall_ns, &clock_ok);
+            stall_vbl = s_walk_vbl;
+        }
         /* The stall ends when the buffer being read is the one just finished.
          * There is no scanout here to wait for, so that is now; when the
          * title may go on is the flip hold's (below). */
         s_gpu.flip_read = s_gpu.flip_write;
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
-        xbox_Nv2aFrameCounterFlip();
+        if (!full)
+            xbox_Nv2aFrameCounterFlip();
         /* RECOMP_TRACE=pacing: the flip's time, here where every backend
          * passes, with the draws since the last (CPU and GPU paths). */
         {
             static uint32_t prev;
             uint32_t b = s_gpu.batches_textured + s_gpu.batches_no_uv
                        + s_gpu.batches_no_tex + s_pacing_backend_batches;
-            xbox_PacingFlip(s_gpu.flips, b - prev);
+            /* det.pipe's render half: the visible half's flip reports
+             * (pipe_light_method), so the trace's statics and the flip
+             * hold it reads stay on one thread. */
+            if (full)
+                __atomic_fetch_add(&s_pipe_pacing_batches, b - prev, __ATOMIC_RELAXED);
+            else
+                xbox_PacingFlip(s_gpu.flips, b - prev);
             prev = b;
         }
         /* Present the frame just finished: present_pick says which surface
@@ -8477,7 +8697,7 @@ replayed:
          * address is not kept across walks, so it could not resume there;
          * that flip completes at once and still sets the count the next one
          * is measured from. */
-        if (nv2a_pb_exec_flip_pacing()) {
+        if (!full && nv2a_pb_exec_flip_pacing()) {
             extern int nv2a_pb_scan_in_call(void);
             xbox_FlipHoldStall(&s_flip_hold, stall_vbl, stall_ns,
                                clock_ok && !nv2a_pb_scan_in_call());
@@ -8571,7 +8791,8 @@ static uint32_t exec_run_idx16(const uint32_t *p, uint32_t n)
             n = (NV2A_MERGE_BATCH_MAX - s_gpu.idx_count) / 2u;
     }
     s_perf.methods += n;
-    s_fence_ref_next = 0;
+    if (t_pipe_role != PIPE_FULL)
+        s_fence_ref_next = 0;
     if (!s_vsh.ff_ready) {
         nv2a_ff_init(&s_vsh.ff);
         s_vsh.ff_ready = 1;
@@ -8645,7 +8866,8 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
         merge_why_note(subch, method);
         merge_flush();
     }
-    s_fence_ref_next = 0;
+    if (t_pipe_role != PIPE_FULL)
+        s_fence_ref_next = 0;
     if (!s_vsh.ff_ready) {
         nv2a_ff_init(&s_vsh.ff);
         s_vsh.ff_ready = 1;

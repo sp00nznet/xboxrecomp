@@ -496,6 +496,13 @@ int enhance_net_info(char *out, size_t n)
          * when the backend's grid shader did not build (counted whole). */
         appendf(out, n, &at, "~det.occ_grid=%d\n",
                 nv2a_occ_grid_advertise(recomp_env(RENV_OCC_GRID), pb_backend_is("gles")));
+        /* The pipelined walk as it will run (Metal and D3D11 only): guest
+         * state matches the stock walk's except where a backend writes
+         * guest memory back, which then lands a grant later, so both
+         * players run it or neither (openspec det-pipe D4). */
+        appendf(out, n, &at, "det.pipe=%d\n",
+                enhance_cfg_bool("det.pipe", 0)
+                    && (pb_backend_is("metal") || pb_backend_is("d3d11")));
     }
     for (int i = 0; k_sim_keys[i]; i++)
         appendf(out, n, &at, "sim.%s=%s\n", k_sim_keys[i], enhance_cfg_string(k_sim_keys[i], ""));

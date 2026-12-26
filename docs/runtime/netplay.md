@@ -103,7 +103,7 @@ session ends; set the config key to keep it. A session started with `RECOMP_NET`
   setup. Both sides compare these things:
   - the toolkit commit and the game commit the exe was built from;
   - the XBE's hash, the title id and the RAM size;
-  - the det keys (`det.occ_fixed` included);
+  - the det keys (`det.occ_fixed` included, and `det.pipe`: whether the pipelined walk runs, on Metal or D3D11 only, since a backend write-back lands a grant later under it);
   - the settings that reach game state: `sim.*` keys, which always must
     match (`input.pad_square_left`, `fps.mode`, `system.language`), and
     `render.*` keys, which must match because they may reach game state

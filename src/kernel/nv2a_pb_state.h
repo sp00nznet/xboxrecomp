@@ -342,6 +342,9 @@ struct nv2a_pb_draw {
                                       * chain's length (nv2a_merge); the flip
                                       * log's "batches" adds these, as golden
                                       * anchors count guest batches */
+    /* The base the vertex arrays' addresses add to: guest memory, or
+     * det.pipe's copy of the draw's bytes (nv2a_pb_pipe_read_base). */
+    const uint8_t    *vtx_mem;
 };
 
 /* One 2D-engine blit (NV09F IMAGE_BLIT through NV062 CONTEXT_SURFACES_2D,
@@ -461,6 +464,38 @@ struct nv2a_pb_backend {
 /* Route the executor's events to `backend`. NULL restores the CPU rasteriser.
  * Call before the executor starts, or from the ack thread. */
 void nv2a_pb_set_backend(const struct nv2a_pb_backend *backend);
+/* det.pipe (nv2a_pb_scan.c, openspec det-pipe): a backend about to write
+ * guest memory (a render-target write-back, a blit into guest memory) calls
+ * this first. On the pipe thread it waits until every guest thread is parked
+ * at the point the stream fixes (nv2a_pipe_sync.h); on any other thread it
+ * returns at once. */
+void nv2a_pb_pipe_guest_write(void);
+/* det.pipe's guard: the visible half marks each method a title can take as
+ * "the GPU got here" (det_pipe_guard picks which ones hold the grant). */
+enum { NV2A_PIPE_MARK_FENCE, NV2A_PIPE_MARK_FLIP, NV2A_PIPE_MARK_NOTIFY,
+       NV2A_PIPE_MARK_REPORT, NV2A_PIPE_MARK_KINDS };
+void nv2a_pb_pipe_mark(int kind);
+/* det.pipe on (1) or off (0), from the config layer before the first walk;
+ * unset, RECOMP_DET_PIPE alone decides. */
+void nv2a_pb_det_pipe_set(int on);
+int nv2a_pb_det_pipe_cfg(void);   /* -1 never set (nv2a_backend_common.c) */
+/* det.pipe's copy guard: the base a backend adds a guest address to for
+ * reading [lo, lo + len) on behalf of a draw -- the copy taken at the
+ * hand-off when it holds all of those bytes and this is the pipe thread,
+ * else guest memory (xbox_GetMemoryOffset), and then only once every guest
+ * thread is parked at the next grant. read_base2: two ranges (a texture and
+ * its palette, len2 0 for none) from one base. */
+const uint8_t *nv2a_pb_pipe_read_base(uint32_t lo, uint32_t len);
+const uint8_t *nv2a_pb_pipe_read_base2(uint32_t lo, uint32_t len, uint32_t lo2,
+                                       uint32_t len2);
+/* det.pipe: read_base without the wait, NULL when the render half's copy
+ * lacks the bytes (the render-target alias check skips then). */
+const uint8_t *nv2a_pb_pipe_held_base(uint32_t lo, uint32_t len);
+/* det.pipe: the contiguous arena's high-water mark at the render half's
+ * hand-off (dma_resolve on the pipe thread); shutdown of the pipe thread,
+ * 0 when it did not end (guest memory must then stay mapped). */
+uint32_t nv2a_pb_pipe_contig(void);
+int nv2a_pb_pipe_shutdown(void);
 const struct nv2a_pb_backend *nv2a_pb_get_backend(void);
 /* The CPU rasteriser, so another backend can fall back to it or A/B against it. */
 const struct nv2a_pb_backend *nv2a_pb_cpu_backend(void);

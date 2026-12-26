@@ -30,6 +30,7 @@ static uint64_t *s_page_hash;
 static uint8_t *s_record;        /* one .pages record, at most every page */
 static size_t s_npages;
 static int s_first = 1;
+static uint32_t s_every = 1;
 
 /* Four independent multiply-xor lanes over 64-bit words: fast enough for
  * 64 MB a frame, and any changed word changes the result. Not a
@@ -211,7 +212,14 @@ static void on_poll_hash(uint32_t poll);
 /* det_profile counts the hash's wall time apart from the guest's. */
 static void on_poll(uint32_t poll)
 {
-    uint64_t t0 = xbox_GuestDetProfileOn() ? xbox_HostNowNs() : 0;
+    uint64_t t0;
+
+    /* state_hash_every: whole polls are left out, never pages, so each
+     * line kept is the one a full run writes and the two logs still
+     * compare line for line (the .pages delta then spans n polls). */
+    if (poll % s_every)
+        return;
+    t0 = xbox_GuestDetProfileOn() ? xbox_HostNowNs() : 0;
 
     on_poll_hash(poll);
     if (t0)
@@ -289,11 +297,16 @@ void xbox_GuestStateHashInit(void)
 
     xbox_GuestStateHashSetSkips(recomp_env(RENV_STATE_HASH_SKIP));
     xbox_GuestStateHashSetDumps(recomp_env(RENV_STATE_DUMP));
+    {
+        long n = recomp_env_int(RENV_STATE_HASH_EVERY, 1);
+        s_every = n > 1 ? (uint32_t)n : 1;
+    }
 
     fprintf(s_log, "# poll vblank vtime_100ns hash pages_changed;"
             " ram %zu MB, %d skips\n", s_npages >> 4, s_nskips);
     fprintf(stderr, "  [HASH] guest RAM hash per pad poll -> %s (%zu pages,"
-            " %d skips, %d dumps)\n", path, s_npages, s_nskips, s_ndumps);
+            " %d skips, %d dumps, every %u polls)\n", path, s_npages, s_nskips,
+            s_ndumps, (unsigned)s_every);
     fflush(stderr);
     usb_gamepad_set_poll_hook(on_poll);
 }

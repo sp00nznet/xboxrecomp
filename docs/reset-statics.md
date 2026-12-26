@@ -133,6 +133,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/guest_state_hash.c | - | s_record | file_static | keep | - | debug state-hash tool config and log; continues across reset |
 | src/kernel/guest_state_hash.c | - | s_npages | file_static | keep | - | debug state-hash tool config and log; continues across reset |
 | src/kernel/guest_state_hash.c | - | s_first | file_static | keep | - | debug state-hash tool config and log; continues across reset |
+| src/kernel/guest_state_hash.c | - | s_every | file_static | keep | - | debug state-hash tool config and log; continues across reset |
 | src/kernel/guest_state_hash.c | page_hash_at | buf | local_static | keep | - | scratch buffer for page hashing |
 
 ### src/kernel/guest_time.c
@@ -1336,6 +1337,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
+| src/kernel/nv2a_pb_exec.c | - | t_pipe_role | tls | keep | - | det_pipe: which half a thread walks (the pipe thread's for good; the ack thread's only inside a light walk) |
+| src/kernel/nv2a_pb_exec.c | - | s_pipe_pacing_batches | file_static | keep | - | det.pipe: RECOMP_TRACE=pacing batch count carried from the render half to the visible half's flip |
+| src/kernel/nv2a_pb_exec.c | - | s_lt_flips | file_static | reset | pgraph | det_pipe: flips counted by the visible half (the pad's flip clock), from the guest stream |
+| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_pipe_ok | capable | local_static | keep | - | det_pipe: whether the backend draws into its own targets, fixed for the run |
 | src/kernel/nv2a_pb_exec.c | - | s_sema_bind | file_static | reset | pgraph | ctxdma bindings read from guest instance memory |
 | src/kernel/nv2a_pb_exec.c | - | s_report_bind | file_static | reset | pgraph | ctxdma bindings read from guest instance memory |
 | src/kernel/nv2a_pb_exec.c | - | s_2d | file_static | reset | pgraph | 2D engine object binds and NV062/NV09F state set by the guest stream |
@@ -1582,8 +1587,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | exec_diag_prologue | shown | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | exec_diag_prologue | from | local_static | keep | - | cached env read |
 | src/kernel/nv2a_pb_exec.c | exec_diag_prologue | lines | local_static | keep | - | log line counter |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | shown | local_static | keep | - | log-once guard |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | said | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_pb_exec.c | sema_release | shown | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_pb_exec.c | sema_release | said | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | prev | local_static | reset | pgraph | delta bases of s_gpu counters; wrap if s_gpu zeroed |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | last_draws | local_static | reset | pgraph | delta bases of s_gpu counters; wrap if s_gpu zeroed |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | every | local_static | keep | - | cached env read |
@@ -1604,6 +1609,59 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
+| src/kernel/nv2a_pb_scan.c | - | t_on_pipe | tls | keep | - | det_pipe: marks the pipe thread, host side |
+| src/kernel/nv2a_pb_scan.c | - | s_light | file_static | keep | - | det_pipe: set only inside a light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_buf | file_static | keep | - | det_pipe: host copy buffer, refilled at every light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_n | file_static | keep | - | det_pipe: host copy buffer, refilled at every light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_cap | file_static | keep | - | det_pipe: host copy buffer, refilled at every light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_mode | file_static | keep | - | det.pipe switch, read once (the config layer's value or RECOMP_DET_PIPE) |
+| src/kernel/nv2a_pb_scan.c | pipe_mode | said | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_pb_scan.c | nv2a_pb_pipe_read_base | said | local_static | keep | - | log-a-few guard |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_guard | file_static | keep | - | det_pipe_guard switch, read once |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_verify | file_static | keep | - | det_pipe_guard=verify switch, read once |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_copy | file_static | keep | - | det_pipe_guard=copy switch, read once |
+| src/kernel/nv2a_pb_scan.c | - | s_track | file_static | reset | pgraph | det.pipe copy guard: vertex array and texture registers mirrored from the guest stream |
+| src/kernel/nv2a_pb_scan.c | - | s_ranges | file_static | keep | - | det.pipe copy guard: ranges listed by the light walk, refilled at every hand-off |
+| src/kernel/nv2a_pb_scan.c | - | s_tex_seg | file_static | keep | - | det.pipe copy guard: cleared at each light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_tex_flip | file_static | reset | pgraph | det.pipe copy guard: textures already in the shadow this flip; a stale entry skips a copy and the render half reads old bytes |
+| src/kernel/nv2a_pb_scan.c | - | s_tex_pre | file_static | keep | - | det.pipe copy guard: cleared at each light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_contig | file_static | keep | - | det.pipe: set at each hand-off |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_thread_h | file_static | keep | - | det.pipe thread handle, process lifetime |
+| src/kernel/nv2a_pb_scan.c | - | s_read_gates | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_alias_skips | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_shadow | file_static | keep | - | det.pipe copy guard: host reservation for the shadow, refilled at every hand-off |
+| src/kernel/nv2a_pb_scan.c | - | s_shadow_committed | file_static | keep | - | det.pipe copy guard: committed chunks of the host reservation |
+| src/kernel/nv2a_pb_scan.c | - | s_shadow_failed | file_static | keep | - | det.pipe copy guard: the reservation failed, host side |
+| src/kernel/nv2a_pb_scan.c | - | s_shadow_off | file_static | keep | - | det.pipe copy guard: set inside one copy, cleared at the next |
+| src/kernel/nv2a_pb_scan.c | - | s_copy_bytes | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_copy_ns | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_merge_ns | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_copy_listed | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_copy_ranges | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_copy_hits | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_copy_misses | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_verify_ranges | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_verify_segs | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_verify_said | file_static | keep | - | log line counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe | file_static | keep | - | det.pipe: hand-off lock, condition and flags (nv2a_pipe_sync.h); drained at every ack loop head |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_pos | file_static | keep | - | det.pipe: the pipe thread's word in the copy, set at every word it runs |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_barrier | file_static | keep | - | det.pipe: the guard's barrier, set at every light walk |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_barrier_ns | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_words | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_barrier_words | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_barrier_segs | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_marks | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_started | once | keep | - | det_pipe: the pipe thread, host side |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_left | file_static | reset | pgraph | det_pipe: method header carried into the render half's copy |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_subch | file_static | reset | pgraph | det_pipe: method header carried into the render half's copy |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_method | file_static | reset | pgraph | det_pipe: method header carried into the render half's copy |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_noninc | file_static | reset | pgraph | det_pipe: method header carried into the render half's copy |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_light_ns | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_drain_ns | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_segs | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_stock_segs | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_flips | file_static | keep | - | stats counter |
+| src/kernel/nv2a_pb_scan.c | nv2a_pb_pipe_note_flip | on | local_static | keep | - | trace switch, read once |
 | src/kernel/nv2a_pb_scan.c | - | s_seen | file_static | keep | - | method survey inventory, debug report |
 | src/kernel/nv2a_pb_scan.c | - | s_seen_count | file_static | keep | - | method survey inventory, debug report |
 | src/kernel/nv2a_pb_scan.c | - | s_tot_words | file_static | keep | - | walker stats totals |
@@ -1861,6 +1919,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_census_key | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
 | src/d3d/nv2a_pb_metal.m | - | s_census_rc | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
 | src/kernel/nv2a_backend_common.c | - | nv2a_occ_census | global | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_backend_common.c | - | s_det_pipe_cfg | file_static | keep | - | det.pipe from the config layer, set once at init (enhance.c) |
 | src/kernel/nv2a_census.c | - | nv2a_census_on | global | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
 | src/kernel/nv2a_census.c | - | s_every_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
 | src/kernel/nv2a_census.c | - | s_keys | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
@@ -4911,7 +4970,7 @@ change.
 
 - src/kernel/nv2a_backend_common.c: nv2a_cap_reset() NULLs s_cap_k, which is set once at init (xbox_memory_layout.c); the reset must keep it. The batch_filter_ask memo is keyed by (prog_dwords, start), not content, and is a local static: expose a clear.
 - src/kernel/nv2a_dbg_draw.c: the flip thread reads the lists; hide them (nv2a_dbg_hide), never reset the triple-buffer indices.
-- src/kernel/nv2a_pb_scan.c: only the walker carry-over (s_left, s_subch, s_method, s_noninc, s_in_call) resets; survey and stats stay.
+- src/kernel/nv2a_pb_scan.c: the walker carry-over (s_left, s_subch, s_method, s_noninc, s_in_call), det.pipe's copy carry-over (s_pipe_left, s_pipe_subch, s_pipe_method, s_pipe_noninc) and its tracker (s_track) reset; survey and stats stay. A reset band runs with the ack thread stopped, and the pipe thread must have been drained first (nv2a_pb_pipe_drain).
 - src/kernel/nv2a_pb_exec.c: the `s_exec_inited` one-shot mixes guest defaults (s_gpu min/max, s_vsh.inl w=1) with backend registration; split it and rerun only the defaults. s_flip_hold reset must keep `.edge`, because the cached `mode` never re-arms it.
 - src/kernel/nv2a_pb_exec.c: s_gpu mixes registers with counters (flips, draws); zeroing them wraps the delta locals (pacing prev, last_draws, FLIP_LOG prevs). Bump s_tex_gen, s_vsh_cgen and s_scanout_gen, never zero them; s_ff_serial must not reset. s_tc and s_surf_wr_seq reset together.
 - src/nv2a/*: nv2a_hook_init is called only from the README, so this library looks unused by our games; classes given for completeness.

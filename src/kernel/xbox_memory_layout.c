@@ -2496,9 +2496,14 @@ static void xbox_Nv2aKickStart(void *regs)
 
 /* The ring granted no pass for a while: the backend may show the overlay
  * (a netplay "waiting for your partner" note) over the last frame. */
+int nv2a_pb_pipe_busy(void);
+
 static void nv2a_ack_idle(void)
 {
     const struct nv2a_pb_backend *b = nv2a_pb_get_backend();
+    /* det_pipe: the backend is the pipe thread's until the next drain. */
+    if (nv2a_pb_pipe_busy())
+        return;
     if (b && b->on_idle)
         b->on_idle();
 }
@@ -2526,8 +2531,14 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             continue;
         }
         det = xbox_GuestDetOn();        /* decided now: final for the run */
-        if (det)
+        if (det) {
+            extern void nv2a_pb_pipe_drain(void);
             xbox_GuestDetDeviceWaitIdle(XBOX_DET_DEV_NV2A, nv2a_ack_idle);
+            /* det_pipe: the last segment's render half done (its
+             * write-backs land now, every guest thread parked) before
+             * anything here reads the executor or calls the backend. */
+            nv2a_pb_pipe_drain();
+        }
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing and acknowledges no KickOff, which is how the title feels
          * the console's FLIP_STALL. Nothing is held while it waits; the
@@ -2675,9 +2686,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                      * never leaves there; whether it happened went with
                      * timing. */
                     if (g_scanned_put && put != g_scanned_put) {
+                        extern void nv2a_pb_scan_det(uint32_t, uint32_t);
                         g_walk_acks = 0;
-                        nv2a_pb_scan(XBOX_CONTIG_BASE | (g_scanned_put & 0x0FFFFFFFu),
-                                     XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
+                        (det ? nv2a_pb_scan_det : nv2a_pb_scan)(
+                            XBOX_CONTIG_BASE | (g_scanned_put & 0x0FFFFFFFu),
+                            XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
                         if (put < g_scanned_put && recomp_env(RENV_PB_WRAP_TRACE)) {
                             static unsigned wraps;
                             if (wraps++ < 8)
@@ -2701,7 +2714,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     /* The [GPU]/[PB] text is a bring-up report, so it waits
                      * for a key that asks for it; RECOMP_FB_DUMP on its own
                      * still gets its picture every interval. */
-                    if (now_ms - last_report > (uint64_t)report_ms) {
+                    /* Not while det_pipe's render half has the backend. */
+                    if (now_ms - last_report > (uint64_t)report_ms
+                            && !nv2a_pb_pipe_busy()) {
                         last_report = now_ms;
                         if (s_pb_report)
                             nv2a_pb_scan_report();
@@ -5314,6 +5329,14 @@ void xbox_MemoryLayoutShutdown(void)
     if (g_nv2a_ack_thread) {
         InterlockedExchange(&g_nv2a_ack_stop, 1);
         WaitForSingleObject(g_nv2a_ack_thread, 1000);
+        {
+            /* det.pipe's render half may still be drawing from guest memory
+             * (nv2a_pb_scan.c): end it before the memory goes, and leave the
+             * memory mapped (a leak at exit) when it did not end. */
+            extern int nv2a_pb_pipe_shutdown(void);
+            if (!nv2a_pb_pipe_shutdown())
+                return;
+        }
         if (g_nv2a_kick_thread) {
             WaitForSingleObject(g_nv2a_kick_thread, 1000);
             CloseHandle(g_nv2a_kick_thread);

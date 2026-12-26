@@ -640,15 +640,41 @@ static int alias_check_on(void)
     return on;
 }
 
+/* The base for hashing a surface's guest bytes (the alias check) or
+ * seeding a target from them. On det.pipe's render half the guest runs
+ * meanwhile, and whether a target is dropped or written back must not
+ * depend on when this thread gets here: nv2a_pb_pipe_read_base answers the
+ * hand-off's copy, or guest memory at the next grant. Elsewhere guest
+ * memory. */
+static const uint8_t *rt_guest_bytes(uint32_t addr, uint32_t pitch, uint32_t h)
+{
+    uint64_t len = (uint64_t)pitch * h;
+    return nv2a_pb_pipe_read_base(addr, len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)len);
+}
+
+/* The alias check's bytes: on det.pipe's render half only what the
+ * hand-off's copy holds (NULL otherwise, and the check is skipped: the
+ * target counts as not rewritten). Waiting for the next grant instead would
+ * stall the pipe at every flip on the frame buffers. Either way the answer
+ * is fixed by the stream, not by when this thread gets here. */
+static const uint8_t *rt_check_bytes(uint32_t addr, uint32_t pitch, uint32_t h)
+{
+    uint64_t len = (uint64_t)pitch * h;
+    return nv2a_pb_pipe_held_base(addr, len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)len);
+}
+
 static void rt_own_reset(RenderTarget *rt)
 {
+    const uint8_t *mem;
     uint64_t t;
     if (!alias_check_on() || !rt->pitch)
         return;
+    mem = rt_check_bytes(rt->addr, rt->pitch, rt->h);
+    if (!mem)
+        return;
     guard_open();   /* our own read, not a title read */
     t = prof_t();
-    nv2a_rt_own_reset(&rt->own, (const uint8_t *)xbox_GetMemoryOffset(), rt->addr,
-                      rt->pitch, rt->h, (uint32_t)s_presents);
+    nv2a_rt_own_reset(&rt->own, mem, rt->addr, rt->pitch, rt->h, (uint32_t)s_presents);
     prof_add(&s_pa.hash, t);
 }
 
@@ -657,15 +683,18 @@ static void rt_own_reset(RenderTarget *rt)
 static int rt_drop_if_stale(RenderTarget *rt, const char *why)
 {
     static int said;
+    const uint8_t *mem;
     uint64_t t;
     int stale;
 
     if (!alias_check_on() || !rt->tex || !rt->pitch)
         return 0;
+    mem = rt_check_bytes(rt->addr, rt->pitch, rt->h);
+    if (!mem)
+        return 0;
     guard_open();
     t = prof_t();
-    stale = nv2a_rt_own_stale(&rt->own, (const uint8_t *)xbox_GetMemoryOffset(), rt->addr,
-                              rt->pitch, rt->h, (uint32_t)s_presents);
+    stale = nv2a_rt_own_stale(&rt->own, mem, rt->addr, rt->pitch, rt->h, (uint32_t)s_presents);
     prof_add(&s_pa.hash, t);
     if (!stale)
         return 0;
@@ -858,10 +887,11 @@ static id<MTLTexture> rt_texture_new(uint32_t hw, uint32_t hh, uint32_t band)
 static int rt_seed(id<MTLTexture> tex, uint32_t addr, uint32_t pitch, uint32_t w,
                     uint32_t h, uint32_t pad, uint32_t hw, uint32_t hh)
 {
-    const uint8_t *src = (const uint8_t *)xbox_GetMemoryOffset() + addr;
+    const uint8_t *src;
 
     if (pitch < w * 4u)
         return 0;
+    src = rt_guest_bytes(addr, pitch, h) + addr;
     guard_open();   /* our own read of the seed is not a title read */
     if (hw == w) {
         [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
@@ -1323,7 +1353,7 @@ static int fetch(const struct nv2a_pb_draw *d, const VertexAttr *a,
     } else {
         if (!a->offset)
             return 0;
-        p = (const uint8_t *)xbox_GetMemoryOffset() + a->offset
+        p = (d->vtx_mem ? d->vtx_mem : (const uint8_t *)xbox_GetMemoryOffset()) + a->offset
           + (size_t)index * a->stride;
     }
     return nv2a_vtx_decode(a->type, a->size, p, out);
@@ -1744,12 +1774,23 @@ static id<MTLTexture> tex_upload(const Stage *t, uint64_t hash, int cube)
     return tex;
 }
 
+/* The base t's guest bytes and palette are read from: guest memory, or on
+ * det.pipe's render half the copy taken at the hand-off when it holds them
+ * (nv2a_pb_pipe_read_base2). Resolved after any write-back over them. */
+static const uint8_t *tex_read_mem(const Stage *t, int cube)
+{
+    uint32_t bytes = cube ? nv2a_stage_cube_extent(t)
+                          : nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels);
+    return nv2a_pb_pipe_read_base2(t->offset, bytes, t->palette,
+                                   t->color == NV2A_TEX_P8 ? t->pal_len * 4u : 0);
+}
+
 /* The guest texels of t into s_texels, or 0 when it cannot grow: `faces`
  * of them (6 for a cube map), each nv2a_stage_face_stride on from the
  * last, packed one after another. */
 static int tex_decode_guest(const Stage *t, uint32_t faces)
 {
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint8_t *mem = tex_read_mem(t, faces > 1);
     size_t n = nv2a_tex_texels(t->width, t->height, t->levels);
     const uint32_t *pal = NULL;
     uint32_t f, stride = faces > 1 ? nv2a_stage_face_stride(t) : 0;
@@ -1778,7 +1819,7 @@ static int tex_decode_guest(const Stage *t, uint32_t faces)
 static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
 {
     id<MTLTexture> tex = nil;
-    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint8_t *mem = tex_read_mem(t, cube);
 
     s_up_scale = 1;
     s_up_levels = t->levels;
@@ -2052,6 +2093,8 @@ static id<MTLTexture> tex_bind_body(const Stage *t, int cube)
             }
         }
     }
+    if (bytes)
+        mem = tex_read_mem(t, cube);
     if (!bytes) {
         static uint8_t said[256];
         if ((uint64_t)t->width * t->height > TEX_MAX_TEXELS)
@@ -4782,6 +4825,9 @@ static void write_back(RenderTarget *rt, uint32_t addr, uint32_t pitch)
     uint8_t *dst = (uint8_t *)xbox_GetMemoryOffset() + addr;
     uint32_t bpp = pitch / rt->w, w = rt->w, y;
 
+    /* det_pipe: the guest bytes change only with every guest thread parked. */
+    nv2a_pb_pipe_guest_write();
+
     if (bpp >= 4) {
         [rt->tex getBytes:dst bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, w, rt->h)
               mipmapLevel:0];
@@ -4849,6 +4895,9 @@ static void write_back_scaled(RenderTarget *rt, const uint8_t *px, uint32_t addr
     uint32_t bpp = pitch / rt->w, w = rt->w, n = rt->n, y;
     uint32_t aw = rt->hw - rt->pad * n;   /* host columns from the guest's first */
     float sh = nv2a_occ_grid_read_shift(occ_grid_on(), rt->w, rt->h, rt->pad, rt->hw, rt->hh);
+
+    /* det_pipe: the guest bytes change only with every guest thread parked. */
+    nv2a_pb_pipe_guest_write();
 
     px += (size_t)rt->pad * n * 4u;   /* hor+: the guest columns, centred */
     if (bpp >= 4) {

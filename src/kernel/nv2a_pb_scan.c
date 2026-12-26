@@ -39,8 +39,12 @@
 #include <string.h>
 
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
+#include "xbox_memory_layout.h"   /* g_xbox_total_ram */
 #include "nv2a_pb_state.h"
 #include "nv2a_pb_cost.h"
+#include "nv2a_pipe_sync.h"
+#include "nv2a_pipe_track.h"
+#include "platform/host_time.h"   /* xbox_HostNowNs: det_pipe's trace */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -316,6 +320,37 @@ uint32_t nv2a_pb_scan_top_va(void) { return s_top_va; }
 static void (*s_checkpoint)(uint32_t va);
 void nv2a_pb_scan_set_checkpoint(void (*fn)(uint32_t va)) { s_checkpoint = fn; }
 
+/* det.pipe (openspec det-pipe; nv2a_pb_scan_det below): while set, the walk is the
+ * visible half. The executor runs only what the title can see (PIPE_LIGHT)
+ * and every header and parameter word goes into s_pipe_buf, jumps, calls
+ * and returns left out, for the render half to run in order. */
+static int s_light;
+static uint32_t *s_pipe_buf;
+static uint32_t s_pipe_n, s_pipe_cap;
+static void pipe_push(uint32_t w);
+/* det_pipe_guard=copy (the default) or verify: the visible half lists the
+ * bytes the segment's draws read (nv2a_pipe_track.h) and the hand-off
+ * copies them into s_shadow. */
+static int s_pipe_copy, s_pipe_verify;
+static Nv2aPipeTrack s_track;
+/* The segment's vertex-array ranges, copied at every hand-off. */
+static Nv2aPipeRanges s_ranges;
+/* Texture and palette ranges: the segment's (s_tex_seg), and those already
+ * in the shadow since the walk's last flip (s_tex_flip). A backend reads a
+ * texture's bytes at its first bind in a flip and serves the rest of the
+ * flip from its cache, so one copy a flip is what it reads; a later read in
+ * the flip still gets bytes the guest held at a hand-off. */
+static Nv2aPipeRanges s_tex_seg, s_tex_flip;
+/* The segment's texture ranges listed before its flip: copied, but not
+ * kept for the new flip, whose first binds read their own hand-off's
+ * bytes as a stock walk's would. */
+static Nv2aPipeRanges s_tex_pre;
+/* The contiguous arena's high-water mark at the hand-off: the render half
+ * resolves offsets (dma_resolve) with it, as a stock walk would in the
+ * grant, never with what the running guest has allocated since. */
+static uint32_t s_pipe_contig;
+static HANDLE s_pipe_thread_h;
+
 void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -338,7 +373,8 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
     if (s_exec_enabled) {
         extern void nv2a_pb_exec_walk_begin(void);
         uint64_t t;
-        nv2a_pb_perf_scan_begin();
+        if (!s_light)
+            nv2a_pb_perf_scan_begin();
         t = nv2a_pb_cost_start();
         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
         nv2a_pb_cost_add(t, NV2A_COST_D_WALK);
@@ -373,6 +409,11 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         words++;
 
         if (left) {                           /* a parameter */
+            if (s_light) {
+                pipe_push(w);
+                if (s_pipe_copy && subch == 0)
+                    nv2a_pipe_track_method(&s_track, &s_ranges, method, w);
+            }
             /* Same walk, two consumers: the survey counts, the executor
              * acts. Keeping them on one decode means they can never
              * disagree about what the stream said. Only the survey reads
@@ -388,7 +429,7 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
              * program and constant windows (0x0B00-0x0BFF) and the
              * non-incrementing ARRAY_ELEMENT16 index words (0x1800) run,
              * so the inline arrays and vertex data skip the call per word. */
-            else if (exec_on && left > 1 && subch == 0
+            else if (exec_on && !s_light && left > 1 && subch == 0
                      && ((method >= 0x0B00 && method < 0x0C00)
                          || (method == 0x1800 && noninc))) {
                 uint32_t n = left, room, done;
@@ -465,6 +506,8 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
             }
             if (!in_call)
                 s_top_va = at;
+            if (s_light)
+                pipe_push(w);
             left   = (w >> 18) & 0x7FFu;
             subch  = (w >> 13) & 7u;
             method =  w & 0x1FFCu;
@@ -510,10 +553,586 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                     start_va, end_va, at, w, words, why, fence, v);
     }
 
-    if (s_exec_enabled)
+    if (s_exec_enabled && !s_light)
         nv2a_pb_perf_scan_end();
     s_tot_words += words;
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;
+}
+
+
+/* ---- det_pipe: the render half on its own thread (openspec det-pipe) ----
+ *
+ * det.pipe (RECOMP_DET_PIPE). In the deterministic mode a walk runs while
+ * every guest thread is parked, so a frame costs the title's time plus the
+ * walk's plus the backend's submit, one after the other (~54 ms a
+ * split screen frame on the Deck, no thread above 53% busy). With the
+ * visibility results fixed, nothing a draw does reaches the title: the
+ * report values are written at GET_REPORT with no query. So the walk in the
+ * grant does only the visible half (s_light) and copies the segment; the
+ * pipe thread runs the copy through the full executor (the draws, the
+ * present) while the guest runs on. What the title sees -- GET, the kick
+ * ack, the semaphores, reports, mirrors, frame counters and the flip hold --
+ * lands at the same point of its progress as in a stock walk.
+ *
+ * nv2a_pipe_sync.h has the three rules that keep it so: the next pass
+ * drains the pipe first; the guard's barrier holds the grant until the pipe
+ * has drawn everything before the segment's last fence (a title that waits
+ * on the fence and then rewrites a vertex buffer or reads a surface back
+ * finds those draws done, as on the console); and a backend's write into
+ * guest memory (Metal's write-back, D3D11's blit write-back, a blit into
+ * guest memory) lands only with every guest thread parked, in the barrier
+ * wait for a word before the barrier and at the next drain otherwise. */
+static int s_pipe_mode = -1;            /* det.pipe, read once */
+static int s_pipe_guard = -1;           /* det_pipe_guard: PIPE_MARK_* mask */
+static Nv2aPipeSync s_pipe;
+static volatile LONG s_pipe_started;
+static XBOX_THREAD_LOCAL int t_on_pipe;
+/* The pipe thread's word being run: where a gated write sits in the copy. */
+static uint32_t s_pipe_pos;
+/* The header in progress where the copy starts (the visible half's
+ * decoder state at its walk's start): the render half's decoder takes it. */
+static uint32_t s_pipe_left, s_pipe_subch, s_pipe_method;
+static int s_pipe_noninc;
+/* The light walk's guard barrier: copy words up to and including the last
+ * guarded mark (NV2A_PIPE_NO_BARRIER: none). */
+static uint32_t s_pipe_barrier;
+/* RECOMP_TRACE=flip: per 60 flips of the visible half. */
+static uint64_t s_pipe_light_ns, s_pipe_drain_ns, s_pipe_barrier_ns;
+static uint64_t s_pipe_words, s_pipe_barrier_words;
+static uint32_t s_pipe_segs, s_pipe_stock_segs, s_pipe_barrier_segs, s_pipe_flips;
+static uint32_t s_pipe_marks[NV2A_PIPE_MARK_KINDS];
+
+extern void nv2a_pb_exec_pipe_role(int role);
+extern int nv2a_pb_exec_pipe_ok(void);
+
+/* An unset det.pipe outside the enhance layer: the variable alone. */
+static int pipe_env_on(void)
+{
+    const char *v = recomp_env(RENV_DET_PIPE);
+    if (!v || !*v)
+        return 0;
+    return !(*v == '0' || !strcmp(v, "false") || !strcmp(v, "no") || !strcmp(v, "off"));
+}
+
+
+static int pipe_guard(void)
+{
+    if (s_pipe_guard < 0) {
+        const char *v = recomp_env(RENV_DET_PIPE_GUARD);
+        s_pipe_guard = 0;
+        if (!v || !*v || !strcmp(v, "copy"))
+            s_pipe_copy = 1;
+        else if (!strcmp(v, "verify"))
+            s_pipe_copy = s_pipe_verify = 1;
+        else if (!strcmp(v, "fence"))
+            s_pipe_guard = 1 << NV2A_PIPE_MARK_FENCE;
+        else if (!strcmp(v, "all"))
+            s_pipe_guard = (1 << NV2A_PIPE_MARK_KINDS) - 1;
+        else if (!(*v == '0' || !strcmp(v, "off"))) {
+            fprintf(stderr, "[NV2A] det_pipe_guard=%s: not copy, fence, all, verify or"
+                    " off; the copy guard stays\n", v);
+            s_pipe_copy = 1;
+        }
+    }
+    return s_pipe_guard;
+}
+
+static const char *pipe_guard_name(void)
+{
+    int g = pipe_guard();
+    return s_pipe_verify ? "verify" : s_pipe_copy ? "copy" : g == 0 ? "off"
+         : g == (1 << NV2A_PIPE_MARK_FENCE) ? "fence" : "all";
+}
+
+static int pipe_mode(void)
+{
+    static int said;
+
+    if (s_pipe_mode < 0) {
+        int cfg = nv2a_pb_det_pipe_cfg();
+        s_pipe_mode = cfg >= 0 ? cfg : pipe_env_on();
+    }
+    if (s_pipe_mode && !said++)
+        fprintf(stderr, "  [NV2A] det.pipe: with fixed visibility results the walk's"
+                " render half runs on its own thread (guard: %s)\n", pipe_guard_name());
+    return s_pipe_mode;
+}
+
+static void pipe_push(uint32_t w)
+{
+    if (s_pipe_n == s_pipe_cap) {
+        uint32_t cap = s_pipe_cap ? s_pipe_cap * 2 : 65536;
+        uint32_t *nb = (uint32_t *)realloc(s_pipe_buf, (size_t)cap * 4);
+        if (!nb) {
+            fprintf(stderr, "[NV2A] det_pipe: out of memory for the copy\n");
+            abort();
+        }
+        s_pipe_buf = nb;
+        s_pipe_cap = cap;
+    }
+    s_pipe_buf[s_pipe_n++] = w;
+}
+
+/* The visible half ran a method the title can take as "the GPU got here"
+ * (nv2a_pb_exec.c, pipe_light_method). The parameter word is already in the
+ * copy, so the barrier is the copy's length now. */
+void nv2a_pb_pipe_mark(int kind)
+{
+    if (!s_light || kind < 0 || kind >= NV2A_PIPE_MARK_KINDS)
+        return;
+    s_pipe_marks[kind]++;
+    if (pipe_guard() & (1 << kind))
+        s_pipe_barrier = s_pipe_n;
+    if (kind == NV2A_PIPE_MARK_FLIP) {
+        uint32_t i;
+        for (i = 0; i < s_tex_seg.n; i++)
+            nv2a_pipe_ranges_add(&s_tex_pre, s_tex_seg.r[i].lo, s_tex_seg.r[i].hi);
+        nv2a_pipe_ranges_clear(&s_tex_seg);
+        nv2a_pipe_ranges_clear(&s_tex_flip);
+    }
+}
+
+/* The copy guard's shadow of guest memory: a 4 GB reservation at the same
+ * offsets as guest memory (xbox_GetMemoryOffset), committed 64 KB at a time
+ * as ranges land in it, so a backend reads shadow + address exactly as it
+ * reads guest memory + address. Pages a segment copies stay committed. */
+#define SHADOW_CHUNK_SHIFT 16
+static uint8_t *s_shadow;
+static uint8_t s_shadow_committed[(1u << (32 - SHADOW_CHUNK_SHIFT)) / 8];
+static int s_shadow_failed;
+/* Pipe thread: a gated write landed this copy, so guest memory moved under
+ * the shadow: the rest of the copy reads guest memory. */
+static int s_shadow_off;
+/* RECOMP_TRACE=flip: per 60 flips. */
+static uint64_t s_copy_bytes, s_copy_ns, s_merge_ns, s_copy_listed, s_copy_ranges;
+static uint32_t s_copy_hits, s_copy_misses, s_read_gates, s_alias_skips;
+/* det_pipe_guard=verify: copied ranges the guest rewrote while the render
+ * half ran (run totals). */
+static uint32_t s_verify_ranges, s_verify_segs, s_verify_said;
+
+static int shadow_commit(uint32_t lo, uint32_t hi)
+{
+    uint32_t c, c0 = lo >> SHADOW_CHUNK_SHIFT, c1 = (hi - 1) >> SHADOW_CHUNK_SHIFT;
+
+    for (c = c0; c <= c1; c++) {
+        if (s_shadow_committed[c >> 3] & (1u << (c & 7)))
+            continue;
+        if (!VirtualAlloc(s_shadow + ((size_t)c << SHADOW_CHUNK_SHIFT),
+                          (SIZE_T)1 << SHADOW_CHUNK_SHIFT, MEM_COMMIT, PAGE_READWRITE))
+            return 0;
+        s_shadow_committed[c >> 3] |= (uint8_t)(1u << (c & 7));
+    }
+    return 1;
+}
+
+/* Guest addresses a copy may read: the contiguous window and the RAM view
+ * at zero. The tracker over-lists (stale offsets of arrays the program does
+ * not read, whole mip chains), and a stock walk never touches those bytes,
+ * so a range outside is left out, not read. */
+static int pipe_range_ok(Nv2aPipeRange r)
+{
+    if (r.lo >= XBOX_CONTIG_BASE)
+        return r.hi <= XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
+    return r.hi <= g_xbox_total_ram;
+}
+
+static int pipe_copy_range(const uint8_t *mem, Nv2aPipeRange r)
+{
+    if (!pipe_range_ok(r) || !shadow_commit(r.lo, r.hi))
+        return 0;
+    memcpy(s_shadow + r.lo, mem + r.lo, r.hi - r.lo);
+    s_copy_bytes += r.hi - r.lo;
+    return 1;
+}
+
+/* The ack thread, every guest thread parked: the listed bytes into the
+ * shadow. A range that cannot be copied is dropped from the list, so a read
+ * of it waits for the next grant (nv2a_pb_pipe_read_base). */
+static void pipe_copy(void)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint64_t t0 = xbox_HostNowNs();
+    uint32_t i, k, nflip;
+
+    if (!s_shadow && !s_shadow_failed) {
+        s_shadow = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)1 << 32, MEM_RESERVE, PAGE_NOACCESS);
+        if (!s_shadow) {
+            s_shadow_failed = 1;
+            fprintf(stderr, "[NV2A] det.pipe: no room for the copy guard's shadow;"
+                    " the render half's reads wait for the next grant\n");
+        }
+    }
+    s_copy_listed += s_ranges.n + s_tex_seg.n + s_tex_pre.n;
+    nv2a_pipe_ranges_merge(&s_ranges);
+    nv2a_pipe_ranges_merge(&s_tex_seg);
+    nv2a_pipe_ranges_merge(&s_tex_pre);
+    s_merge_ns += xbox_HostNowNs() - t0;
+    if (!s_shadow) {
+        nv2a_pipe_ranges_clear(&s_ranges);
+        nv2a_pipe_ranges_clear(&s_tex_pre);
+        nv2a_pipe_ranges_clear(&s_tex_flip);
+        return;
+    }
+    for (i = k = 0; i < s_ranges.n; i++)
+        if (pipe_copy_range(mem, s_ranges.r[i]))
+            s_ranges.r[k++] = s_ranges.r[i];
+    s_ranges.n = k;
+    for (i = k = 0; i < s_tex_pre.n; i++)
+        if (pipe_copy_range(mem, s_tex_pre.r[i]))
+            s_tex_pre.r[k++] = s_tex_pre.r[i];
+    s_tex_pre.n = k;
+    nflip = s_tex_flip.n;
+    for (i = 0; i < s_tex_seg.n; i++) {
+        Nv2aPipeRange r = s_tex_seg.r[i];
+        if (nv2a_pipe_ranges_contains(&s_tex_flip, r.lo, r.hi))
+            continue;
+        if (pipe_copy_range(mem, r))
+            nv2a_pipe_ranges_add(&s_tex_flip, r.lo, r.hi);
+    }
+    if (s_tex_flip.n != nflip)
+        nv2a_pipe_ranges_merge(&s_tex_flip);
+    s_copy_ranges += s_ranges.n + s_tex_seg.n + s_tex_pre.n;
+    s_copy_ns += xbox_HostNowNs() - t0;
+}
+
+/* The pipe thread, at the copy's end (the guest still running): which
+ * copied ranges the guest has rewritten meanwhile, i.e. what the guard kept
+ * a draw from reading new. A rewrite after the draw counts too. */
+static void pipe_verify_check(void)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint32_t i, hit = 0;
+
+    for (i = 0; i < s_ranges.n; i++) {
+        Nv2aPipeRange r = s_ranges.r[i];
+        if (memcmp(mem + r.lo, s_shadow + r.lo, r.hi - r.lo)) {
+            hit++;
+            if (s_verify_said++ < 16)
+                fprintf(stderr, "[DET-PIPE] verify: the guest rewrote 0x%08X-0x%08X while"
+                        " the render half drew from it\n", r.lo, r.hi);
+        }
+    }
+    for (i = 0; i < s_tex_flip.n; i++) {
+        Nv2aPipeRange r = s_tex_flip.r[i];
+        if (memcmp(mem + r.lo, s_shadow + r.lo, r.hi - r.lo))
+            hit++;
+    }
+    s_verify_ranges += hit;
+    s_verify_segs += hit != 0;
+}
+
+static int pipe_holds(uint32_t lo, uint32_t len)
+{
+    return s_shadow && (uint64_t)lo + len <= 0xFFFFFFFFull
+        && (nv2a_pipe_ranges_contains(&s_ranges, lo, lo + len)
+            || nv2a_pipe_ranges_contains(&s_tex_flip, lo, lo + len)
+            || nv2a_pipe_ranges_contains(&s_tex_pre, lo, lo + len));
+}
+
+/* A backend about to read guest bytes [lo, lo + len) on behalf of a draw:
+ * the base to add the address to (shadow or guest memory). */
+const uint8_t *nv2a_pb_pipe_read_base(uint32_t lo, uint32_t len)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+
+    if (!t_on_pipe || !s_pipe_copy || s_shadow_off)
+        return mem;
+    if (pipe_holds(lo, len)) {
+        s_copy_hits++;
+        return s_shadow;
+    }
+    /* Bytes the copy does not hold: read them once every guest thread is
+     * parked, at the next grant, which the stream fixes; never what the
+     * running guest holds at whatever moment this thread gets here. The
+     * copy still serves the reads it holds: it has the bytes a stock walk
+     * would read, guest memory by then may not. */
+    s_copy_misses++;
+    s_read_gates++;
+    {
+        static int said;
+        if (said < 12 && recomp_env(RENV_FLIP_LOG)) {
+            said++;
+            fprintf(stderr, "[DET-PIPE] a read the copy lacks waits for the next grant:"
+                    " 0x%08X+%u (from %p)\n", lo, len, __builtin_return_address(0));
+        }
+    }
+    (void)nv2a_pipe_sync_gate(&s_pipe, s_pipe_pos);
+    return mem;
+}
+
+/* The same question without the wait: NULL when this is the render half
+ * and the copy lacks the bytes. For the render-target alias check, which
+ * would otherwise wait at every flip for the frame buffers' bytes. */
+const uint8_t *nv2a_pb_pipe_held_base(uint32_t lo, uint32_t len)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+
+    if (!t_on_pipe || !s_pipe_copy || s_shadow_off)
+        return mem;
+    if (pipe_holds(lo, len))
+        return s_shadow;
+    s_alias_skips++;
+    return NULL;
+}
+
+/* Two ranges (a texture and its palette) from one base, or guest memory. */
+const uint8_t *nv2a_pb_pipe_read_base2(uint32_t lo, uint32_t len, uint32_t lo2,
+                                       uint32_t len2)
+{
+    const uint8_t *b = nv2a_pb_pipe_read_base(lo, len);
+
+    if (len2 && b != (const uint8_t *)xbox_GetMemoryOffset()
+            && nv2a_pb_pipe_read_base(lo2, len2) != b)
+        return (const uint8_t *)xbox_GetMemoryOffset();
+    return b;
+}
+
+/* The render half: the copy, decoded as nv2a_pb_scan decodes guest words
+ * (no jumps: the copy has none). */
+static void pipe_run(void)
+{
+    extern void nv2a_pb_exec_walk_begin(void);
+    extern void nv2a_pb_exec_walk_end(void);
+    const uint32_t *b = s_pipe_buf;
+    uint32_t i = 0, n = s_pipe_n;
+    uint32_t left = s_pipe_left, subch = s_pipe_subch, method = s_pipe_method;
+    int noninc = s_pipe_noninc;
+
+    nv2a_pb_perf_scan_begin();
+    nv2a_pb_exec_walk_begin();
+    while (i < n) {
+        uint32_t w = b[i];
+        s_pipe_pos = i;
+        if (left) {
+            if (left > 1 && subch == 0
+                && ((method >= 0x0B00 && method < 0x0C00) || (method == 0x1800 && noninc))) {
+                uint32_t k = left < n - i ? left : n - i;
+                uint64_t t = nv2a_pb_cost_start();
+                uint32_t done = nv2a_pb_exec_run(subch, method, noninc, b + i, k);
+                if (done) {
+                    if (t) {
+                        nv2a_pb_cost_add(t, NV2A_COST_D_EXEC);
+                        nv2a_pb_cost_method(subch, method, t);
+                    }
+                    i += done;
+                    if (!noninc)
+                        method += 4 * done;
+                    left -= done;
+                    nv2a_pipe_sync_passed(&s_pipe, i);
+                    continue;
+                }
+            }
+            {
+                uint64_t t = nv2a_pb_cost_start();
+                nv2a_pb_exec_method(subch, method, w);
+                if (t) {
+                    nv2a_pb_cost_add(t, NV2A_COST_D_EXEC);
+                    nv2a_pb_cost_method(subch, method, t);
+                }
+            }
+            if (!noninc)
+                method += 4;
+            left--;
+            i++;
+            /* After the method: a fence's release flushed the merged
+             * batch before it, so every draw before the barrier is the
+             * backend's (its vertex and texture bytes read) by now. */
+            nv2a_pipe_sync_passed(&s_pipe, i);
+            continue;
+        }
+        left   = (w >> 18) & 0x7FFu;
+        subch  = (w >> 13) & 7u;
+        method =  w & 0x1FFCu;
+        noninc = (w & 0xE0000000u) == 0x40000000u;
+        i++;
+    }
+    s_pipe_pos = n;
+    nv2a_pb_exec_walk_end();
+    nv2a_pb_perf_scan_end();
+    if (s_pipe_verify && s_shadow)
+        pipe_verify_check();
+}
+
+static DWORD WINAPI pipe_thread(LPVOID arg)
+{
+    (void)arg;
+    xbox_log_thread_role("nv2a-pipe", 0);
+    t_on_pipe = 1;
+    nv2a_pb_exec_pipe_role(2 /* PIPE_FULL */);
+    while (nv2a_pipe_sync_take(&s_pipe)) {
+        s_shadow_off = 0;
+        pipe_run();
+        nv2a_pipe_sync_done(&s_pipe);
+    }
+    return 0;
+}
+
+int nv2a_pb_pipe_busy(void)
+{
+    return s_pipe_started && nv2a_pipe_sync_busy(&s_pipe);
+}
+
+/* At the top of every deterministic pass of the ack thread, while every
+ * guest thread is parked: the render half of the last segment finishes,
+ * its gated writes land here, and the backend and the executor's state are
+ * the ack thread's again until it hands the next copy over. */
+void nv2a_pb_pipe_drain(void)
+{
+    uint64_t t0;
+
+    if (!s_pipe_started)
+        return;
+    t0 = xbox_HostNowNs();
+    nv2a_pipe_sync_drain(&s_pipe);
+    s_pipe_drain_ns += xbox_HostNowNs() - t0;
+}
+
+/* Shutdown, the ack thread stopped: let the pipe run out (its gated writes
+ * land now) and end its thread before guest memory goes away. */
+int nv2a_pb_pipe_shutdown(void)
+{
+    if (!s_pipe_started)
+        return 1;
+    /* Stop first: it opens the gates and ends take, so a pipe stuck behind
+     * something the quitting thread holds cannot hang the quit; then a
+     * bounded wait. A later walk stays stock (s_pipe_mode), and submit
+     * refuses once stopped, so a slow ack thread hands over nothing more. */
+    s_pipe_mode = 0;
+    nv2a_pipe_sync_stop(&s_pipe);
+    if (WaitForSingleObject(s_pipe_thread_h, 2000) != WAIT_OBJECT_0) {
+        fprintf(stderr, "[NV2A] det.pipe: the pipe thread did not end; guest memory"
+                " stays mapped\n");
+        return 0;
+    }
+    CloseHandle(s_pipe_thread_h);
+    s_pipe_thread_h = NULL;
+    return 1;
+}
+
+/* The render half's contiguous high-water mark (dma_resolve). */
+uint32_t nv2a_pb_pipe_contig(void)
+{
+    return s_pipe_contig;
+}
+
+/* A backend about to write guest memory: on the pipe thread, not before
+ * every guest thread is parked at the point the stream fixes (the barrier
+ * wait, or the next drain). Elsewhere a no-op. */
+void nv2a_pb_pipe_guest_write(void)
+{
+    if (!t_on_pipe)
+        return;
+    (void)nv2a_pipe_sync_gate(&s_pipe, s_pipe_pos);
+    s_shadow_off = 1;
+}
+
+/* The visible half's flip (pipe_light_method): the RECOMP_TRACE=flip line. */
+void nv2a_pb_pipe_note_flip(void)
+{
+    static int on = -1;
+    uint32_t gb, gd, k;
+
+    if (on < 0)
+        on = recomp_env(RENV_FLIP_LOG) != NULL;
+    s_pipe_flips++;
+    if (!on || s_pipe_flips % 60u)
+        return;
+    /* The counters are the lock's; the pipe is idle here (drained). */
+    gb = s_pipe.gated_barrier;
+    gd = s_pipe.gated_drain;
+    s_pipe.gated_barrier = s_pipe.gated_drain = 0;
+    fprintf(stderr, "[DET-PIPE] flips %u: per flip light %.2f ms barrier %.2f ms"
+            " drain %.2f ms; segments %u stock %u barriers %u (%.0f%% of words);"
+            " gated %u in barriers %u at drains; marks fence %u flip %u notify %u"
+            " report %u\n", s_pipe_flips,
+            s_pipe_light_ns / 60e6, s_pipe_barrier_ns / 60e6, s_pipe_drain_ns / 60e6,
+            s_pipe_segs, s_pipe_stock_segs, s_pipe_barrier_segs,
+            s_pipe_words ? 100.0 * (double)s_pipe_barrier_words / (double)s_pipe_words : 0.0,
+            gb, gd, s_pipe_marks[NV2A_PIPE_MARK_FENCE], s_pipe_marks[NV2A_PIPE_MARK_FLIP],
+            s_pipe_marks[NV2A_PIPE_MARK_NOTIFY], s_pipe_marks[NV2A_PIPE_MARK_REPORT]);
+    if (s_pipe_copy)
+        fprintf(stderr, "[DET-PIPE] copy: per flip %.2f ms (merge %.2f) %.0f KB in %.0f ranges"
+                " (%.0f listed); reads from the copy %u, from guest memory %u (%u waited"
+                " for the next grant); alias checks skipped %u\n",
+                s_copy_ns / 60e6, s_merge_ns / 60e6, s_copy_bytes / 60.0 / 1024.0,
+                s_copy_ranges / 60.0, s_copy_listed / 60.0, s_copy_hits, s_copy_misses,
+                s_read_gates, s_alias_skips);
+    if (s_pipe_verify)
+        fprintf(stderr, "[DET-PIPE] verify: run total, copied ranges the guest rewrote while"
+                " drawn %u in %u segments\n", s_verify_ranges, s_verify_segs);
+    s_copy_bytes = s_copy_ns = s_merge_ns = s_copy_listed = s_copy_ranges = 0;
+    s_copy_hits = s_copy_misses = s_read_gates = s_alias_skips = 0;
+    s_pipe_light_ns = s_pipe_drain_ns = s_pipe_barrier_ns = 0;
+    s_pipe_words = s_pipe_barrier_words = 0;
+    s_pipe_segs = s_pipe_stock_segs = s_pipe_barrier_segs = 0;
+    for (k = 0; k < NV2A_PIPE_MARK_KINDS; k++)
+        s_pipe_marks[k] = 0;
+}
+
+/* The ack thread's walk in the deterministic mode: split when det.pipe
+ * is on and the executor allows it (nv2a_pb_exec_pipe_ok), else stock.
+ * The pipe is idle here: every pass drains it first. */
+void nv2a_pb_scan_det(uint32_t start_va, uint32_t end_va)
+{
+    uint64_t t0, t1;
+
+    if (s_exec_enabled < 0)
+        s_exec_enabled = recomp_env(RENV_PB_EXEC) != NULL;
+    if (s_scan_enabled < 0)
+        s_scan_enabled = recomp_env(RENV_PB_SCAN) != NULL;
+    if (!pipe_mode() || s_exec_enabled <= 0 || s_scan_enabled || s_checkpoint
+        || end_va == start_va || !nv2a_pb_exec_pipe_ok()) {
+        if (s_pipe_started && end_va != start_va)
+            s_pipe_stock_segs++;
+        nv2a_pb_scan(start_va, end_va);
+        return;
+    }
+    if (!s_pipe_started) {
+        (void)pipe_guard();
+        nv2a_pipe_sync_init(&s_pipe);
+        nv2a_pipe_track_init(&s_track, nv2a_pb_dma_resolve);
+        s_track.tex_out = &s_tex_seg;
+        s_pipe_thread_h = CreateThread(NULL, 0, pipe_thread, NULL, 0, NULL);
+        if (!s_pipe_thread_h) {
+            fprintf(stderr, "[NV2A] det.pipe: no pipe thread; walks stay whole\n");
+            s_pipe_mode = 0;
+            nv2a_pb_scan(start_va, end_va);
+            return;
+        }
+        s_pipe_started = 1;
+    }
+    t0 = xbox_HostNowNs();
+    s_pipe_n = 0;
+    nv2a_pipe_ranges_clear(&s_ranges);
+    nv2a_pipe_ranges_clear(&s_tex_seg);
+    nv2a_pipe_ranges_clear(&s_tex_pre);
+    nv2a_pipe_track_segment(&s_track);
+    s_pipe_barrier = NV2A_PIPE_NO_BARRIER;
+    s_pipe_left = s_left;
+    s_pipe_subch = s_subch;
+    s_pipe_method = s_method;
+    s_pipe_noninc = s_noninc;
+    nv2a_pb_exec_pipe_role(1 /* PIPE_LIGHT */);
+    s_light = 1;
+    nv2a_pb_scan(start_va, end_va);
+    s_light = 0;
+    nv2a_pb_exec_pipe_role(0 /* PIPE_STOCK */);
+    s_pipe_segs++;
+    s_pipe_words += s_pipe_n;
+    t1 = xbox_HostNowNs();
+    s_pipe_light_ns += t1 - t0;
+    if (s_pipe_copy)
+        pipe_copy();
+    {
+        extern uint32_t xbox_ContiguousAllocatedBytes(void);
+        s_pipe_contig = xbox_ContiguousAllocatedBytes();
+    }
+    nv2a_pipe_sync_submit(&s_pipe, s_pipe_barrier);
+    if (nv2a_pipe_sync_barrier(&s_pipe)) {
+        s_pipe_barrier_segs++;
+        s_pipe_barrier_words += s_pipe_barrier;
+        s_pipe_barrier_ns += xbox_HostNowNs() - t1;
+    }
 }

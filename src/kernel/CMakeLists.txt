@@ -51,6 +51,8 @@ set(KERNEL_SOURCES
     nv2a_census.c
     nv2a_flip_hold.c
     nv2a_kick_wake.c
+    nv2a_pipe_sync.c
+    nv2a_pipe_track.c
     nv2a_backend_common.c
     nv2a_opts_at.c
     nv2a_aspect.c

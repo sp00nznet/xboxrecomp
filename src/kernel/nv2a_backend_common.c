@@ -2934,3 +2934,19 @@ void nv2a_vstream_fill(const struct nv2a_vstream_plan *p, uint32_t lo, uint32_t 
         memcpy(dst + (size_t)v * p->stride, t, p->stride);
     }
 }
+
+/* det.pipe from the config layer (enhance.c), for the walk
+ * (nv2a_pb_scan.c) to take at its first deterministic pass. It lives here,
+ * not with the walk, so the enhance layer links without the kernel (the
+ * enhance and mod tests). -1: never set, RECOMP_DET_PIPE alone decides. */
+static int s_det_pipe_cfg = -1;
+
+void nv2a_pb_det_pipe_set(int on)
+{
+    s_det_pipe_cfg = on != 0;
+}
+
+int nv2a_pb_det_pipe_cfg(void)
+{
+    return s_det_pipe_cfg;
+}

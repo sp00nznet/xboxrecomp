@@ -30,6 +30,7 @@
 #include "kernel_language.h"
 #include "kernel_pacing.h"
 #include "kernel_ramfs.h"
+#include "nv2a_pb_state.h"   /* nv2a_pb_det_pipe_set */
 #include "mod.h"
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
@@ -469,6 +470,11 @@ int xbox_enhance_init(const char *root, const char *title)
      * before the guest, since titles read it once at boot; the menu's
      * choice applies at the next start. */
     xbox_SetLanguage(enhance_cfg_string("system.language", "en"));
+    /* The deterministic mode's pipelined walk (nv2a_pb_scan.c, openspec
+     * det-pipe): opt-in, off is stock, and a session does not turn it on.
+     * Read by the ack thread at its first deterministic walk, after this;
+     * a session's handshake compares it (enhance_net_info). */
+    nv2a_pb_det_pipe_set(enhance_cfg_bool("det.pipe", 0));
     /* The master volume (apu_gain.h): 100 is stock and touches
      * no sample. A line only when it is set, so the stock log stays as it
      * was; the menu's slider changes it live. The default is
