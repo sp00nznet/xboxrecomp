@@ -541,6 +541,13 @@ int enhance_net_info(char *out, size_t n)
         enum xbox_mod_state st = xbox_mod_state(i);
         if (!name)
             continue;
+        /* Held off for the session on both sides by the same rule (same
+         * build): its switch and settings are the player's normal play, so
+         * a difference there must not refuse (net-mods-off). */
+        if (xbox_mod_net_off(i)) {
+            appendf(out, n, &at, "~mod.%s=off for the session\n", name);
+            continue;
+        }
         appendf(out, n, &at, "mod.%s=%s%s\n", name, xbox_mod_state_name(st),
                 xbox_mod_lockstep_safe(i) ? ",lockstep" : "");
         if (d && d->version_text)
@@ -557,7 +564,9 @@ int enhance_net_info(char *out, size_t n)
     return 0;
 }
 
-/* An enabled mod that does not keep peers in step: its name, or NULL. */
+/* An enabled mod that does not keep peers in step: its name, or NULL.
+ * Only the game's hidden glue can be one now: xbox_mod_init holds every
+ * other such mod off in a session's run (net-mods-off). */
 static const char *unsafe_mod(void)
 {
     int nm = xbox_mod_count();
@@ -1572,6 +1581,11 @@ static void net_boot(void)
             goto fail;
         }
     }
+    {
+        char off[256];
+        if (xbox_mod_net_off_list(off, sizeof off) > 0)
+            toast(8000, "Netplay: switched off for the session: %s (not co-op safe)", off);
+    }
     if ((unsafe = unsafe_mod()) != NULL) {
         snprintf(g.why, sizeof g.why, "turn off the %s mod for netplay (it does not keep two"
                  " games in step)", unsafe);
@@ -1787,10 +1801,12 @@ void enhance_net_wait_parent(void)
     recomp_relaunch_wait_parent(recomp_env(RENV_NET_RELAUNCH_PARENT), 15000);
 }
 
+static void bind_keys(void);
+static int asked_role(int quiet, char *addr, size_t an, unsigned *port);
+
 void enhance_net_configure(void)
 {
-    const char *env = recomp_env(RENV_NET);
-    char why[256], addr[256];
+    char addr[256];
     int role = -1;
     unsigned port;
     long long v;
@@ -1810,44 +1826,10 @@ void enhance_net_configure(void)
             fprintf(stderr, "[VIEW] own view forced: view %d (own_view)\n", atoi(ov));
         }
     }
-    enhance_cfg_bind_env("net.mode", RENV_NET_MODE);
-    enhance_cfg_bind_env("net.own_view", RENV_NET_OWN_VIEW);
-    enhance_cfg_bind_env("net.peer", RENV_NET_PEER);
-    enhance_cfg_bind_env("net.port", RENV_NET_PORT);
-    enhance_cfg_bind_env("net.delay", RENV_NET_DELAY);
-    enhance_cfg_bind_env("net.delay_auto", RENV_NET_DELAY_AUTO);
-    enhance_cfg_bind_env("net.dir", RENV_NET_DIR);
-    enhance_cfg_bind_env("net.timeout", RENV_NET_TIMEOUT);
-    enhance_cfg_bind_env("overlay.net_stats", RENV_OVERLAY_NET_STATS);
+    bind_keys();
     __atomic_store_n(&s_line_on, enhance_cfg_bool("overlay.net_stats", 1), __ATOMIC_RELEASE);
-    v = enhance_cfg_int("net.port", NET_DEFAULT_PORT);
-    port = v >= 1 && v <= 65535 ? (unsigned)v : NET_DEFAULT_PORT;
-    if (env && *env) {
-        if (enhance_net_parse(env, &role, addr, sizeof addr, &port, port, why, sizeof why)) {
-            fprintf(stderr, LOGP "%s; no session\n", why);
-            return;
-        }
-    } else {
-        static const char *const modes[] = { "off", "host", "join", NULL };
-        int m = enhance_cfg_choice("net.mode", modes, 0);
-        role = m == 1 ? NET_HOST : m == 2 ? NET_JOIN : -1;
-        snprintf(addr, sizeof addr, "%s", enhance_cfg_string("net.peer", ""));
-    }
-    if (role < 0)
+    if ((role = asked_role(0, addr, sizeof addr, &port)) < 0)
         return;
-    if (role == NET_JOIN && !addr[0]) {
-        fprintf(stderr, LOGP "join needs the host's address (net.peer); no session\n");
-        return;
-    }
-    {
-        const char *occ = recomp_env(RENV_OCC_BOOL);
-        if (occ && (*occ == '0' || !strcmp(occ, "off"))) {
-            fprintf(stderr, LOGP "occ_bool=0 keeps exact occlusion counts, which part a Mac"
-                                 " and a PC; co-op needs visible/hidden: no session\n");
-            nv2a_overlay_toast_for(8000, "Netplay: occ_bool=0 is set; no session");
-            return;
-        }
-    }
     g.want = 1;
     g.relaunch = recomp_env_on(RENV_NET_RELAUNCH);
     g.role = role;
@@ -1899,7 +1881,84 @@ void enhance_net_configure(void)
         fprintf(stderr, LOGP "session asked: join %s\n", addr);
     fprintf(stderr, LOGP "det profile set: deterministic, portable_fp, occ_bool,"
                          " det_pace=net, run_ahead=0\n");
+    {
+        /* xbox_mod_init held these off (enhance_net_asked); the toast
+         * follows at net_boot, once the overlay shows one. */
+        char off[256];
+        if (xbox_mod_net_off_list(off, sizeof off) > 0)
+            fprintf(stderr, LOGP "switched off for the session: %s (not lockstep-safe; the"
+                                 " config is unchanged)\n", off);
+    }
     fflush(stderr);
+}
+
+/* The net.* keys' env rows (idempotent: enhance_net_asked binds them
+ * before enhance_net_configure does). */
+static void bind_keys(void)
+{
+    enhance_cfg_bind_env("net.mode", RENV_NET_MODE);
+    enhance_cfg_bind_env("net.own_view", RENV_NET_OWN_VIEW);
+    enhance_cfg_bind_env("net.peer", RENV_NET_PEER);
+    enhance_cfg_bind_env("net.port", RENV_NET_PORT);
+    enhance_cfg_bind_env("net.delay", RENV_NET_DELAY);
+    enhance_cfg_bind_env("net.delay_auto", RENV_NET_DELAY_AUTO);
+    enhance_cfg_bind_env("net.dir", RENV_NET_DIR);
+    enhance_cfg_bind_env("net.timeout", RENV_NET_TIMEOUT);
+    enhance_cfg_bind_env("overlay.net_stats", RENV_OVERLAY_NET_STATS);
+}
+
+/* The session this run asks for: RECOMP_NET, else net.mode with net.peer.
+ * The role (NET_HOST, NET_JOIN), with the address and port, or -1 for
+ * none; quiet says nothing about why (enhance_net_asked asks first, and
+ * enhance_net_configure says it). */
+static int asked_role(int quiet, char *addr, size_t an, unsigned *port)
+{
+    const char *env = recomp_env(RENV_NET);
+    char why[256];
+    int role = -1;
+    long long v;
+
+    bind_keys();
+    v = enhance_cfg_int("net.port", NET_DEFAULT_PORT);
+    *port = v >= 1 && v <= 65535 ? (unsigned)v : NET_DEFAULT_PORT;
+    if (env && *env) {
+        if (enhance_net_parse(env, &role, addr, an, port, *port, why, sizeof why)) {
+            if (!quiet)
+                fprintf(stderr, LOGP "%s; no session\n", why);
+            return -1;
+        }
+    } else {
+        static const char *const modes[] = { "off", "host", "join", NULL };
+        int m = enhance_cfg_choice("net.mode", modes, 0);
+        role = m == 1 ? NET_HOST : m == 2 ? NET_JOIN : -1;
+        snprintf(addr, an, "%s", enhance_cfg_string("net.peer", ""));
+    }
+    if (role < 0)
+        return -1;
+    if (role == NET_JOIN && !addr[0]) {
+        if (!quiet)
+            fprintf(stderr, LOGP "join needs the host's address (net.peer); no session\n");
+        return -1;
+    }
+    {
+        const char *occ = recomp_env(RENV_OCC_BOOL);
+        if (occ && (*occ == '0' || !strcmp(occ, "off"))) {
+            if (!quiet) {
+                fprintf(stderr, LOGP "occ_bool=0 keeps exact occlusion counts, which part a Mac"
+                                     " and a PC; co-op needs visible/hidden: no session\n");
+                nv2a_overlay_toast_for(8000, "Netplay: occ_bool=0 is set; no session");
+            }
+            return -1;
+        }
+    }
+    return role;
+}
+
+int enhance_net_asked(void)
+{
+    char addr[256];
+    unsigned port;
+    return asked_role(1, addr, sizeof addr, &port) >= 0;
 }
 
 /* ── The page's side ── */

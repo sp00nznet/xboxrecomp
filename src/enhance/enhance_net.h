@@ -38,6 +38,11 @@ void enhance_net_wait_parent(void);
 
 /* 1 while a session was asked for this run (the det profile is set). */
 int enhance_net_wanted(void);
+/* 1 when this run asks for a session (RECOMP_NET, or net.mode with what it
+ * needs), as enhance_net_configure will find it, and says nothing.
+ * xbox_mod_init asks it before the inits, before enhance_net_configure, to
+ * hold off the mods that are not lockstep-safe (openspec net-mods-off). */
+int enhance_net_asked(void);
 
 enum { ENET_OFF = 0, ENET_WAITING, ENET_RUNNING, ENET_ENDED, ENET_FROZEN, ENET_FAILED };
 

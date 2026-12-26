@@ -93,6 +93,9 @@ static void (*s_on_enable[MOD_MAX])(int on, void *user);
 static void *s_on_enable_user[MOD_MAX];
 static char s_key[MOD_MAX][80];             /* "mods.<name>" */
 static int s_third[MOD_MAX];                /* a third-party package (v14) */
+/* Netplay (net-mods-off): set at xbox_mod_init, read by any thread after. */
+static int s_net_session;                   /* this run asked for a session */
+static unsigned char s_net_off[MOD_MAX];    /* xbox_mod_net_off's answer */
 
 /* A descriptor mod's resolved state (mod.h, "the descriptor"). The values
  * are doubles stored as their bits in a uint64_t, so a relaxed atomic load
@@ -2474,6 +2477,8 @@ static int mod_init(int describe)
         s_third[i] = 0;
     }
     s_token = 0;
+    memset(s_net_off, 0, sizeof s_net_off);
+    s_net_session = 0;
     /* A re-init (tests) forgets the blocks; the arena keeps them. */
     memset(s_galloc_va, 0, sizeof s_galloc_va);
     memset(s_galloc_size, 0, sizeof s_galloc_size);
@@ -2570,12 +2575,16 @@ static int mod_init(int describe)
     s_api.state_exclude = api_state_exclude;
     hud_layer_set_mem(&s_api.mem);
     s_menu_on = enhance_cfg_bool("menu.enabled", 0);
+    /* Asked before the inits, so a mod a session holds off never runs its
+     * init (one that cannot switch off live is covered too). The dump
+     * describes the player's config, session or not. */
+    s_net_session = !describe && enhance_net_asked();
 
     for (i = 0; s_table[i]; i++) {
         const struct xbox_mod *m = s_table[i];
         const char *name = m->name ? m->name : "?";
         struct mod_rt *r;
-        int rc = 0, held = enhance_input_captured(), rule;
+        int rc = 0, held = enhance_input_captured(), rule, net_off;
 
         if (i >= MOD_MAX) {
             fprintf(stderr, LOGP "%s: more than %d mods; left out\n", name, MOD_MAX);
@@ -2624,6 +2633,9 @@ static int mod_init(int describe)
                 fprintf(stderr, LOGP "%s: hidden; %s = false ignored\n", name, s_key[i]);
             s_want[i] = 1;
         }
+        /* A session's run holds it off whatever its keys say; the keys
+         * themselves (s_want, the settings) stay as the config has them. */
+        net_off = s_net_session && xbox_mod_net_holds_off(m->flags);
         if (r->has_desc) {
             if (!desc_check(r, m) || !desc_resolve(i)) {
                 fprintf(stderr, LOGP "%s: descriptor refused: %s; left out\n", name, r->reason);
@@ -2649,16 +2661,25 @@ static int mod_init(int describe)
              * run uses: mods."<id>" = false holds the mod off whatever its
              * switch says. An enum's off is index 0,
              * as xbox_mod_set_enabled writes it. */
-            if (r->enable >= 0 && !s_want[i] && enable_on(i)) {
+            if (r->enable >= 0 && (!s_want[i] || net_off) && enable_on(i)) {
                 const struct xbox_mod_setting *e = &r->d.settings[r->enable];
                 fprintf(stderr, "[ENHANCE] %s=%s (held off by %s)\n", r->set[r->enable].key,
-                        e->kind == XBOX_SET_ENUM ? e->choices[0] : "off", s_key[i]);
+                        e->kind == XBOX_SET_ENUM ? e->choices[0] : "off",
+                        s_want[i] ? "the netplay session" : s_key[i]);
             } else if (r->enable >= 0) {
                 fprintf(stderr, "[ENHANCE] %s=%s%s\n", r->set[r->enable].key, enable_text(i),
                         r->set[r->enable].src == SRC_ASPECT ? " (follows display.aspect)" : "");
             }
         }
         rule = r->valid ? init_rule(i) : s_want[i];
+        if (net_off) {
+            /* 2: it would have run, so the session names it (enhance_net). */
+            s_net_off[i] = rule == 1 ? 2 : 1;
+            if (rule == 1)
+                fprintf(stderr, LOGP "%s: off for this netplay session (not lockstep-safe;"
+                        " the config is unchanged)\n", name);
+            rule = 0;
+        }
         if (!rule) {
             r->outcome = "no";
             s_state[i] = r->start = XBOX_MOD_OFF;
@@ -2957,6 +2978,41 @@ int xbox_mod_lockstep_safe(int i)
     return i >= 0 && i < s_count && s_table && (s_table[i]->flags & XBOX_MOD_LOCKSTEP_SAFE);
 }
 
+int xbox_mod_net_holds_off(uint32_t flags)
+{
+    return !(flags & (XBOX_MOD_LOCKSTEP_SAFE | XBOX_MOD_HIDDEN));
+}
+
+int xbox_mod_net_off(int i)
+{
+    return i >= 0 && i < s_count ? s_net_off[i] : 0;
+}
+
+const char *xbox_mod_net_off_reason(int i)
+{
+    return xbox_mod_net_off(i) ? "Off for the online session (not co-op safe)" : NULL;
+}
+
+int xbox_mod_net_off_list(char *out, size_t n)
+{
+    size_t at = 0;
+    int k = 0;
+
+    if (n)
+        out[0] = 0;
+    for (int i = 0; i < s_count; i++) {
+        const char *name = xbox_mod_name(i);
+        int w;
+        if (s_net_off[i] != 2 || !name)
+            continue;
+        w = n > at ? snprintf(out + at, n - at, "%s%s", k ? ", " : "", name) : 0;
+        if (w > 0)
+            at += (size_t)w;
+        k++;
+    }
+    return k;
+}
+
 /* A third-party mod whose enable setting something forces: its switch is
  * mods.<id> alone, which the player can still set (v14). */
 static int third_forced(int i)
@@ -2967,6 +3023,9 @@ static int third_forced(int i)
 
 int xbox_mod_switched(int i)
 {
+    /* Held off for the session: it reads as what runs, not as the key. */
+    if (xbox_mod_net_off(i))
+        return 0;
     if (i >= 0 && i < s_count && third_forced(i))
         return __atomic_load_n(&s_want[i], __ATOMIC_RELAXED);
     return xbox_mod_enabled(i);
@@ -2993,8 +3052,10 @@ enum xbox_mod_state xbox_mod_set_enabled(int i, int on)
 
     if (i < 0 || i >= s_count)
         return XBOX_MOD_FAILED;
-    /* No switch: a hidden mod runs while the game does (v16). */
-    if (xbox_mod_hidden(i))
+    /* No switch: a hidden mod runs while the game does (v16). Nor while a
+     * session holds it off: the key it would write is the player's normal
+     * play, which this run must not change. */
+    if (xbox_mod_hidden(i) || xbox_mod_net_off(i))
         return xbox_mod_state(i);
     on = on != 0;
     if (third_forced(i)) {
@@ -3169,6 +3230,9 @@ double xbox_mod_setting_set(int i, uint32_t idx, double v)
 
     if (!r)
         return 0;
+    /* Held off for the session (xbox_mod_set_enabled): nothing moves. */
+    if (xbox_mod_net_off(i))
+        return r->link ? link_number(r->link) : ld_val(&r->want);
     if (r->link) {
         link_set(r->link, v);
         return link_number(r->link);

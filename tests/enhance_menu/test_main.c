@@ -1218,6 +1218,74 @@ static void test_mods_hidden(void)
     CHECK(!xbox_mod_hidden(0) && xbox_mod_state(0) == XBOX_MOD_FAILED);
 }
 
+/* A netplay session's run (net-mods-off): the mods that are not
+ * lockstep-safe are held off for that process, their rows locked with the
+ * reason, nothing pending and nothing written; the next normal start runs
+ * them as the config has them. */
+extern int enhance_net_stub_asked;
+static int s_safe_inits;
+static int safe_init(const struct xbox_mod_api *api) { (void)api; s_safe_inits++; return 0; }
+static const struct xbox_mod k_safe = { "safemod", safe_init, NULL, NULL, 0, NULL,
+                                        XBOX_MOD_LOCKSTEP_SAFE };
+static void test_mods_net_off(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_dm, &k_pm, &k_safe, NULL };
+    static const char toml[] = ARMED "[dmod]\nenabled = \"on\"\n";
+    char before[4096];
+    const char *out;
+
+    enhance_net_stub_asked = 1;
+    s_safe_inits = 0;
+    out = start_with(toml, mods);
+    snprintf(before, sizeof before, "%s", read_file("config/config.toml"));
+    CHECK(strstr(out, "[ENHANCE] dmod.enabled=off (held off by the netplay session)\n") != NULL);
+    CHECK(strstr(out, "[MOD] dmod: off for this netplay session") != NULL);
+    CHECK(strstr(out, "[MOD] plainmod: off for this netplay session") != NULL);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF && xbox_mod_state(1) == XBOX_MOD_OFF);
+    CHECK(xbox_mod_state(2) == XBOX_MOD_ON && s_safe_inits == 1);
+    CHECK(xbox_mod_net_off(0) == 2 && xbox_mod_net_off(1) == 2 && xbox_mod_net_off(2) == 0);
+    CHECK(xbox_mod_net_off_reason(2) == NULL);
+    /* The keys keep the player's normal play. */
+    CHECK(xbox_mod_enabled(0) && xbox_mod_enabled(1));
+
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_value("Descriptor mod") && !strcmp(row_value("Descriptor mod"), "false"));
+    CHECK(row_value("plainmod") && !strcmp(row_value("plainmod"), "false"));
+    CHECK(row_value("safemod") && !strcmp(row_value("safemod"), "true"));
+    CHECK(enhance_menu_select_row("Descriptor mod"));
+    tap(0x27);
+    xbox_mod_frame();
+    CHECK(strstr(enhance_menu_status(), "Off for the online session") != NULL);
+    CHECK(enhance_menu_select_row("plainmod"));
+    tap(0x27);
+    xbox_mod_frame();
+    CHECK(strstr(enhance_menu_status(), "Off for the online session") != NULL);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF && xbox_mod_state(1) == XBOX_MOD_OFF);
+    /* The mod's own page: its switch is locked too. */
+    CHECK(enhance_menu_select_row("Descriptor mod"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Enabled"));
+    tap(0x0D);
+    xbox_mod_frame();
+    CHECK(strstr(enhance_menu_status(), "Off for the online session") != NULL);
+    tap(0x08);
+    CHECK(!pending_any("dmod.enabled") && !pending_any("mods.dmod") && !pending_any("mods.plainmod"));
+    CHECK(enhance_menu_unsaved() == 0);
+    /* Through the API as well (an action, a script). */
+    CHECK(xbox_mod_set_enabled(1, 0) == XBOX_MOD_OFF && xbox_mod_enabled(1));
+    open_menu();
+    CHECK(!strcmp(read_file("config/config.toml"), before));
+
+    /* The relaunch back into normal play: as configured. */
+    enhance_net_stub_asked = 0;
+    out = start_with(toml, mods);
+    CHECK(strstr(out, "netplay session") == NULL);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON && xbox_mod_state(1) == XBOX_MOD_ON);
+    CHECK(xbox_mod_net_off(0) == 0 && xbox_mod_net_off(1) == 0);
+    CHECK(xbox_mod_net_off_reason(0) == NULL);
+}
+
 static void test_mods_toggle_help(void)
 {
     start_with(ARMED, k_hmods);
@@ -10753,6 +10821,7 @@ int main(int argc, char **argv)
     test_files_import_third_party();
     test_mods_toggle_help();
     test_mods_hidden();
+    test_mods_net_off();
     test_capture_and_save();
     test_code_default();
     test_code_default_under_defaults();

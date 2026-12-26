@@ -204,10 +204,12 @@ struct xbox_mod {
  * coop-p1-lockstep D9): it writes guest memory, hooks guest code or skips
  * draws the guest reads back only as a function of its settings and of
  * guest state, never of local input, host time, the host's files or
- * anything else that differs between two machines. A mod that is on and
- * lacks it refuses a session, named, so the player turns it off first. The
- * mod's settings are compared at the handshake either way. A mod that only
- * draws (an overlay, a status panel) and never touches the guest is safe.
+ * anything else that differs between two machines. A session's run holds
+ * a mod that lacks it off for that process (xbox_mod_net_holds_off, below;
+ * openspec net-mods-off); a hidden one that lacks it refuses the session,
+ * named. The settings of the mods that run are compared at the handshake.
+ * A mod that only draws (an overlay, a status panel) and never touches the
+ * guest is safe.
  * Test with #ifdef: a toolkit before v18 has no bit and no session. */
 #define XBOX_MOD_LOCKSTEP_SAFE 0x2u
 
@@ -878,6 +880,23 @@ int xbox_mod_wheel_direct_offered(void);
 int xbox_mod_hidden(int i);
 /* 1 when mod i declares XBOX_MOD_LOCKSTEP_SAFE (v18). */
 int xbox_mod_lockstep_safe(int i);
+/* Netplay (openspec net-mods-off): a run that asks for a session
+ * (enhance_net_asked, at xbox_mod_init) holds every mod off that could part
+ * the two games, for that process only: never inited, its switch and
+ * settings locked, and no key written, so the next normal start runs the
+ * mods as the config has them. xbox_mod_net_holds_off is the rule, from a
+ * table entry's flags: neither XBOX_MOD_LOCKSTEP_SAFE nor XBOX_MOD_HIDDEN
+ * (the game's own glue runs whatever its key says; an unsafe one still
+ * refuses the session at the handshake). */
+int xbox_mod_net_holds_off(uint32_t flags);
+/* 0, or 1 when mod i is held off for this run's session; 2 when it is
+ * and it would have run (its switch was on): the player is told. */
+int xbox_mod_net_off(int i);
+/* Why mod i's rows are locked for the session, or NULL. */
+const char *xbox_mod_net_off_reason(int i);
+/* The names of the mods xbox_mod_net_off gives 2 for, ", " between them,
+ * in out (empty for none); returns their count. */
+int xbox_mod_net_off_list(char *out, size_t n);
 /* The Mods page's toggle as it reads: xbox_mod_enabled, except for a
  * third-party mod whose enable setting is forced (env row,
  * display.aspect), where it is mods.<id> alone (v14). */

@@ -1144,6 +1144,10 @@ static void slot_off(struct slot *s)
 {
     const struct enhance_item *it = s->it;
     s->off = !s->env && it->unavailable ? it->unavailable(it) : NULL;
+    /* A mod a netplay session's run holds off (net-mods-off): its switch
+     * and settings are the player's normal play, kept as they are. */
+    if (!s->off && s->mod >= 0)
+        s->off = xbox_mod_net_off_reason(s->mod);
     /* An option the OpenGL ES backend does not draw yet is read only and
      * says so, rather than a switch that does nothing (its caps grow with
      * gles-backend P6). The CPU path keeps its notes (ao_items). */
@@ -2550,7 +2554,9 @@ static void state_text(int m, char *out, size_t n, int *tint)
         /* The switch that holds it off, so the player knows which key to
          * change: a descriptor mod's own setting may say on. */
         snprintf(sw, sizeof sw, "mods.%s", xbox_mod_name(m));
-        if (third_forced_off(m, &why))
+        if (xbox_mod_net_off(m))
+            snprintf(out, n, "%s", xbox_mod_net_off_reason(m));
+        else if (third_forced_off(m, &why))
             snprintf(out, n, "Off (%s)", why);
         else if (xbox_mod_third_party(m) && enhance_cfg_source_of(sw) == ENHANCE_SRC_DEFAULT)
             snprintf(out, n, "Off (mods.\"%s\" not set)", xbox_mod_name(m));
@@ -11425,6 +11431,7 @@ static void draw_row(mu_Context *ctx, const struct row *rw, const struct menu_la
         if (rw->type == R_MOD) {
             enum xbox_mod_state st = xbox_mod_state(rw->ref);
             const char *w = st == XBOX_MOD_FAILED ? "failed"
+                          : xbox_mod_net_off(rw->ref) ? "off online"
                           : st == XBOX_MOD_RESTART || !xbox_mod_has_on_enable(rw->ref)
                               ? "applies at restart" : NULL;
             if (w && text_w(fs, w) <= room)

@@ -318,12 +318,30 @@ address, the count measured, the count written.
 
 ## Mods
 
-A mod that is on must declare `XBOX_MOD_LOCKSTEP_SAFE` (mod API v18).
-Otherwise the session refuses, and the message names the mod. The flag
-means that the mod changes guest state only from its settings and from
-guest state. It never uses local input, host time or host files. Settings
-are compared at the handshake either way. A mod that only draws (an
-overlay or a status card) and never touches the guest is safe.
+A mod keeps two games in step when it declares `XBOX_MOD_LOCKSTEP_SAFE`
+(mod API v18). The flag means that the mod changes guest state only from
+its settings and from guest state. It never uses local input, host time or
+host files. A mod that only draws (an overlay or a status card) and never
+touches the guest is safe.
+
+A run that asks for a session (the Netplay page's relaunch, `RECOMP_NET`,
+or `net.mode` for scripts) holds every mod without the flag off, for that
+process only (openspec `net-mods-off`):
+
+- The mod is never inited, so a mod that cannot switch off live is
+  covered as well.
+- The config is never written. The relaunch back into normal play runs
+  the mods as the config has them.
+- The log says `[NET] switched off for the session: <mods>` and a toast
+  names them, for the mods whose switch was on.
+- On the Mods page those mods read Off, and their switch and settings are
+  locked with the reason "Off for the online session (not co-op safe)".
+- The handshake sends them as `~mod.<id>=off for the session` lines,
+  which it does not compare, so their settings never refuse a session.
+
+The settings of the mods that run are compared at the handshake. The
+game's hidden glue (`XBOX_MOD_HIDDEN`) runs whatever its key says, so a
+hidden mod without the flag still refuses the session, named.
 
 ## Keys
 

@@ -4722,6 +4722,8 @@ change.
 | src/enhance/mod.c | - | s_key | file_static | keep | - | mods.<name> config keys |
 | src/enhance/mod.c | - | s_origins | file_static | keep | - | the title's third-party flags per table entry (v14), as the table |
 | src/enhance/mod.c | - | s_third | file_static | keep | - | third-party package per mod, set at init |
+| src/enhance/mod.c | - | s_net_session | file_static | keep | - | the run asked for a netplay session, set at init (net-mods-off) |
+| src/enhance/mod.c | - | s_net_off | file_static | keep | - | mods held off for the session's process, set at init (net-mods-off) |
 | src/enhance/mod.c | xbox_mod_register_merged | t | local_static | keep | - | the merged table it registers, as the table |
 | src/enhance/mod.c | xbox_mod_register_merged | third | local_static | keep | - | the merged table's origins, as the origins |
 | src/enhance/mod.c | - | s_mod | file_static | keep | - | descriptor runtime: settings, controls, bindings |

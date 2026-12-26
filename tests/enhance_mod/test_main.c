@@ -684,6 +684,86 @@ static void test_wheel(void)
     }
 }
 
+/* ---- 10. a netplay session's run holds off the unsafe mods ---------- */
+/* (openspec net-mods-off) Before their inits, for that process only: the
+ * lockstep-safe and the hidden glue run, the rest never init, and the keys
+ * stay as the config has them. */
+
+extern int enhance_net_stub_asked;
+static int s_ninit[5];
+static int n0_init(const struct xbox_mod_api *a) { (void)a; s_ninit[0]++; return 0; }
+static int n1_init(const struct xbox_mod_api *a) { (void)a; s_ninit[1]++; return 0; }
+static int n2_init(const struct xbox_mod_api *a) { (void)a; s_ninit[2]++; return 0; }
+static int n3_init(const struct xbox_mod_api *a) { (void)a; s_ninit[3]++; return 0; }
+static int n4_init(const struct xbox_mod_api *a) { (void)a; s_ninit[4]++; return 0; }
+static const struct xbox_mod k_n_cam = { "cam", n0_init, NULL, NULL };
+static const struct xbox_mod k_n_safe = { "safe", n1_init, NULL, NULL, 0, NULL,
+                                          XBOX_MOD_LOCKSTEP_SAFE };
+static const struct xbox_mod k_n_glue = { "glue", n2_init, NULL, NULL, 0, NULL, XBOX_MOD_HIDDEN };
+static const struct xbox_mod k_n_dbg = { "dbg", n3_init, NULL, NULL };
+static const struct xbox_mod k_n_shop = { "shop", n4_init, NULL, NULL };
+
+static void test_net_off(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_n_cam, &k_n_safe, &k_n_glue, &k_n_dbg,
+                                                   &k_n_shop, NULL };
+    static const char toml[] = "[mods]\ndbg = false\n";
+    char list[64];
+    FILE *f;
+    char back[64];
+    size_t got;
+
+    /* The rule, from the flags alone. */
+    CHECK(xbox_mod_net_holds_off(0));
+    CHECK(!xbox_mod_net_holds_off(XBOX_MOD_LOCKSTEP_SAFE));
+    CHECK(!xbox_mod_net_holds_off(XBOX_MOD_HIDDEN));
+    CHECK(!xbox_mod_net_holds_off(XBOX_MOD_HIDDEN | XBOX_MOD_LOCKSTEP_SAFE));
+
+    write_file("config/config.toml", toml);
+    enhance_cfg_shutdown();
+    CHECK(enhance_cfg_init(".", NULL) >= 1);
+    memset(s_ninit, 0, sizeof s_ninit);
+    enhance_net_stub_asked = 1;
+    xbox_mod_register_table(mods);
+    CHECK(xbox_mod_init() == 2);                /* safe and glue */
+    CHECK(s_ninit[0] == 0 && s_ninit[1] == 1 && s_ninit[2] == 1 && s_ninit[3] == 0
+          && s_ninit[4] == 0);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF && xbox_mod_state(1) == XBOX_MOD_ON
+          && xbox_mod_state(2) == XBOX_MOD_ON && xbox_mod_state(3) == XBOX_MOD_OFF
+          && xbox_mod_state(4) == XBOX_MOD_OFF);
+    /* 2: it would have run (named); 1: off anyway, only locked. */
+    CHECK(xbox_mod_net_off(0) == 2 && xbox_mod_net_off(1) == 0 && xbox_mod_net_off(2) == 0
+          && xbox_mod_net_off(3) == 1 && xbox_mod_net_off(4) == 2);
+    CHECK(xbox_mod_net_off(-1) == 0 && xbox_mod_net_off(99) == 0);
+    CHECK(xbox_mod_net_off_list(list, sizeof list) == 2 && !strcmp(list, "cam, shop"));
+    CHECK(xbox_mod_net_off_list(list, 6) == 2 && !strcmp(list, "cam, "));
+    CHECK(xbox_mod_net_off_reason(3) != NULL && xbox_mod_net_off_reason(1) == NULL);
+    /* Locked: no switch moves, the keys keep their values. */
+    CHECK(xbox_mod_set_enabled(0, 0) == XBOX_MOD_OFF && xbox_mod_enabled(0));
+    CHECK(xbox_mod_set_enabled(3, 1) == XBOX_MOD_OFF && !xbox_mod_enabled(3));
+    CHECK(!xbox_mod_switched(0) && xbox_mod_switched(1));
+    CHECK(enhance_cfg_bool("mods.cam", 1) && !enhance_cfg_bool("mods.dbg", 1));
+    xbox_mod_shutdown();
+    /* Nothing written to the config. */
+    f = fopen("config/config.toml", "rb");
+    got = f ? fread(back, 1, sizeof back - 1, f) : 0;
+    if (f)
+        fclose(f);
+    back[got] = 0;
+    CHECK(!strcmp(back, toml));
+
+    /* The run after the session: as the config has them. */
+    memset(s_ninit, 0, sizeof s_ninit);
+    enhance_net_stub_asked = 0;
+    xbox_mod_register_table(mods);
+    CHECK(xbox_mod_init() == 4);                /* dbg stays off by its key */
+    CHECK(s_ninit[0] == 1 && s_ninit[3] == 0 && s_ninit[4] == 1);
+    CHECK(xbox_mod_net_off(0) == 0 && xbox_mod_net_off(3) == 0);
+    CHECK(xbox_mod_net_off_list(list, sizeof list) == 0 && list[0] == 0);
+    xbox_mod_shutdown();
+    enhance_cfg_shutdown();
+}
+
 int main(void)
 {
     test_table();
@@ -695,6 +775,7 @@ int main(void)
     test_exit_hooks();
     test_off_keys();
     test_wheel();
+    test_net_off();
     printf("enhance_mod: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
 }

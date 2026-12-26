@@ -3,6 +3,8 @@
  * which build the layer from its sources with no network and no kernel:
  * no session is ever asked for, so xbox_enhance_init and the menu see a
  * run without netplay, as a player's run without RECOMP_NET is.
+ * A test sets enhance_net_stub_asked to start the mods as a session's run
+ * does (xbox_mod_init asks enhance_net_asked; net-mods-off).
  */
 #include "enhance_net.h"
 
@@ -11,6 +13,8 @@
 void enhance_net_configure(void) {}
 void enhance_net_wait_parent(void) {}
 int enhance_net_wanted(void) { return 0; }
+int enhance_net_stub_asked;
+int enhance_net_asked(void) { return enhance_net_stub_asked; }
 int enhance_net_state(void) { return ENET_OFF; }
 const char *enhance_net_locked(const char *key, int mod_row)
 {
