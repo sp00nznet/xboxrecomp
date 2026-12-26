@@ -111,6 +111,7 @@ extern "C" {
     "    vec4 c0[8]; vec4 c1[8]; vec4 fc0; vec4 fc1; vec4 fog_color;\n" \
     "    uvec4 atest; uvec4 alpha_only; vec4 tex_scale[4]; uvec4 tex_mode;\n" \
     "    vec4 bump[4]; vec4 bumpls[4]; uvec4 clip_mode;\n" \
+    "    vec4 tex_oy; vec4 occ_sh;\n" \
     "    vec4 tex_bias;\n" \
     "} pc;\n"
 
@@ -228,6 +229,14 @@ int d3d8_vsh_generate_glsl(const NV2AVshProgram *program, unsigned flags,
 
 int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
                                  char *buf, int bufsize);
+
+/**
+ * occ_grid's alpha_lo variant (NV2ACombinerState.alpha_lo) of the basic fragment shader:
+ * stock, the whole text the backend compiles; its alpha test then reads the
+ * stage 0 sample taken log2 scale coarser. Writes out (cap bytes); returns
+ * the length, or -1.
+ */
+int d3d8_alo_basic_glsl(const char *stock, unsigned scale, char *out, int cap);
 
 #ifdef __cplusplus
 }

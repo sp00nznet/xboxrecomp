@@ -1181,6 +1181,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_backend_common.c | - | s_rt_hashes | file_static | keep | - | render-target hash counter stat |
+| src/kernel/nv2a_backend_common.c | - | s_occ_grid_built | file_static | keep | - | whether the backend's occ_grid shader built (once a run, fixed source) |
 | src/kernel/nv2a_backend_common.c | - | nv2a_report_hook | global | keep | - | visibility result hook: net_occ's fixed rule and occ_log, set before the first method |
 | src/kernel/nv2a_backend_common.c | - | s_report_force_on | file_static | keep | - | a session's fixed result at GET_REPORT is on, set for the run |
 | src/kernel/nv2a_backend_common.c | - | s_report_force_val | file_static | keep | - | that fixed result's value |
@@ -2214,6 +2215,21 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_rc_last | file_static | keep | - | points into kept s_rc |
 | src/d3d/nv2a_pb_d3d11.c | snap_ps | tried | local_static | keep | - | snap PS built once from fixed source |
 | src/d3d/nv2a_pb_d3d11.c | snap_ps | ps | local_static | keep | - | snap PS from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | occ_grid_on | on | local_static | keep | - | cached env read (occ_grid) |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_gn | file_static | keep | - | occ_grid scale of the batch, set before every batch |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_alo | file_static | keep | - | occ_grid alpha_lo of the batch, set before every batch |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_fit | file_static | keep | - | set_vp's occ_grid fit of the batch, set before every batch |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_draws | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_whole | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_splits | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_d3d11.c | - | s_dss_no_swrite | file_static | keep | - | set and cleared around one depth_state call |
+| src/d3d/nv2a_pb_d3d11.c | basic_alo_ps | tried | local_static | keep | - | alpha_lo basic PS built once per scale from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | basic_alo_ps | ps | local_static | keep | - | alpha_lo basic PS from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | basic_alo_ps | text | local_static | keep | - | scratch text for the alpha_lo basic PS |
+| src/d3d/nv2a_pb_d3d11.c | occ_grid_build | tried | local_static | keep | - | occ_grid PS built once from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_ps | file_static | keep | - | occ_grid PS from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | - | s_grid_cb | file_static | keep | - | occ_grid PS constant buffer |
+| src/d3d/nv2a_pb_d3d11.c | occ_grid_ps | cb_k | local_static | keep | - | the constants last written to cb |
 | src/d3d/nv2a_pb_d3d11.c | combiner_ps | src | local_static | keep | - | scratch MSL/HLSL source buffer |
 | src/d3d/nv2a_pb_d3d11.c | - | s_self | file_static | reset | renderer.d3d11 | self-sample copy of a guest frame target |
 | src/d3d/nv2a_pb_d3d11.c | - | s_self_copies | file_static | keep | - | stats counter |
@@ -2687,6 +2703,17 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_up_biased | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_tex_sgn | file_static | keep | - | signed channels for the next tex_bind, set and cleared by the stage loop |
 | src/d3d/nv2a_pb_metal.m | - | s_fs_sraw | file_static | keep | - | signed stages bound unbiased, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_fs_alo | file_static | keep | - | occ_grid alpha_lo of the batch, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | fs_basic_alo | tried | local_static | keep | - | alpha_lo basic FS built once per scale from fixed source |
+| src/d3d/nv2a_pb_metal.m | fs_basic_alo | fn | local_static | keep | - | alpha_lo basic FS from fixed source |
+| src/d3d/nv2a_pb_metal.m | fs_basic_alo | text | local_static | keep | - | scratch text for the alpha_lo basic FS |
+| src/d3d/nv2a_pb_metal.m | occ_grid_on | on | local_static | keep | - | cached env read (occ_grid) |
+| src/d3d/nv2a_pb_metal.m | - | s_grid_draws | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_metal.m | - | s_grid_whole | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_metal.m | - | s_grid_splits | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_metal.m | - | s_dss_no_swrite | file_static | keep | - | set and cleared around one depth_state call |
+| src/d3d/nv2a_pb_metal.m | fs_occ_grid | tried | local_static | keep | - | occ_grid FS built once from fixed source |
+| src/d3d/nv2a_pb_metal.m | fs_occ_grid | fn | local_static | keep | - | occ_grid FS from fixed source |
 | src/d3d/nv2a_pb_metal.m | - | s_fs_ycvt | file_static | keep | - | raw YUV stages bound converted, set again on each draw |
 | src/d3d/nv2a_pb_metal.m | - | s_up_blend | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_up_levels | file_static | keep | - | the upload just made, read back by its caller |
@@ -2953,6 +2980,15 @@ gap in the row.
 | src/d3d/gles_host.c | - | s_why | file_static | keep | - | why init failed |
 | src/d3d/gles_host.c | - | s_ahb | file_static | keep | - | entry points resolved once, process-wide |
 | src/d3d/nv2a_pb_gles.c | - | s_fs_snap | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_alo | file_static | keep | - | shaders, programs and samplers keyed by content (alpha_lo basic texts); cleared on a context loss |
+| src/d3d/nv2a_pb_gles.c | - | s_grid_sh | file_static | keep | - | shaders keyed by content (occ_grid texts); cleared on a context loss |
+| src/d3d/nv2a_pb_gles.c | - | s_grid_sh_n | file_static | keep | - | count of s_grid_sh |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_alo_n | file_static | reset | - | occ_grid alpha_lo of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | fs_basic_alo | text | local_static | keep | - | scratch text for the alpha_lo basic text |
+| src/d3d/nv2a_pb_gles.c | occ_grid_on | on | local_static | keep | - | cached env read (occ_grid) |
+| src/d3d/nv2a_pb_gles.c | occ_grid_on | built | local_static | keep | - | whether the probe grid text built, once a run |
+| src/d3d/nv2a_pb_gles.c | - | s_grid_draws | file_static | keep | - | occ_grid totals, stats |
+| src/d3d/nv2a_pb_gles.c | - | s_grid_whole | file_static | keep | - | occ_grid totals, stats |
 | src/d3d/nv2a_pb_gles.c | - | s_draws_stretch | file_static | keep | - | stats totals |
 | src/d3d/nv2a_pb_gles.c | vf_decode | buf | local_static | keep | - | scratch hor+ float4 vertices |
 | src/d3d/nv2a_pb_gles.c | vf_decode | cap | local_static | keep | - | scratch capacity |

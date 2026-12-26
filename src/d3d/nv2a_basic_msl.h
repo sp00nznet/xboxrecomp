@@ -76,10 +76,10 @@
     D3D8_MSL_SNAP_UV \
     D3D8_MSL_CLIP_KILLS \
     MSL_FS_BASIC("fs_basic", \
-        "        uv = nv2a_snap_uv(uv, i.pos.xy, pc.tex_scale[0]);\n" \
+        "        uv = nv2a_snap_uv(uv, i.pos.xy - pc.occ_sh.xy, pc.tex_scale[0]);\n" \
         /* tex_scale.w: the hor+ offset into a padded target, 0 otherwise */ \
         "        float4 t = tex0.sample(samp0, uv * pc.tex_scale[0].xy" \
-        " + float2(pc.tex_scale[0].w, 0.0), bias(pc.tex_bias.x));\n") \
+        " + float2(pc.tex_scale[0].w, pc.tex_oy.x), bias(pc.tex_bias.x));\n") \
     /* A colour clear of part of a target (metal_on_clear): a full-screen \
      * triangle under a scissor, the clear colour as it is. */ \
     "struct ClearV { float4 pos [[position]]; };\n" \
@@ -107,10 +107,24 @@
     MSL_FS_BASIC("fs_basic_snap", \
         "        float4 g = nv2a_snap_grad(uv, pc.tex_scale[0]) * pc.tex_scale[0].xyxy" \
         " * exp2(pc.tex_bias.x);\n" \
-        "        uv = nv2a_snap_uv2d(uv, i.pos.xy, pc.tex_scale[0]);\n" \
-        "        uv = uv * pc.tex_scale[0].xy + float2(pc.tex_scale[0].w, 0.0);\n" \
+        "        uv = nv2a_snap_uv2d(uv, i.pos.xy - pc.occ_sh.xy, pc.tex_scale[0]);\n" \
+        "        uv = uv * pc.tex_scale[0].xy + float2(pc.tex_scale[0].w, pc.tex_oy.x);\n" \
         "        float4 t;\n" \
         "        if (pc.tex_scale[0].z < 0.0) t = tex0.sample(samp0, uv, gradient2d(g.xy, g.zw));\n" \
         "        else t = tex0.sample(samp0, uv, bias(pc.tex_bias.x));\n")
+
+/* occ_grid (nv2a_backend_common.h): a visibility test's bounding draw,
+ * which writes nothing, counted only on the host pixels at guest pixel
+ * centres: g.x host pixels a guest pixel, the centre's column and row in
+ * its block g.yz. Its own library, built the first time a test draws at a
+ * render scale above 1. */
+#define NV2A_MSL_OCC_GRID \
+    "#include <metal_stdlib>\n" \
+    "using namespace metal;\n" \
+    D3D8_MSL_VOUT \
+    "fragment void fs_occ_grid(VOut i [[stage_in]], constant uint4 &g [[buffer(4)]]) {\n" \
+    "    uint2 k = uint2(i.pos.xy) % g.x;\n" \
+    "    if (k.x != g.y || k.y != g.z) discard_fragment();\n" \
+    "}\n"
 
 #endif

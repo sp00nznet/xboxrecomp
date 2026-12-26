@@ -60,7 +60,11 @@ static void gen_ps(const uint32_t key[NV2A_PS_KEY_WORDS], struct texts *t)
     nv2a_ps_key_state(key, &st);
     t->nh = d3d8_combiners_generate_hlsl(&st, t->h, TEXT);
     t->nm = d3d8_combiners_generate_msl(&st, t->m, TEXT);
-    t->ng = d3d8_combiners_generate_glsl(&st, 0, t->g, TEXT);
+    /* occ_grid's alpha_lo (key[36] bits 28-31) is only ever set on an
+     * alpha-tested batch, whose GLSL program the backend keys with the alpha
+     * test: the GLSL emitter makes the variant only there. */
+    t->ng = d3d8_combiners_generate_glsl(&st, st.alpha_lo > 1 ? D3D8_GLSL_ALPHA_TEST : 0u, t->g,
+                                         TEXT);
 }
 
 static int differs(const char *a, int na, const char *b, int nb)

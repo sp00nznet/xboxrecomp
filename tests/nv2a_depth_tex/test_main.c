@@ -146,10 +146,10 @@ int main(void)
      * target stage's. */
     cs.rt_offset = 1;
     CHECK(d3d8_combiners_generate_hlsl(&cs, text, (int)sizeof text) > 0);
-    CHECK(strstr(text, "uv = uv * tex_scale[0].xy + float2(tex_scale[0].w, 0.0);"));
-    CHECK(strstr(text, "uv = uv * tex_scale[1].xy + float2(tex_scale[1].w, 0.0);"));
+    CHECK(strstr(text, "uv = uv * tex_scale[0].xy + float2(tex_scale[0].w, tex_oy[0]);"));
+    CHECK(strstr(text, "uv = uv * tex_scale[1].xy + float2(tex_scale[1].w, tex_oy[1]);"));
     CHECK(d3d8_combiners_generate_msl(&cs, text, (int)sizeof text) > 0);
-    CHECK(strstr(text, "uv = uv * pc.tex_scale[0].xy + float2(pc.tex_scale[0].w, 0.0);"));
+    CHECK(strstr(text, "uv = uv * pc.tex_scale[0].xy + float2(pc.tex_scale[0].w, pc.tex_oy[0]);"));
     cs.rt_offset = 0;
     /* A depth texture under a cube read is sampled as its decode. */
     cs.tex_depth[1] = 0;

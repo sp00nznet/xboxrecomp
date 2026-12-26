@@ -53,10 +53,19 @@ void net_occ_configure(void)
             fprintf(stderr, "[OCC] occ_log: cannot open %s\n", v);
     }
     v = recomp_env(RENV_OCC_FIXED);
-    s_forced = v && (!strcmp(v, "visible") || !strcmp(v, "hidden") || !strcmp(v, "off"));
+    s_forced = v && (!strcmp(v, "visible") || !strcmp(v, "hidden") || !strcmp(v, "off")
+                       || !strcmp(v, "shadow"));
     if (v && !s_forced)
-        fprintf(stderr, "[OCC] occ_fixed=%s: want visible, hidden or off; ignored\n", v);
-    if (v && !strcmp(v, "visible"))
+        fprintf(stderr, "[OCC] occ_fixed=%s: want visible, hidden, shadow or off; ignored\n", v);
+    /* shadow: the title gets visible as with visible, but the GPU still
+     * counts every test and occ_log records its count, so runs at two
+     * scales keep one guest state and their counts compare report by
+     * report (occ_grid's A/B). */
+    if (v && !strcmp(v, "shadow")) {
+        s_forced = 1;
+        s_fixed = 1;
+        nv2a_report_hook = occ_hook;
+    } else if (v && !strcmp(v, "visible"))
         fix(1);
     else if (v && !strcmp(v, "hidden"))
         fix(0);

@@ -1551,8 +1551,9 @@ struct nv2a_ps_consts {
     uint32_t alpha_only[4];     /* 1: rgb reads 1 (A8); 2: alpha reads 1 (no alpha) */
     float    tex_scale[4][4];   /* xy: texcoord multiplier (1/size for linear);
                                  * z: nv2a_uv_snap (n, -n for 2D), 0 for none;
-                                 * w: hor+ x offset into a padded target
-                                 * (rt_offset), 0 otherwise */
+                                 * w: u offset into a render target (rt_offset):
+                                 * hor+'s into a padded one, plus occ_grid's
+                                 * move (tex_oy has its v), 0 otherwise */
     uint32_t tex_mode[4];       /* stage texture-shader mode, 0 = none */
     /* BUMPENVMAP stages: the bump matrix as the method slots hold it --
      * 00, 01, 11, 10, not the 00 01 10 11 their order suggests. The XDK's
@@ -1571,6 +1572,12 @@ struct nv2a_ps_consts {
      * setting and tex_mode reads 0 for a CLIPPLANE stage, which binds no
      * texture: without it fs_basic could not tell the stage from NONE. */
     uint32_t clip_mode[4];
+    /* occ_grid (nv2a_occ_grid_read_shift): tex_oy[k], stage k's v offset
+     * into a moved source target (its u offset adds to tex_scale.w);
+     * occ_sh.xy, how far this batch was moved, host pixels, for the snap's
+     * block (nv2a_snap_uv's pos - occ_sh). Zero without occ_grid. */
+    float    tex_oy[4];
+    float    occ_sh[4];
 };
 
 /* tex_scale[n].z for stage t drawn at render scale n: 0 when the shaders'
@@ -2239,6 +2246,9 @@ void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale);
  * the open query's ends that query and begins one for it, so no query
  * counts samples of two scales. */
 void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n);
+/* A test is counting and has a stretch left for an nv2a_occ_resume after
+ * an nv2a_occ_pause (occ_grid's stencil writers, nv2a_occ_grid_batch). */
+int nv2a_occ_can_pause(const struct nv2a_occ *o);
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
@@ -2718,11 +2728,13 @@ static inline int nv2a_snap_2d_on(unsigned n)
  * variant bits (36), its stage inputs (37) and nv2a_ps_depth_key (38). Two
  * batches with equal keys take the same shader, and nv2a_ps_key_state turns
  * a key into the NV2ACombinerState the generators read. The variant bits:
- * 1 render scale above 1 (nv2a_snap_uv), 2 hor+ (tex_scale.w), 4
+ * 1 render scale above 1 (nv2a_snap_uv), 2 hor+ or a scale above 1
+ * (tex_scale.w and tex_oy: nv2a_occ_grid_read_shift), 4
  * render.snap_2d, 8 W-buffered (the w_depth variant), 16 RECOMP_TRACE=tex_mag,
  * 32 textures.detile (nv2a_hex), 64 raw YUV stages (nv2a_csc), bits 8-23 the
  * signed channels (nv2a_ps_signed_key) and bits 24-27 the signed stages read
- * from the stock bytes. The per-backend inputs are in nv2a_ps_key_var. */
+ * from the stock bytes, bits 28-31 occ_grid's alpha_lo scale. The
+ * per-backend inputs are in nv2a_ps_key_var. */
 #define NV2A_PS_KEY_WORDS 39
 struct nv2a_ps_key_var {
     int      w;      /* W-buffered: the w_depth variant */
@@ -2730,16 +2742,20 @@ struct nv2a_ps_key_var {
     int      hex;    /* textures.detile: a stage reads through nv2a_hex */
     int      yraw;   /* a stage bound as raw YUV under CRYCB_TO_RGB */
     uint32_t sraw;   /* the signed stages bound as the stock bytes, a bit each */
+    unsigned alo;    /* occ_grid: the alpha test samples log2 alo coarser (nv2a_occ_grid_alpha_lo) */
 };
 
 /* key[36]'s bits that come from the settings, not the game's state: render
- * scale above 1, hor+ and render.snap_2d. A key without them names the same
- * combiner setup at every setting (the GLES warm list, gles-warmup D3). */
+ * scale above 1, source offsets (hor+, or a scale above 1, where occ_grid
+ * moves the even ones) and render.snap_2d. A key without them names the
+ * same combiner setup at every setting (the GLES warm list, gles-warmup
+ * D3). */
 #define NV2A_PS_KEY_SETTINGS 7u
 static inline uint32_t nv2a_ps_key_settings(void)
 {
     /* render.scale changes at run time: each scale class has its own text */
-    return (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
+    return (nv2a_host_render_scale() > 1)
+         | (nv2a_host_opts()->aspect_w || nv2a_host_render_scale() > 1 ? 2u : 0u)
          | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u);
 }
 
@@ -2764,7 +2780,8 @@ static inline void nv2a_ps_key_build(uint32_t key[NV2A_PS_KEY_WORDS],
             | (var->hex ? 32u : 0u)
             | (var->yraw ? 64u : 0u)
             | nv2a_ps_signed_key(st) << 8    /* SET_TEXTURE_FILTER signed */
-            | var->sraw << 24;
+            | var->sraw << 24
+            | (var->alo & 0xFu) << 28;   /* occ_grid's alpha_lo */
     key[37] = inputs;
     key[38] = nv2a_ps_depth_key(st);   /* the shadow-map stages */
 }
@@ -2781,12 +2798,13 @@ static inline void nv2a_ps_key_state(const uint32_t key[NV2A_PS_KEY_WORDS],
                              key[35], st);
     st->fog_input = 1;   /* FOG.a is the interpolated vertex fog factor */
     st->rect_snap = (int)(key[36] & 1u);        /* nv2a_snap_uv */
-    st->rt_offset = (int)(key[36] >> 1 & 1u);   /* hor+: tex_scale.w, nv2a_aspect_place */
+    st->rt_offset = (int)(key[36] >> 1 & 1u);   /* tex_scale.w, tex_oy: hor+, occ_grid */
     st->snap_2d = (int)(key[36] >> 2 & 1u);     /* render.snap_2d: nv2a_snap_uv2d */
     st->w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
     st->tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
     st->hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
     st->csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
+    st->alpha_lo = (int)(key[36] >> 28 & 0xFu); /* occ_grid: nv2a_occ_grid_alpha_lo */
     for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
         st->tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
         if (st->tex_signed[n] && !(key[36] >> (24 + n) & 1u))
@@ -3390,6 +3408,137 @@ void nv2a_aspect_map(struct nv2a_vp_consts *o, uint32_t w, uint32_t h, uint32_t 
  * 4:3 is unchanged. */
 void nv2a_vp_tie_fill(struct nv2a_vp_consts *o, uint32_t hw, uint32_t hh);
 
+/* ---- occ_grid: visibility counts at guest resolution ----------
+ *
+ * A visibility test's count must not depend on render.scale: BLiNX 2 fades
+ * its flares by count / quad area over quads of 1-30 pixels, and a
+ * lockstep session needs the count equal on two peers drawing at different
+ * scales. Dividing a host count by n^2 is not exact (a partly covered
+ * block at an edge reads 1 at 3x and 0 at 1x: 80 of 1901 visible results
+ * in BLiNX 2's clip2 flip).
+ *
+ * The vertices are already on the NV2A's 1/16 guest-pixel grid before the
+ * scale (nv2a_screen_snap), so a host pixel whose centre is a guest pixel
+ * centre rasterises exactly as 1x would: the same edges at the same point,
+ * ties settled by the same top-left rule. At an odd n the middle pixel of
+ * each n x n block is one; at an even n the centres fall on host pixel
+ * corners, and moving the whole raster half a host pixel puts them on
+ * centres. occ_grid makes that move (nv2a_occ_grid_fit) and counts a test's
+ * bounding draw only on those pixels (the backends' grid fragment shader),
+ * as a guest count. An alpha-tested batch that writes depth decides its
+ * covered centres by its alpha, so its alpha test samples the mip level 1x
+ * would (log2 n coarser), its colour keeping the scaled level (the
+ * generators' alpha_lo variant). On by default above 1x; 1x is untouched
+ * (the fit leaves n 1 alone). RECOMP_DEBUG=occ_grid=0 turns it off. */
+struct nv2a_occ_grid {
+    unsigned n;          /* host pixels a guest pixel, 2 or more */
+    unsigned kx, ky;     /* the column and row of a guest centre in its n x n block */
+    float dx, dy;        /* the move, host pixels right and down (0 or 0.5 on a
+                          * whole guest origin: nv2a_occ_grid_read_shift) */
+};
+
+/* On unless value is "0" or "off" (RECOMP_DEBUG=occ_grid). */
+int nv2a_occ_grid_pick(const char *value);
+
+/* The GPU backend's grid shader: nv2a_occ_grid_built(ok) after it tried to
+ * build it (at its first batch); nv2a_occ_grid_ready() is 0 once a build
+ * failed (its tests are then counted whole), else 1, so a session tells
+ * its peer (~det.occ_grid) whether this side counts on the guest grid. */
+void nv2a_occ_grid_built(int ok);
+int nv2a_occ_grid_ready(void);
+
+/* ~det.occ_grid, what a session tells its peer: 1 when this side counts
+ * every test on the guest grid. value is RECOMP_DEBUG=occ_grid's; gles:
+ * the GLES backend draws. GLES counts stencil-writing tests whole (Metal
+ * and D3D11 draw them twice, nv2a_occ_grid_batch), and BLiNX 2's flare
+ * tests all write stencil, so a GLES peer above 1x would count the host
+ * pixels a peer on the fixed rule's exception does not: it says 0 until
+ * the split is ported. Asked before the first batch, so a build that
+ * fails later is not seen (nv2a_occ_grid_ready says 1 while untried). */
+int nv2a_occ_grid_advertise(const char *value, int gles);
+
+/* After every map of o onto its hw x hh host viewport (nv2a_aspect_map,
+ * nv2a_vp_tie_fill, nv2a_aspect_fill_map): when a guest pixel is a whole n
+ * >= 2 host pixels on both axes, moves o so guest pixel centres are host
+ * pixel centres, fills *g and returns n. Otherwise (1x, a hor+ stretch,
+ * an own-view fold) leaves o alone and returns 0. The move depends only on
+ * the scale and the guest origin, so every batch placed alike on a target
+ * moves alike. */
+unsigned nv2a_occ_grid_fit(struct nv2a_vp_consts *o, uint32_t hw, uint32_t hh,
+                           struct nv2a_occ_grid *g);
+
+/* The grid's n for a w x h guest target padded pad columns a side (hor+)
+ * held hw x hh on the host at draw scale n: n when it is whole, 2 or more,
+ * on both axes, else 0. The backends pick a batch's shaders with it before
+ * they place the batch (nv2a_occ_grid_fit). */
+static inline unsigned nv2a_occ_grid_scale(uint32_t w, uint32_t h, uint32_t pad, uint32_t hw,
+                                           uint32_t hh, unsigned n)
+{
+    return n >= 2 && hw == (w + 2u * pad) * n && hh == h * n ? n : 0;
+}
+
+/* How far occ_grid moved what a target holds (nv2a_occ_grid_fit), host
+ * pixels right and down, for the batches and write-backs that read it: on
+ * a w x h guest target padded pad columns a side, held hw x hh, 0.5 when a
+ * guest pixel is an even whole n >= 2 host pixels on both axes, else 0.
+ * The fit moves a batch whose guest origin is a whole pixel by exactly
+ * that (every BLiNX 2 and Burnout 3 viewport). A reader adds it to its
+ * texture coordinates (tex_scale.w, tex_oy) and its snap takes its own
+ * (occ_sh), so each pass reads the texels it read before, and only the
+ * scanout shows the half host pixel. on: occ_grid is on. A batch the fit
+ * could not place (a stretch, an aspect fill) was not moved, and its
+ * reader still adds the half pixel: one resample of that element, not a
+ * build-up (TASKS). */
+static inline float nv2a_occ_grid_read_shift(int on, uint32_t w, uint32_t h, uint32_t pad,
+                                             uint32_t hw, uint32_t hh)
+{
+    uint32_t n;
+    if (!on || !w || !h || hh % h)
+        return 0.0f;
+    n = hh / h;
+    return n >= 2 && n <= 15 && !(n & 1u) && hw == (w + 2u * pad) * n ? 0.5f : 0.0f;
+}
+
+/* The batch writes stencil: the zeta surface has one (Z24S8, as the
+ * backends' use_s), the test is on, a mask bit is set and an op is other
+ * than KEEP (0x1E00). surface_format is SET_SURFACE_FORMAT's. */
+static inline int nv2a_stencil_writes(const struct nv2a_pb_vsh *v, uint32_t surface_format)
+{
+    return v->stencil_enable && ((surface_format >> 4) & 0xFu) == 2u
+        && (v->stencil_wmask & 0xFFu)
+        && (v->stencil_op[0] != 0x1E00u || v->stencil_op[1] != 0x1E00u
+            || v->stencil_op[2] != 0x1E00u);
+}
+
+/* The batch is a test's bounding draw the grid can count: a test is open
+ * and the batch writes no colour or depth and keeps every fragment it
+ * rasterises (no alpha test, no W-buffer depth).
+ *
+ * It may write stencil (nv2a_stencil_writes): BLiNX 2's flare tests do.
+ * The grid's discards would leave that stencil written on block centres
+ * alone, so such a batch is drawn twice (Metal, D3D11): on the grid,
+ * counted, with its stencil writes masked off, then whole and uncounted
+ * (nv2a_occ_pause, nv2a_occ_resume) for its stencil. The first draw tests
+ * the stencil as it was, as the stock draw does, as long as the batch's
+ * primitives do not overlap: a self-overlapping test (a box drawn with
+ * both faces) would see its own earlier writes in the stock draw and not
+ * in the masked one. BLiNX 2's are quads. With no stretch left in the
+ * report for that (nv2a_occ_can_pause), or on GLES, it is counted whole,
+ * at the host scale. */
+static inline int nv2a_occ_grid_batch(int test_open, uint32_t color_keep,
+                                      const struct nv2a_pb_vsh *v)
+{
+    return test_open && color_keep == 0xFFFFFFFFu && !(v->depth_enable && v->depth_mask)
+        && !v->atest_enable && !((v->control0 >> 16) & 1u);
+}
+
+/* The alpha_lo variant's n for a batch on a grid of n (0: none): an
+ * alpha-tested batch that writes depth. */
+static inline unsigned nv2a_occ_grid_alpha_lo(unsigned n, const struct nv2a_pb_vsh *v)
+{
+    return n > 1 && n <= 15 && v->atest_enable && v->depth_enable && v->depth_mask ? n : 0;
+}
+
 /* The host scissor of a batch placed `place` on a guest w x h target padded
  * by pad and made n times larger (host (w + 2 pad) n x h n), from its guest
  * surface-clip box (nv2a_draw_box). The clip box is in the batch's own
@@ -3555,6 +3704,15 @@ void nv2a_upscale_nearest32(const uint8_t *src, uint32_t src_pitch, uint32_t w, 
                             unsigned n, uint8_t *dst, uint32_t dst_pitch);
 void nv2a_downscale_box32(const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h,
                           unsigned n, uint8_t *dst, uint32_t dst_pitch);
+/* nv2a_downscale_box32 for a target drawn shift host pixels right and down
+ * of the stock place (nv2a_occ_grid_read_shift: 0 or 0.5): each guest
+ * pixel's own area, n + 1 host pixels an axis with the end ones half in,
+ * so the guest reads the frame it read before occ_grid. src_w x src_h host
+ * pixels may be read from src (the last row and column stand in past
+ * them). shift 0 is nv2a_downscale_box32. */
+void nv2a_downscale_box32_grid(const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h,
+                               unsigned n, float shift, uint32_t src_w, uint32_t src_h,
+                               uint8_t *dst, uint32_t dst_pitch);
 
 /* w BGRA8 host pixels (every target's texture format) as a row of guest
  * surface in SET_SURFACE_FORMAT's colour format: R5G6B5; X1R5G5B5 with X 0

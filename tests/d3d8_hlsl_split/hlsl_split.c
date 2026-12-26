@@ -26,8 +26,8 @@
 #define NPROG 400
 #define NCOMB 400
 #define NCASE (2 * NPROG + NCOMB)
-#define EXPECTED_HASH 0x4c638bacu      /* all cases, one FNV-1a */
-#define EXPECTED_CHARS 7792984u        /* re-recorded: NV2A MUL/MAD zero rule, colour NaN -> 1 */
+#define EXPECTED_HASH 0x375fe941u      /* all cases, one FNV-1a */
+#define EXPECTED_CHARS 7806584u        /* re-recorded: occ_grid tex_oy and occ_sh */
 
 #include "expected.h"   /* s_expect[NCASE], or HLSL_NO_EXPECT */
 #include "dot_cases.h"  /* k_dot_cases, also compiled by d3dcompile_smoke */
@@ -149,7 +149,7 @@ static int snap_check(void)
     st.rect_snap = 1;
     if ((n = d3d8_combiners_generate_hlsl(&st, text, (int)sizeof text)) <= 0)
         return 1;
-    if (!strstr(text, D3D8_HLSL_SNAP_UV) || !strstr(text, "uv = nv2a_snap_uv(uv, i.pos.xy, tex_scale[0]);")) {
+    if (!strstr(text, D3D8_HLSL_SNAP_UV) || !strstr(text, "uv = nv2a_snap_uv(uv, i.pos.xy - occ_sh.xy, tex_scale[0]);")) {
         printf("FAIL: rect_snap does not sample stage 0 through nv2a_snap_uv\n");
         bad = 1;
     }
@@ -165,7 +165,7 @@ static int snap_check(void)
     if (d3d8_combiners_generate_hlsl(&st, text, (int)sizeof text) <= 0)
         return 1;
     if (!strstr(text, D3D8_HLSL_SNAP_2D)
-            || !strstr(text, "uv = nv2a_snap_uv2d(uv, i.pos.xy, tex_scale[0]);")
+            || !strstr(text, "uv = nv2a_snap_uv2d(uv, i.pos.xy - occ_sh.xy, tex_scale[0]);")
             || !strstr(text, "float4 g = nv2a_snap_grad(uv, tex_scale[0]) * tex_scale[0].xyxy;")
             || !strstr(text, "if (tex_scale[0].z < 0.0) x8 = tex0.SampleGrad(samp0, uv, g.xy, g.zw);\n"
                              "        else x8 = tex0.Sample(samp0, uv);")) {
@@ -247,8 +247,8 @@ static int rt_offset_check(void)
     st.rt_offset = 1;
     if ((n = d3d8_combiners_generate_hlsl(&st, text, (int)sizeof text)) <= 0)
         return 1;
-    if (!strstr(text, "x8 = tex0.Sample(samp0, uv * tex_scale[0].xy + float2(tex_scale[0].w, 0.0));")
-            || !strstr(text, "x9 = tex1.Sample(samp1, (i.tc1.xy + ds) * tex_scale[1].xy + float2(tex_scale[1].w, 0.0));")) {
+    if (!strstr(text, "x8 = tex0.Sample(samp0, uv * tex_scale[0].xy + float2(tex_scale[0].w, tex_oy[0]));")
+            || !strstr(text, "x9 = tex1.Sample(samp1, (i.tc1.xy + ds) * tex_scale[1].xy + float2(tex_scale[1].w, tex_oy[1]));")) {
         printf("FAIL: rt_offset does not add tex_scale.w on the 2D and bump stages\n");
         bad = 1;
     }

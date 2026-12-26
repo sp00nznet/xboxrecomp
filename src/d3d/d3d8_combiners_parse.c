@@ -4,6 +4,7 @@
 
 #include "d3d8_combiners_parse.h"
 #include "../kernel/nv2a_combiner.h"
+#include <stdlib.h>
 #include <string.h>
 
 /* ================================================================
@@ -99,4 +100,108 @@ void d3d8_combiners_from_regs(const uint32_t cicw[8], const uint32_t aicw[8],
 
     for (i = 0; i < NV2A_MAX_TEXTURES; i++)
         state->tex_mode[i] = (NV2ATextureMode)((stage_modes >> (5 * i)) & 0x1F);
+}
+
+/* Appends n bytes of src to out (cap room) at *o; 0 when it does not fit. */
+static int alo_put(char *out, int cap, int *o, const char *src, int n)
+{
+    if (*o + n >= cap)
+        return 0;
+    memcpy(out + *o, src, (size_t)n);
+    *o += n;
+    return 1;
+}
+
+int d3d8_combiners_alo_splice(char *buf, int len, int bufsize, const char *pro,
+                              const char *epi, const char *const *reps, int hlsl_bias)
+{
+    static const char sample[] = ".Sample(";
+    char *b = strstr(buf, D3D8_ALO_BEGIN), *e;
+    char *copy;
+    int o = 0, cap, i, ok = 1;
+    const char *p;
+
+    if (!b || !(e = strstr(b, D3D8_ALO_END)))
+        return -1;
+    cap = bufsize;
+    copy = (char *)malloc((size_t)cap);
+    if (!copy)
+        return -1;
+    ok &= alo_put(copy, cap, &o, buf, (int)(b - buf));
+    ok &= alo_put(copy, cap, &o, pro, (int)strlen(pro));
+    for (p = b + strlen(D3D8_ALO_BEGIN); ok && p < e;) {
+        int hit = 0;
+        for (i = 0; reps && reps[i] && reps[i + 1]; i += 2) {
+            size_t fl = strlen(reps[i]);
+            if ((size_t)(e - p) >= fl && !memcmp(p, reps[i], fl)) {
+                ok &= alo_put(copy, cap, &o, reps[i + 1], (int)strlen(reps[i + 1]));
+                p += fl;
+                hit = 1;
+                break;
+            }
+        }
+        if (hit)
+            continue;
+        if (hlsl_bias && (size_t)(e - p) >= sizeof sample - 1
+                && !memcmp(p, sample, sizeof sample - 1)) {
+            /* .Sample(args) -> .SampleBias(args, occ_lo) */
+            const char *q = p + sizeof sample - 1;
+            int depth = 1;
+            while (q < e && depth) {
+                if (*q == '(')
+                    depth++;
+                else if (*q == ')')
+                    depth--;
+                q++;
+            }
+            if (depth) {
+                ok = 0;
+                break;
+            }
+            ok &= alo_put(copy, cap, &o, ".SampleBias(", 12);
+            ok &= alo_put(copy, cap, &o, p + sizeof sample - 1,
+                          (int)(q - 1 - (p + sizeof sample - 1)));
+            ok &= alo_put(copy, cap, &o, ", occ_lo)", 9);
+            p = q;
+            continue;
+        }
+        ok &= alo_put(copy, cap, &o, p, 1);
+        p++;
+    }
+    ok &= alo_put(copy, cap, &o, epi, (int)strlen(epi));
+    /* then the original, markers and all (they are comments) */
+    ok &= alo_put(copy, cap, &o, b, len - (int)(b - buf));
+    if (!ok || o >= bufsize) {
+        free(copy);
+        return -1;
+    }
+    memcpy(buf, copy, (size_t)o);
+    buf[o] = 0;
+    free(copy);
+    return o;
+}
+
+int d3d8_alo_from_text(const char *stock, const char *begin, const char *end,
+                       const char *alpha, const char *occ_alpha, const char *pro,
+                       const char *epi, const char *const *reps, int hlsl_bias,
+                       char *out, int cap)
+{
+    const char *b = strstr(stock, begin), *e = b ? strstr(b, end) : NULL;
+    const char *a = e ? strstr(e, alpha) : NULL;
+    int o = 0, ok = 1;
+
+    if (!a)
+        return -1;
+    ok &= alo_put(out, cap, &o, stock, (int)(b - stock));
+    ok &= alo_put(out, cap, &o, D3D8_ALO_BEGIN, (int)strlen(D3D8_ALO_BEGIN));
+    ok &= alo_put(out, cap, &o, b, (int)(e - b));
+    ok &= alo_put(out, cap, &o, D3D8_ALO_END, (int)strlen(D3D8_ALO_END));
+    ok &= alo_put(out, cap, &o, e, (int)(a - e));
+    ok &= alo_put(out, cap, &o, occ_alpha, (int)strlen(occ_alpha));
+    a += strlen(alpha);
+    ok &= alo_put(out, cap, &o, a, (int)strlen(a));
+    if (!ok)
+        return -1;
+    out[o] = 0;
+    return d3d8_combiners_alo_splice(out, o, cap, pro, epi, reps, hlsl_bias);
 }

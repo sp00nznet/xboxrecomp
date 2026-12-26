@@ -298,7 +298,9 @@ typedef struct NV2ACombinerState {
 
     /* 1: 2D stages sample through nv2a_snap_uv (D3D8_HLSL_SNAP_UV), which
      * acts where tex_scale[n].z > 1. A backend flag, set at render scale
-     * > 1 so the stock shader text is unchanged; part of the cache key. */
+     * > 1 so the stock shader text is unchanged; part of the cache key.
+     * The snap's guest block is the batch's own, which occ_grid moved
+     * occ_sh host pixels (nv2a_occ_grid_read_shift): it takes pos - occ_sh. */
     int rect_snap;
 
     /* 1: with rect_snap, 2D stages sample through D3D8_HLSL_SNAP_2D
@@ -308,10 +310,12 @@ typedef struct NV2ACombinerState {
      * the cache key. */
     int snap_2d;
 
-    /* 1: 2D and bump stages add tex_scale[n].w to the sampled x, the hor+
-     * offset of a centred batch into a padded render target's guest columns
-     * (nv2a_aspect_place). A backend flag, set only while display.aspect
-     * pads targets, so the stock shader text is unchanged; in the cache key. */
+    /* 1: 2D and bump stages add (tex_scale[n].w, tex_oy[n]) to the sampled
+     * coordinate: the hor+ offset of a centred batch into a padded render
+     * target's guest columns (nv2a_aspect_place), plus how far occ_grid
+     * moved a source target (nv2a_occ_grid_read_shift). A backend flag, set
+     * only while display.aspect pads targets or render.scale is above 1, so
+     * the stock shader text is unchanged; in the cache key. */
     int rt_offset;
 
     /* 1: the batch is W-buffered (SET_CONTROL0 Z_PERSPECTIVE,
@@ -364,6 +368,17 @@ typedef struct NV2ACombinerState {
      * converts the combiners' output. 0 for every other draw, so the stock
      * shader text is unchanged; in the cache key. */
     int csc;
+
+    /* occ_grid (nv2a_backend_common.h): n >= 2 for an
+     * alpha-tested batch that writes depth on a target drawn n host pixels
+     * a guest pixel. The texture fetches and combiners run twice: first
+     * with every stage's LOD log2 n coarser (the mip level 1x would take)
+     * for the alpha the alpha test reads, then as usual for the colour
+     * (d3d8_combiners_alo_splice). The covered pixels, and the depth a later
+     * visibility test reads, are then 1x's; the colour keeps the scaled
+     * mip. 0 for every other draw, so the stock text is unchanged; in the
+     * cache key. */
+    int alpha_lo;
 } NV2ACombinerState;
 
 #define NV2A_TEX_SIGNED_BIASED 0x10
@@ -419,6 +434,36 @@ void d3d8_combiners_from_regs(const uint32_t cicw[8], const uint32_t aicw[8],
                               const uint32_t cocw[8], const uint32_t aocw[8],
                               uint32_t control, uint32_t fcw0, uint32_t fcw1,
                               uint32_t stage_modes, NV2ACombinerState *state);
+
+/* The markers a generator puts round its texture fetches and combiners
+ * (through the final combiner's res) when state->alpha_lo is set. */
+#define D3D8_ALO_BEGIN "/*alo{*/\n"
+#define D3D8_ALO_END   "/*}alo*/\n"
+
+/**
+ * The alpha_lo variant's second run (NV2ACombinerState.alpha_lo): copies the
+ * text between the markers of buf (len bytes, bufsize room) before the
+ * first marker, inside `pro ... epi` (which declare the coarser bias and
+ * end with `occ_a = res.a;`), with every pair of reps (from, to, ...,
+ * NULL) replaced in the copy. hlsl_bias also turns each `.Sample(` of the
+ * copy into `.SampleBias(` with `, occ_lo` before its closing parenthesis.
+ * Returns the new length, or -1 when the markers are missing or it does
+ * not fit.
+ */
+int d3d8_combiners_alo_splice(char *buf, int len, int bufsize, const char *pro,
+                              const char *epi, const char *const *reps, int hlsl_bias);
+
+/**
+ * The alpha_lo variant of a fixed shader text (the backends' basic fragment
+ * shaders): stock with the markers put before the first `begin` and the
+ * first `end` after it, `alpha` after `end` replaced by `occ_alpha` once,
+ * then d3d8_combiners_alo_splice into out (cap bytes). Returns the length or
+ * -1.
+ */
+int d3d8_alo_from_text(const char *stock, const char *begin, const char *end,
+                       const char *alpha, const char *occ_alpha, const char *pro,
+                       const char *epi, const char *const *reps, int hlsl_bias,
+                       char *out, int cap);
 
 #ifdef __cplusplus
 }

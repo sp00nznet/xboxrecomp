@@ -530,6 +530,7 @@ BOOL d3d8_combiners_prepare_draw(void)
              * SET_SHADER_CLIP_PLANE_MODE, so a CLIPPLANE stage kills nothing
              * here, as before the constant existed. */
             cb->clip_mode[i] = 0;
+            cb->tex_oy[i] = cb->occ_sh[i] = 0.0f;
         }
 
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)g_combiner_cb, 0);

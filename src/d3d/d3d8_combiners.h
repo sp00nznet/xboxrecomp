@@ -74,6 +74,8 @@ typedef struct NV2APSConstants {
     float bump[NV2A_MAX_TEXTURES][4];       /* BUMPENVMAP matrix (nv2a_ps_consts) */
     float bumpls[NV2A_MAX_TEXTURES][4];     /* x: luminance scale, y: offset */
     UINT  clip_mode[NV2A_MAX_TEXTURES];     /* CLIPPLANE kill (nv2a_ps_consts) */
+    float tex_oy[NV2A_MAX_TEXTURES];        /* occ_grid source v offset (nv2a_ps_consts) */
+    float occ_sh[4];                        /* occ_grid batch move (nv2a_ps_consts) */
 } NV2APSConstants;
 
 /* ================================================================

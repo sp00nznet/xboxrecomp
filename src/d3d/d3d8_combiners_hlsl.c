@@ -73,7 +73,7 @@ static int emit_dot_2d(const NV2ACombinerState *state, int i, const char *uv,
 {
     if (state->rt_offset)
         EMIT("        x%d = tex%d.Sample(samp%d, (%s) * tex_scale[%d].xy"
-             " + float2(tex_scale[%d].w, 0.0));\n", 8 + i, i, i, uv, i, i);
+             " + float2(tex_scale[%d].w, tex_oy[%d]));\n", 8 + i, i, i, uv, i, i, i);
     else
         EMIT("        x%d = tex%d.Sample(samp%d, (%s) * tex_scale[%d].xy);\n",
              8 + i, i, i, uv, i);
@@ -178,6 +178,34 @@ static const char s_rc_helpers[] =
     "    return float3(rc_op(x.r, op), rc_op(x.g, op), rc_op(x.b, op));\n"
     "}\n";
 
+/* occ_grid's alpha_lo (NV2ACombinerState.alpha_lo): the texture fetches
+ * and combiners run again, first, log2 n coarser, for the alpha test's
+ * alpha (SampleBias over the sampler's MipLODBias; gradients times
+ * 2^occ_lo). alo_pro opens that run, s_alo_reps are its rewrites. A
+ * 2D-snapped stage's gradients (nv2a_snap_grad, g) are the 1x render's
+ * already and stay as they are. */
+static const char *const s_alo_reps[] = {
+    "ddx(hex_t)", "(ddx(hex_t) * occ_ls)", "ddy(hex_t)", "(ddy(hex_t) * occ_ls)",
+    NULL
+};
+
+static void alo_pro(char *pro, size_t n, unsigned scale)
+{
+    snprintf(pro, n,
+             "    float occ_a;\n"
+             "    {\n"
+             "    float occ_lo = log2(%d.0), occ_ls = exp2(occ_lo);\n", scale);
+}
+
+/* The alpha_lo variant of the backend's basic fragment shader text. */
+int d3d8_alo_basic_hlsl(const char *stock, unsigned scale, char *out, int cap)
+{
+    char pro[160];
+    alo_pro(pro, sizeof pro, scale);
+    return d3d8_alo_from_text(stock, "    float4 c = i.oD0;\n", "    if (nv2a_clip_kills(", "saturate(c.a)", "saturate(occ_a)",
+                              pro, "    occ_a = c.a;\n    }\n", s_alo_reps, 1, out, cap);
+}
+
 int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                                  char *buf, int bufsize)
 {
@@ -186,6 +214,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     int off = 0;
     int i, s, k;
     unsigned spans = 0;   /* tex_mag: the stages whose repeat span is taken */
+    int alo = state->alpha_lo > 1 && !state->tex_mag;   /* as the MSL */
 
     /* ---- Textures ---- */
     for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -214,6 +243,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
          "    float alpha_ref; uint alpha_func; uint alpha_test_enable; uint fog_enable;\n"
          "    uint4 alpha_only; float4 tex_scale[4]; uint4 tex_mode;\n"
          "    float4 bump[4]; float4 bumpls[4]; uint4 clip_mode;\n"
+         "    float4 tex_oy; float4 occ_sh;\n"
          "};\n");
 
     /* ---- Input: a prefix of d3d8_vsh.c's VS_OUT ---- */
@@ -286,6 +316,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
         EMIT("PS_OUT main(PS_IN i) {\n%s", D3D8_HLSL_WDEPTH_BEGIN);
     else
         EMIT("float4 main(PS_IN i) : SV_Target {\n");
+    if (alo)
+        EMIT("%s", D3D8_ALO_BEGIN);
     for (k = 0; k < 16; k++)
         EMIT("    float4 x%d = 0;\n", k);
     if (state->tex_mag)
@@ -340,7 +372,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
             EMIT("        ds = float2(dot(ds, bump[%d].xw), dot(ds, bump[%d].yz));\n", i, i);
             if (state->rt_offset)
                 EMIT("        x%d = tex%d.Sample(samp%d, (i.tc%d.xy + ds) * tex_scale[%d].xy"
-                     " + float2(tex_scale[%d].w, 0.0));\n", 8 + i, i, i, i, i, i);
+                     " + float2(tex_scale[%d].w, tex_oy[%d]));\n", 8 + i, i, i, i, i, i, i);
             else
                 EMIT("        x%d = tex%d.Sample(samp%d, (i.tc%d.xy + ds) * tex_scale[%d].xy);\n",
                      8 + i, i, i, i, i);
@@ -370,8 +402,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
             EMIT("        ref = saturate(ref * (1.0 / %s));\n",
                  state->tex_depth[i] == 24 ? "16777215.0" : "65535.0");
             if (state->rt_offset)
-                EMIT("        uv = uv * tex_scale[%d].xy + float2(tex_scale[%d].w, 0.0);\n",
-                     i, i);
+                EMIT("        uv = uv * tex_scale[%d].xy + float2(tex_scale[%d].w, tex_oy[%d]);\n",
+                     i, i, i);
             else
                 EMIT("        uv *= tex_scale[%d].xy;\n", i);
             EMIT("        x%d = tex%d.SampleCmpLevelZero(samp%d, uv, ref).xxxx;\n", 8 + i, i, i);
@@ -411,10 +443,11 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                  * 1x render's (nv2a_snap_grad); the branch is uniform. */
                 EMIT("        float4 g = nv2a_snap_grad(uv, tex_scale[%d]) * tex_scale[%d].xyxy;\n",
                      i, i);
-                EMIT("        uv = nv2a_snap_uv2d(uv, i.pos.xy, tex_scale[%d]);\n", i);
+                EMIT("        uv = nv2a_snap_uv2d(uv, i.pos.xy - occ_sh.xy, tex_scale[%d]);\n", i);
                 if (state->rt_offset)
-                    EMIT("        uv = uv * tex_scale[%d].xy + float2(tex_scale[%d].w, 0.0);\n",
-                         i, i);
+                    EMIT("        uv = uv * tex_scale[%d].xy"
+                         " + float2(tex_scale[%d].w, tex_oy[%d]);\n",
+                         i, i, i);
                 else
                     EMIT("        uv *= tex_scale[%d].xy;\n", i);
                 EMIT("        if (tex_scale[%d].z < 0.0) x%d = tex%d.SampleGrad(samp%d, uv, g.xy, g.zw);\n",
@@ -426,7 +459,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                 EMIT("        else x%d = tex%d.Sample(samp%d, uv);\n", 8 + i, i, i);
             } else {
                 if (state->rect_snap)
-                    EMIT("        uv = nv2a_snap_uv(uv, i.pos.xy, tex_scale[%d]);\n", i);
+                    EMIT("        uv = nv2a_snap_uv(uv, i.pos.xy - occ_sh.xy,"
+                         " tex_scale[%d]);\n", i);
                 /* A uniform branch, as the snap's on tex_scale.z. */
                 if (hex)
                     EMIT("        if (tex_detile[%d] != 0u)"
@@ -436,7 +470,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                     /* hor+: tex_scale.w moves a centred batch's read into the
                      * guest columns of a padded render target (0 elsewhere). */
                     EMIT("        x%d = tex%d.Sample(samp%d, uv * tex_scale[%d].xy"
-                         " + float2(tex_scale[%d].w, 0.0));\n", 8 + i, i, i, i, i);
+                         " + float2(tex_scale[%d].w, tex_oy[%d]));\n", 8 + i, i, i, i, i, i);
                 else
                     EMIT("        x%d = tex%d.Sample(samp%d, uv * tex_scale[%d].xy);\n",
                          8 + i, i, i, i);
@@ -563,6 +597,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     if (state->csc)
         EMIT("        res.rgb = nv2a_csc(res.rgb);\n");
     EMIT("    }\n");
+    if (alo)
+        EMIT("%s", D3D8_ALO_END);
 
     /* ---- CLIPPLANE stages: the coordinate's four plane distances ---- */
     for (i = 0; i < NV2A_MAX_TEXTURES; i++)
@@ -571,7 +607,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
 
     /* ---- Alpha test: D3DCMP numbering on 8-bit values ---- */
     EMIT("    if (alpha_test_enable != 0u) {\n"
-         "        uint a = (uint)(saturate(res.a) * 255.0 + 0.5), r = (uint)(alpha_ref * 255.0 + 0.5);\n"
+         "        uint a = (uint)(saturate(%s) * 255.0 + 0.5), r = (uint)(alpha_ref * 255.0 + 0.5);\n"
          "        bool ok = true;\n"
          "        if      (alpha_func == 1u) ok = false;\n"
          "        else if (alpha_func == 2u) ok = a <  r;\n"
@@ -581,12 +617,18 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
          "        else if (alpha_func == 6u) ok = a != r;\n"
          "        else if (alpha_func == 7u) ok = a >= r;\n"
          "        if (!ok) discard;\n"
-         "    }\n");
+         "    }\n", alo ? "occ_a" : "res.a");
     if (state->w_depth)
         EMIT("%s", D3D8_HLSL_WDEPTH_END);
     else
         EMIT("    return res;\n");
     EMIT("}\n");
+    if (alo) {
+        char pro[160];
+        alo_pro(pro, sizeof pro, (unsigned)state->alpha_lo);
+        off = d3d8_combiners_alo_splice(buf, off, bufsize, pro,
+                                        "    occ_a = res.a;\n    }\n", s_alo_reps, 1);
+    }
     return off;
 }
 

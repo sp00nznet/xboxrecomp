@@ -89,6 +89,7 @@ extern "C" {
     "    float4 c0[8]; float4 c1[8]; float4 fc0; float4 fc1; float4 fog_color;\n" \
     "    uint4 atest; uint4 alpha_only; float4 tex_scale[4]; uint4 tex_mode;\n" \
     "    float4 bump[4]; float4 bumpls[4]; uint4 clip_mode;\n" \
+    "    float4 tex_oy; float4 occ_sh;\n" \
     "    float4 tex_bias;\n" \
     "};\n"
 
@@ -181,6 +182,14 @@ int d3d8_vsh_generate_msl(const NV2AVshProgram *program, unsigned flags,
  */
 int d3d8_combiners_generate_msl(const NV2ACombinerState *state,
                                 char *buf, int bufsize);
+
+/**
+ * occ_grid's alpha_lo variant (NV2ACombinerState.alpha_lo) of fs_basic:
+ * stock, the whole text the backend compiles; its alpha test then reads the
+ * stage 0 sample taken log2 scale coarser. Writes out (cap bytes); returns
+ * the length, or -1.
+ */
+int d3d8_alo_basic_msl(const char *stock, unsigned scale, char *out, int cap);
 
 #ifdef __cplusplus
 }

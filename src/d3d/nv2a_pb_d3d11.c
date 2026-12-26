@@ -399,6 +399,8 @@ PS_ABI_SAME(tex_mode, tex_mode);
 PS_ABI_SAME(bump, bump);
 PS_ABI_SAME(bumpls, bumpls);
 PS_ABI_SAME(clip_mode, clip_mode);
+PS_ABI_SAME(tex_oy, tex_oy);
+PS_ABI_SAME(occ_sh, occ_sh);
 _Static_assert(sizeof(PsConsts) == sizeof(NV2APSConstants),
                "PsConsts and NV2APSConstants differ in size");
 #undef PS_ABI_SAME
@@ -1199,6 +1201,9 @@ static DepthTarget s_dt[DT_MAX];
 #define DSS_MAX 64
 static struct { uint64_t key; ID3D11DepthStencilState *dss; } s_dss[DSS_MAX];
 static int s_dss_count;
+/* occ_grid's counted draw of a stencil writer (nv2a_occ_grid_batch): its
+ * stencil writes masked off, the test as it is. */
+static int s_dss_no_swrite;
 static uint64_t s_zclears, s_draws_z;
 
 /* A depth texture was bound (depth_texture): from then on every buffer is
@@ -1349,7 +1354,7 @@ static ID3D11DepthStencilState *depth_state(int depth, int stencil)
                           | stencil_op(v->stencil_op[1]) << 8
                           | stencil_op(v->stencil_op[2]) << 12
                           | (v->stencil_rmask & 0xFFu) << 16
-                          | (v->stencil_wmask & 0xFFu) << 24) << 8;
+                          | (s_dss_no_swrite ? 0u : v->stencil_wmask & 0xFFu) << 24) << 8;
     for (i = 0; i < s_dss_count; i++)
         if (s_dss[i].key == key)
             return s_dss[i].dss;
@@ -1361,7 +1366,7 @@ static ID3D11DepthStencilState *depth_state(int depth, int stencil)
     if (stencil) {
         dd.StencilEnable = TRUE;
         dd.StencilReadMask = (UINT8)v->stencil_rmask;
-        dd.StencilWriteMask = (UINT8)v->stencil_wmask;
+        dd.StencilWriteMask = s_dss_no_swrite ? 0 : (UINT8)v->stencil_wmask;
         dd.FrontFace.StencilFailOp = (D3D11_STENCIL_OP)stencil_op(v->stencil_op[0]);
         dd.FrontFace.StencilDepthFailOp = (D3D11_STENCIL_OP)stencil_op(v->stencil_op[1]);
         dd.FrontFace.StencilPassOp = (D3D11_STENCIL_OP)stencil_op(v->stencil_op[2]);
@@ -3050,6 +3055,150 @@ static ID3D11PixelShader *snap_ps(void)
     return ps;
 }
 
+/* ---- occ_grid (nv2a_backend_common.h), as metal_on_draw ----
+ *
+ * Above 1x every batch on a target scaled by a whole factor is placed with
+ * guest pixel centres on host pixel centres (set_vp), and a visibility
+ * test's bounding draw counts only those pixels (occ_grid_ps): the count is
+ * 1x's at every scale. */
+static int occ_grid_build(void);
+
+/* On (RECOMP_DEBUG=occ_grid) and the grid's shader built, which the first
+ * batch tries: without it nothing is moved or counted on the grid. */
+static int occ_grid_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = nv2a_occ_grid_pick(recomp_env(RENV_OCC_GRID));
+    return on && occ_grid_build();
+}
+
+static unsigned s_grid_gn;               /* this batch's target grid (0: none) */
+static unsigned s_grid_alo;              /* its alpha_lo (nv2a_occ_grid_alpha_lo) */
+static struct nv2a_occ_grid s_grid_fit;  /* set_vp's fit; n 0 when off the grid */
+static uint64_t s_grid_draws, s_grid_whole, s_grid_splits;
+
+/* set_vp's map of a batch placed `place` on rt, before the own view's fold
+ * and the grid's fit. */
+static void vp_map(const struct nv2a_pb_vsh *v, uint32_t format, const RenderTarget *rt,
+                   int place, const float *fill_box, struct nv2a_vp_consts *vc)
+{
+    nv2a_vp_consts_fill(v, format, rt->w, rt->h, rt->pad, vc);
+    nv2a_aspect_map(vc, rt->w, rt->h, rt->pad, place);
+    nv2a_vp_tie_fill(vc, rt->hw, rt->hh);
+    if (fill_box && nv2a_aspect_fill_applies(rt->pad, place))
+        nv2a_aspect_fill_map(vc, fill_box, rt->w, rt->h);
+}
+
+/* Stage n reads a target occ_grid moved (nv2a_occ_grid_read_shift): its
+ * coordinate moves with the texels, in the texture's normalised units. w x
+ * h are the guest pixels nv2a_ps_consts_rt spread over the tw x th texture
+ * (the own view's band doubles both heights), padded pad columns a side. */
+static void rt_read_shift(PsConsts *pc, int n, uint32_t w, uint32_t h, uint32_t pad, uint32_t tw,
+                          uint32_t th)
+{
+    float sh = nv2a_occ_grid_read_shift(occ_grid_on(), w, h, pad, tw, th);
+    if (sh != 0.0f) {
+        pc->tex_scale[n][3] += sh / (float)tw;
+        pc->tex_oy[n] += sh / (float)th;
+    }
+}
+
+/* rt_read_shift for a depth buffer's view, whose texture gives the size. */
+static void rt_read_shift_srv(PsConsts *pc, int n, ID3D11ShaderResourceView *srv, uint32_t w,
+                              uint32_t h, uint32_t pad)
+{
+    ID3D11Resource *res = NULL;
+    D3D11_TEXTURE2D_DESC td;
+    if (!srv || !occ_grid_on() || nv2a_host_render_scale() < 2)
+        return;
+    ID3D11ShaderResourceView_GetResource(srv, &res);
+    if (!res)
+        return;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)res, &td);
+    ID3D11Resource_Release(res);
+    rt_read_shift(pc, n, w, h, pad, td.Width, td.Height);
+}
+
+/* The basic shader's alpha_lo variant at scale n over the stock text src
+ * (d3d8_alo_basic_hlsl), built the first time it is asked for. NULL when it
+ * cannot be: the caller keeps the stock one. */
+static ID3D11PixelShader *basic_alo_ps(const char *src, int snap, unsigned n)
+{
+    static int tried[2][16];
+    static ID3D11PixelShader *ps[2][16];
+    static char text[sizeof s_ps_snap_src + 4096];
+    ID3DBlob *code = NULL;
+
+    if (n >= 16)
+        return NULL;
+    if (!tried[snap][n]) {
+        tried[snap][n] = 1;
+        if (d3d8_alo_basic_hlsl(src, n, text, (int)sizeof text) > 0
+                && compile(snap ? "nv2a_ps_diffuse_snap_alo" : "nv2a_ps_diffuse_alo", text,
+                           "ps_5_0", &code)) {
+            ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(code),
+                                           ID3D10Blob_GetBufferSize(code), NULL, &ps[snap][n]);
+            ID3D10Blob_Release(code);
+        }
+        if (!ps[snap][n])
+            fprintf(stderr, LOGP "nv2a_ps_diffuse alpha_lo %u: FAILED to build, the stock"
+                    " shader draws\n", n);
+    }
+    return ps[snap][n];
+}
+
+static ID3D11PixelShader *s_grid_ps;
+static ID3D11Buffer *s_grid_cb;
+
+/* The grid's pixel shader and its constant buffer, built the first time
+ * (nv2a_occ_grid_built); 0 when they cannot be. */
+static int occ_grid_build(void)
+{
+    static int tried;
+    if (!tried) {
+        ID3DBlob *code = NULL;
+        tried = 1;
+        if (compile("nv2a_ps_occ_grid", NV2A_HLSL_PS_OCC_GRID, "ps_5_0", &code)) {
+            ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(code),
+                                           ID3D10Blob_GetBufferSize(code), NULL, &s_grid_ps);
+            ID3D10Blob_Release(code);
+        }
+        s_grid_cb = make_buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+        if (!s_grid_ps || !s_grid_cb)
+            fprintf(stderr, LOGP "nv2a_ps_occ_grid: FAILED to build, tests counted whole\n");
+        nv2a_occ_grid_built(s_grid_ps && s_grid_cb);
+    }
+    return s_grid_ps && s_grid_cb;
+}
+
+/* The grid's pixel shader with its constants at b5 for the fit g: keeps
+ * only the host pixel at each guest pixel centre. NULL when it did not
+ * build (the test is then counted whole). */
+static ID3D11PixelShader *occ_grid_ps(const struct nv2a_occ_grid *g)
+{
+    static uint32_t cb_k[4];
+    D3D11_MAPPED_SUBRESOURCE m;
+    uint32_t k[4] = { g->n, g->kx, g->ky, 0 };
+    ID3D11PixelShader *ps;
+    ID3D11Buffer *cb;
+
+    if (!occ_grid_build())
+        return NULL;
+    ps = s_grid_ps;
+    cb = s_grid_cb;
+    if (memcmp(cb_k, k, sizeof k) != 0) {
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)cb, 0,
+                                           D3D11_MAP_WRITE_DISCARD, 0, &m)))
+            return NULL;
+        memcpy(m.pData, k, sizeof k);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)cb, 0);
+        memcpy(cb_k, k, sizeof k);
+    }
+    ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 5, 1, &cb);
+    return ps;
+}
+
 /* NULL when the shader cannot be built: the caller falls back to s_ps. */
 static ID3D11PixelShader *combiner_ps(const NV2ACombinerState *st)
 {
@@ -3341,7 +3490,7 @@ static ID3D11PixelShader *debug_ps(void)
         snprintf(expr, sizeof expr, "float4(i.oD1.rgb, 1)");
     else if (w[0] == 't' && w[1] >= '0' && w[1] <= '3' && !w[2])
         snprintf(expr, sizeof expr,
-                 "float4(tex%c.Sample(samp%c, nv2a_snap_uv(i.oT%c.xy, i.oPos.xy, tex_scale[%c])"
+                 "float4(tex%c.Sample(samp%c, nv2a_snap_uv(i.oT%c.xy, i.oPos.xy - occ_sh.xy, tex_scale[%c])"
                  " * tex_scale[%c].xy).rgb, 1)",
                  w[1], w[1], w[1], w[1], w[1]);
     else if (w[0] == 't' && w[1] == 'c' && w[2] >= '0' && w[2] <= '3' && !w[3])
@@ -3793,6 +3942,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
                 pc.tex_scale[n][0] *= sc;
                 pc.tex_scale[n][3] = off;
             }
+            rt_read_shift_srv(&pc, n, srv[n], dw, dh, dpad);
             textured = 1;
         } else if (src) {
             s_stage_src[n] = src == &s_self ? "render-target(self copy)"
@@ -3967,6 +4117,27 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         pc.tex_scale[n][0] *= sc;
         pc.tex_scale[n][3] = off;
     }
+    for (n = 0; n < 4; n++) {
+        const RenderTarget *src = s_stage_rt[n];
+        if (src)
+            rt_read_shift(&pc, n, src->w, src->h * (src->band ? src->band : 1u), src->pad,
+                          src->hw, src->hh * (src->band ? src->band : 1u));
+    }
+    /* The grid's move of this batch (set_vp fits it the same way): the
+     * snap's guest blocks move with it, and a batch placed off the grid
+     * (a stretch) keeps its alpha test at the host pixel. */
+    if (s_grid_gn && s_cur) {
+        struct nv2a_vp_consts pv;
+        struct nv2a_occ_grid pg;
+        vp_map(v, nv2a_pb_gpu_state()->format, s_cur, hp->place,
+               hp->fill ? hp->fill_box : NULL, &pv);
+        if (nv2a_occ_grid_fit(&pv, s_cur->hw, s_cur->hh, &pg)) {
+            pc.occ_sh[0] = pg.dx;
+            pc.occ_sh[1] = pg.dy;
+        } else {
+            s_grid_alo = 0;
+        }
+    }
     nv2a_pb_cost_mark(ct, NV2A_COST_PX_ASPECT);
     if (memo_on() && s_cb_ps_ok && !memcmp(&s_cb_ps_shadow, &pc, sizeof pc)) {
         /* the buffer already holds these bytes */
@@ -4022,6 +4193,7 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
         var.hex = hexmask != 0;
         var.yraw = yraw != 0;
         var.sraw = sraw;
+        var.alo = s_grid_alo;
         nv2a_ps_key_build(key, v, s_stage, &var);
         hit = memo_on() && memo.key_ok && !memcmp(memo.r, key, sizeof key);
         if (!hit) {
@@ -4091,8 +4263,18 @@ static ID3D11PixelShader *setup_pixel(struct aspect_batch *hp, const struct nv2a
     }
     if (nv2a_snap_2d_on(nv2a_host_render_scale())) {
         ID3D11PixelShader *ps = snap_ps();
+        if (ps && s_grid_alo) {
+            ID3D11PixelShader *lo = basic_alo_ps(s_ps_snap_src, 1, s_grid_alo);
+            if (lo)
+                return lo;
+        }
         if (ps)
             return ps;
+    }
+    if (s_grid_alo) {
+        ID3D11PixelShader *lo = basic_alo_ps(s_ps_src, 0, s_grid_alo);
+        if (lo)
+            return lo;
     }
     return s_ps;
 }
@@ -4467,8 +4649,8 @@ static ID3D11PixelShader *px_shader(int pass)
         "float2 uvof(float4 t, uint n, float2 pos) {\n"
         "    float2 uv = t.xy;\n"
         "    if (tex_mode[n] == 1u && t.w != 0.0 && t.w != 1.0) uv /= t.w;\n"
-        "    return nv2a_snap_uv(uv, pos, tex_scale[n]) * tex_scale[n].xy\n"
-    "         + float2(tex_scale[n].w, 0.0);\n"
+        "    return nv2a_snap_uv(uv, pos - occ_sh.xy, tex_scale[n]) * tex_scale[n].xy\n"
+    "         + float2(tex_scale[n].w, tex_oy[n]);\n"
         "}\n"
         "PO main(VS_OUT i) {\n"
         "    PO o;\n"
@@ -4820,16 +5002,16 @@ static void set_vp(const struct nv2a_pb_vsh *v, const struct nv2a_pb_gpu *g,
     uint32_t hb[4];
     uint8_t vp[80];
 
-    nv2a_vp_consts_fill(v, g->format, rt->w, rt->h, rt->pad, &vc);
-    nv2a_aspect_map(&vc, rt->w, rt->h, rt->pad, place);
-    nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
-    if (fill_box && nv2a_aspect_fill_applies(rt->pad, place))
-        nv2a_aspect_fill_map(&vc, fill_box, rt->w, rt->h);
+    vp_map(v, g->format, rt, place, fill_box, &vc);
     if (xf) {
         /* Own view: the batch again, into the band (view_dup); the caller
-         * sets its viewport and scissor. */
+         * sets its viewport and scissor. Drawn to be seen, never counted:
+         * off the grid. */
         nv2a_view_fold(vc.c, xf);
         nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
+    } else if (s_grid_gn) {
+        if (!nv2a_occ_grid_fit(&vc, rt->hw, rt->hh, &s_grid_fit))
+            s_grid_fit.n = 0;
     }
     vc.u[7] = s_ps_w ? 1u : 0u;   /* spec_ctl.w: the epilogue's W mode */
     memcpy(vp, vc.c, sizeof vc.c);
@@ -5523,6 +5705,20 @@ static void view_dup(const struct nv2a_pb_draw *d, const struct nv2a_pb_vsh *v,
     if (!nv2a_view_box(&xf, cb, rt->w, rt->h, rt->pad, rt->n, hb))
         return;
     set_vp(v, g, rt, place, is_2d, lift, cb, fill_box, &xf);
+    if (s_cb_ps_ok && (s_cb_ps_shadow.occ_sh[0] != 0.0f || s_cb_ps_shadow.occ_sh[1] != 0.0f)) {
+        /* The band's copy is not moved (set_vp's fold, no fit): nor its
+         * snap. The shadow then names these bytes, so the next batch's
+         * constants go up again. */
+        D3D11_MAPPED_SUBRESOURCE m;
+        PsConsts bpc = s_cb_ps_shadow;
+        bpc.occ_sh[0] = bpc.occ_sh[1] = 0.0f;
+        if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_ps, 0,
+                                              D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            memcpy(m.pData, &bpc, sizeof bpc);
+            ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_cb_ps, 0);
+            s_cb_ps_shadow = bpc;
+        }
+    }
     vp.TopLeftX = 0;
     vp.TopLeftY = (float)rt->hh;
     vp.Width = (float)rt->hw;
@@ -5568,6 +5764,10 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
     ID3D11RasterizerState *rs;
     ID3D11Buffer *ib;
     int cull_all, w_on;
+    unsigned grid;                 /* occ_grid: n for a test's draw on the grid, else 0 */
+    int split = 0;                 /* that draw writes stencil: drawn again, uncounted */
+    ID3D11PixelShader *sps = NULL;          /* its stock shader, for that draw */
+    ID3D11DepthStencilState *sdss = NULL;   /* and its stencil writes */
     uint8_t fmts[16];
     uint32_t lo = 0xFFFF, hi = 0, count, nidx, i, k;
     UINT at_ib;
@@ -5588,8 +5788,19 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         return;
     }
     s_draw_n = rt->n;
+    s_grid_gn = occ_grid_on() ? nv2a_occ_grid_scale(rt->w, rt->h, rt->pad, rt->hw, rt->hh,
+                                                    nv2a_host_draw_scale(rt->n))
+                              : 0;
+    s_grid_fit.n = 0;
+    grid = s_grid_gn && s_occ.ops && nv2a_occ_grid_batch(s_occ.open, g->color_keep, v)
+           ? s_grid_gn : 0;
+    split = grid && nv2a_stencil_writes(v, g->format);
+    if (split && !nv2a_occ_can_pause(&s_occ))
+        grid = split = 0;
+    s_grid_alo = nv2a_occ_grid_alpha_lo(s_grid_gn, v);
+    /* A grid count is in guest pixels already: no division. */
     if (s_occ.ops)
-        nv2a_occ_target_scale(&s_occ, rt->n);
+        nv2a_occ_target_scale(&s_occ, grid ? 1u : rt->n);
     /* render.ao: before this batch binds anything (a pass rebinds it all),
      * and before the cull and empty-list drops, at the point Metal steps
      * it. A batch that writes nothing (a visibility test's bounding box) is
@@ -5913,6 +6124,13 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             if (dt) {
                 dsv = dt->dsv;
                 dss = depth_state(v->depth_enable, use_s);
+                if (split) {
+                    /* occ_grid's counted draw writes no stencil */
+                    sdss = dss;
+                    s_dss_no_swrite = 1;
+                    dss = depth_state(v->depth_enable, use_s);
+                    s_dss_no_swrite = 0;
+                }
                 s_draws_z++;
                 rt->zeta = dt->zeta;
                 rt->has_zeta = 1;
@@ -5985,6 +6203,7 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
                 skip_post = recomp_env(RENV_D3D11_DEBUG_PS_SKIP_POST) != NULL;
             s_dbg_post = skip_post && !v->depth_enable && d->idx_count <= 8;
             ps = setup_pixel(&hp, d, w_on, &ct);
+            sps = ps;
             if (s_stage_fail) {
                 s_draws_skipped++;
                 return;
@@ -6026,6 +6245,35 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
             aspect_log_fill(vs->hash, count, hp.fill_box, rt, hp.place);
         set_vp(v, g, rt, hp.place, hp.two_d || flat, lift, cb, hp.fill ? hp.fill_box : NULL,
                NULL);
+        if (grid) {
+            /* The test's draw on guest centres, unless set_vp placed it off
+             * the grid (a stretch) or the shader did not build: then counted
+             * whole, as before. */
+            ID3D11PixelShader *gps = s_grid_fit.n ? occ_grid_ps(&s_grid_fit) : NULL;
+            if (gps) {
+                if (!sc_on() || s_sc.ps != gps) {
+                    ID3D11DeviceContext_PSSetShader(s_ctx, gps, NULL, 0);
+                    s_sc.ps = gps;
+                }
+            } else {
+                grid = 0;
+                nv2a_occ_target_scale(&s_occ, rt->n);
+                if (split && sdss) {
+                    /* counted whole: its stencil writes back on */
+                    UINT sref = use_s ? v->stencil_ref & 0xFFu : 0;
+                    ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, sdss, sref);
+                    s_sc.dss = sdss;
+                    s_sc.sref = sref;
+                }
+                split = 0;
+            }
+        }
+        if (s_occ.ops && s_occ.open) {
+            if (grid)
+                s_grid_draws++;
+            else
+                s_grid_whole++;
+        }
         /* Own view (nv2a_view.h): the clips this frame drew with, and
          * whether this batch is the local view's. Not while a visibility
          * test counts: the copy would count too, and the tests are
@@ -6081,6 +6329,22 @@ static void d3d11_on_draw(const struct nv2a_pb_draw *d)
         if (view)
             view_dup(d, v, g, vs, rt, cb, view_box, lo, count, nidx, hp.place, lift,
                      hp.fill ? hp.fill_box : NULL);
+        if (split && sps) {
+            /* the stencil writer's own draw, whole and uncounted
+             * (nv2a_occ_grid_batch); the grid's draw wrote none */
+            nv2a_occ_pause(&s_occ);
+            ID3D11DeviceContext_PSSetShader(s_ctx, sps, NULL, 0);
+            s_sc.ps = sps;
+            if (sdss) {
+                UINT sref = use_s ? v->stencil_ref & 0xFFu : 0;
+                ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, sdss, sref);
+                s_sc.dss = sdss;
+                s_sc.sref = sref;
+            }
+            ID3D11DeviceContext_DrawIndexed(s_ctx, nidx, s_ib_first, 0);
+            nv2a_occ_resume(&s_occ);
+            s_grid_splits++;
+        }
         nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
     }
     rt->last_draw = ++s_seq;
@@ -6343,8 +6607,15 @@ static void flip_log(uint32_t surface_offset)
     }
     /* The visibility totals so far: a run killed by its timeout has no
      * exit to print them at, so the last of these is the run's. */
-    if ((on || zt) && s_occ.reports && s_presents % 300 == 0)
+    if ((on || zt) && s_occ.reports && s_presents % 300 == 0) {
         nv2a_occ_summary(&s_occ, "[D3D11]");
+        if (s_grid_draws || s_grid_whole)
+            fprintf(stderr,
+                    LOGP "occ_grid: %llu test draws on guest centres (%llu stencil writers "
+                    "drawn again), %llu counted whole\n",
+                    (unsigned long long)s_grid_draws, (unsigned long long)s_grid_splits,
+                    (unsigned long long)s_grid_whole);
+    }
     {
         static int cc_on = -1;
         static uint64_t p_cc[CC_N];
@@ -8692,6 +8963,11 @@ static int blit_write_back(RenderTarget *rt, uint32_t x, uint32_t y, uint32_t w,
     uint32_t n = rt->n ? rt->n : 1, r;
     uint32_t bpp = nv2a_surf_color_bytes(rt->fmt);
     uint8_t *dst = (uint8_t *)xbox_GetMemoryOffset() + rt->addr;
+    /* occ_grid moved the target: each guest pixel reaches half a host
+     * pixel further (nv2a_downscale_box32_grid), so one more column and
+     * row where the target has them */
+    float sh = nv2a_occ_grid_read_shift(occ_grid_on(), rt->w, rt->h, rt->pad, rt->hw, rt->hh);
+    uint32_t ex = 0, ey = 0;
     int ok = 0;
 
     if (!rt->tex || !w || !h || x + w > rt->w || y + h > rt->h
@@ -8705,9 +8981,13 @@ static int blit_write_back(RenderTarget *rt, uint32_t x, uint32_t y, uint32_t w,
         row = nr;
         row_cap = w;
     }
+    if (sh != 0.0f) {
+        ex = (rt->pad + x + w) * n < rt->hw;
+        ey = (y + h) * n < rt->hh;
+    }
     ID3D11Texture2D_GetDesc(rt->tex, &td);
-    td.Width = w * n;
-    td.Height = h * n;
+    td.Width = w * n + ex;
+    td.Height = h * n + ey;
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.SampleDesc.Count = 1;
@@ -8721,8 +9001,8 @@ static int blit_write_back(RenderTarget *rt, uint32_t x, uint32_t y, uint32_t w,
     bx.left = (rt->pad + x) * n;   /* hor+: the guest columns, centred */
     bx.top = y * n;
     bx.front = 0;
-    bx.right = bx.left + w * n;
-    bx.bottom = bx.top + h * n;
+    bx.right = bx.left + w * n + ex;
+    bx.bottom = bx.top + h * n + ey;
     bx.back = 1;
     ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)st, 0, 0, 0, 0,
                                               (ID3D11Resource *)rt->tex, 0, &bx);
@@ -8731,7 +9011,8 @@ static int blit_write_back(RenderTarget *rt, uint32_t x, uint32_t y, uint32_t w,
         for (r = 0; r < h; r++) {
             const uint8_t *in = (const uint8_t *)m.pData + (size_t)r * n * m.RowPitch;
             if (n > 1) {
-                nv2a_downscale_box32(in, m.RowPitch, w, 1, n, (uint8_t *)row, w * 4u);
+                nv2a_downscale_box32_grid(in, m.RowPitch, w, 1, n, sh, w * n + ex,
+                                          (h - r) * n + ey, (uint8_t *)row, w * 4u);
                 in = (const uint8_t *)row;
             }
             nv2a_surf_pack_row(rt->fmt, in, w,

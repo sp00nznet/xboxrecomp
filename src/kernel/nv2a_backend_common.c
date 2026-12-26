@@ -778,6 +778,11 @@ void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n)
     }
 }
 
+int nv2a_occ_can_pause(const struct nv2a_occ *o)
+{
+    return o->ops && o->open && o->nseg < NV2A_OCC_SEG;
+}
+
 /* 1 when every query of the report has its result (summed into *count).
  * delay_us holds a result back as a slow host GPU would. */
 static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
@@ -1898,6 +1903,71 @@ void nv2a_vp_tie_fill(struct nv2a_vp_consts *o, uint32_t hw, uint32_t hh)
     o->c[7] = sy > 1.01f ? 0.5f - 0.25f / sy : 0.0f;
 }
 
+int nv2a_occ_grid_pick(const char *value)
+{
+    return !value || (strcmp(value, "0") != 0 && strcmp(value, "off") != 0);
+}
+
+/* -1 untried, 0 failed, 1 built; written by the render thread, read by
+ * the session's. */
+static int s_occ_grid_built = -1;
+
+void nv2a_occ_grid_built(int ok)
+{
+    __atomic_store_n(&s_occ_grid_built, ok ? 1 : 0, __ATOMIC_RELAXED);
+}
+
+int nv2a_occ_grid_ready(void)
+{
+    return __atomic_load_n(&s_occ_grid_built, __ATOMIC_RELAXED) != 0;
+}
+
+int nv2a_occ_grid_advertise(const char *value, int gles)
+{
+    return nv2a_occ_grid_pick(value) && nv2a_occ_grid_ready() && !gles;
+}
+
+/* One axis of nv2a_occ_grid_fit: s host pixels a guest pixel (whole), o the
+ * host coordinate of guest 0. *shift (0 <= shift < 1 host pixel) puts guest
+ * centres on host centres; *k is the centre's index in its block. */
+static void occ_grid_axis(unsigned s, double o, double *shift, unsigned *k)
+{
+    double c = 0.5 * (double)s + o;           /* guest pixel 0's centre */
+    double f = c - floor(c), d = 0.5 - f;
+    long q;
+    if (d < 0.0)
+        d += 1.0;
+    if (d < 1e-4 || d > 1.0 - 1e-4)
+        d = 0.0;
+    *shift = d;
+    q = lround(c + d - 0.5);                  /* that centre's host pixel */
+    *k = (unsigned)(((q % (long)s) + (long)s) % (long)s);
+}
+
+unsigned nv2a_occ_grid_fit(struct nv2a_vp_consts *o, uint32_t hw, uint32_t hh,
+                           struct nv2a_occ_grid *g)
+{
+    /* Host pixels a guest pixel and guest 0's host position, from the
+     * NDC map: x_host = (X c0 + c4 + 1) hw / 2, y_host = (1 - Y c1 - c5) hh / 2. */
+    double sx = (double)o->c[0] * hw * 0.5, sy = -(double)o->c[1] * hh * 0.5;
+    double ox = ((double)o->c[4] + 1.0) * hw * 0.5, oy = (1.0 - (double)o->c[5]) * hh * 0.5;
+    double dx, dy;
+    long n = lround(sx);
+
+    /* At most 15: the alpha_lo variant's n is a key nibble
+     * (nv2a_occ_grid_alpha_lo), and render.scale stops well below it. */
+    if (n < 2 || n > 15 || fabs(sx - (double)n) > 1e-3 || fabs(sy - (double)n) > 1e-3)
+        return 0;
+    occ_grid_axis((unsigned)n, ox, &dx, &g->kx);
+    occ_grid_axis((unsigned)n, oy, &dy, &g->ky);
+    g->n = (unsigned)n;
+    g->dx = (float)dx;
+    g->dy = (float)dy;
+    o->c[4] += (float)(2.0 * dx / hw);
+    o->c[5] -= (float)(2.0 * dy / hh);
+    return g->n;
+}
+
 /* The HUD layer's state (hud_anchor.h), for the backends: 0 while the
  * layer's active flag is clear, else bit 32 and the canvas's target size,
  * w << 16 | h. One word, so a backend never sees the flag with another
@@ -2195,6 +2265,47 @@ void nv2a_downscale_box32(const uint8_t *src, uint32_t src_pitch, uint32_t w, ui
             }
             for (c = 0; c < 4; c++)
                 d[(size_t)x * 4u + c] = (uint8_t)((sum[c] + half) / nn);
+        }
+    }
+}
+
+void nv2a_downscale_box32_grid(const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h,
+                               unsigned n, float shift, uint32_t src_w, uint32_t src_h,
+                               uint8_t *dst, uint32_t dst_pitch)
+{
+    uint32_t x, y, sum[4], wx, wy, lx, ly, last_x = src_w - 1u, last_y = src_h - 1u;
+    unsigned i, j, c;
+
+    if (shift < 0.25f) {
+        nv2a_downscale_box32(src, src_pitch, w, h, n, dst, dst_pitch);
+        return;
+    }
+    /* Guest pixel (x, y) is host [x n + 0.5, x n + n + 0.5) on each axis:
+     * n + 1 host pixels, the two end ones half in. Weights in halves, so
+     * 2n a row and 4 n^2 in all; past src_w x src_h (the far edge's half
+     * pixel) reads the last host pixel again. */
+    for (y = 0; y < h; y++) {
+        uint8_t *d = dst + (size_t)y * dst_pitch;
+        for (x = 0; x < w; x++) {
+            sum[0] = sum[1] = sum[2] = sum[3] = 0;
+            for (j = 0; j <= n; j++) {
+                ly = y * n + j;
+                if (ly > last_y)
+                    ly = last_y;
+                wy = j == 0 || j == n ? 1u : 2u;
+                for (i = 0; i <= n; i++) {
+                    const uint8_t *s;
+                    lx = x * n + i;
+                    if (lx > last_x)
+                        lx = last_x;
+                    wx = (i == 0 || i == n ? 1u : 2u) * wy;
+                    s = src + (size_t)ly * src_pitch + (size_t)lx * 4u;
+                    for (c = 0; c < 4; c++)
+                        sum[c] += s[c] * wx;
+                }
+            }
+            for (c = 0; c < 4; c++)
+                d[(size_t)x * 4u + c] = (uint8_t)((sum[c] + 2u * n * n) / (4u * n * n));
         }
     }
 }

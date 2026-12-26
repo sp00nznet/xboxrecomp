@@ -10,7 +10,9 @@
  *              change to them updates the checksums here: vs_pass took
  *              the upscale tie shift, which is 0 at 1x, so a
  *              stock run still places every vertex where 6385aaf8 did;
- *              the D3D11 pass-through (s_vs_pass) took the same shift
+ *              the D3D11 pass-through (s_vs_pass) took the same shift;
+ *              the stage-0 read took occ_grid's source offset (tex_oy)
+ *              and the snap its move (pos - occ_sh), both 0 at 1x
  *   snap       the render.snap_2d variants sample with the 1x gradients
  *              (SampleGrad, gradient2d) and the stock ones do not
  *   compile    on macOS, s_msl's fs_basic, vs_pass and fs_clear and the
@@ -52,13 +54,14 @@ static const char s_ps_snap_src[] = NV2A_HLSL_PS_BASIC_SNAP;
 static const char s_msl[] = NV2A_MSL_BASIC;
 static const char s_msl_snap[] = NV2A_MSL_BASIC_SNAP;
 static const char s_vs_pass[] = NV2A_HLSL_VS_PASS;
+static const char s_msl_occ_grid[] = NV2A_MSL_OCC_GRID;
 
 int main(void)
 {
-    check("stock HLSL is 6385aaf8's", strlen(s_ps_src) == 2325
-          && fnv64(s_ps_src) == 0x7ca2bcd0dede08fdull);
-    check("stock MSL is 6385aaf8's plus the tie shift", strlen(s_msl) == 3371
-          && fnv64(s_msl) == 0x1730838980e6d759ull);
+    check("stock HLSL is 6385aaf8's plus occ_grid's reads", strlen(s_ps_src) == 2376
+          && fnv64(s_ps_src) == 0xf07ec263f20562edull);
+    check("stock MSL is 6385aaf8's plus the tie shift and occ_grid's reads",
+          strlen(s_msl) == 3428 && fnv64(s_msl) == 0x2e163b6d6047b697ull);
     check("stock HLSL pass-through is 6385aaf8's plus the tie shift",
           strlen(s_vs_pass) == 981 && fnv64(s_vs_pass) == 0x73a3e344b098a945ull);
     check("both pass-throughs move only flat ties",
@@ -92,6 +95,21 @@ int main(void)
                 fprintf(stderr, "[basic_shaders] %s does not compile:\n%s\n", c[i].fn, err);
                 s_fail++;
             }
+        /* occ_grid: the test function and fs_basic's alpha_lo
+         * variants, texts of their own */
+        if (msl_compile(s_msl_occ_grid, "fs_occ_grid", err, (int)sizeof err) != 0) {
+            fprintf(stderr, "[basic_shaders] fs_occ_grid does not compile:\n%s\n", err);
+            s_fail++;
+        }
+        for (i = 0; i < 2; i++) {
+            static char alo[sizeof s_msl + 4096];
+            const char *src = i ? s_msl_snap : s_msl, *fn = i ? "fs_basic_snap" : "fs_basic";
+            if (d3d8_alo_basic_msl(src, 2 + i, alo, (int)sizeof alo) <= 0
+                    || msl_compile(alo, fn, err, (int)sizeof err) != 0) {
+                fprintf(stderr, "[basic_shaders] %s alpha_lo does not compile:\n%s\n", fn, err);
+                s_fail++;
+            }
+        }
     }
 #endif
 

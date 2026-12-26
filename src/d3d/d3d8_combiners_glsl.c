@@ -76,8 +76,8 @@ static int emit_dot_2d(const NV2ACombinerState *state, int i, const char *uv,
 {
     if (state->rt_offset)
         EMIT("        x%d = texture(tex%d, (%s) * pc.tex_scale[%d].xy"
-             " + vec2(pc.tex_scale[%d].w, 0.0), pc.tex_bias[%d]);\n",
-             8 + i, i, uv, i, i, i);
+             " + vec2(pc.tex_scale[%d].w, pc.tex_oy[%d]), pc.tex_bias[%d]);\n",
+             8 + i, i, uv, i, i, i, i);
     else
         EMIT("        x%d = texture(tex%d, (%s) * pc.tex_scale[%d].xy,"
              " pc.tex_bias[%d]);\n", 8 + i, i, uv, i, i);
@@ -183,6 +183,34 @@ static const char s_rc_helpers[] =
     "    return vec3(rc_op(x.r, op), rc_op(x.g, op), rc_op(x.b, op));\n"
     "}\n";
 
+/* occ_grid's alpha_lo (NV2ACombinerState.alpha_lo): the texture fetches
+ * and combiners run again, first, with every stage's LOD log2 n coarser,
+ * for the alpha test's alpha. alo_pro opens that run, s_alo_reps are its
+ * rewrites. */
+/* A 2D-snapped stage's gradients (nv2a_snap_grad, .xyxy * exp2(bias)) are
+ * the 1x render's already, so they keep the stage's own bias. */
+static const char *const s_alo_reps[] = {
+    ".xyxy * exp2(pc.tex_bias", ".xyxy * exp2(pc.tex_bias",
+    "pc.tex_bias", "occ_tb", NULL
+};
+
+static void alo_pro(char *pro, size_t n, unsigned scale)
+{
+    snprintf(pro, n,
+             "    float occ_a;\n"
+             "    {\n"
+             "    vec4 occ_tb = pc.tex_bias + log2(%d.0);\n", scale);
+}
+
+/* The alpha_lo variant of the backend's basic fragment shader text. */
+int d3d8_alo_basic_glsl(const char *stock, unsigned scale, char *out, int cap)
+{
+    char pro[160];
+    alo_pro(pro, sizeof pro, scale);
+    return d3d8_alo_from_text(stock, "    vec4 c = i.d0;\n", "    if (nv2a_clip_kills(", "clamp(c.a, 0.0, 1.0)", "clamp(occ_a, 0.0, 1.0)",
+                              pro, "    occ_a = c.a;\n    }\n", s_alo_reps, 0, out, cap);
+}
+
 int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
                                  char *buf, int bufsize)
 {
@@ -190,6 +218,8 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
     char src[32];
     int off = 0;
     int i, s, k;
+    /* occ_grid's alpha_lo, only where the program tests alpha at all */
+    int alo = state->alpha_lo > 1 && (flags & D3D8_GLSL_ALPHA_TEST);
 
     /* Not on GLES yet (d3d8_glsl.h): the backend clears both. */
     if (state->tex_mag || state->hex_tile)
@@ -238,6 +268,8 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
      * quad. */
     if (state->w_depth)
         EMIT("%s", D3D8_GLSL_WDEPTH_BEGIN);
+    if (alo)
+        EMIT("%s", D3D8_ALO_BEGIN);
     for (k = 0; k < 16; k++)
         EMIT("    vec4 x%d = vec4(0.0);\n", k);
     if (state->fog_input)
@@ -285,8 +317,8 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
                  i, i);
             if (state->rt_offset)
                 EMIT("        x%d = texture(tex%d, (i.t%d.xy + ds) * pc.tex_scale[%d].xy"
-                     " + vec2(pc.tex_scale[%d].w, 0.0), pc.tex_bias[%d]);\n",
-                     8 + i, i, i, i, i, i);
+                     " + vec2(pc.tex_scale[%d].w, pc.tex_oy[%d]), pc.tex_bias[%d]);\n",
+                     8 + i, i, i, i, i, i, i);
             else
                 EMIT("        x%d = texture(tex%d, (i.t%d.xy + ds) * pc.tex_scale[%d].xy,"
                      " pc.tex_bias[%d]);\n", 8 + i, i, i, i, i);
@@ -307,8 +339,9 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
             EMIT("        ref = clamp(ref * (1.0 / %s), 0.0, 1.0);\n",
                  state->tex_depth[i] == 24 ? "16777215.0" : "65535.0");
             if (state->rt_offset)
-                EMIT("        uv = uv * pc.tex_scale[%d].xy + vec2(pc.tex_scale[%d].w, 0.0);\n",
-                     i, i);
+                EMIT("        uv = uv * pc.tex_scale[%d].xy"
+                     " + vec2(pc.tex_scale[%d].w, pc.tex_oy[%d]);\n",
+                     i, i, i);
             else
                 EMIT("        uv *= pc.tex_scale[%d].xy;\n", i);
             EMIT("        x%d = vec4(texture(tex%d, vec3(uv, ref)));\n", 8 + i, i);
@@ -326,10 +359,12 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
                  * textureGrad takes no bias. */
                 EMIT("        vec4 g = nv2a_snap_grad(uv, pc.tex_scale[%d]) * pc.tex_scale[%d].xyxy"
                      " * exp2(pc.tex_bias[%d]);\n", i, i, i);
-                EMIT("        uv = nv2a_snap_uv2d(uv, i.pos.xy, pc.tex_scale[%d]);\n", i);
+                EMIT("        uv = nv2a_snap_uv2d(uv, i.pos.xy - pc.occ_sh.xy,"
+                     " pc.tex_scale[%d]);\n", i);
                 if (state->rt_offset)
-                    EMIT("        uv = uv * pc.tex_scale[%d].xy + vec2(pc.tex_scale[%d].w, 0.0);\n",
-                         i, i);
+                    EMIT("        uv = uv * pc.tex_scale[%d].xy"
+                         " + vec2(pc.tex_scale[%d].w, pc.tex_oy[%d]);\n",
+                         i, i, i);
                 else
                     EMIT("        uv *= pc.tex_scale[%d].xy;\n", i);
                 EMIT("        if (pc.tex_scale[%d].z < 0.0)"
@@ -339,13 +374,14 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
                      8 + i, i, i);
             } else {
                 if (state->rect_snap)
-                    EMIT("        uv = nv2a_snap_uv(uv, i.pos.xy, pc.tex_scale[%d]);\n", i);
+                    EMIT("        uv = nv2a_snap_uv(uv, i.pos.xy - pc.occ_sh.xy,"
+                         " pc.tex_scale[%d]);\n", i);
                 if (state->rt_offset)
                     /* hor+: tex_scale.w moves a centred batch's read into the
                      * guest columns of a padded render target (0 elsewhere). */
                     EMIT("        x%d = texture(tex%d, uv * pc.tex_scale[%d].xy"
-                         " + vec2(pc.tex_scale[%d].w, 0.0), pc.tex_bias[%d]);\n",
-                         8 + i, i, i, i, i);
+                         " + vec2(pc.tex_scale[%d].w, pc.tex_oy[%d]), pc.tex_bias[%d]);\n",
+                         8 + i, i, i, i, i, i);
                 else
                     EMIT("        x%d = texture(tex%d, uv * pc.tex_scale[%d].xy,"
                          " pc.tex_bias[%d]);\n", 8 + i, i, i, i);
@@ -457,6 +493,8 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
     if (state->csc)
         EMIT("        res.rgb = nv2a_csc(res.rgb);\n");
     EMIT("    }\n");
+    if (alo)
+        EMIT("%s", D3D8_ALO_END);
 
     /* ---- CLIPPLANE stages: the coordinate's four plane distances ---- */
     for (i = 0; i < NV2A_MAX_TEXTURES; i++)
@@ -468,7 +506,7 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
     if (flags & D3D8_GLSL_ALPHA_TEST)
         EMIT("    if (pc.atest.z != 0u) {\n"
              "        float ref = uintBitsToFloat(pc.atest.x);\n"
-             "        uint a = uint(clamp(res.a, 0.0, 1.0) * 255.0 + 0.5), r = uint(ref * 255.0 + 0.5);\n"
+             "        uint a = uint(clamp(%s, 0.0, 1.0) * 255.0 + 0.5), r = uint(ref * 255.0 + 0.5);\n"
              "        bool ok = true;\n"
              "        uint f = pc.atest.y;\n"
              "        if      (f == 1u) ok = false;\n"
@@ -479,12 +517,18 @@ int d3d8_combiners_generate_glsl(const NV2ACombinerState *state, unsigned flags,
              "        else if (f == 6u) ok = a != r;\n"
              "        else if (f == 7u) ok = a >= r;\n"
              "        if (!ok) discard;\n"
-             "    }\n");
+             "    }\n", alo ? "occ_a" : "res.a");
     if (state->w_depth)
         EMIT("%s", D3D8_GLSL_WDEPTH_END);
     else
         EMIT("    o_c = res.bgra;\n");
     EMIT("}\n");
+    if (alo) {
+        char pro[160];
+        alo_pro(pro, sizeof pro, (unsigned)state->alpha_lo);
+        off = d3d8_combiners_alo_splice(buf, off, bufsize, pro,
+                                        "    occ_a = res.a;\n    }\n", s_alo_reps, 0);
+    }
     return off;
 }
 

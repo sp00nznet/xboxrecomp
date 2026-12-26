@@ -251,14 +251,21 @@ game default (BLiNX 2 does). Then each player keeps their own
   state must read `enhance_net_sim_scale()` (enhance_net.h), never
   `nv2a_host_render_scale()`: outside a session they are the same, in a
   session it is the same on both peers. BLiNX 2's detail table does this.
-- **Visibility.** At different resolutions two GPUs disagree on a few
-  visibility tests (a sliver of the sun past an edge). So when the asked
-  scales differ, the drawn scales differ, or either side draws below what
-  it asked, every result is fixed visible on both (`net_info_scales_mixed`,
-  `net_occ`). The result is written at GET_REPORT, with no GPU query, as
-  `zpass_fixed` does. The cost is that flares show through walls. The
-  connect toast says so. A later phase applies the host's results on both
-  at a fixed lag instead.
+- **Visibility.** Counted at the host pixel, two GPUs at different
+  resolutions disagree on a few visibility tests (a sliver of the sun past
+  an edge). occ_grid (on by default) counts every test at guest
+  resolution instead: above 1x each batch on a whole-scaled target is
+  placed with guest pixel centres on host pixel centres (half a host pixel
+  on at even scales, the reads moved with it so each pass reads the texels
+  it read before), and a test's bounding draw counts only those pixels.
+  Each side sends `~det.occ_grid` (1 when it is on and its grid shader
+  built; shown, not compared). When both send 1 and the aspects match, a
+  pair at different scales keeps the GPU's answer, and flares hide as at
+  1x. When the scales differ (asked or drawn, or either side draws below
+  what it asked) and either side sends 0, every result is fixed visible on
+  both (`net_info_scales_mixed`, `net_occ`): written at GET_REPORT, with no
+  GPU query, as `zpass_fixed` does. Flares then show through walls, and the
+  connect toast says so.
 - **Locked in a session.** While a session runs, the menu shows
   `render.scale`, the compared keys and every mod row (switch and settings)
   as locked: "Can't change during an online session". A scale request from
@@ -296,15 +303,17 @@ a game default (BLiNX 2 does). Then each player keeps their own
   state hash only in a session where the two players' aspects or HUD keys
   differ, whatever mods are on.
 - **Visibility.** Aspects that differ as ratios are two pictures, so they
-  set the fixed visible results, as different scales do. A visibility rule
-  that does not depend on the scale does not change that: the wider
-  picture sees a flare in its side pads that the narrower one clips.
+  set the fixed visible results, occ_grid or not: a rule that does not
+  depend on the scale does not change that, as the wider picture sees a
+  flare in its side pads that the narrower one clips.
 - For A/B runs, `RECOMP_DEBUG=own_aspect_ab=W:H` runs a single player as
   in such a session at aspect W:H.
 
-For tests, `RECOMP_DEBUG=occ_fixed=visible|hidden|off` forces a rule,
-`off` keeping the GPU's answer even with mixed scales, and it is compared
-at the handshake. `occ_log=<path>` writes one line per result: vblank,
+For tests, `RECOMP_DEBUG=occ_fixed=visible|hidden|off|shadow` forces a
+rule, `off` keeping the GPU's answer even with mixed scales and `shadow`
+writing visible while the GPU still counts (for A/B logs), and it is
+compared at the handshake. `occ_grid=0` turns occ_grid off (then sent as
+`~det.occ_grid=0`). `occ_log=<path>` writes one line per result: vblank,
 address, the count measured, the count written.
 
 ## Mods
@@ -347,7 +356,8 @@ a full-screen view of their own character. The scale is done (above). The
 plan for the rest, in BLiNX 2's `openspec/changes/coop-indep-settings`:
 
 - **A2:** the host's visibility results applied on both peers at a fixed
-  lag, so flares hide again with mixed scales.
+  lag, so flares hide again with mixed scales. Parked: occ_grid gives the
+  same with equal aspects; A2 would still cover mixed aspects.
 - **B:** the aspect and HUD keys, through `state_exclude` (mod API v18)
   for render-only guest memory, and widening on the draw path instead of
   in the guest's view planes.

@@ -110,7 +110,7 @@ extern void xbox_FramebufferWindowImagePublish(int k, void *buf, uint32_t w, uin
 _Static_assert(sizeof(struct nv2a_vp_consts) == 80, "nv2a_vp_consts is not 5 x 16 bytes");
 _Static_assert(sizeof(((struct nv2a_pb_vsh *)0)->c) == NV2A_VS_MAX_CONSTANTS * 16,
                "vertex constants are not 192 vec4");
-_Static_assert(sizeof(struct nv2a_ps_consts) == 560, "nv2a_ps_consts size changed");
+_Static_assert(sizeof(struct nv2a_ps_consts) == 592, "nv2a_ps_consts size changed");
 _Static_assert(sizeof(struct nv2a_wdepth_consts) == 32, "nv2a_wdepth_consts is not 2 x 16");
 
 /* PsConsts: the shared constants plus tex_bias, Metal's MsPsConsts. */
@@ -118,7 +118,7 @@ typedef struct {
     struct nv2a_ps_consts b;
     float tex_bias[4];
 } GlPsConsts;
-_Static_assert(offsetof(GlPsConsts, tex_bias) == 560 && sizeof(GlPsConsts) == 576,
+_Static_assert(offsetof(GlPsConsts, tex_bias) == 592 && sizeof(GlPsConsts) == 608,
                "GlPsConsts.tex_bias moved");
 
 /* Uniform block binding points, set at link. */
@@ -148,6 +148,13 @@ static GLuint   s_vs_pass, s_fs_basic, s_fs_kill;
  * the setting draws (Metal's fs_basic), so a stock run never compiles
  * them; -1u when they did not compile (fs_basic stays). */
 static GLuint   s_fs_snap[2];
+/* occ_grid (nv2a_backend_common.h): the basic kill texts'
+ * alpha_lo variants by [snap][scale], and the test's grid texts by fit
+ * (0: not built yet, ~0: failed); both made the first time asked for. */
+static GLuint   s_fs_alo[2][16];
+#define GRID_SH_MAX 16
+static struct { unsigned n, kx, ky; GLuint sh; } s_grid_sh[GRID_SH_MAX];
+static int      s_grid_sh_n;
 static GLuint   s_vao;
 static uint64_t s_glc;       /* GL calls through the state shadow and the draw path */
 static unsigned s_ctx_gen;   /* moves with every context: the shader memos check it */
@@ -2455,9 +2462,36 @@ static int      s_census_rc;
 
 /* The basic text: with its kills only for a batch that can kill (a
  * CLIPPLANE stage 0, the alpha test), so the rest keep early depth (D7). */
+/* occ_grid's alpha_lo for this batch (nv2a_occ_grid_alpha_lo, 0 none):
+ * the combiners' key takes it, and fs_basic its variant. */
+static unsigned s_fs_alo_n;
+
+/* fs_basic's kill text's alpha_lo variant (d3d8_alo_basic_glsl); 0 when it
+ * cannot be built (the stock one draws). */
+static GLuint fs_basic_alo(int snap, unsigned n)
+{
+    static char text[sizeof s_fs_snapk_src + 4096];
+    if (n >= 16)
+        return 0;
+    if (!s_fs_alo[snap][n]) {
+        char what[40];
+        GLuint sh = 0;
+        snprintf(what, sizeof what, "fs_basic%s_kill_alo%u", snap ? "_snap" : "", n);
+        if (d3d8_alo_basic_glsl(snap ? s_fs_snapk_src : s_fs_kill_src, n, text,
+                                (int)sizeof text) > 0)
+            sh = compile_sh(GL_FRAGMENT_SHADER, text, what, NULL);
+        s_fs_alo[snap][n] = sh ? sh : 0xFFFFFFFFu;
+    }
+    return s_fs_alo[snap][n] != 0xFFFFFFFFu ? s_fs_alo[snap][n] : 0;
+}
+
 static GLuint fs_basic(const GlPsConsts *pc)
 {
     int kill = pc->b.clip_mode[0] || pc->b.alpha_test_enable;
+    GLuint lo;
+    if (kill && s_fs_alo_n && pc->b.alpha_test_enable
+            && (lo = fs_basic_alo(nv2a_snap_2d_on(nv2a_host_render_scale()), s_fs_alo_n)) != 0)
+        return lo;
     if (nv2a_snap_2d_on(nv2a_host_render_scale())) {
         if (!s_fs_snap[kill]) {
             GLuint sh = compile_sh(GL_FRAGMENT_SHADER, kill ? s_fs_snapk_src : s_fs_snap_src,
@@ -2473,7 +2507,68 @@ static GLuint fs_basic(const GlPsConsts *pc)
 
 static int is_basic(GLuint sh)
 {
-    return sh == s_fs_basic || sh == s_fs_kill || sh == s_fs_snap[0] || sh == s_fs_snap[1];
+    int i, j;
+    if (sh == s_fs_basic || sh == s_fs_kill || sh == s_fs_snap[0] || sh == s_fs_snap[1])
+        return 1;
+    for (i = 0; i < 2; i++)
+        for (j = 2; j < 16; j++)
+            if (sh && sh == s_fs_alo[i][j])
+                return 1;
+    return 0;
+}
+
+/* ---- occ_grid (nv2a_backend_common.h), twin of metal_on_draw's ----
+ *
+ * Above 1x every batch on a target scaled by a whole factor is placed with
+ * guest pixel centres on host pixel centres, and a visibility test's
+ * bounding draw keeps only those pixels (the grid text, its fit baked in):
+ * a boolean query then answers 1x's question, and a counting one counts
+ * 1x's samples. */
+static GLuint grid_fs(const struct nv2a_occ_grid *g);
+
+/* On (RECOMP_DEBUG=occ_grid) and a grid text built, which the first batch
+ * tries (2x's; the others differ only in their constants): without it
+ * nothing is moved or counted on the grid. */
+static int occ_grid_on(void)
+{
+    static int on = -1, built = -1;
+    if (on < 0)
+        on = nv2a_occ_grid_pick(recomp_env(RENV_OCC_GRID));
+    if (on && built < 0) {
+        struct nv2a_occ_grid probe = { 2, 1, 1, 0.5f, 0.5f };
+        built = grid_fs(&probe) != 0;
+        nv2a_occ_grid_built(built);
+    }
+    return on && built;
+}
+
+static uint64_t s_grid_draws, s_grid_whole;
+
+/* The grid text for the fit g, built on first use; 0 when it cannot be. */
+static GLuint grid_fs(const struct nv2a_occ_grid *g)
+{
+    char text[512];
+    int i;
+    GLuint sh;
+    for (i = 0; i < s_grid_sh_n; i++)
+        if (s_grid_sh[i].n == g->n && s_grid_sh[i].kx == g->kx && s_grid_sh[i].ky == g->ky)
+            return s_grid_sh[i].sh != 0xFFFFFFFFu ? s_grid_sh[i].sh : 0;
+    if (s_grid_sh_n == GRID_SH_MAX)
+        return 0;
+    snprintf(text, sizeof text,
+             "%s"
+             "void main() {\n"
+             "    uvec2 k = uvec2(gl_FragCoord.xy) %% uvec2(%uu);\n"
+             "    if (k.x != %uu || k.y != %uu) discard;\n"
+             "    o_c = vec4(0.0);\n"
+             "}\n", NV2A_GLSL_FS_OCC_GRID_HEAD, g->n, g->kx, g->ky);
+    sh = compile_sh(GL_FRAGMENT_SHADER, text, "fs_occ_grid", NULL);
+    s_grid_sh[s_grid_sh_n].n = g->n;
+    s_grid_sh[s_grid_sh_n].kx = g->kx;
+    s_grid_sh[s_grid_sh_n].ky = g->ky;
+    s_grid_sh[s_grid_sh_n].sh = sh ? sh : 0xFFFFFFFFu;
+    s_grid_sh_n++;
+    return sh;
 }
 
 static GLuint fs_select_body(const struct nv2a_pb_vsh *v, int w, const GlPsConsts *pc);
@@ -2518,6 +2613,7 @@ static GLuint fs_select_body(const struct nv2a_pb_vsh *v, int w, const GlPsConst
     var.w = w;
     var.yraw = (nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt) != 0;
     var.sraw = s_fs_sraw;
+    var.alo = s_fs_alo_n;
     nv2a_ps_key_build(key, v, s_stage, &var);
     if (nv2a_census_on) {
         memcpy(s_census_key, key, sizeof key);
@@ -3758,6 +3854,8 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
     RenderTarget *rt;
     GLuint vsh, fsh, prog;
     int fs_wd;
+    unsigned gn = 0, grid = 0;   /* occ_grid: the target's n, and n for a test draw */
+    struct nv2a_occ_grid gr = {0, 0, 0};
     GlVpConsts vc;
     GlPsConsts mpc;
     uint32_t lo = 0xFFFF, hi = 0, count, nidx, i, k, nf4 = 0, stride;
@@ -3828,8 +3926,19 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
         skip_note("no render target", d);
         return;
     }
+    gn = occ_grid_on() ? nv2a_occ_grid_scale(rt->w, rt->h, rt->pad, rt->hw, rt->hh,
+                                             nv2a_host_draw_scale(rt->n))
+                       : 0;
+    /* A stencil writer is counted whole here: Metal and D3D11 draw it twice
+     * (nv2a_occ_grid_batch), GLES not yet, so a GLES session says
+     * ~det.occ_grid=0 (nv2a_occ_grid_advertise). */
+    grid = gn && nv2a_occ_grid_batch(s_occ_q != NULL, g->color_keep, v)
+                   && !nv2a_stencil_writes(v, g->format)
+               ? gn : 0;
+    s_fs_alo_n = nv2a_occ_grid_alpha_lo(gn, v);
+    /* A grid count is in guest pixels already: no division. */
     if (s_occ.ops)
-        nv2a_occ_target_scale(&s_occ, rt->n);
+        nv2a_occ_target_scale(&s_occ, grid ? 1u : rt->n);
     build_stages();
     stages_cube_rt();
     bump_src = nv2a_bump_sources(s_stage, v->rc_set && (v->rc_ctl & 0xFF),
@@ -4196,6 +4305,18 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
         mpc.b.tex_scale[k][0] *= sc;
         mpc.b.tex_scale[k][3] = off;
     }
+    /* A source occ_grid moved (nv2a_occ_grid_read_shift): the coordinate
+     * moves with its texels, in the texture's normalised units. */
+    for (k = 0; k < 4; k++) {
+        const RenderTarget *src = srcs[k];
+        float sh = src ? nv2a_occ_grid_read_shift(occ_grid_on(), src->w, src->h, src->pad,
+                                                  src->hw, src->hh)
+                       : 0.0f;
+        if (sh != 0.0f) {
+            mpc.b.tex_scale[k][3] += sh / (float)src->hw;
+            mpc.b.tex_oy[k] += sh / (float)src->hh;
+        }
+    }
     nv2a_pb_cost_mark(&ct, NV2A_COST_PX_ASPECT);
     /* As Metal's re-pick: the variant follows the bound entries. */
     if (s_fs_sraw || s_fs_ycvt) {
@@ -4232,6 +4353,37 @@ static void gles_on_draw(const struct nv2a_pb_draw *d)
     if (fill && nv2a_aspect_fill_applies(rt->pad, place))
         nv2a_aspect_fill_map(&vc.b, fbox, rt->w, rt->h);
     vc.b.u[7] = s_fs_w ? 1u : 0u;
+    if (gn && !nv2a_occ_grid_fit(&vc.b, rt->hw, rt->hh, &gr)) {
+        /* placed off the grid (a stretch): its alpha test at the host
+         * pixel, as it is unmoved */
+        gr.n = 0;
+        if (s_fs_alo_n) {
+            s_fs_alo_n = 0;
+            fsh = fs_select(v, fs_wd, &mpc);
+        }
+    } else if (gn) {
+        /* the snap's guest blocks moved with the batch */
+        mpc.b.occ_sh[0] = gr.dx;
+        mpc.b.occ_sh[1] = gr.dy;
+    }
+    if (grid) {
+        /* the test's draw on guest centres, unless placed off the grid (a
+         * stretch) or the text did not build: then counted whole */
+        GLuint gfs = gr.n ? grid_fs(&gr) : 0;
+        if (gfs) {
+            fsh = gfs;
+        } else {
+            grid = 0;
+            if (s_occ.ops)
+                nv2a_occ_target_scale(&s_occ, rt->n);
+        }
+    }
+    if (s_occ_q) {
+        if (grid)
+            s_grid_draws++;
+        else
+            s_grid_whole++;
+    }
     memset(vc.swz, 0, sizeof vc.swz);
     nv2a_pb_cost_mark(&ct, NV2A_COST_CONSTS);
     prog = 0;
@@ -4602,10 +4754,12 @@ static void write_back_scaled(RenderTarget *rt, const uint8_t *px, uint32_t addr
 {
     uint8_t *dst = (uint8_t *)xbox_GetMemoryOffset() + addr;
     uint32_t bpp = pitch / rt->w, w = rt->w, n = rt->n, y;
+    uint32_t aw = rt->hw - rt->pad * n;   /* host columns from the guest's first */
+    float sh = nv2a_occ_grid_read_shift(occ_grid_on(), rt->w, rt->h, rt->pad, rt->hw, rt->hh);
 
     px += (size_t)rt->pad * n * 4u;
     if (bpp >= 4) {
-        nv2a_downscale_box32(px, rt->hw * 4u, w, rt->h, n, dst, pitch);
+        nv2a_downscale_box32_grid(px, rt->hw * 4u, w, rt->h, n, sh, aw, rt->hh, dst, pitch);
         fix32(rt, dst, pitch, rt->h);
     } else if (bpp == 2) {
         static uint32_t *row;
@@ -4619,8 +4773,8 @@ static void write_back_scaled(RenderTarget *rt, const uint8_t *px, uint32_t addr
         }
         for (y = 0; y < rt->h; y++) {
             uint16_t *o = (uint16_t *)(dst + (size_t)y * pitch);
-            nv2a_downscale_box32(px + (size_t)y * n * rt->hw * 4u, rt->hw * 4u, w, 1, n,
-                                 (uint8_t *)row, w * 4u);
+            nv2a_downscale_box32_grid(px + (size_t)y * n * rt->hw * 4u, rt->hw * 4u, w, 1, n, sh,
+                                      aw, rt->hh - y * n, (uint8_t *)row, w * 4u);
             pack16(rt, row, o, w);
         }
     } else {
@@ -5620,6 +5774,10 @@ static void flip_trace(uint32_t surface_offset)
         nv2a_occ_summary(&s_occ, "[GLES]");
         fprintf(stderr, "[GLES] occ %s, %llu inexact tests\n",
                 s_occ_count ? "counted" : "boolean", (unsigned long long)s_occ_inexact);
+        if (s_grid_draws || s_grid_whole)
+            fprintf(stderr, LOGP "occ_grid: %llu test draws on guest centres, %llu counted"
+                    " whole\n", (unsigned long long)s_grid_draws,
+                    (unsigned long long)s_grid_whole);
     }
     if (!on)
         return;
@@ -6207,6 +6365,8 @@ static void gles_backend_objects_forget(void)
     s_black = s_magenta = s_black_cube = 0;
     s_vs_pass = s_fs_basic = s_fs_kill = 0;
     s_fs_snap[0] = s_fs_snap[1] = 0;
+    memset(s_fs_alo, 0, sizeof s_fs_alo);
+    s_grid_sh_n = 0;
     s_vao = s_ring = 0;
     s_ring_ptr = NULL;
     memset(s_pbo, 0, sizeof s_pbo);

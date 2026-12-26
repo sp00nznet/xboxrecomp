@@ -100,6 +100,7 @@ static struct {
     uint32_t guesses0;
     unsigned drawn0;            /* the drawn render scale at the handshake */
     int occ_fixed;              /* the session's fixed visibility rule is on */
+    int occ_grid;               /* both count at guest resolution (occ_grid) */
     int frozen_note;
     int desynced;               /* atomic: the session ended out of step (D5) */
     int reported;               /* atomic: the desync report is written (or was skipped) */
@@ -488,6 +489,11 @@ int enhance_net_info(char *out, size_t n)
          * differing result. */
         v = recomp_env(RENV_OCC_FIXED);
         appendf(out, n, &at, "det.occ_fixed=%s\n", v ? v : "");
+        /* Not compared: a pair where both count on the guest grid keeps
+         * the GPU's answer at mixed scales, any other the fixed rule. 0
+         * when the backend's grid shader did not build (counted whole). */
+        appendf(out, n, &at, "~det.occ_grid=%d\n",
+                nv2a_occ_grid_advertise(recomp_env(RENV_OCC_GRID), pb_backend_is("gles")));
     }
     for (int i = 0; k_sim_keys[i]; i++)
         appendf(out, n, &at, "sim.%s=%s\n", k_sim_keys[i], enhance_cfg_string(k_sim_keys[i], ""));
@@ -888,7 +894,7 @@ static void drawn_check(void)
 
     if (now == g.drawn0 || said)
         return;
-    if (g.occ_fixed && !nv2a_host_scale_live()) {
+    if ((g.occ_fixed || g.occ_grid) && !nv2a_host_scale_live()) {
         fprintf(stderr, LOGP "drawn render scale %u -> %u before the first frame; the fixed"
                 " visibility rule covers it\n", g.drawn0, now);
         g.drawn0 = now;
@@ -1719,13 +1725,18 @@ static void net_boot(void)
              * it, never the debug key's aspect. */
             __atomic_store_n(&s_own_aspect, 0, __ATOMIC_RELEASE);
         }
-        /* Different aspects stay on the fixed rule even with a visibility
-         * rule that does not depend on the scale: the wider picture sees a
-         * flare in its pads that the narrower one clips. Once occ_grid
-         * lands this becomes aspect_mixed || (scale_mixed && !occ_grid)
-         * (coop-indep-settings D4). */
+        /* occ_grid on both: a test counts the same guest pixels at every
+         * scale (nv2a_occ_grid_fit), so with equal aspects the GPU's answer,
+         * under occ_bool, is the same on both and no rule is needed.
+         * Different aspects stay on the fixed rule: occ_grid
+         * counts the padded width, so the wider picture sees a flare in its
+         * pads that the narrower one clips (coop-indep-settings D4). */
+        g.occ_grid = net_info_uint(info, "~det.occ_grid", 1) && net_info_uint(peer, "~det.occ_grid", 1);
         mixed = aspect_mixed || scale_mixed;
-        g.occ_fixed = net_occ_session_rule(mixed);
+        g.occ_fixed = net_occ_session_rule(aspect_mixed || (scale_mixed && !g.occ_grid));
+        if (scale_mixed && !aspect_mixed && g.occ_grid && !g.occ_fixed)
+            fprintf(stderr, LOGP "visibility results: the GPU's, counted at guest resolution"
+                    " on both (occ_grid), though the scales differ\n");
         if (g.occ_fixed && mixed)
             fprintf(stderr, LOGP "visibility results: fixed (visible) on both, as the"
                     " two pictures differ (scale, aspect, or a GPU fit)\n");

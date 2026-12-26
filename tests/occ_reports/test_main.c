@@ -916,6 +916,48 @@ static int case_target_scale_full(void)
     return 0;
 }
 
+/* occ_grid's stencil writers: the grid's draw counts in guest
+ * pixels, the stencil's own draw after it is paused out. can_pause says
+ * whether a stretch is left for the resume: off with ZPASS off, and with
+ * every stretch taken. */
+static int case_grid_split(void)
+{
+    int i, n0;
+    fresh();
+    nv2a_occ_set_scale(&s_o, 2);
+    s_val = 0;
+    s_mem[A / 4 + 3] = 0xFFFFFFFFu;
+    CHECK(!nv2a_occ_can_pause(&s_o));
+    nv2a_occ_zpass_clear(&s_o);
+    nv2a_occ_zpass(&s_o, 1);
+    nv2a_occ_target_scale(&s_o, 1);     /* the grid's draw: guest pixels */
+    CHECK(nv2a_occ_can_pause(&s_o));
+    draw(25);
+    n0 = s_o.nseg;
+    nv2a_occ_pause(&s_o);
+    draw(100);                          /* the stencil's draw, whole */
+    nv2a_occ_resume(&s_o);
+    CHECK(s_o.open && s_o.nseg == n0 + 1);
+    draw(5);
+    nv2a_occ_zpass(&s_o, 0);
+    CHECK(!nv2a_occ_can_pause(&s_o));
+    nv2a_occ_report(&s_o, A, 0);
+    nv2a_occ_flip(&s_o);
+    CHECK(count_at(A) == 30 && status_at(A) == 0);
+    nv2a_occ_zpass_clear(&s_o);
+    nv2a_occ_zpass(&s_o, 1);
+    for (i = 1; i < NV2A_OCC_SEG; i++) {
+        nv2a_occ_pause(&s_o);
+        nv2a_occ_resume(&s_o);
+    }
+    CHECK(s_o.nseg == NV2A_OCC_SEG && s_o.open && !nv2a_occ_can_pause(&s_o));
+    nv2a_occ_zpass(&s_o, 0);
+    nv2a_occ_report(&s_o, B, 0);
+    nv2a_occ_flip(&s_o);
+    CHECK(drained());
+    return 0;
+}
+
 /* RECOMP_DEBUG=occ_bool, and a GLES backend's any-samples queries: a
  * visible result reads as NV2A_OCC_VISIBLE, a hidden one as 0, and the
  * settle's history holds the same boolean. */
@@ -1012,6 +1054,7 @@ int main(void)
         { "boolean results (occ_bool, gles any-samples)", case_boolean },
         { "each query divided by its target's scale", case_target_scale },
         { "alternating scales past the segments keep counting", case_target_scale_full },
+        { "occ_grid's stencil writers: the second draw is not counted", case_grid_split },
         { "the deterministic mode settles exactly", case_exact },
         { "occ_bool follows the deterministic mode", case_boolean_pick },
     };

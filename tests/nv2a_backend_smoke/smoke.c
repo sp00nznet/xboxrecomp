@@ -643,8 +643,14 @@ static int writeback_cases(const struct nv2a_pb_backend *b, const uint32_t *ref,
         n0 = P->writebacks();
         b->sync_guest(p->offset, p->pitch, p->w, p->h);
         hp = P->host_pixels(BUF2, &hw, &hh);
-        if (hp && hw == 2 * W && hh == 2 * H)
-            nv2a_downscale_box32(hp, hw * 4u, W, H, 2, (uint8_t *)tmp, W * 4u);
+        /* occ_grid (on unless turned off, once its shader built) drew the
+         * target half a host pixel on: the box is each guest pixel's area */
+        if (hp && hw == 2 * W && hh == 2 * H) {
+            int grid = nv2a_occ_grid_pick(recomp_env(RENV_OCC_GRID)) && nv2a_occ_grid_ready();
+            nv2a_downscale_box32_grid(hp, hw * 4u, W, H, 2,
+                                      nv2a_occ_grid_read_shift(grid, W, H, 0, hw, hh), hw, hh,
+                                      (uint8_t *)tmp, W * 4u);
+        }
         f += check(hp && hw == 2 * W && !memcmp(g, tmp, W * H * 4)
                    && P->writebacks() == n0 + 1,
                    "render.scale 2: the box-filtered host pixels");

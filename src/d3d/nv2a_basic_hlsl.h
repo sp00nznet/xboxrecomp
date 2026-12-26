@@ -14,6 +14,7 @@
     "    float alpha_ref; uint alpha_func; uint alpha_test_enable; uint fog_enable;\n" \
     "    uint4 alpha_only; float4 tex_scale[4]; uint4 tex_mode;\n" \
     "    float4 bump[4]; float4 bumpls[4]; uint4 clip_mode;\n" \
+    "    float4 tex_oy; float4 occ_sh;\n" \
     "};\n"
 
 /* The VS output struct d3d8_vsh.c emits. A pixel shader that declares the
@@ -97,8 +98,8 @@
 /* tex_scale.w: the hor+ offset into a padded target, 0 otherwise */
 #define NV2A_HLSL_PS_BASIC PS_BASIC_SRC( \
     D3D8_HLSL_SNAP_UV, \
-    "        uv = nv2a_snap_uv(uv, i.oPos.xy, tex_scale[0]);\n" \
-    "        float4 t = tex0.Sample(samp0, uv * tex_scale[0].xy + float2(tex_scale[0].w, 0.0));\n")
+    "        uv = nv2a_snap_uv(uv, i.oPos.xy - occ_sh.xy, tex_scale[0]);\n" \
+    "        float4 t = tex0.Sample(samp0, uv * tex_scale[0].xy + float2(tex_scale[0].w, tex_oy.x));\n")
 
 /* render.snap_2d's (nv2a_snap_2d_on), built when it first draws: a
  * 2D-snapped stage (.z < 0) samples with the 1x gradients (nv2a_snap_grad).
@@ -106,10 +107,22 @@
 #define NV2A_HLSL_PS_BASIC_SNAP PS_BASIC_SRC( \
     D3D8_HLSL_SNAP_UV D3D8_HLSL_SNAP_2D, \
     "        float4 g = nv2a_snap_grad(uv, tex_scale[0]) * tex_scale[0].xyxy;\n" \
-    "        uv = nv2a_snap_uv2d(uv, i.oPos.xy, tex_scale[0]);\n" \
-    "        uv = uv * tex_scale[0].xy + float2(tex_scale[0].w, 0.0);\n" \
+    "        uv = nv2a_snap_uv2d(uv, i.oPos.xy - occ_sh.xy, tex_scale[0]);\n" \
+    "        uv = uv * tex_scale[0].xy + float2(tex_scale[0].w, tex_oy.x);\n" \
     "        float4 t;\n" \
     "        if (tex_scale[0].z < 0.0) t = tex0.SampleGrad(samp0, uv, g.xy, g.zw);\n" \
     "        else t = tex0.Sample(samp0, uv);\n")
+
+/* occ_grid (nv2a_backend_common.h): a visibility test's bounding draw,
+ * which writes nothing, counted only on the host pixels at guest pixel
+ * centres: g.x host pixels a guest pixel, the centre's column and row in
+ * its block g.yz. Built the first time a test draws above 1x. */
+#define NV2A_HLSL_PS_OCC_GRID \
+    VS_OUT_DECL \
+    "cbuffer G : register(b5) { uint4 g; };\n" \
+    "void main(VS_OUT i) {\n" \
+    "    uint2 k = uint2(i.oPos.xy) % g.x;\n" \
+    "    if (k.x != g.y || k.y != g.z) discard;\n" \
+    "}\n"
 
 #endif

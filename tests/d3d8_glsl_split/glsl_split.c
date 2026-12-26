@@ -256,7 +256,7 @@ static int snap_check(void)
     st.rect_snap = 1;
     if (gen_rc(&st, 0, text, (int)sizeof text, "chk-snap") <= 0)
         return 1;
-    if (!has(text, D3D8_GLSL_SNAP_UV) || !has(text, "uv = nv2a_snap_uv(uv, i.pos.xy, pc.tex_scale[0]);")) {
+    if (!has(text, D3D8_GLSL_SNAP_UV) || !has(text, "uv = nv2a_snap_uv(uv, i.pos.xy - pc.occ_sh.xy, pc.tex_scale[0]);")) {
         printf("FAIL: rect_snap does not sample stage 0 through nv2a_snap_uv\n");
         bad = 1;
     }
@@ -268,7 +268,7 @@ static int snap_check(void)
     if (gen_rc(&st, 0, text, (int)sizeof text, "chk-snap-2d") <= 0)
         return 1;
     if (!has(text, D3D8_GLSL_SNAP_2D)
-            || !has(text, "uv = nv2a_snap_uv2d(uv, i.pos.xy, pc.tex_scale[0]);")
+            || !has(text, "uv = nv2a_snap_uv2d(uv, i.pos.xy - pc.occ_sh.xy, pc.tex_scale[0]);")
             || !has(text, "vec4 g = nv2a_snap_grad(uv, pc.tex_scale[0]) * pc.tex_scale[0].xyxy"
                           " * exp2(pc.tex_bias[0]);")
             || !has(text, "if (pc.tex_scale[0].z < 0.0) x8 = textureGrad(tex0, uv, g.xy, g.zw);\n"
@@ -379,8 +379,8 @@ static int rt_offset_check(void)
     st.rt_offset = 1;
     if (gen_rc(&st, 0, text, (int)sizeof text, "chk-rt-offset") <= 0)
         return 1;
-    if (!has(text, "x8 = texture(tex0, uv * pc.tex_scale[0].xy + vec2(pc.tex_scale[0].w, 0.0), pc.tex_bias[0]);")
-            || !has(text, "x9 = texture(tex1, (i.t1.xy + ds) * pc.tex_scale[1].xy + vec2(pc.tex_scale[1].w, 0.0), pc.tex_bias[1]);")) {
+    if (!has(text, "x8 = texture(tex0, uv * pc.tex_scale[0].xy + vec2(pc.tex_scale[0].w, pc.tex_oy[0]), pc.tex_bias[0]);")
+            || !has(text, "x9 = texture(tex1, (i.t1.xy + ds) * pc.tex_scale[1].xy + vec2(pc.tex_scale[1].w, pc.tex_oy[1]), pc.tex_bias[1]);")) {
         printf("FAIL: rt_offset does not add tex_scale.w on the 2D and bump stages\n");
         bad = 1;
     }
@@ -623,6 +623,55 @@ static int census_corpus(const char *path)
     return bad;
 }
 
+/* occ_grid's alpha_lo: random combiner sets with the second
+ * run, at scales 2-4 with the snap and W variants mixed in, and the basic
+ * shader's variants: each keeps its stock body, and goes in the corpus for
+ * glslangValidator. Not hashed: the stock cases are the ones pinned. */
+static int alo_check(void)
+{
+    static char text[256 * 1024];
+    static const char basic[] = NV2A_GLSL_FS_BASIC_KILL, basic_snap[] = NV2A_GLSL_FS_BASIC_SNAP_KILL;
+    char name[64];
+    uint32_t seed = s_seed;
+    int i, k, n, bad = 0;
+
+    s_seed = 0x5eed1521u;
+    for (i = 0; i < 32; i++) {
+        uint32_t cicw[8], aicw[8], cocw[8], aocw[8];
+        NV2ACombinerState st;
+        for (k = 0; k < 8; k++) {
+            cicw[k] = rnd(); aicw[k] = rnd(); cocw[k] = rnd(); aocw[k] = rnd();
+        }
+        d3d8_combiners_from_regs(cicw, aicw, cocw, aocw, (rnd() & ~0xFFu) | (1 + rnd() % 8),
+                                 rnd(), rnd(), rnd(), &st);
+        st.fog_input = 1;
+        st.rect_snap = (int)(i & 1);
+        st.snap_2d = (int)(i >> 1 & 1);
+        st.w_depth = (int)(i >> 2 & 1);
+        st.alpha_lo = 2 + i % 3;
+        n = d3d8_combiners_generate_glsl(&st, D3D8_GLSL_ALPHA_TEST, text, (int)sizeof text);
+        if (n <= 0 || !strstr(text, "occ_a = res.a;") || !strstr(text, "clamp(occ_a, 0.0, 1.0)")) {
+            printf("FAIL: alpha_lo set %d: no second run\n", i);
+            bad = 1;
+            continue;
+        }
+        snprintf(name, sizeof name, "rc-alo-%03d", i);
+        corpus_put(name, "frag", text, n);
+    }
+    for (i = 0; i < 2; i++) {
+        n = d3d8_alo_basic_glsl(i ? basic_snap : basic, 2 + i, text, (int)sizeof text);
+        if (n <= 0 || !strstr(text, "clamp(occ_a, 0.0, 1.0)")) {
+            printf("FAIL: basic alpha_lo %d\n", i);
+            bad = 1;
+            continue;
+        }
+        snprintf(name, sizeof name, "basic-alo-%d", i);
+        corpus_put(name, "frag", text, n);
+    }
+    s_seed = seed;
+    return bad;
+}
+
 int main(void)
 {
     static uint32_t prog[NV2A_VS_MAX_INSTRUCTIONS * 4];
@@ -714,6 +763,7 @@ int main(void)
     bad |= rt_offset_check();
     bad |= dot_check();
     bad |= wdepth_check();
+    bad |= alo_check();
     if (census)
         bad |= census_corpus(census);
     if (s_list) {

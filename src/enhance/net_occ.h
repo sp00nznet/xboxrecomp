@@ -16,6 +16,14 @@
  *                                      result the same, whatever was
  *                                      drawn; off: none, even in a session
  *                                      whose peers differ (an A/B)
+ *   RECOMP_DEBUG=occ_fixed=shadow      visible to the title, while the GPU
+ *                                      still counts and occ_log records it:
+ *                                      one guest state across runs, so two
+ *                                      scales' counts compare
+ *
+ * Above 1x the GPU backends count a test on guest pixel centres only
+ * (occ_grid, nv2a_backend_common.h), so a pair where both do keeps the
+ * GPU's answer at mixed scales; the visible rule is for the other pairs.
  */
 #ifndef NET_OCC_H
 #define NET_OCC_H

@@ -155,7 +155,8 @@ _Static_assert(offsetof(struct nv2a_vp_consts, u) == 48, "nv2a_vp_consts.u moved
 /* PsConsts (MSL): float4 c0[8], c1[8], fc0, fc1, fog_color; uint4 atest
  * (x alpha_ref as float bits, y alpha_func, z alpha_test_enable, w fog_enable);
  * uint4 alpha_only; float4 tex_scale[4]; uint4 tex_mode; float4 bump[4];
- * float4 bumpls[4] (BUMPENVMAP); uint4 clip_mode (CLIPPLANE). */
+ * float4 bumpls[4] (BUMPENVMAP); uint4 clip_mode (CLIPPLANE); float4 tex_oy,
+ * occ_sh (occ_grid's moves). */
 #define PS_AT(m, off) \
     _Static_assert(offsetof(struct nv2a_ps_consts, m) == (off), "nv2a_ps_consts." #m " moved")
 PS_AT(c0, 0);
@@ -173,8 +174,10 @@ PS_AT(tex_mode, 400);
 PS_AT(bump, 416);
 PS_AT(bumpls, 480);
 PS_AT(clip_mode, 544);
+PS_AT(tex_oy, 560);
+PS_AT(occ_sh, 576);
 #undef PS_AT
-_Static_assert(sizeof(struct nv2a_ps_consts) == 560, "nv2a_ps_consts size changed");
+_Static_assert(sizeof(struct nv2a_ps_consts) == 592, "nv2a_ps_consts size changed");
 
 /* The MSL PsConsts: the shared constants plus Metal's own trailing float4
  * tex_bias (per stage mip LOD bias, passed to sample() as bias()). Kept out
@@ -183,7 +186,7 @@ typedef struct {
     struct nv2a_ps_consts b;
     float tex_bias[4];
 } MsPsConsts;
-_Static_assert(offsetof(MsPsConsts, tex_bias) == 560 && sizeof(MsPsConsts) == 576,
+_Static_assert(offsetof(MsPsConsts, tex_bias) == 592 && sizeof(MsPsConsts) == 608,
                "MsPsConsts.tex_bias moved");
 _Static_assert(sizeof(float) == 4 && sizeof(uint32_t) == 4, "alpha_ref is read as uint bits");
 
@@ -196,6 +199,9 @@ static const int s_vtx_attr[VTX_F4] = {0, 3, 4, 9, 10, 11, 12};
  * fs_basic_snap, built when it first draws (fs_basic): nv2a_basic_msl.h. */
 static const char s_msl[] = NV2A_MSL_BASIC;
 static const char s_msl_snap[] = NV2A_MSL_BASIC_SNAP;
+/* occ_grid's test function (nv2a_backend_common.h), built when a test
+ * first draws above 1x. */
+static const char s_msl_occ_grid[] = NV2A_MSL_OCC_GRID;
 
 /* ---- device ---------------------------------------------------------------- */
 
@@ -289,6 +295,7 @@ static void occ_target(unsigned n);
 static void occ_after_wait(void);
 static id<MTLBuffer> s_vis;      /* visibility result slots, 8 bytes each */
 static struct OccQuery *s_occ_q;     /* the query counting now, or NULL */
+static struct nv2a_occ s_occ;        /* the tracker (defined below) */
 static int s_occ_slot = -1;          /* its slot on s_enc */
 
 /* RECOMP_TRACE=metal_prof: where on_flip's time goes, averaged over 300
@@ -2591,21 +2598,112 @@ static uint32_t fnv(const void *p, size_t n)
     return h;
 }
 
+/* occ_grid's alpha_lo for this batch (nv2a_occ_grid_alpha_lo, 0 none):
+ * the combiners' key takes it, and fs_basic its variant. */
+static unsigned s_fs_alo;
+
+/* fs_basic's alpha_lo variant at scale n (d3d8_alo_basic_msl) over the
+ * stock text src, built the first time it is asked for; nil when it
+ * cannot be. */
+static id<MTLFunction> fs_basic_alo(const char *src, NSString *name, int snap, unsigned n)
+{
+    static int tried[2][16];
+    static id<MTLFunction> fn[2][16];
+    static char text[sizeof s_msl + 4096];
+    char what[32];
+
+    if (n >= 16)
+        return nil;
+    if (!tried[snap][n]) {
+        tried[snap][n] = 1;
+        snprintf(what, sizeof what, "%s_alo%u", snap ? "fs_basic_snap" : "fs_basic", n);
+        if (d3d8_alo_basic_msl(src, n, text, (int)sizeof text) > 0)
+            fn[snap][n] = compile_fn(text, name, what);
+        else
+            fprintf(stderr, LOGP "%s: no MSL\n", what);
+    }
+    return fn[snap][n];
+}
+
 /* The fragment function for a batch without combiners: fs_basic, or
  * while render.snap_2d is on fs_basic_snap (s_msl_snap), built the first
- * time it is asked for. fs_basic when it cannot be built. */
+ * time it is asked for. fs_basic when it cannot be built. Each has an
+ * alpha_lo variant for occ_grid (s_fs_alo), the stock one when that cannot
+ * be built. */
 static id<MTLFunction> fs_basic(void)
 {
     static int tried;
     static id<MTLFunction> fn;
+    id<MTLFunction> lo;
 
-    if (!nv2a_snap_2d_on(nv2a_host_render_scale()))
+    if (!nv2a_snap_2d_on(nv2a_host_render_scale())) {
+        if (s_fs_alo && (lo = fs_basic_alo(s_msl, @"fs_basic", 0, s_fs_alo)) != nil)
+            return lo;
         return s_fs_basic;
+    }
     if (!tried) {
         tried = 1;
         fn = compile_fn(s_msl_snap, @"fs_basic_snap", "fs_basic_snap");
     }
+    if (fn && s_fs_alo && (lo = fs_basic_alo(s_msl_snap, @"fs_basic_snap", 1, s_fs_alo)) != nil)
+        return lo;
     return fn ? fn : s_fs_basic;
+}
+
+/* ---- occ_grid (nv2a_backend_common.h) ----------------------------
+ *
+ * Above 1x every batch on a target scaled by a whole factor is placed with
+ * guest pixel centres on host pixel centres, and a visibility test's
+ * bounding draw counts only those pixels (fs_occ_grid): the count is 1x's,
+ * at every scale. */
+static id<MTLFunction> fs_occ_grid(void);
+
+/* On (RECOMP_DEBUG=occ_grid) and the grid's function built, which the
+ * first batch tries: without it nothing is moved or counted on the grid. */
+static int occ_grid_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = nv2a_occ_grid_pick(recomp_env(RENV_OCC_GRID));
+    return on && fs_occ_grid() != nil;
+}
+
+static uint64_t s_grid_draws, s_grid_whole, s_grid_splits;
+
+/* Stage k reads a target occ_grid moved (nv2a_occ_grid_read_shift): its
+ * coordinate moves with the texels, in tex's normalised units. w x h guest
+ * pixels padded pad columns a side, held hw x hh (tex may be taller: the
+ * own view's band). */
+static void rt_read_shift_hw(struct nv2a_ps_consts *pc, int k, id<MTLTexture> tex, uint32_t w,
+                             uint32_t h, uint32_t pad, uint32_t hw, uint32_t hh)
+{
+    float sh = nv2a_occ_grid_read_shift(occ_grid_on(), w, h, pad, hw, hh);
+    if (sh != 0.0f && tex) {
+        pc->tex_scale[k][3] += sh / (float)[tex width];
+        pc->tex_oy[k] += sh / (float)[tex height];
+    }
+}
+
+/* rt_read_shift_hw for a depth buffer, whose texture is its host size. */
+static void rt_read_shift(struct nv2a_ps_consts *pc, int k, id<MTLTexture> tex, uint32_t w,
+                          uint32_t h, uint32_t pad)
+{
+    if (tex)
+        rt_read_shift_hw(pc, k, tex, w, h, pad, (uint32_t)[tex width], (uint32_t)[tex height]);
+}
+
+/* fs_occ_grid, built on first use; nil when it cannot be (the test is then
+ * counted whole, as before). */
+static id<MTLFunction> fs_occ_grid(void)
+{
+    static int tried;
+    static id<MTLFunction> fn;
+    if (!tried) {
+        tried = 1;
+        fn = compile_fn(s_msl_occ_grid, @"fs_occ_grid", "fs_occ_grid");
+        nv2a_occ_grid_built(fn != nil);
+    }
+    return fn;
 }
 
 /* fs_select returned the combiners' function: only that one declares
@@ -2694,6 +2792,7 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
     var.hex = s_fs_hex != 0;
     var.yraw = (nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt) != 0;
     var.sraw = s_fs_sraw;
+    var.alo = s_fs_alo;
     nv2a_ps_key_build(key, v, s_stage, &var);
     if (nv2a_census_on) {
         memcpy(s_census_key, key, sizeof key);
@@ -2745,6 +2844,9 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
 #define DSS_MAX 64
 static struct { uint64_t key; id<MTLDepthStencilState> dss; } s_dss[DSS_MAX];
 static int s_dss_n;
+/* occ_grid's counted draw of a stencil writer (nv2a_occ_grid_batch): its
+ * stencil writes masked off, the test as it is. */
+static int s_dss_no_swrite;
 
 static id<MTLDepthStencilState> depth_state(int depth, int stencil)
 {
@@ -2763,7 +2865,7 @@ static id<MTLDepthStencilState> depth_state(int depth, int stencil)
                           | nv2a_stencil_op_from_gl(v->stencil_op[1]) << 8
                           | nv2a_stencil_op_from_gl(v->stencil_op[2]) << 12
                           | (v->stencil_rmask & 0xFFu) << 16
-                          | (v->stencil_wmask & 0xFFu) << 24) << 8;
+                          | (s_dss_no_swrite ? 0u : v->stencil_wmask & 0xFFu) << 24) << 8;
     for (i = 0; i < s_dss_n; i++)
         if (s_dss[i].key == key)
             return s_dss[i].dss;
@@ -2777,7 +2879,7 @@ static id<MTLDepthStencilState> depth_state(int depth, int stencil)
         sd.depthFailureOperation = (MTLStencilOperation)nv2a_stencil_op_from_gl(v->stencil_op[1]);
         sd.depthStencilPassOperation = (MTLStencilOperation)nv2a_stencil_op_from_gl(v->stencil_op[2]);
         sd.readMask = v->stencil_rmask & 0xFFu;
-        sd.writeMask = v->stencil_wmask & 0xFFu;
+        sd.writeMask = s_dss_no_swrite ? 0u : v->stencil_wmask & 0xFFu;
         dd.frontFaceStencil = sd;               /* GL one-sided stencil */
         dd.backFaceStencil = sd;
         [sd release];
@@ -3721,7 +3823,11 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
     id<MTLRenderPipelineState> pso;
     id<MTLFunction> vfn, ffn;
     int fs_wd = 0;   /* fs_select's w, for the detile re-pick */
-    struct nv2a_vp_consts vc;
+    unsigned gn = 0, grid = 0;   /* occ_grid: the target's n, and n for a test draw */
+    int split = 0;               /* the test draw writes stencil: drawn again, uncounted */
+    id<MTLFunction> sffn = nil;  /* its stock function, for that draw */
+    struct nv2a_occ_grid gr = {0, 0, 0};
+    struct nv2a_vp_consts vc, vc_band;
     MsPsConsts mpc;
     NSUInteger vb_off, ib_off, vbytes;
     uint32_t lo = 0xFFFF, hi = 0, count, nidx, i, k, nf4 = 0;
@@ -3796,7 +3902,16 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             skip_note("no render target", d);
             return;
         }
-        occ_target(rt->n);
+        if (occ_grid_on())
+            gn = nv2a_occ_grid_scale(rt->w, rt->h, rt->pad, rt->hw, rt->hh,
+                                     nv2a_host_draw_scale(rt->n));
+        grid = gn && nv2a_occ_grid_batch(s_occ_q != NULL, g->color_keep, v) ? gn : 0;
+        split = grid && nv2a_stencil_writes(v, g->format);
+        if (split && !nv2a_occ_can_pause(&s_occ))
+            grid = split = 0;
+        /* A grid count is in guest pixels already: no division. */
+        occ_target(grid ? 1u : rt->n);
+        s_fs_alo = nv2a_occ_grid_alpha_lo(gn, v);
         build_stages();
         stages_cube_rt();
         /* render.ao: before this batch's rings (a pass can wait, under
@@ -4050,6 +4165,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                         mpc.b.tex_scale[k][0] *= sc;
                         mpc.b.tex_scale[k][3] = off;
                     }
+                    rt_read_shift(&mpc.b, k, stex[k], dw, dh, dpad);
                     s_rtt_binds++;
                     nv2a_census_event(NV2A_EV_DEPTH_TEX);
                 } else if ((src = rt_texture(t, rt)) != NULL) {
@@ -4283,6 +4399,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             mpc.b.tex_scale[k][0] *= sc;
             mpc.b.tex_scale[k][3] = off;
         }
+        for (k = 0; k < 4; k++)
+            if (srcs[k])
+                rt_read_shift_hw(&mpc.b, k, srcs[k]->tex, srcs[k]->w, srcs[k]->h, srcs[k]->pad,
+                                 srcs[k]->hw, srcs[k]->hh);
         /* The variant follows the bound entries, so it is picked again
          * here; the stage loop's choices (s_fs_comb) do not change with it.
          * A hex variant that does not compile keeps the stock function the
@@ -4327,9 +4447,35 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         if (fill && nv2a_aspect_fill_applies(rt->pad, place))
             nv2a_aspect_fill_map(&vc, fbox, rt->w, rt->h);
         vc.u[7] = s_fs_w ? 1u : 0u;   /* spec_ctl.w: the epilogue's W mode */
+        vc_band = vc;   /* the own-view band's copy: drawn to be seen, never counted */
+        if (gn && !nv2a_occ_grid_fit(&vc, rt->hw, rt->hh, &gr)) {
+            /* placed off the grid (a stretch): counted whole, as before,
+             * and its alpha test at the host pixel, as it is unmoved */
+            if (grid) {
+                grid = split = 0;
+                occ_target(rt->n);
+            }
+            if (s_fs_alo) {
+                s_fs_alo = 0;
+                ffn = fs_select(v, fs_wd);
+            }
+        } else if (gn) {
+            /* the snap's guest blocks moved with the batch */
+            mpc.b.occ_sh[0] = gr.dx;
+            mpc.b.occ_sh[1] = gr.dy;
+        }
+        if (s_occ_q) {
+            if (grid)
+                s_grid_draws++;
+            else
+                s_grid_whole++;
+        }
 
         if (!s_enc || s_enc_rt != rt)
             begin_encoder(rt, 0, NULL);
+        sffn = ffn;
+        if (grid)
+            ffn = fs_occ_grid();
         pso = pipeline(vfn, ffn, is_zonly(rt));
         if (!pso) {
             s_draws_skipped++;
@@ -4338,8 +4484,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         }
         [s_enc setRenderPipelineState:pso];
         if (s_enc_dt) {
-            id<MTLDepthStencilState> dss = use_z ? depth_state(v->depth_enable, use_s)
-                                                 : depth_state(0, 0);
+            id<MTLDepthStencilState> dss;
+            s_dss_no_swrite = split;
+            dss = use_z ? depth_state(v->depth_enable, use_s) : depth_state(0, 0);
+            s_dss_no_swrite = 0;
             [s_enc setDepthStencilState:dss];
             [s_enc setStencilReferenceValue:use_s ? (v->stencil_ref & 0xFFu) : 0u];
             if (use_z)
@@ -4437,6 +4585,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 mpc.tex_bias[k] = nv2a_stage_lod(0, 0, 0, s_stage_pack[k][0],
                                                  s_stage_pack[k][1], 1, blend_bias()).bias;
         [s_enc setFragmentBytes:&mpc length:sizeof mpc atIndex:0];
+        if (grid) {
+            uint32_t gk[4] = { gr.n, gr.kx, gr.ky, 0 };
+            [s_enc setFragmentBytes:gk length:sizeof gk atIndex:4];
+        }
         if (s_fs_w) {
             struct nv2a_wdepth_consts wc;
             nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &wc);
@@ -4482,7 +4634,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
              * (nv2a_view_xf_2d). Pipeline, buffers, textures and the
              * stock constants stay as bound. */
             struct nv2a_view_xf xf;
-            struct nv2a_vp_consts dv = vc;
+            struct nv2a_vp_consts dv = vc_band;
             MTLViewport bvp = {0.0, (double)rt->hh, (double)rt->hw, (double)rt->hh, 0.0, 1.0};
             MTLScissorRect bsr;
             uint32_t hb[4];
@@ -4505,6 +4657,12 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 bsr.width = hb[2] - hb[0];
                 bsr.height = hb[3] - hb[1];
                 [s_enc setVertexBytes:&dv length:sizeof dv atIndex:d->program ? 2 : 1];
+                if (mpc.b.occ_sh[0] != 0.0f || mpc.b.occ_sh[1] != 0.0f) {
+                    /* the band's copy is not moved (vc_band): nor its snap */
+                    MsPsConsts bpc = mpc;
+                    bpc.b.occ_sh[0] = bpc.b.occ_sh[1] = 0.0f;
+                    [s_enc setFragmentBytes:&bpc length:sizeof bpc atIndex:0];
+                }
                 [s_enc setViewport:bvp];
                 [s_enc setScissorRect:bsr];
                 [s_enc drawIndexedPrimitives:ptype indexCount:nidx
@@ -4513,6 +4671,22 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 rt->view_drawn = 1;
                 s_view_dups++;
             }
+        }
+        if (split) {
+            /* the stencil writer's own draw, whole and uncounted
+             * (nv2a_occ_grid_batch); the grid's draw wrote none */
+            id<MTLRenderPipelineState> spso = pipeline(vfn, sffn, is_zonly(rt));
+            nv2a_occ_pause(&s_occ);
+            if (spso) {
+                [s_enc setRenderPipelineState:spso];
+                if (s_enc_dt)
+                    [s_enc setDepthStencilState:use_z ? depth_state(v->depth_enable, use_s)
+                                                      : depth_state(0, 0)];
+                [s_enc drawIndexedPrimitives:ptype indexCount:nidx indexType:MTLIndexTypeUInt32
+                                 indexBuffer:s_ib indexBufferOffset:ib_off];
+                s_grid_splits++;
+            }
+            nv2a_occ_resume(&s_occ);
         }
         nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
         s_draws += d->batches;
@@ -4673,10 +4847,12 @@ static void write_back_scaled(RenderTarget *rt, const uint8_t *px, uint32_t addr
 {
     uint8_t *dst = (uint8_t *)xbox_GetMemoryOffset() + addr;
     uint32_t bpp = pitch / rt->w, w = rt->w, n = rt->n, y;
+    uint32_t aw = rt->hw - rt->pad * n;   /* host columns from the guest's first */
+    float sh = nv2a_occ_grid_read_shift(occ_grid_on(), rt->w, rt->h, rt->pad, rt->hw, rt->hh);
 
     px += (size_t)rt->pad * n * 4u;   /* hor+: the guest columns, centred */
     if (bpp >= 4) {
-        nv2a_downscale_box32(px, rt->hw * 4u, w, rt->h, n, dst, pitch);
+        nv2a_downscale_box32_grid(px, rt->hw * 4u, w, rt->h, n, sh, aw, rt->hh, dst, pitch);
         fix32(rt, dst, pitch, rt->h);
     } else if (bpp == 2) {
         static uint32_t *row;
@@ -4690,8 +4866,8 @@ static void write_back_scaled(RenderTarget *rt, const uint8_t *px, uint32_t addr
         }
         for (y = 0; y < rt->h; y++) {
             uint16_t *o = (uint16_t *)(dst + (size_t)y * pitch);
-            nv2a_downscale_box32(px + (size_t)y * n * rt->hw * 4u, rt->hw * 4u, w, 1, n,
-                                 (uint8_t *)row, w * 4u);
+            nv2a_downscale_box32_grid(px + (size_t)y * n * rt->hw * 4u, rt->hw * 4u, w, 1, n, sh,
+                                      aw, rt->hh - y * n, (uint8_t *)row, w * 4u);
             pack16(rt, row, o, w);
         }
     } else {
@@ -5411,8 +5587,15 @@ static void flip_log(uint32_t surface_offset, RenderTarget *rt)
     }
     /* The visibility totals so far: a run killed by its timeout has no
      * exit to print them at, so the last of these is the run's. */
-    if ((on || zt) && s_occ.reports && s_presents % 300 == 0)
+    if ((on || zt) && s_occ.reports && s_presents % 300 == 0) {
         nv2a_occ_summary(&s_occ, "[METAL]");
+        if (s_grid_draws || s_grid_whole)
+            fprintf(stderr,
+                    LOGP "occ_grid: %llu test draws on guest centres (%llu stencil writers "
+                    "drawn again), %llu counted whole\n",
+                    (unsigned long long)s_grid_draws, (unsigned long long)s_grid_splits,
+                    (unsigned long long)s_grid_whole);
+    }
     if (!on)
         return;
     fprintf(stderr, "[METAL] flip %llu batches %llu prog %llu skipped %llu"

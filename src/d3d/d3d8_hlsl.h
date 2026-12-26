@@ -194,6 +194,14 @@ int d3d8_vsh_generate_hlsl_ex(const NV2AVshProgram *program, unsigned flags,
 int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                                  char *buf, int bufsize);
 
+/**
+ * occ_grid's alpha_lo variant (NV2ACombinerState.alpha_lo) of the basic pixel shader:
+ * stock, the whole text the backend compiles; its alpha test then reads the
+ * stage 0 sample taken log2 scale coarser. Writes out (cap bytes); returns
+ * the length, or -1.
+ */
+int d3d8_alo_basic_hlsl(const char *stock, unsigned scale, char *out, int cap);
+
 #ifdef __cplusplus
 }
 #endif

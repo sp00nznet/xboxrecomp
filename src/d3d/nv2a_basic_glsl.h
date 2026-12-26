@@ -93,9 +93,9 @@
 /* fs_basic's stage 0 read: nv2a_snap_uv, then tex_scale.w, the hor+
  * offset into a padded target (0 otherwise). */
 #define GLSL_FS_BASIC_SAMPLE \
-    "        uv = nv2a_snap_uv(uv, i.pos.xy, pc.tex_scale[0]);\n" \
+    "        uv = nv2a_snap_uv(uv, i.pos.xy - pc.occ_sh.xy, pc.tex_scale[0]);\n" \
     "        vec4 t = texture(tex0, uv * pc.tex_scale[0].xy" \
-    " + vec2(pc.tex_scale[0].w, 0.0), pc.tex_bias.x);\n"
+    " + vec2(pc.tex_scale[0].w, pc.tex_oy.x), pc.tex_bias.x);\n"
 
 /* render.snap_2d's: a 2D-snapped stage (.z < 0) samples with the 1x
  * gradients (nv2a_snap_grad), its LOD bias folded into them, as
@@ -103,8 +103,8 @@
 #define GLSL_FS_BASIC_SNAP_SAMPLE \
     "        vec4 g = nv2a_snap_grad(uv, pc.tex_scale[0]) * pc.tex_scale[0].xyxy" \
     " * exp2(pc.tex_bias.x);\n" \
-    "        uv = nv2a_snap_uv2d(uv, i.pos.xy, pc.tex_scale[0]);\n" \
-    "        uv = uv * pc.tex_scale[0].xy + vec2(pc.tex_scale[0].w, 0.0);\n" \
+    "        uv = nv2a_snap_uv2d(uv, i.pos.xy - pc.occ_sh.xy, pc.tex_scale[0]);\n" \
+    "        uv = uv * pc.tex_scale[0].xy + vec2(pc.tex_scale[0].w, pc.tex_oy.x);\n" \
     "        vec4 t;\n" \
     "        if (pc.tex_scale[0].z < 0.0) t = textureGrad(tex0, uv, g.xy, g.zw);\n" \
     "        else t = texture(tex0, uv, pc.tex_bias.x);\n"
@@ -141,5 +141,12 @@
     "layout(std140) uniform ClearC { vec4 c; } cc;\n" \
     D3D8_GLSL_FOUT \
     "void main() { o_c = cc.c.bgra; }\n"
+
+/* occ_grid (nv2a_backend_common.h): the head of a visibility test's grid
+ * text, which keeps only the host pixels at guest pixel centres; the
+ * backend appends a main() with its fit's n and centre baked in. */
+#define NV2A_GLSL_FS_OCC_GRID_HEAD \
+    D3D8_GLSL_PROLOGUE("") \
+    D3D8_GLSL_FOUT
 
 #endif
