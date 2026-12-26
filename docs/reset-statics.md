@@ -1204,6 +1204,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_backend_common.c | - | s_pack_said | file_static | keep | - | outcome of the last menu pack load, host files |
 | src/kernel/nv2a_backend_common.c | - | s_pack_seq | file_static | keep | - | count of menu pack loads, must not go back |
 | src/kernel/nv2a_backend_common.c | - | s_host_max_dim | file_static | keep | - | GPU largest texture side, set by the backend at device init |
+| src/kernel/nv2a_backend_common.c | - | s_host_mem_budget | file_static | keep | - | render target byte budget for render.scale, set by the backend at device init |
 | src/kernel/nv2a_backend_common.c | - | s_scale_asked | file_static | keep | - | render.scale the player asked for, host setting |
 | src/kernel/nv2a_backend_common.c | - | s_host_band | file_static | keep | - | own view: targets made twice as tall for the run, set before the first target |
 | src/kernel/nv2a_backend_common.c | scale_fit_device | said_asked | local_static | keep | - | log-once guard |
@@ -4157,6 +4158,8 @@ change.
 | src/video/fb_present_sdl.c | touch_compose | t | local_static | keep | - | touch controls draw set, rebuilt from host fingers |
 | src/video/fb_present_sdl.c | touch_sync | atlas | local_static | keep | - | overlay atlas generation the touch controls were drawn for |
 | src/video/fb_present_sdl.c | touch_sync | place | local_static | keep | - | output placement the touch controls were drawn for |
+| src/video/fb_present_sdl.c | android_display_rate | hz | local_static | keep | - | display rate the Android window asks for, read once from the env table |
+| src/video/fb_present_sdl.c | - | s_rate_asked | file_static | keep | - | ANativeWindow the display rate was last asked for, host window |
 
 ### src/video/gpu_present.c
 

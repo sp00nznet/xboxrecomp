@@ -1291,6 +1291,7 @@ static void pack_apply_off(unsigned off)
  * backend sets it; and the render_scale last asked for, which a device
  * limit that arrives later fits again (the log names the player's value). */
 static uint32_t s_host_max_dim;
+static uint64_t s_host_mem_budget;      /* nv2a_host_set_mem_budget; 0 = none */
 static unsigned s_scale_asked;
 /* Rows of a target's texture per row of its frame (nv2a_host_set_view_band):
  * 2 with the own view's band below the frame, else 1. */
@@ -1320,13 +1321,20 @@ static unsigned scale_fit_device(unsigned asked)
     if (used != asked && (asked != said_asked || used != said_used)) {
         said_asked = asked;
         said_used = used;
-        uint32_t w, h;
+        uint32_t w, h, fw;
         scale_frame(&w, &h);
-        fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame%s at that scale is past"
-                " this GPU's %u-texel texture limit; using %u\n", asked,
-                nv2a_host_window_w(w, h, 1), h,
-                nv2a_host_view_band() > 1u ? " with the own view's band below" : "",
-                nv2a_host_max_dim(), used);
+        fw = nv2a_host_window_w(w, h, 1);
+        if (nv2a_host_scale_fit(asked, fw, h, nv2a_host_max_dim()) > used)
+            fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame%s at that scale would"
+                    " take more than this device's %llu MB for render targets; using %u\n",
+                    asked, fw, h,
+                    nv2a_host_view_band() > 1u ? " with the own view's band below" : "",
+                    (unsigned long long)(s_host_mem_budget >> 20), used);
+        else
+            fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame%s at that scale is past"
+                    " this GPU's %u-texel texture limit; using %u\n", asked, fw, h,
+                    nv2a_host_view_band() > 1u ? " with the own view's band below" : "",
+                    nv2a_host_max_dim(), used);
     }
     return used;
 }
@@ -1376,6 +1384,17 @@ void nv2a_host_set_max_dim(uint32_t max_dim)
 {
     s_host_max_dim = max_dim;
     scale_refit();
+}
+
+void nv2a_host_set_mem_budget(uint64_t bytes)
+{
+    s_host_mem_budget = bytes;
+    scale_refit();
+}
+
+uint64_t nv2a_host_mem_budget(void)
+{
+    return s_host_mem_budget;
 }
 
 uint32_t nv2a_host_max_dim(void)
@@ -1438,10 +1457,12 @@ void nv2a_host_set_view_band(unsigned band)
 
 unsigned nv2a_host_scale_max(void)
 {
-    uint32_t w, h;
+    uint32_t w, h, fw;
+    unsigned n;
     scale_frame(&w, &h);
-    return nv2a_host_scale_fit(NV2A_HOST_SCALE_LIMIT, nv2a_host_window_w(w, h, 1), h,
-                               nv2a_host_max_dim());
+    fw = nv2a_host_window_w(w, h, 1);
+    n = nv2a_host_scale_fit(NV2A_HOST_SCALE_LIMIT, fw, h, nv2a_host_max_dim());
+    return nv2a_host_scale_fit_mem(n, fw, h, s_host_mem_budget);
 }
 
 void nv2a_host_target_fail(const char *what, uint32_t hw, uint32_t hh, unsigned n)
@@ -2107,6 +2128,37 @@ unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t ma
     if (h && max_dim / h < n)
         n = max_dim / h;
     return n > 1 ? n : 1;
+}
+
+unsigned nv2a_host_scale_fit_mem(unsigned scale, uint32_t w, uint32_t h, uint64_t budget)
+{
+    unsigned n = scale > 1 ? scale : 1;
+    uint64_t per, top;
+
+    if (!budget || !w || !h)
+        return n;
+    /* One pixel of the frame at 1x; at N it is N * N of them. */
+    per = (uint64_t)w * h * nv2a_host_view_band() * NV2A_HOST_FRAME_BYTES_PER_PX;
+    if (per >= budget)
+        return 1;
+    /* The largest N with N * N <= budget / per, by bits (no libm: the
+     * test builds link none). */
+    {
+        uint64_t q = budget / per, bit = 1ull << 62;
+        top = 0;
+        while (bit > q)
+            bit >>= 2;
+        while (bit) {
+            if (q >= top + bit) {
+                q -= top + bit;
+                top = (top >> 1) + bit;
+            } else {
+                top >>= 1;
+            }
+            bit >>= 2;
+        }
+    }
+    return top < n ? (unsigned)(top > 1 ? top : 1) : n;
 }
 
 unsigned nv2a_host_size(uint32_t w, uint32_t h, unsigned scale, uint32_t max_dim,

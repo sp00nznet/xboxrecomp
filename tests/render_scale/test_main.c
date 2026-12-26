@@ -391,6 +391,67 @@ static int test_scale_fit(void)
     return 0;
 }
 
+/* The memory bound: on a phone the frame's targets at the
+ * scale within an eighth of RAM, at NV2A_HOST_FRAME_BYTES_PER_PX. Run
+ * after test_scale_fit, whose last mode (1920x1080) stays as the fit frame.
+ * Leaves the budget unset and the options stock. */
+static int test_scale_mem(void)
+{
+    struct nv2a_host_opts o;
+    const uint64_t moto = 5763092ull * 1024u;          /* the Moto's MemTotal */
+    const uint64_t b = nv2a_host_mem_budget_for_ram(moto);
+
+    /* Pure. AM's 21:9 frame, 1120x480 (537600 px, 17.2 MB a 1x frame):
+     * 6 (619 MB) fits the Moto's 737 MB, 7 (843 MB) does not, so the
+     * user's 14 (3.4 GB) becomes 6. 4:3 640x480 fits 8. */
+    CHECK(b == moto / 8u);
+    CHECK(nv2a_host_scale_fit_mem(14, 1120, 480, b) == 6);
+    CHECK(nv2a_host_scale_fit_mem(6, 1120, 480, b) == 6);
+    CHECK(nv2a_host_scale_fit_mem(3, 1120, 480, b) == 3);
+    CHECK(nv2a_host_scale_fit_mem(100, 640, 480, b) == 8);
+    /* Exact edges: a budget of exactly N*N frames fits N, one byte less
+     * N - 1. */
+    CHECK(nv2a_host_scale_fit_mem(100, 100, 100, 9ull * 100 * 100 * NV2A_HOST_FRAME_BYTES_PER_PX) == 3);
+    CHECK(nv2a_host_scale_fit_mem(100, 100, 100, 9ull * 100 * 100 * NV2A_HOST_FRAME_BYTES_PER_PX - 1) == 2);
+    /* No budget, no size, or 1x past it: the scale, the scale, 1. */
+    CHECK(nv2a_host_scale_fit_mem(14, 1120, 480, 0) == 14);
+    CHECK(nv2a_host_scale_fit_mem(14, 0, 480, b) == 14);
+    CHECK(nv2a_host_scale_fit_mem(0, 1120, 480, b) == 1);
+    CHECK(nv2a_host_scale_fit_mem(14, 1120, 480, 1000) == 1);
+    /* The largest budget: the root's partial sums do not overflow. */
+    CHECK(nv2a_host_scale_fit_mem(0xFFFFFFFFu, 1, 1, ~0ull) == 759250124u);
+
+    /* Through the top: 1920x1080 at 16384 is 8; a 2 GB phone's 256 MB
+     * budget takes it to 2 (1920*1080*32*4 = 265 MB, 9 times is 597 MB),
+     * and the scale in force follows through the request queue as for a
+     * device limit (the run is live since test_scale_fit's modes). */
+    memset(&o, 0, sizeof o);
+    o.render_scale = 6;
+    nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_scale_max() == 8 && nv2a_host_render_scale() == 6);
+    nv2a_host_set_mem_budget(nv2a_host_mem_budget_for_ram(2048ull << 20));
+    CHECK(nv2a_host_mem_budget() == 256ull << 20);
+    CHECK(nv2a_host_scale_max() == 2);
+    CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 2);
+    CHECK(nv2a_host_render_scale_asked() == 6);
+    /* A request past it is fitted; the budget off gives the player's 6
+     * back. */
+    o.render_scale = 5;
+    nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_render_scale() == 2);
+    nv2a_host_set_mem_budget(0);
+    CHECK(nv2a_host_scale_max() == 8);
+    CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 5);
+
+    memset(&o, 0, sizeof o);
+    nv2a_host_opts_set(&o);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_render_scale() == 1 && nv2a_host_mem_budget() == 0);
+    return 0;
+}
+
 int main(void)
 {
     struct nv2a_rect r;
@@ -419,6 +480,8 @@ int main(void)
     CHECK(nv2a_host_size(640, 480, 4000000000u, 16384, &hw, &hh) == 25 && hw == 16000
           && hh == 12000);
     if (test_scale_fit())
+        return 1;
+    if (test_scale_mem())
         return 1;
 
     /* Hor+ padding: none at stock; at 16:9 the 4:3-shaped targets get

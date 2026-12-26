@@ -30,6 +30,8 @@ import android.content.pm.ApplicationInfo;
 import android.os.Bundle;
 import android.system.Os;
 import android.util.Log;
+import android.view.Display;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 
@@ -68,6 +70,53 @@ public class XbrActivity extends SDLActivity {
             Log.i(TAG, "xbr.env: " + n + " key(s) from the intent");
         }
         super.onCreate(savedInstanceState);
+    }
+
+    /*
+     * The display mode for a frame rate, from native code
+     * (fb_present_sdl.c android_display_rate; hz 0 drops the preference).
+     * A window's preferred mode is an app request, which the system takes
+     * below the user's minimum rate: the Moto, set to 90 Hz, kept 90 for a
+     * surface's setFrameRate vote and showed 60 Hz frames for one refresh,
+     * then two. Among the modes of the current size, the lowest
+     * whose rate is a whole multiple of hz (60 on a 60/90/120 panel, 120 on
+     * a 90/120 one), else the nearest.
+     */
+    public void xbrDisplayRate(final float hz) {
+        /* A lambda, not an anonymous class: the build dexes XbrActivity.class
+         * alone, and a lambda adds no class file. */
+        runOnUiThread(() -> {
+            Display d = getDisplay();
+            Display.Mode cur = d.getMode();
+            int pick = 0;
+            float pickRate = 0;
+            boolean pickWhole = false;
+            if (hz > 0) {
+                for (Display.Mode m : d.getSupportedModes()) {
+                    if (m.getPhysicalWidth() != cur.getPhysicalWidth()
+                            || m.getPhysicalHeight() != cur.getPhysicalHeight())
+                        continue;
+                    float r = m.getRefreshRate(), k = r / hz;
+                    boolean whole = k >= 0.99f && Math.abs(k - Math.round(k)) < 0.01f;
+                    boolean better = pick == 0
+                        || (whole && (!pickWhole || r < pickRate))
+                        || (!whole && !pickWhole
+                            && Math.abs(r - hz) < Math.abs(pickRate - hz));
+                    if (better) {
+                        pick = m.getModeId();
+                        pickRate = r;
+                        pickWhole = whole;
+                    }
+                }
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (lp.preferredDisplayModeId == pick)
+                return;
+            lp.preferredDisplayModeId = pick;
+            getWindow().setAttributes(lp);
+            Log.i(TAG, "display rate: mode " + pick + " (" + pickRate + " Hz) for "
+                + hz + " Hz; the panel was at " + cur.getRefreshRate() + " Hz");
+        });
     }
 
     private static boolean allowed(String key) {

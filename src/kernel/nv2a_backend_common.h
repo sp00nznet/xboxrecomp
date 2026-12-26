@@ -2428,10 +2428,40 @@ static inline unsigned nv2a_host_draw_scale(unsigned rt_n)
 #define NV2A_HOST_SCALE_LIMIT     65535u
 void nv2a_host_set_max_dim(uint32_t max_dim);
 uint32_t nv2a_host_max_dim(void);
+/* The scale's second bound on a GPU that shares the system's memory (a
+ * phone): host bytes the frame-sized targets may take, 0 (the default, and
+ * every desktop backend) for none. A title keeps a few targets the frame's
+ * size, each with its host image, and the scale squares their area: at 14
+ * Auto Modellista's 21:9 frame is 15680x6720, about 2 GB of targets, and a
+ * 6 GB phone raised the system's low-memory warning. The GLES
+ * backend on Android sets it; it refits the scale as set_max_dim does. */
+void nv2a_host_set_mem_budget(uint64_t bytes);
+uint64_t nv2a_host_mem_budget(void);
+/* What one pixel of the frame costs at host size, for the budget: three
+ * RGBA8 colour targets (the front, the back and an effect copy), a D32F_S8
+ * depth buffer, and the Android presenter's three RGBA8 window images
+ * (s_wimg), 3 * 4 + 8 + 3 * 4. An estimate of the common case,
+ * not a count: a title with more targets overruns it, and target_fail
+ * says so. */
+#define NV2A_HOST_FRAME_BYTES_PER_PX 32u
+/* The largest N in 1..scale whose w*N x h*N frame (times the own view's
+ * band) costs at most budget bytes at NV2A_HOST_FRAME_BYTES_PER_PX; scale
+ * itself (at least 1) with no budget or no size, 1 when even 1x is past
+ * it. */
+unsigned nv2a_host_scale_fit_mem(unsigned scale, uint32_t w, uint32_t h, uint64_t budget);
+/* The budget for a GPU in the system's memory of ram_bytes: an eighth.
+ * On the Moto (5.5 GB) that is about 720 MB, render.scale 6 for AM's 21:9
+ * frame (about 620 MB of host images), where 14 (3.4 GB) raised the
+ * system's low-memory warning. */
+static inline uint64_t nv2a_host_mem_budget_for_ram(uint64_t ram_bytes)
+{
+    return ram_bytes / 8u;
+}
 /* The largest render scale whose frame fits the device: the largest
  * display mode set so far (never below 640x480) with its hor+ padding
  * (display.aspect), 854x480 at 16:9, so 19 at 16384 (25 at 4:3; 12 once a
- * title sets 1280x720). The menu's Render scale slider ends there. */
+ * title sets 1280x720), and within the memory budget when one is set. The
+ * menu's Render scale slider ends there. */
 unsigned nv2a_host_scale_max(void);
 /* At each flip (nv2a_pb_exec present_pick), the display mode's frame size
  * (xbox_GetDisplayMode; 0 when unknown, which changes nothing). A larger

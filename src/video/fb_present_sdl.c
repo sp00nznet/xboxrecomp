@@ -106,6 +106,9 @@
 #if XBOX_HOST_IOS
 #include "ios_notice.h"
 #endif
+#if XBOX_HOST_ANDROID
+#include <jni.h>   /* the display rate vote */
+#endif
 #include "keyboard.h"         /* src/input: the notice's and touch's keyboard switch */
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "mouse_sdl.h"        /* src/input: the mouse and its capture */
@@ -1332,6 +1335,68 @@ static void android_end(const char *why)
 }
 #endif
 
+#if XBOX_HOST_ANDROID
+/* The display rate for the window (RECOMP_DEBUG=display_rate, default the
+ * guest's 60 Hz). A phone panel left at 90 Hz shows each 60 Hz frame for
+ * one refresh, then two (11 and 22 ms on the Moto): the motion
+ * judders at a steady 60 flips/s, and a guest flip a few ms late lands
+ * a whole refresh later. The activity's xbrDisplayRate sets the window's
+ * preferred display mode, an app request the system honours below the
+ * user's minimum rate; a surface's ANativeWindow_setFrameRate vote stays
+ * inside that range and left the Moto, set to 90 Hz, at 90. Asked again
+ * for each ANativeWindow SDL makes (a rotation) and after each resume
+ * (lifecycle_watch clears s_rate_asked: a new surface can come back at
+ * the old one's address), in case the activity was made again; this runs
+ * on every loop and costs a property read when nothing changed. */
+static void *s_rate_asked;
+
+static void android_display_rate(SDL_Window *win)
+{
+    static int hz = -1;
+    void *aw;
+    JNIEnv *env;
+    jobject act;
+    jclass cls;
+    jmethodID mid;
+
+    if (hz < 0) {
+        const char *e = recomp_env(RENV_DISPLAY_RATE);
+        hz = e && *e ? atoi(e) : 60;
+        if (hz < 0 || hz > 240)
+            hz = 60;
+        if (!hz)
+            fprintf(stderr, "[PRESENT] display_rate=0: the panel keeps its own rate\n");
+    }
+    if (!hz)
+        return;
+    aw = SDL_GetPointerProperty(SDL_GetWindowProperties(win),
+                                SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    if (!aw || aw == __atomic_load_n(&s_rate_asked, __ATOMIC_RELAXED))
+        return;
+    __atomic_store_n(&s_rate_asked, aw, __ATOMIC_RELAXED);
+    env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    act = env ? (jobject)SDL_GetAndroidActivity() : NULL;
+    if (!act) {
+        fprintf(stderr, "[PRESENT] display rate: no activity to ask\n");
+        return;
+    }
+    /* From the activity object, not FindClass: on this thread FindClass
+     * sees only the system's classes. */
+    cls = (*env)->GetObjectClass(env, act);
+    mid = (*env)->GetMethodID(env, cls, "xbrDisplayRate", "(F)V");
+    if (mid)
+        (*env)->CallVoidMethod(env, act, mid, (jfloat)hz);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        mid = NULL;
+    }
+    fprintf(stderr, "[PRESENT] display rate: %d Hz asked of the activity%s\n", hz,
+            mid ? "" : " (it has no xbrDisplayRate)");
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, act);
+}
+#endif
+
 static bool lifecycle_watch(void *ud, SDL_Event *ev)
 {
     (void)ud;
@@ -1343,6 +1408,9 @@ static bool lifecycle_watch(void *ud, SDL_Event *ev)
         xbox_HostSuspend();
         break;
     case SDL_EVENT_DID_ENTER_FOREGROUND:
+#if XBOX_HOST_ANDROID
+        __atomic_store_n(&s_rate_asked, NULL, __ATOMIC_RELAXED);   /* asked again */
+#endif
         xbox_HostResume();
         break;
     case SDL_EVENT_LOW_MEMORY:
@@ -1727,6 +1795,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 }
             } while (SDL_PollEvent(&ev));
         }
+#if XBOX_HOST_ANDROID
+        android_display_rate(win);
+#endif
         /* The capture can change on the poll thread (the release key, a
          * script); relative mode has to be set here, on the window's. */
         xbox_InputSdlMouseSync(win);

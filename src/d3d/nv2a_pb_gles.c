@@ -67,6 +67,9 @@
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 #include "recomp_env.h"
 #include "pb_backend.h"
@@ -767,9 +770,20 @@ static int init(void)
         if (!c->clip_control)
             fprintf(stderr, LOGP "no clip control: clip z is 2z - w (D6)\n");
     }
-    /* render.scale's one limit: the frame at the scale within the
-     * device's texture, renderbuffer and viewport sides (max_dim, which
-     * the targets use). */
+    /* render.scale's limit: the frame at the scale within the device's
+     * texture, renderbuffer and viewport sides (max_dim, which the targets
+     * use). */
+#if defined(__ANDROID__)
+    /* And on a phone, memory: the GPU draws in the system's RAM, and the
+     * texture side alone let the menu offer 14. Set first,
+     * so the texture side's refit below sees both. */
+    {
+        long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page > 0)
+            nv2a_host_set_mem_budget(nv2a_host_mem_budget_for_ram((uint64_t)pages
+                                                                  * (uint64_t)page));
+    }
+#endif
     nv2a_host_set_max_dim(max_dim());
     s_failed = 0;
     s_up = 1;
@@ -5908,6 +5922,22 @@ static void flip_times_log(void)
             (unsigned long long)s_presents, 1000.0 * s_ft.n / sum, sum / s_ft.n, p95,
             s_ft.ms[s_ft.n - 1], s_ft.reads ? s_ft.read_ms / s_ft.reads : 0.0, s_ft.read_max,
             s_ft.reads, s_ft.comp_ms, s_ft.comp_max, s_pbc_hits, s_pbc_misses, s_pbc_refused);
+    {
+        /* The late flips, apart: a window of 59 flips/s can hide one 33 ms
+         * flip a second, a missed vblank each, which a player sees and the
+         * mean does not: over 25 ms is one missed vblank or
+         * more, over 34 two or more. On its own line, so the one above keeps
+         * the fields the bench tools read. */
+        int over[3] = { 0, 0, 0 };
+        for (i = 0; i < s_ft.n; i++) {
+            over[0] += s_ft.ms[i] > 20.0;
+            over[1] += s_ft.ms[i] > 25.0;
+            over[2] += s_ft.ms[i] > 34.0;
+        }
+        fprintf(stderr, LOGP "present #%llu: late flips: %d over 20 ms, %d over 25, %d over 34;"
+                " p99 %.1f ms\n", (unsigned long long)s_presents, over[0], over[1], over[2],
+                s_ft.ms[(s_ft.n * 99) / 100 < s_ft.n ? (s_ft.n * 99) / 100 : s_ft.n - 1]);
+    }
     warm_log();
     if (nv2a_pb_cost_on) {
         fprintf(stderr, LOGP "present #%llu: vertex streams a flip: %.1f one copy (%.1f with"
