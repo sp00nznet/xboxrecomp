@@ -1,10 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 project(kernel_cs_wakeup_test C)
+include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)
 # RECOMP_CS_MODE=guest: a release between a waiter counting itself in and
-# making its semaphore still wakes it. Windows only: the test thread is a
-# Win32 one.
+# making its semaphore still wakes it.
 set(CMAKE_C_STANDARD 11)
-add_subdirectory(../.. runtime)
+# Under tests/CMakeLists.txt the whole suite shares one runtime build.
+if(NOT TARGET xboxrecomp)
+    add_subdirectory(../.. runtime)
+endif()
 add_executable(kernel_cs_wakeup_test test_main.c)
 target_include_directories(kernel_cs_wakeup_test PRIVATE ../../src/kernel)
 target_link_libraries(kernel_cs_wakeup_test PRIVATE xboxrecomp)

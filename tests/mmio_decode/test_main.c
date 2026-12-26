@@ -336,6 +336,111 @@ int main(void)
       run(c, sizeof c, &ctx);
       CHECK_U64("mov m32 sends low half", dev.val, 0x12345678); }
 
+    /* The forms taken over from upstream's mmio_decode_x86_64.h (08e727f6),
+     * so this decoder is a superset of both. */
+
+    /* movsx ecx, byte [rax] / movsx ecx, word [rax] -- 0F BE 08, 0F BF 08:
+     * the sign reaches bit 31 and a 32-bit destination clears 63:32. */
+    { const uint8_t b[] = { 0x0F, 0xBE, 0x08 };
+      const uint8_t w[] = { 0x0F, 0xBF, 0x08 };
+      ctx.Rcx = ~0ULL;
+      CHECK("movsx r32,m8 handled", run_rd(b, sizeof b, &ctx, 0x80));
+      CHECK_U64("movsx r32,m8 value", ctx.Rcx, 0xFFFFFF80ULL);
+      CHECK_U64("movsx m8 read size", dev.size, 1);
+      CHECK("movsx r32,m16 handled", run_rd(w, sizeof w, &ctx, 0x8001));
+      CHECK_U64("movsx r32,m16 value", ctx.Rcx, 0xFFFF8001ULL); }
+    /* movsx rcx, word [rax] -- 48 0F BF 08: REX.W extends to 64 bits. */
+    { const uint8_t c[] = { 0x48, 0x0F, 0xBF, 0x08 };
+      ctx.Rcx = 0;
+      CHECK("movsx r64,m16 handled", run_rd(c, sizeof c, &ctx, 0xFFFE));
+      CHECK_U64("movsx r64,m16 value", ctx.Rcx, 0xFFFFFFFFFFFFFFFEULL); }
+
+    /* mov eax, [moffs64] / mov [moffs64], al -- A1 / A2 + 8-byte address;
+     * under 67 the address is 4 bytes. */
+    { const uint8_t ld[] = { 0xA1, 1, 2, 3, 4, 5, 6, 7, 8 };
+      const uint8_t st[] = { 0xA2, 1, 2, 3, 4, 5, 6, 7, 8 };
+      const uint8_t ld67[] = { 0x67, 0xA1, 1, 2, 3, 4 };
+      const uint8_t ldq[] = { 0x48, 0xA1, 1, 2, 3, 4, 5, 6, 7, 8 };
+      ctx.Rax = ~0ULL;
+      CHECK("mov eax,moffs handled", run_rd(ld, sizeof ld, &ctx, 0x12345678));
+      CHECK_U64("mov eax,moffs value", ctx.Rax, 0x12345678ULL);
+      ctx.Rax = 0x99;
+      CHECK("mov moffs,al handled", run(st, sizeof st, &ctx));
+      CHECK_U64("mov moffs,al value", dev.val, 0x99);
+      CHECK_U64("mov moffs,al size", dev.size, 1);
+      CHECK("67 mov eax,moffs32 handled", run_rd(ld67, sizeof ld67, &ctx, 7));
+      CHECK_U64("67 mov eax,moffs32 value", ctx.Rax, 7);
+      CHECK("mov rax,moffs handled", run_rd(ldq, sizeof ldq, &ctx, 0x1122334455667788ULL));
+      CHECK_U64("mov rax,moffs size", dev.size, 8); }
+
+    /* movd xmm1, [rax] / movd [rax], xmm1 / movq [rax], xmm1 / movq xmm1,
+     * [rax]: 66 0F 6E 08, 66 0F 7E 08, 66 48 0F 7E 08, F3 0F 7E 08. A load
+     * zeroes the rest of the register. Without 66 it is MMX: refused. */
+    { const uint8_t ld[] = { 0x66, 0x0F, 0x6E, 0x08 };
+      const uint8_t st[] = { 0x66, 0x0F, 0x7E, 0x08 };
+      const uint8_t stq[] = { 0x66, 0x48, 0x0F, 0x7E, 0x08 };
+      const uint8_t ldq[] = { 0xF3, 0x0F, 0x7E, 0x08 };
+      const uint8_t mmx[] = { 0x0F, 0x6E, 0x08 };
+      uint8_t *x1 = (uint8_t *)&ctx.FltSave.XmmRegisters[1];
+      uint64_t lo, hi;
+      memset(x1, 0xEE, 16);
+      CHECK("movd xmm,m32 handled", run_rd(ld, sizeof ld, &ctx, 0xCAFEF00D));
+      memcpy(&lo, x1, 8); memcpy(&hi, x1 + 8, 8);
+      CHECK_U64("movd xmm,m32 low", lo, 0xCAFEF00DULL);
+      CHECK_U64("movd xmm,m32 zeroes the rest", hi, 0);
+      CHECK("movd m32,xmm handled", run(st, sizeof st, &ctx));
+      CHECK_U64("movd m32,xmm value", dev.val, 0xCAFEF00D);
+      CHECK_U64("movd m32,xmm size", dev.size, 4);
+      lo = 0x0123456789ABCDEFULL; memcpy(x1, &lo, 8);
+      CHECK("movq m64,xmm handled", run(stq, sizeof stq, &ctx));
+      CHECK_U64("movq m64,xmm value", dev.val, 0x0123456789ABCDEFULL);
+      CHECK("movq xmm,m64 handled", run_rd(ldq, sizeof ldq, &ctx, 0x1111222233334444ULL));
+      memcpy(&lo, x1, 8);
+      CHECK_U64("movq xmm,m64 value", lo, 0x1111222233334444ULL);
+      CHECK_U64("movq xmm,m64 size", dev.size, 8);
+      ctx.Rip = (DWORD64)(uintptr_t)mmx;
+      CHECK("movd mm,m32 refused", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write) == 0); }
+
+    /* movups xmm2, [rax] / movaps [rax], xmm2 -- 0F 10 10, 0F 29 10: four
+     * dword accesses; the device sees the last one at off + 12. MOVSS
+     * (F3 0F 10) is refused. */
+    { const uint8_t ld[] = { 0x0F, 0x10, 0x10 };
+      const uint8_t st[] = { 0x0F, 0x29, 0x10 };
+      const uint8_t ss[] = { 0xF3, 0x0F, 0x10, 0x10 };
+      uint8_t *x2 = (uint8_t *)&ctx.FltSave.XmmRegisters[2];
+      uint32_t d[4];
+      CHECK("movups xmm,m128 handled", run_rd(ld, sizeof ld, &ctx, 0xA5A5A5A5));
+      CHECK_U64("movups four reads", dev.reads, 4);
+      CHECK_U64("movups last read offset", dev.off, 0x54 + 12);
+      memcpy(d, x2, 16);
+      CHECK("movups fills all four lanes", d[0] == 0xA5A5A5A5 && d[3] == 0xA5A5A5A5);
+      d[3] = 0x76543210; memcpy(x2, d, 16);
+      CHECK("movaps m128,xmm handled", run(st, sizeof st, &ctx));
+      CHECK_U64("movaps four writes", dev.writes, 4);
+      CHECK_U64("movaps last lane", dev.val, 0x76543210);
+      ctx.Rip = (DWORD64)(uintptr_t)ss;
+      CHECK("movss refused", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write) == 0); }
+
+    /* Prefixes: segment override (64 = FS), F0 on an RMW, and a legacy
+     * prefix after REX, which cancels it -- 48 66 89 08 is a 16-bit store,
+     * not a 64-bit one. */
+    { const uint8_t fs[] = { 0x64, 0x8B, 0x08 };
+      const uint8_t lk[] = { 0xF0, 0x83, 0x00, 0x01 };
+      const uint8_t rx[] = { 0x48, 0x66, 0x89, 0x08 };
+      ctx.Rcx = ~0ULL;
+      CHECK("fs: mov r,m handled", run_rd(fs, sizeof fs, &ctx, 0x42));
+      CHECK_U64("fs: mov r,m value", ctx.Rcx, 0x42);
+      CHECK("lock add m,imm8 handled", run_rd(lk, sizeof lk, &ctx, 0x41));
+      CHECK_U64("lock add m,imm8 value", dev.val, 0x42);
+      ctx.Rcx = 0x1234;
+      CHECK("REX then 66 handled", run(rx, sizeof rx, &ctx));
+      CHECK_U64("REX cancelled by 66: size", dev.size, 2); }
+
+    /* mov ecx, [disp32] through a SIB with no base -- 8B 0C 25 + disp32:
+     * mod 00, base 101 carries a disp32, so the instruction is 7 bytes. */
+    { const uint8_t c[] = { 0x8B, 0x0C, 0x25, 0x00, 0x10, 0x00, 0x00 };
+      CHECK("mov r,[disp32] via SIB handled", run_rd(c, sizeof c, &ctx, 1)); }
+
     /* What must still be refused: ADC and SBB (the carry is not modelled),
      * and the F7 forms other than TEST. */
     { const uint8_t adc[] = { 0x83, 0x10, 0x01 };

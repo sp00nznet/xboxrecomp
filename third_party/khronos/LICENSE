@@ -1,0 +1,5 @@
+KHR/khrplatform.h: Copyright (c) 2008-2018 The Khronos Group Inc., under the
+permission notice at the top of the file (MIT-style).
+
+EGL/eglplatform.h: Copyright 2007-2020 The Khronos Group Inc.
+SPDX-License-Identifier: Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)

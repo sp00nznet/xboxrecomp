@@ -10,9 +10,11 @@
  * size (or borderless fullscreen) without stretching the picture.
  *
  * Opt-in with RECOMP_D3D_PRESENT=1; anything that fails falls back to GDI.
- * Linear filtering, RECOMP_PRESENT_FILTER=point for sharp pixels;
+ * Linear filtering, RECOMP_PRESENT_FILTER=point (or nearest) for sharp
+ * pixels when the enhancements layer is built;
  * RECOMP_PRESENT_VSYNC=0 presents without waiting for the display, as the
- * SDL window does.
+ * SDL window does; present.vsync (nv2a_host_vsync) replaces that at each
+ * present, so the menu's choice takes the next frame.
  */
 #if defined(_WIN32)
 #define COBJMACROS
@@ -25,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gpu_present.h"
+#include "recomp_env.h"
+#include "../kernel/nv2a_backend_common.h"
 
 static ID3D11Device             *s_dev;
 static ID3D11DeviceContext      *s_ctx;
@@ -38,7 +42,7 @@ static ID3D11PixelShader        *s_ps;
 static HWND                      s_hwnd;
 static uint32_t                  s_w, s_h;      /* frame size */
 static uint32_t                  s_bw, s_bh;    /* back buffer (client) size */
-static int                       s_vsync = 1;
+static int                       s_vsync = 1;   /* stock: on unless =0 */
 
 /* A triangle covering the viewport, from the vertex id; uv 0..1. */
 static const char s_hlsl[] =
@@ -52,8 +56,7 @@ int gpu_present_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("RECOMP_D3D_PRESENT");
-        on = e && *e && *e != '0';
+        on = recomp_env_on(RENV_D3D_PRESENT);
     }
     return on;
 }
@@ -99,10 +102,18 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     D3D11_SAMPLER_DESC smp;
     ID3DBlob *vsb, *psb;
     HRESULT hr;
-    const char *v = getenv("RECOMP_PRESENT_VSYNC"), *f = getenv("RECOMP_PRESENT_FILTER");
+    const char *v = recomp_env(RENV_PRESENT_VSYNC);
+#ifdef RECOMP_ENV_HAVE_ENHANCE_KEYS
+    /* The enhancements layer owns RECOMP_PRESENT_FILTER (nearest, linear,
+     * integer); point, nearest and integer all mean sharp pixels here. */
+    const char *f = recomp_env(RENV_PRESENT_FILTER);
+#else
+    const char *f = NULL;
+#endif
 
-    if (v && v[0] == '0')
-        s_vsync = 0;
+    /* Its older rule: on unless the value starts with '0', an empty value
+     * included (the SDL window reads empty as off). */
+    s_vsync = nv2a_host_vsync_stock(v && *v ? v : NULL, 1);
     s_hwnd = hwnd;
     s_w = width; s_h = height;
     client_size(&s_bw, &s_bh);
@@ -139,8 +150,8 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     ZeroMemory(&smp, sizeof smp);
-    smp.Filter = (f && (f[0] == 'p' || f[0] == 'P')) ? D3D11_FILTER_MIN_MAG_MIP_POINT
-                                                     : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    smp.Filter = (f && strchr("pPnNiI", f[0]) && f[0]) ? D3D11_FILTER_MIN_MAG_MIP_POINT
+                                                       : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     smp.MaxLOD = D3D11_FLOAT32_MAX;
     vsb = compile("vs", "vs_4_0");
@@ -162,7 +173,7 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
     ID3D10Blob_Release(vsb);
     ID3D10Blob_Release(psb);
     fprintf(stderr, "  [D3D] presenting through D3D11 (%ux%u frame, vsync %s, %s filter)\n",
-            width, height, s_vsync ? "on" : "off",
+            width, height, nv2a_host_vsync(s_vsync) ? "on" : "off",
             smp.Filter == D3D11_FILTER_MIN_MAG_MIP_POINT ? "point" : "linear");
     return 1;
 }
@@ -176,6 +187,7 @@ int gpu_present_frame(const uint32_t *pixels)
     D3D11_VIEWPORT vp;
     uint32_t cw, ch;
     float sx, sy;
+    int vsync;
 
     if (!s_rtv || !pixels)
         return 0;
@@ -210,9 +222,11 @@ int gpu_present_frame(const uint32_t *pixels)
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
-    /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
-     * the caller keeps its own 16 ms sleep instead of spinning a core. */
-    return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
+    /* Paced only when Present waited for the vblank: with vsync off
+     * (RECOMP_PRESENT_VSYNC=0, present.vsync = "off") the caller keeps its
+     * own 16 ms sleep instead of spinning a core. */
+    vsync = nv2a_host_vsync(s_vsync);
+    return IDXGISwapChain_Present(s_chain, (UINT)vsync, 0) == S_OK && vsync;
 }
 
 void gpu_present_shutdown(void)

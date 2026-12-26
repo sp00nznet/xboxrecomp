@@ -30,3 +30,8 @@ endif()
 
 add_executable(cmake_d3d8_consumer main.c)
 target_link_libraries(cmake_d3d8_consumer PRIVATE xboxrecomp)
+
+# tests/posix_ctest.sh counts a standalone dir with no test as a failure. The
+# point here is that the consumer configures and links; running it says so.
+enable_testing()
+add_test(NAME cmake_d3d8_consumer COMMAND cmake_d3d8_consumer)

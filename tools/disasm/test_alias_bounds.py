@@ -76,8 +76,9 @@ class _Labels:
         pass
 
 
-def _built(insns, functions, aliases, section=_Section):
+def _built(insns, functions, aliases, section=_Section, not_functions=()):
     det = FunctionDetector.__new__(FunctionDetector)
+    det.not_functions = set(not_functions)
     det.engine = _Engine(insns)
     det.image = _Image()
     det.image.section = section
@@ -85,8 +86,9 @@ def _built(insns, functions, aliases, section=_Section):
     det.functions = {s: Function(start=s, end=e, name=f"sub_{s:08X}")
                      for s, e in functions}
     det._alias_entries = dict(aliases)
+    det.mid_instruction_starts = {}
     det._build_alias_entries()
-    return {a: det.functions[a].end for a in aliases}
+    return {a: det.functions[a].end for a in aliases if a in det.functions}
 
 
 def _code(lo, hi, rets=(), jccs=None):
@@ -143,6 +145,27 @@ class AliasBoundsTest(unittest.TestCase):
         ends = _built(insns, [(0x1000, 0x1080)],
                       {0x1020: 0x1080, 0x1040: 0x1080})
         self.assertEqual(ends, {0x1020: 0x1080, 0x1040: 0x1080})
+
+    def test_a_not_function_seed_drops_the_alias(self):
+        # BLiNX 2's D3DX image-decoder tables: branches decoded from data
+        # made gap aliases there. A "not_function" seed names such a start
+        # and no alias body is emitted for it; the others stay.
+        insns = _code(0x1020, 0x1050, rets={0x1024, 0x1034, 0x1044})
+        ends = _built(insns, [(0x1000, 0x1010), (0x1080, 0x1090)],
+                      {0x1020: 0x1080, 0x1030: 0x1080, 0x1040: 0x1080},
+                      not_functions={0x1030})
+        self.assertEqual(ends, {0x1020: 0x1040, 0x1040: 0x1080})
+
+    def test_no_alias_pass_can_add_a_not_function_seed(self):
+        # The pop in _build_alias_entries runs once per closure round; a
+        # tail-jump pass after it must not bring the seeded address back
+        # for the orphan and closure passes to walk.
+        det = FunctionDetector.__new__(FunctionDetector)
+        det.not_functions = {0x1030}
+        det._alias_entries = {}
+        self.assertFalse(det._set_alias(0x1030, 0x1080))
+        self.assertTrue(det._set_alias(0x1040, 0x1080))
+        self.assertEqual(det._alias_entries, {0x1040: 0x1080})
 
 
 if __name__ == "__main__":

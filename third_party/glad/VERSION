@@ -1,0 +1,18 @@
+glad 2.0.8 (PyPI glad2), generated once, unmodified: the OpenGL ES and EGL
+loaders of the GLES backend (src/d3d/gles_host.c; gles-backend design D3).
+Licence: the generated files are (WTFPL OR CC0-1.0) AND Apache-2.0, as
+their headers say (glad's output is public domain; the Khronos XML it reads
+is Apache-2.0). See LICENSE.
+made by (with --reproducible, so the bundled Khronos XML, no download):
+  glad --reproducible --api 'gles2=3.2' --extensions GL_EXT_copy_image,GL_OES_copy_image,GL_EXT_texture_border_clamp,GL_OES_texture_border_clamp,GL_EXT_clip_control,GL_EXT_texture_filter_anisotropic,GL_EXT_buffer_storage,GL_EXT_disjoint_timer_query,GL_KHR_parallel_shader_compile,GL_EXT_color_buffer_float,GL_KHR_robustness,GL_EXT_robustness --out-path gl c
+  glad --reproducible --api 'egl=1.5' --extensions EGL_KHR_surfaceless_context,EGL_KHR_create_context,EGL_EXT_create_context_robustness,EGL_KHR_fence_sync --out-path egl c
+The ES 3.2 entry points are generated but the floor stays ES 3.0: glad
+resolves the 3.1 and 3.2 ones only when the context reports that version,
+and the backend's caps (struct gles_caps) gate every use. KHR/khrplatform.h
+and EGL/eglplatform.h are in third_party/khronos.
+92ee00eee8cff6c0bdc43c81de42d2e1df8682204b73e9c6a13115e59cf5d22a  glad/include/glad/egl.h
+ee744dccf92d39ffadb8b9c23187823fb0e2ffbd2bc754c7898cb0f96ccb5ee9  glad/include/glad/gles2.h
+c3dc191a7f7c8d01e637051b4d4179d406fec451477e26a6a6fe0c281018a103  glad/src/egl.c
+15490d578bb0198e79c8806eaf5ad65f3a555d0dfb3baee0d454db4a42f33e62  glad/src/gles2.c
+7b1e01aaa7ad8f6fc34b5c7bdf79ebf5189bb09e2c4d2e79fc5d350623d11e83  khronos/KHR/khrplatform.h
+25b5391655effcf363a38fa00c3154f356a3eab3d35dc067847875513cf1e441  khronos/EGL/eglplatform.h

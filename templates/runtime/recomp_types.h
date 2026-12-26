@@ -68,11 +68,23 @@
 /* The x87 transcendentals (fsin, fcos, fptan, fpatan, fyl2x, fyl2xp1, f2xm1).
  * Hosts' libm need not agree in the last bit, so a project that compares
  * guest state across machines, such as netplay, defines RECOMP_PORTABLE_MATH
- * and links one implementation of these for every host. */
+ * and links one implementation of these for every host.
+ *
+ * The toolkit defines it for every game and links src/kernel/portable_math.c:
+ * there recomp_sin and the rest take the host libm unless
+ * g_recomp_portable_fp is set (the deterministic mode sets it), and then
+ * musl's, built the same on every host. The flag also picks the portable
+ * SSE estimates below (rcpss, rsqrtss). Without RECOMP_PORTABLE_MATH (a
+ * standalone test) there is no switch and the host's helpers stay. */
 #ifdef RECOMP_PORTABLE_MATH
 #ifdef __cplusplus
 extern "C" {
 #endif
+extern int g_recomp_portable_fp;
+void recomp_portable_fp_set(int on);
+/* Counts an SSE NaN the portable path rewrote (arm64), logging the first
+ * and each power of two: a lockstep divergence there shows in the log. */
+void recomp_portable_sse_nan(void);
 double recomp_sin(double x);
 double recomp_cos(double x);
 double recomp_tan(double x);
@@ -84,6 +96,10 @@ double recomp_expm1(double x);
 }
 #endif
 #else
+/* Without the hook (a standalone test or fixture) the host's helpers are the
+ * only ones, and nothing references the switch. */
+#define g_recomp_portable_fp 0
+static inline void recomp_portable_sse_nan(void) {}
 static inline double recomp_sin(double x) { return sin(x); }
 static inline double recomp_cos(double x) { return cos(x); }
 static inline double recomp_tan(double x) { return tan(x); }
@@ -247,7 +263,8 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
  * for a buffer that has no native counterpart, leaving the caller to fall back
  * to the guest's own longjmp.
  */
-/* Atomic read-modify-write, for the lock-prefixed instructions.
+/* Atomic read-modify-write, for the lock-prefixed instructions and for
+ * xchg with a memory operand, which the CPU locks without a prefix.
  *
  * "lock xadd" and "lock cmpxchg" are what InterlockedIncrement and
  * InterlockedCompareExchange compile to, so they carry a title's reference
@@ -266,16 +283,32 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
  * pointer and a sequence count in the two halves precisely so they change
  * together, and splitting them reopens the ABA race the count is there to
  * close. On an x86-64 host both spellings are a single lock cmpxchg.
+ *
+ * Alignment: x86 takes cmpxchg8b at any address (a split lock, slow but
+ * atomic). An arm64 host faults (SIGBUS) on a 64-bit exclusive or CAS at an
+ * address that is not 8-byte aligned, and a guest address is only as aligned
+ * as the title made it. XDK SLIST_HEADERs are 8-byte aligned, which is the
+ * case this exists for (no lifted cmpxchg8b site in this fork's games so far).
+ * A site that trips it on arm64 needs a lock-based fallback here, not
+ * a cast.
  */
 #if defined(_MSC_VER)
 #include <intrin.h>
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p),                                            (long)(val), (long)(cmp)))
 #define RECOMP_ATOMIC_CAS64(p, cmp, val)     ((uint64_t)_InterlockedCompareExchange64((volatile __int64 *)(p),                                            (__int64)(val), (__int64)(cmp)))
+#define RECOMP_ATOMIC_XCHG32(p, v)    ((uint32_t)_InterlockedExchange((volatile long *)(p), (long)(v)))
+#define RECOMP_ATOMIC_XCHG16(p, v)    ((uint16_t)_InterlockedExchange16((volatile short *)(p), (short)(v)))
+#define RECOMP_ATOMIC_XCHG8(p, v)     ((uint8_t)_InterlockedExchange8((volatile char *)(p), (char)(v)))
 #else
 #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)__sync_fetch_and_add((volatile uint32_t *)(p), (uint32_t)(v)))
 #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)__sync_val_compare_and_swap((volatile uint32_t *)(p),                                            (uint32_t)(cmp), (uint32_t)(val)))
 #define RECOMP_ATOMIC_CAS64(p, cmp, val)     ((uint64_t)__sync_val_compare_and_swap((volatile uint64_t *)(p),                                            (uint64_t)(cmp), (uint64_t)(val)))
+/* __atomic_exchange_n, not __sync_lock_test_and_set: the latter is only an
+ * acquire barrier, and some targets may store nothing but 1 through it. */
+#define RECOMP_ATOMIC_XCHG32(p, v)    ((uint32_t)__atomic_exchange_n((volatile uint32_t *)(p), (uint32_t)(v), __ATOMIC_SEQ_CST))
+#define RECOMP_ATOMIC_XCHG16(p, v)    ((uint16_t)__atomic_exchange_n((volatile uint16_t *)(p), (uint16_t)(v), __ATOMIC_SEQ_CST))
+#define RECOMP_ATOMIC_XCHG8(p, v)     ((uint8_t)__atomic_exchange_n((volatile uint8_t *)(p), (uint8_t)(v), __ATOMIC_SEQ_CST))
 #endif
 
 #include <setjmp.h>
@@ -303,9 +336,11 @@ extern RECOMP_TLS uint32_t g_eflags; /* EFLAGS image: pushfd, popfd, calls */
  *
  * The arithmetic flags are lazy: a jcc rebuilds them from the instruction
  * that set them, and the lifter writes them into g_eflags (publish_flags in
- * lifter.py) right before a pushfd, and before a call, a ret or a tail jump
+ * lifter.py) right before a pushfd, before a call, a ret or a tail jump
  * whose other side reads them, so a callee that returns its answer in ZF or
- * CF reaches its caller.
+ * CF reaches its caller, and on the edges into a join whose predecessors
+ * leave different setters (translator.py _join_edges: only the bits the join
+ * reads), so straight-line code pays nothing.
  * The rest of the word lives in g_eflags too: popfd loads it, masked to the
  * bits a P3 lets ring 0 write (CF PF AF ZF SF TF IF DF OF IOPL NT AC ID),
  * with bit 1 always set. The ID bit (21) round-trips, which is how code
@@ -365,7 +400,30 @@ static inline double recomp_fp_round24(double x) {
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
 }
-#define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+/* The NaN an x87 operation makes from numbers (inf - inf, 0 * inf, 0 / 0,
+ * sqrt of a negative) is the "real indefinite", sign set: 0xFFF8...0 as a
+ * double, 0xFFC00000 once stored as a float. An x86 host makes the same;
+ * arm64 makes the positive default NaN 0x7FF8...0, so a Mac and a PC
+ * parted on the sign of every such NaN the title stores (BLiNX 2's
+ * particles overflow to inf and then NaN in a stage intro). With
+ * g_recomp_portable_fp each arithmetic result that is the positive default
+ * NaN becomes the indefinite. A NaN operand propagates unchanged on both
+ * hosts, so the rewrite only goes wrong for a positive default NaN the
+ * title loaded as data, and then the same way on every host. Off, a NaN
+ * costs nothing more than the compare. */
+static inline double recomp_fp_nan(double x) {
+    if (x != x && g_recomp_portable_fp) {
+        uint64_t b;
+        memcpy(&b, &x, sizeof b);
+        if (b == 0x7FF8000000000000ull) {
+            b = 0xFFF8000000000000ull;
+            memcpy(&x, &b, sizeof b);
+        }
+    }
+    return x;
+}
+#define RECOMP_FP_PC(x) \
+    recomp_fp_nan((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -509,28 +567,46 @@ static inline void recomp_x87_sincos_pi66(double x, double *s, double *c) {
 }
 static inline double recomp_x87_sin(double x) {
     double s, c;
-    if (!recomp_x87_reduces(x)) return recomp_sin(x);
+    if (!recomp_x87_reduces(x)) return recomp_fp_nan(recomp_sin(x));
     recomp_x87_sincos_pi66(x, &s, &c);
-    return s;
+    return recomp_fp_nan(s);
 }
 static inline double recomp_x87_cos(double x) {
     double s, c;
-    if (!recomp_x87_reduces(x)) return recomp_cos(x);
+    if (!recomp_x87_reduces(x)) return recomp_fp_nan(recomp_cos(x));
     recomp_x87_sincos_pi66(x, &s, &c);
-    return c;
+    return recomp_fp_nan(c);
 }
 /* Returns the sine; *c is the cosine FSINCOS then pushes. */
 static inline double recomp_x87_sincos(double x, double *c) {
     double s;
-    if (!recomp_x87_reduces(x)) { *c = recomp_cos(x); return recomp_sin(x); }
+    if (!recomp_x87_reduces(x)) {
+        *c = recomp_fp_nan(recomp_cos(x));
+        return recomp_fp_nan(recomp_sin(x));
+    }
     recomp_x87_sincos_pi66(x, &s, c);
-    return s;
+    *c = recomp_fp_nan(*c);
+    return recomp_fp_nan(s);
 }
 static inline double recomp_x87_tan(double x) {
     double s, c;
-    if (!recomp_x87_reduces(x)) return recomp_tan(x);
+    if (!recomp_x87_reduces(x)) return recomp_fp_nan(recomp_tan(x));
     recomp_x87_sincos_pi66(x, &s, &c);
-    return s / c;
+    return recomp_fp_nan(s / c);
+}
+/* FPTAN's second push: 1.0, or for an infinite or NaN operand a NaN, the
+ * indefinite when made from inf. FYL2X and FYL2XP1 (st1 * log2(st0)) make
+ * a NaN from 0 * inf and from a negative logarithm. All three through
+ * recomp_fp_nan, so an arm64 host writes the x87's indefinite as an x86 one
+ * does. */
+static inline double recomp_x87_fptan_push(double a) {
+    return recomp_fp_nan(isfinite(a) ? 1.0 : a - a);
+}
+static inline double recomp_x87_fyl2x(double y, double x) {
+    return recomp_fp_nan(y * recomp_log2(x));
+}
+static inline double recomp_x87_fyl2xp1(double y, double x) {
+    return recomp_fp_nan(y * (recomp_log1p(x) / 0.69314718055994530942));
 }
 
 static inline double recomp_fscale(double value, double scale) {
@@ -567,7 +643,9 @@ static inline double recomp_fprem(double a, double b, int nearest) {
     }
     /* C0/C3/C1 contain quotient bits 2/1/0; C2 says complete. */
     g_fp_cc = (uint16_t)(((q & 4u) << 6) | ((q & 2u) << 13) | ((q & 1u) << 9));
-    return result;
+    /* remquo of inf or by 0 is the host's NaN: the x87 indefinite on every
+     * host with portable floats. */
+    return recomp_fp_nan(result);
 }
 
 /* CVTSS2SI/CVTSD2SI (and the truncating CVTT forms) to a 32-bit integer.
@@ -644,6 +722,51 @@ void recomp_icall_not_code_log(uint32_t va);
  * to the console's rate instead. */
 uint64_t xbox_ReadTimeStampCounter(void);
 
+/* A guest busy-wait loop, lowered by tools.recomp --spin-waits: the back
+ * edge of a loop that only reads memory and branches back calls this once
+ * the condition was seen still true. In the "spin" pacing mode (the default)
+ * it does nothing and the loop spins as on the console; in "sleep" the
+ * thread blocks until the kernel signals a state change or 1 ms passes
+ * (src/kernel/kernel_pacing.h). */
+extern volatile int g_xbox_spin_sleep;
+/* Non-zero while a device interrupt waits for the one-CPU gate holder: the
+ * wait is then also the holder's safe point to run it, at any pacing
+ * (src/kernel/kernel_hal.c, xbox_IrqPost). */
+extern volatile int g_xbox_irq_pending;
+/* Non-zero while another guest thread waits for the guest CPU
+ * (RECOMP_GUEST_LOCK, src/kernel/kernel_guest_cpu.c): the pass then hands
+ * it over, the console's quantum expiry, at any pacing. */
+extern volatile int g_xbox_guest_cpu_waiters;
+/* Raised while the NV2A walker sleeps for the next kick: the pass pokes it
+ * (nv2a_kick_wake.h), at any pacing. The fence orders the loop's earlier
+ * stores (the KickOff's flush bit, a PUT) before this read of the flag, the
+ * guest half of the walker's Dekker handshake: without it a loop that
+ * leaves after one pass can miss the arm while the walker misses the store,
+ * and the kick waits out the walker's 1 ms tick. */
+extern volatile int g_xbox_kick_armed;
+/* A full barrier, store-load included: what clang and gcc emit for a seq_cst
+ * fence (mfence on x86-64, dmb ish on ARM64). cl.exe has no __atomic
+ * builtins; <intrin.h> is in from the RECOMP_ATOMIC_* block above. */
+#if defined(_MSC_VER)
+#  if defined(_M_ARM64)
+#    define RECOMP_SEQ_CST_FENCE() __dmb(_ARM64_BARRIER_ISH)
+#  else
+#    define RECOMP_SEQ_CST_FENCE() _mm_mfence()
+#  endif
+#else
+#  define RECOMP_SEQ_CST_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+void xbox_SpinWait(uint32_t va);
+#define RECOMP_SPIN_WAIT(va) \
+    do { RECOMP_SEQ_CST_FENCE(); if (g_xbox_spin_sleep | g_xbox_irq_pending | g_xbox_guest_cpu_waiters | g_xbox_kick_armed) xbox_SpinWait(va); } while (0)
+/* A site with "sleep": "kick_event" (a KickOff flush wait): as above, but it
+ * sleeps only while the walker's kick event wait is on, and otherwise passes
+ * as at "spin" pacing. Sleeping on a flush bit that a polling walker clears
+ * costs frames under Wine. */
+void xbox_SpinWaitKick(uint32_t va);
+#define RECOMP_SPIN_WAIT_KICK(va) \
+    do { RECOMP_SEQ_CST_FENCE(); if (g_xbox_spin_sleep | g_xbox_irq_pending | g_xbox_guest_cpu_waiters | g_xbox_kick_armed) xbox_SpinWaitKick(va); } while (0)
+
 /* x86 port I/O (`in`/`out`). width is 1, 2 or 4 bytes. The runtime models
  * the ports titles are known to read (the field pin at 0x80C0) and logs the
  * first access to any other. */
@@ -675,6 +798,20 @@ void recomp_trace_esp(const char *name, const char *tag);
 #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
 #define MEM16(addr)  (*(volatile uint16_t *)XBOX_PTR(addr))
 #define MEM32(addr)  (*(volatile uint32_t *)XBOX_PTR(addr))
+
+/** A mov at a constant address in the trapped APU window (0xFE800000-
+ *  0xFE82FFFF). The lifter emits these instead of MEMxx so the access calls
+ *  the APU model directly rather than taking a page fault, which costs about
+ *  51 us under Proton. xbox_memory_layout.c falls back to the plain access
+ *  when audio is off. A store is one statement, like `MEM32(a) = v;`. */
+uint32_t xbox_MmioRead(uint32_t va, int size);
+void xbox_MmioWrite(uint32_t va, uint32_t value, int size);
+#define XBOX_MMIO_R8(addr)      ((uint8_t)xbox_MmioRead((addr), 1))
+#define XBOX_MMIO_R16(addr)     ((uint16_t)xbox_MmioRead((addr), 2))
+#define XBOX_MMIO_R32(addr)     xbox_MmioRead((addr), 4)
+#define XBOX_MMIO_W8(addr, v)   xbox_MmioWrite((addr), (uint8_t)(v), 1)
+#define XBOX_MMIO_W16(addr, v)  xbox_MmioWrite((addr), (uint16_t)(v), 2)
+#define XBOX_MMIO_W32(addr, v)  xbox_MmioWrite((addr), (uint32_t)(v), 4)
 
 /** Signed memory reads. */
 #define SMEM8(addr)  (*(volatile int8_t   *)XBOX_PTR(addr))
@@ -1011,21 +1148,6 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
  * of the branch below: the scalar .ss forms are lifter output in their own
  * right (rcpss/rsqrtss write one lane), and the packed helpers test the
  * packed forms against exactly these. */
-static inline float recomp_rcpss(float x) {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
-#else
-    return 1.0f / (fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
-#endif
-}
-static inline float recomp_rsqrtss(float x) {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-    return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
-#else
-    return 1.0f / sqrtf(fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
-#endif
-}
-
 /* The full SSE compare predicate set, by CMPPS/CMPSS immediate:
  * 0 EQ, 1 LT, 2 LE, 3 UNORD, 4 NEQ, 5 NLT, 6 NLE, 7 ORD. The N forms are
  * the negations, so they are true when either side is NaN. The lifter
@@ -1043,6 +1165,75 @@ static inline int recomp_cmp_pred(float a, float b, int p) {
     case 6:  return !(a <= b);
     default: return !(a != a || b != b);
     }
+}
+
+/* SSE NaNs across hosts. An SSE operation that makes a NaN from numbers
+ * (inf - inf, 0 * inf, 0 / 0, sqrt of a negative) gives the "QNaN
+ * indefinite", sign set (0xFFC00000, 0xFFF8...0); a NaN operand comes back
+ * quieted, the first source's when both are. An x86 host's SSE does the
+ * same, so there these are the plain operations. arm64 makes the positive
+ * default NaN instead, which would part a Mac from a PC in lockstep
+ * (as the x87's recomp_fp_nan); with g_recomp_portable_fp a NaN
+ * made from two numbers becomes the indefinite, and each one is counted.
+ * Propagation already matches (the first operand's NaN, quieted). */
+#if defined(_M_X64) || defined(__x86_64__)
+#define recomp_sse_nan32(r, a, b) (r)
+#define recomp_sse_nan64(r, a, b) (r)
+#else
+static inline float recomp_sse_nan32(float r, float a, float b) {
+    if (r != r && a == a && b == b && g_recomp_portable_fp) {
+        uint32_t u = 0xFFC00000u;
+        memcpy(&r, &u, sizeof r);
+        recomp_portable_sse_nan();
+    }
+    return r;
+}
+static inline double recomp_sse_nan64(double r, double a, double b) {
+    if (r != r && a == a && b == b && g_recomp_portable_fp) {
+        uint64_t u = 0xFFF8000000000000ull;
+        memcpy(&r, &u, sizeof r);
+        recomp_portable_sse_nan();
+    }
+    return r;
+}
+#endif
+/* The scalar forms the lifter emits (addss ... sqrtsd). */
+static inline float recomp_addss(float a, float b) { return recomp_sse_nan32(a + b, a, b); }
+static inline float recomp_subss(float a, float b) { return recomp_sse_nan32(a - b, a, b); }
+static inline float recomp_mulss(float a, float b) { return recomp_sse_nan32(a * b, a, b); }
+static inline float recomp_divss(float a, float b) { return recomp_sse_nan32(a / b, a, b); }
+static inline float recomp_sqrtss(float b) { return recomp_sse_nan32(sqrtf(b), b, b); }
+static inline double recomp_addsd(double a, double b) { return recomp_sse_nan64(a + b, a, b); }
+static inline double recomp_subsd(double a, double b) { return recomp_sse_nan64(a - b, a, b); }
+static inline double recomp_mulsd(double a, double b) { return recomp_sse_nan64(a * b, a, b); }
+static inline double recomp_divsd(double a, double b) { return recomp_sse_nan64(a / b, a, b); }
+static inline double recomp_sqrtsd(double b) { return recomp_sse_nan64(sqrt(b), b, b); }
+
+/* The hardware estimate is the host's: Intel and AMD tables differ, and
+ * arm64 has neither. With g_recomp_portable_fp (the deterministic mode)
+ * every host takes the exact form below, so two machines agree; outside it
+ * an x86 host keeps its fast estimate. */
+static inline float recomp_rcpss_portable(float x) {
+    return 1.0f / (fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
+}
+/* A negative input's root is a NaN made from a number: recomp_sqrtss
+ * writes it as the indefinite on every host, as x86's rsqrtss does. */
+static inline float recomp_rsqrtss_portable(float x) {
+    return 1.0f / recomp_sqrtss(fpclassify(x) == FP_SUBNORMAL ? copysignf(0.0f, x) : x);
+}
+static inline float recomp_rcpss(float x) {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    if (!g_recomp_portable_fp)
+        return _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(x)));
+#endif
+    return recomp_rcpss_portable(x);
+}
+static inline float recomp_rsqrtss(float x) {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    if (!g_recomp_portable_fp)
+        return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+#endif
+    return recomp_rsqrtss_portable(x);
 }
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -1115,8 +1306,22 @@ static inline RecompXmm XMM_CMP_PRED(RecompXmm a, RecompXmm b, int p) {
 }
 /* Packed unary ops; the first argument is unused, as for the binary forms. */
 RECOMP_XMM_INTRIN1(XMM_SQRT,  _mm_sqrt_ps)
-RECOMP_XMM_INTRIN1(XMM_RSQRT, _mm_rsqrt_ps)
-RECOMP_XMM_INTRIN1(XMM_RCP,   _mm_rcp_ps)
+/* The packed estimates follow recomp_rcpss: the host's table outside the
+ * deterministic mode, the portable exact form inside it. */
+static inline RecompXmm XMM_RSQRT(RecompXmm a, RecompXmm b) {
+    (void)a;
+    if (!g_recomp_portable_fp)
+        return RECOMP_XM_FROM128(_mm_rsqrt_ps(RECOMP_XM_B(b)));
+    for (int i = 0; i < 4; i++) b.f[i] = recomp_rsqrtss_portable(b.f[i]);
+    return b;
+}
+static inline RecompXmm XMM_RCP(RecompXmm a, RecompXmm b) {
+    (void)a;
+    if (!g_recomp_portable_fp)
+        return RECOMP_XM_FROM128(_mm_rcp_ps(RECOMP_XM_B(b)));
+    for (int i = 0; i < 4; i++) b.f[i] = recomp_rcpss_portable(b.f[i]);
+    return b;
+}
 
 /** movmskps: the four lane sign bits, packed into the low nibble. */
 static inline uint32_t XMM_MOVEMASK(RecompXmm a) {
@@ -1136,10 +1341,10 @@ RECOMP_XMM_INTRIN2(XMM_UNPACK_HIGH, _mm_unpackhi_ps)
         return r;                                                         \
     }
 
-RECOMP_XMM_LANEWISE(XMM_ADD, a.f[i] + b.f[i])
-RECOMP_XMM_LANEWISE(XMM_SUB, a.f[i] - b.f[i])
-RECOMP_XMM_LANEWISE(XMM_MUL, a.f[i] * b.f[i])
-RECOMP_XMM_LANEWISE(XMM_DIV, a.f[i] / b.f[i])
+RECOMP_XMM_LANEWISE(XMM_ADD, recomp_sse_nan32(a.f[i] + b.f[i], a.f[i], b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_SUB, recomp_sse_nan32(a.f[i] - b.f[i], a.f[i], b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_MUL, recomp_sse_nan32(a.f[i] * b.f[i], a.f[i], b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_DIV, recomp_sse_nan32(a.f[i] / b.f[i], a.f[i], b.f[i]))
 /* MINPS/MAXPS return the second operand when the lanes are unordered or
  * equal -- that is the hardware's tie-break, not a C fmin/fmax. */
 RECOMP_XMM_LANEWISE(XMM_MIN, (a.f[i] < b.f[i]) ? a.f[i] : b.f[i])
@@ -1179,7 +1384,7 @@ static inline RecompXmm XMM_CMP_PRED(RecompXmm a, RecompXmm b, int p) {
     return r;
 }
 /* Packed unary ops; the first argument is unused, as for the binary forms. */
-RECOMP_XMM_LANEWISE(XMM_SQRT,  sqrtf(b.f[i]))
+RECOMP_XMM_LANEWISE(XMM_SQRT,  recomp_sse_nan32(sqrtf(b.f[i]), b.f[i], b.f[i]))
 RECOMP_XMM_LANEWISE(XMM_RSQRT, recomp_rsqrtss(b.f[i]))
 RECOMP_XMM_LANEWISE(XMM_RCP, recomp_rcpss(b.f[i]))
 
@@ -1736,6 +1941,24 @@ void xbox_GuestCpuPreempt(uint32_t va);
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
            recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
+} while(0)
+
+/* RECOMP_FALLOFF_TAIL - a body that runs off its end into code no function
+ * claims (tools/recomp/translator.py). It dispatches by address like
+ * RECOMP_ITAIL, but a miss is logged once per site: a body that falls off
+ * usually sits in a loop, and one line per pass buried every other log. */
+#define RECOMP_FALLOFF_TAIL(xbox_va) do { \
+    static int _miss_logged; \
+    uint32_t _va = (uint32_t)(xbox_va); \
+    recomp_func_t _fn = recomp_lookup_manual(_va); \
+    if (!_fn) _fn = recomp_lookup(_va); \
+    if (!_fn) _fn = recomp_lookup_kernel(_va); \
+    if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+               RECOMP_ABI_CALL(_va, _fn); } \
+    else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+           if (!_miss_logged) { _miss_logged = 1; \
+                                recomp_icall_fail_log(_va); } \
+           g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /* ================================================================
