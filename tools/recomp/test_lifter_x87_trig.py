@@ -55,7 +55,7 @@ class TrigEmitTest(unittest.TestCase):
 
     def test_fsincos_and_fptan_push_only_in_range(self):
         self.assertIn("fp_push(_c); }", _lift("fsincos"))
-        self.assertIn("fp_push(isfinite(_a) ? 1.0 : _a - _a); }", _lift("fptan"))
+        self.assertIn("fp_push(recomp_x87_fptan_push(_a)); }", _lift("fptan"))
 
 
 # The jp leaves the block, so it lifts to a call of sub_00000040, which

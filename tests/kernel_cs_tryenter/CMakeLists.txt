@@ -3,7 +3,10 @@ project(kernel_cs_tryenter_test C)
 # A critical section taken with RtlTryEnterCriticalSection and released with
 # RtlLeaveCriticalSection is free for the next thread, in each lock mode.
 set(CMAKE_C_STANDARD 11)
-add_subdirectory(../.. runtime)
+# Under tests/CMakeLists.txt the whole suite shares one runtime build.
+if(NOT TARGET xboxrecomp)
+    add_subdirectory(../.. runtime)
+endif()
 add_executable(kernel_cs_tryenter_test test_main.c)
 target_include_directories(kernel_cs_tryenter_test PRIVATE ../../src/kernel)
 target_link_libraries(kernel_cs_tryenter_test PRIVATE xboxrecomp)

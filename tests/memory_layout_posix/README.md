@@ -71,3 +71,14 @@ unmapped mirrors fall next to each other; asking `mach_vm_region` first reports
 some of these addresses as mapped when reading them still faults. Reading in a
 forked child cannot be wrong about it -- the child dies, the parent sees the
 signal, and the other 27 mirrors still get checked.
+
+## Why stderr is redirected once
+
+The Darwin cases read what init logs. stderr goes to one unlinked temp file
+before the first init, and each case reads the bytes written during it; all of
+it is copied on to the real stderr. Swapping fd 2 with `dup2` per case lost the
+log when several copies ran at once: the NV2A ack thread that init
+starts writes to stderr, and a write during Darwin's `dup2` fails with `EBADF`.
+That sets stderr's error flag, after which Darwin's `fprintf` writes nothing at
+all, so later cases saw no "held window" line while the window was held. The
+run ends by checking the flag is still clear.

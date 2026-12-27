@@ -66,3 +66,25 @@ def test_switch_table_in_a_gap_is_not_a_table_of_functions():
     detector._build_functions([text])
     detector._pass_data_ptr_targets([text])
     assert BASE + 32 not in detector._alias_entries
+
+
+def test_a_not_function_seed_still_claims_what_its_decode_reaches():
+    # BLiNX 2's D3DX tables: two stray words into one data blob. The first
+    # names a start a "not_function" seed refuses; the second, a suffix of
+    # the same decode, must not become the alias in its place (0x00310604
+    # did, once 0x003105ED was refused).
+    #   +16 table: BASE+32, BASE+37
+    #   +32 push esi; mov eax, [esp+8]; pop esi; ret 4
+    body = b"\xc3" + b"\xcc" * 15
+    body += struct.pack("<II", BASE + 32, BASE + 37) + b"\xcc" * 8
+    body += b"\x56\x8b\x44\x24\x08\x5e\xc2\x04\x00" + b"\xcc" * 7
+    text = SectionInfo('D3D', BASE, len(body), 0, len(body), False, True, '')
+    image = BinaryImage('synthetic', body, 0, 0x20000, BASE, 0, [text])
+    engine = DisasmEngine(image)
+    engine.linear_sweep(text)
+    detector = FunctionDetector(engine, image, None, LabelManager())
+    detector.not_functions = {BASE + 32}
+    detector._pass_known_addresses()
+    detector._build_functions([text])
+    detector._pass_data_ptr_targets([text])
+    assert detector._alias_entries == {}

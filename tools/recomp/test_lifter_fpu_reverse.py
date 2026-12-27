@@ -68,7 +68,7 @@ class FpuReverseFormTest(unittest.TestCase):
             ("fsin", "sin(fp_top())"),
             ("fcos", "cos(fp_top())"),
             ("frndint", "recomp_frndint(fp_top(), g_fp_control_word)"),
-            ("fyl2x", "recomp_log2(fp_top())"),
+            ("fyl2x", "recomp_x87_fyl2x(fp_st1(), fp_top())"),
         ):
             with self.subTest(mnemonic=mnemonic):
                 lifted = _lift(mnemonic, "", [])
@@ -77,7 +77,7 @@ class FpuReverseFormTest(unittest.TestCase):
 
     def test_fptan_pushes_the_implicit_one(self):
         """FPTAN leaves tan(x) and then 1.0 (NaN for a non-finite x)."""
-        self.assertIn("fp_push(isfinite(_a) ? 1.0 : _a - _a);", _lift("fptan", "", [])[0])
+        self.assertIn("fp_push(recomp_x87_fptan_push(_a));", _lift("fptan", "", [])[0])
 
 
 if __name__ == "__main__":

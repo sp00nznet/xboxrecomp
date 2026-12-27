@@ -3,7 +3,10 @@ project(kernel_thread_stack_cap_test C)
 # A worker past the stack cap stops the run with a message, instead of running
 # inline on its caller (which deadlocks once the worker idles).
 set(CMAKE_C_STANDARD 11)
-add_subdirectory(../.. runtime)
+# Under tests/CMakeLists.txt the whole suite shares one runtime build.
+if(NOT TARGET xboxrecomp)
+    add_subdirectory(../.. runtime)
+endif()
 add_executable(kernel_thread_stack_cap_test test_main.c)
 target_include_directories(kernel_thread_stack_cap_test PRIVATE ../../src/kernel)
 target_link_libraries(kernel_thread_stack_cap_test PRIVATE xboxrecomp)

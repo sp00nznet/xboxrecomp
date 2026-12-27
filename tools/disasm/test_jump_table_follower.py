@@ -279,3 +279,46 @@ def test_a_decode_from_before_the_table_vetoes_the_follower():
     det = FunctionDetector(engine, image, XRefTracker(), LabelManager())
     det.functions = {BASE: Function(BASE, table - 2, "sub_owner")}
     assert not det._pass_jump_table_followers([image.section])
+
+
+def test_an_immediate_in_a_follower_is_not_a_table_word():
+    # Breakdown 0xD5300: once the owner's end walk stopped at its table, the
+    # follower sat in a gap during the first data-pointer scan, and an
+    # aligned immediate in it that named a ret inside the owner became an
+    # alias there.
+    #   push ecx ; pop ecx ; inc ecx ; mov eax, <arm's ret> (aligned) ; ret
+    data, _, _, _ = _owner_with_table()
+    for arm in range(4):
+        target = data.index(_arm(arm)) + BASE + 6
+        code = b"\x51\x59\x41\xb8" + struct.pack("<I", target) + b"\xc3"
+        data, _, follower, _ = _owner_with_table(follower_code=code)
+        assert follower % 4 == 0
+        det, _ = _detect(data)
+        assert follower in det.functions
+        assert target not in det._alias_entries, hex(target)
+        assert target not in det.functions, hex(target)
+
+
+def test_a_short_table_behind_a_switch_table_still_names_its_arms():
+    # Every game's D3D: right after a two-level switch's index bytes, the
+    # next function's two-entry table into this one's tail (BLiNX 2
+    # 0x2E9804 into 0x2E97A1 and 0x2E97B5). The index walk stops at the
+    # default case (a byte equal to the arm count), so the code reached from
+    # "the follower" runs over the short table, whose words must still name
+    # their arms.
+    #   T2: two rets ; int3 pad ; next: push ebp ; mov ebp, esp ;
+    #   mov eax, [ebp+8] ; jmp [eax*4 + T2]
+    index = bytes([0, 1, 4, 2])
+    data, _, t2, _ = _owner_with_table(index_table=index,
+                                       align_after_index=False)
+    rets = [data.index(_arm(arm)) + BASE + 6 for arm in (1, 2)]
+    code = (struct.pack("<2I", *rets) + b"\xcc" * ((-(t2 + 8)) % 16)
+            + b"\x55\x8b\xec\x8b\x45\x08"
+            + b"\xff\x24\x85" + struct.pack("<I", t2))
+    data, _, follower, _ = _owner_with_table(
+        index_table=index, align_after_index=False,
+        follower_code=code)
+    assert follower == t2 and t2 % 4 == 0
+    det, _ = _detect(data)
+    for ret in rets:
+        assert ret in det._alias_entries or ret in det.functions, hex(ret)

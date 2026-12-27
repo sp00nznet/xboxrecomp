@@ -1,0 +1,145 @@
+# cmake -DCASE=<off|slots_ok|slots_missing|stale> -DXR_ROOT=... -DFIX=... -DLIST=...
+#       -DGEN=<generator> -DCC=<compiler> -DOUT=<dir> -P run.cmake
+# Configures sub/ for CASE in OUT/CASE (and builds it for off), and checks
+# the outcome.
+set(_b "${OUT}/${CASE}")
+file(REMOVE_RECURSE "${_b}")
+
+if(CASE STREQUAL "stale")
+    # The player's folder beside the build tree, outside both trees.
+    set(_x "${OUT}/${CASE}-ext")
+    file(REMOVE_RECURSE "${_x}")
+    file(WRITE "${_x}/pk/src/pk.c"
+        "#include \"pk.h\"\n#include \"case.h\"\nint pk(void) { return PK + CASE; }\n")
+    file(WRITE "${_x}/pk/src/Case.h" "#define CASE 0\n")
+    file(WRITE "${_x}/pk/.git/HEAD" "ref: refs/heads/main\n")
+    file(WRITE "${_x}/pk/src/.hidden.h" "\n")
+    file(WRITE "${_x}/pk/src/pk.h" "#define PK 1\nint pk(void);\n")
+    file(WRITE "${_x}/pk/src/old.h" "/* renamed away below */\n")
+    file(WRITE "${_x}/pk2/src/pk2.c" "int pk2(void);\nint pk2(void) { return 2; }\n")
+    file(WRITE "${_x}/gen/xbr_mods.c" "int xbr_table_stub;\n")
+    function(_set_list ids)
+        set(_l "set(XBR_MODS_SCHEMA 1)\nset(XBR_MODS_TABLE \"xbr_mods.c\")\n")
+        string(APPEND _l "set(XBR_MODS_PACKAGES \"${ids}\")\n")
+        foreach(_id IN LISTS ids)
+            string(APPEND _l "set(XBR_MODS_PKG_${_id}_DIR \"../${_id}\")\n"
+                "set(XBR_MODS_PKG_${_id}_SOURCES \"src/${_id}.c\")\n"
+                "set(XBR_MODS_PKG_${_id}_INCLUDES \"\")\nset(XBR_MODS_PKG_${_id}_DEFINES \"\")\n")
+        endforeach()
+        file(WRITE "${_x}/gen/xbr_mods.cmake" "${_l}")
+    endfunction()
+    function(_build want what)
+        execute_process(COMMAND ${CMAKE_COMMAND} --build "${_b}"
+            RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+        if(want AND NOT _rc EQUAL 0)
+            message(FATAL_ERROR "${what}: build failed:\n${_out}\n${_err}")
+        elseif(NOT want AND _rc EQUAL 0)
+            message(FATAL_ERROR "${what}: the build went on:\n${_out}")
+        endif()
+        set(_log "${_out}${_err}" PARENT_SCOPE)
+    endfunction()
+    set(_st "${_b}/xbr_mods/t/game/pkg")
+    _set_list("pk;pk2")
+    execute_process(COMMAND ${CMAKE_COMMAND} -S "${CMAKE_CURRENT_LIST_DIR}" -B "${_b}" -G "${GEN}"
+        "-DCMAKE_C_COMPILER=${CC}" -DCMAKE_BUILD_TYPE=Release "-DCASE=${CASE}"
+        "-DXR_ROOT=${XR_ROOT}" "-DSTALE_EXT=${_x}"
+        RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "configure failed:\n${_out}\n${_err}")
+    endif()
+    # On a case-insensitive file system "case.h" finds Case.h; elsewhere
+    # pk.c needs the rename below first.
+    if(EXISTS "${_x}/pk/src/CASE.H")
+        set(_ci 1)
+    else()
+        set(_ci 0)
+        file(RENAME "${_x}/pk/src/Case.h" "${_x}/pk/src/case.h")
+    endif()
+    _build(1 "first build")
+    if(NOT EXISTS "${_st}/pk/src/old.h" OR NOT EXISTS "${_st}/pk2/src/pk2.c")
+        message(FATAL_ERROR "the packages were not staged under ${_st}")
+    endif()
+    if(EXISTS "${_st}/pk/.git" OR EXISTS "${_st}/pk/src/.hidden.h")
+        message(FATAL_ERROR "a dot entry of the package was staged")
+    endif()
+    if(_ci)
+        # Renamed by case only: still staged, and the build goes on.
+        file(RENAME "${_x}/pk/src/Case.h" "${_x}/pk/src/case.tmp")
+        file(RENAME "${_x}/pk/src/case.tmp" "${_x}/pk/src/case.h")
+        _build(1 "after a case-only rename")
+        file(GLOB _cs RELATIVE "${_st}/pk/src" "${_st}/pk/src/*.h")
+        if(NOT "case.h" IN_LIST _cs)
+            message(FATAL_ERROR "a case-only rename left the stage without case.h: ${_cs}")
+        endif()
+    endif()
+    # Renamed in the package: the old name leaves the stage.
+    file(RENAME "${_x}/pk/src/old.h" "${_x}/pk/src/new.h")
+    _build(1 "after a rename")
+    if(EXISTS "${_st}/pk/src/old.h" OR NOT EXISTS "${_st}/pk/src/new.h")
+        message(FATAL_ERROR "the stage did not follow a renamed file")
+    endif()
+    # pk2 leaves the build set: its stage goes.
+    _set_list("pk")
+    _build(1 "after pk2 left")
+    if(EXISTS "${_st}/pk2")
+        message(FATAL_ERROR "pk2 left the build set but its stage stayed")
+    endif()
+    # A header deleted in the package fails the next build.
+    file(REMOVE "${_x}/pk/src/pk.h")
+    _build(0 "after pk.h was deleted")
+    if(EXISTS "${_st}/pk/src/pk.h")
+        message(FATAL_ERROR "pk.h was deleted but its staged copy stayed")
+    endif()
+    # So does a deleted source, at the configure.
+    file(REMOVE "${_x}/pk/src/pk.c")
+    _build(0 "after pk.c was deleted")
+    if(NOT _log MATCHES "no source")
+        message(FATAL_ERROR "a deleted source did not stop the configure by name:\n${_log}")
+    endif()
+    # A package id that is not a plain name stops the configure.
+    file(WRITE "${_x}/gen/xbr_mods.cmake" "set(XBR_MODS_SCHEMA 1)\nset(XBR_MODS_TABLE \"xbr_mods.c\")\n"
+        "set(XBR_MODS_PACKAGES \"../pk\")\nset(XBR_MODS_PKG_../pk_DIR \"../pk\")\n"
+        "set(XBR_MODS_PKG_../pk_SOURCES \"src/pk.c\")\n")
+    _build(0 "with a bad id")
+    if(NOT _log MATCHES "package id")
+        message(FATAL_ERROR "a bad id did not stop the configure by name:\n${_log}")
+    endif()
+    message(STATUS "stale: ok (case-insensitive: ${_ci})")
+    return()
+endif()
+execute_process(COMMAND ${CMAKE_COMMAND} -S "${CMAKE_CURRENT_LIST_DIR}" -B "${_b}" -G "${GEN}"
+    "-DCMAKE_C_COMPILER=${CC}" -DCMAKE_BUILD_TYPE=Release "-DCASE=${CASE}"
+    "-DXR_ROOT=${XR_ROOT}" "-DFIX=${FIX}" "-DLIST=${LIST}"
+    RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+if(CASE STREQUAL "slots_missing")
+    if(_rc EQUAL 0)
+        message(FATAL_ERROR "the configure went on with a built-in's slot missing")
+    endif()
+    string(REGEX REPLACE "\n *" " " _flat "${_err}")
+    if(NOT _flat MATCHES "wide: 0x00096BB0 \\(gfx_lens_flare\\)")
+        message(FATAL_ERROR "the configure stopped, but its message does not name the mod and the VA:\n${_err}")
+    endif()
+    if(_flat MATCHES "core: 0x0007C9D0")
+        message(FATAL_ERROR "the message names a slot that is there:\n${_err}")
+    endif()
+    message(STATUS "stopped as expected: wide 0x00096BB0 named")
+    return()
+endif()
+if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "configure failed:\n${_out}\n${_err}")
+endif()
+if(CASE STREQUAL "off")
+    execute_process(COMMAND ${CMAKE_COMMAND} --build "${_b}"
+        RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "build failed:\n${_out}\n${_err}")
+    endif()
+    # No package source reached the build.
+    file(GLOB_RECURSE _objs "${_b}/*.o" "${_b}/*.obj")
+    foreach(_o IN LISTS _objs)
+        if(_o MATCHES "alpha|beta|xbr_mods")
+            message(FATAL_ERROR "a mod source was compiled with the layer off: ${_o}")
+        endif()
+    endforeach()
+endif()
+message(STATUS "${CASE}: ok")

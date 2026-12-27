@@ -12,6 +12,8 @@
 #if defined(_WIN32)
 #define COBJMACROS
 #include <windows.h>
+#include "recomp_env.h"
+#include "img_dump.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -55,8 +57,11 @@ static HWND vp_create_window(void)
                            NULL, NULL, GetModuleHandleA(NULL), NULL);
 }
 
+extern void xbox_log_thread_role(const char *role, uint32_t routine);
+
 static DWORD WINAPI vp_thread(LPVOID unused)
 {
+    xbox_log_thread_role("vp-pump", 0);
     IDirect3D8 *d3d;
     IDirect3DDevice8 *dev = NULL;
     D3DPRESENT_PARAMETERS pp;
@@ -137,10 +142,10 @@ static DWORD WINAPI vp_thread(LPVOID unused)
         /* A couple of frames to disc as evidence that real pixels were
          * drawn -- two of them, far enough apart to show the picture moving
          * rather than one still held for the duration. */
-        if ((frames == 60 || frames == 80) && getenv("RECOMP_FMV_DUMP")) {
+        if ((frames == 60 || frames == 80) && recomp_env(RENV_FMV_DUMP)) {
             char out[MAX_PATH];
-            _snprintf_s(out, sizeof(out), _TRUNCATE, "%s.%u.bmp",
-                        getenv("RECOMP_FMV_DUMP"), frames);
+            _snprintf_s(out, sizeof(out), _TRUNCATE, "%s.%u%s",
+                        recomp_env(RENV_FMV_DUMP), frames, img_dump_ext());
             video_dump_frame_bmp(out);
         }
 

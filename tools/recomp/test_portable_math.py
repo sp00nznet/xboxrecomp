@@ -30,6 +30,8 @@ RECOMP_TLS uint16_t g_fp_control_word = 0x027F; RECOMP_TLS int g_fp_cmp;
 RECOMP_TLS uint16_t g_fp_cc;
 @MACROS@
 static unsigned used;
+int g_recomp_portable_fp = 1;
+void recomp_portable_sse_nan(void) {}
 double recomp_sin(double x) { (void)x; used |= 1; return 0.25; }
 double recomp_cos(double x) { (void)x; used |= 2; return 0.5; }
 double recomp_tan(double x) { (void)x; used |= 4; return 0.75; }

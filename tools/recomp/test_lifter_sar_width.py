@@ -35,8 +35,11 @@ def _sar(dst, cnt):
     lifted = Lifter().lift_instruction(insn)
     # needs_cf is off, so the statements are the write and the result
     # snapshot the condition reads -- see Lifter._result_snapshot. The sweep
-    # is about the write; the snapshot rides along harmlessly.
-    assert len(lifted) == 2, lifted
+    # is about the write; the snapshot rides along harmlessly. A memory
+    # destination wraps both in a block that loads it once (_rmw_block), and
+    # so does a register count, which is taken into _c before the write.
+    block = dst.type == "mem" or cnt.type != "imm"
+    assert len(lifted) == (3 if block else 2), lifted
     return " ".join(lifted)
 
 

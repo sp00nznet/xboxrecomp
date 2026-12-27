@@ -23,7 +23,7 @@ One per stage, in the order you run them.
 - [Step 3: Function Identification](pipeline/03-function-id.md)
 - [Step 4: x86 to C Lifting](pipeline/04-lifting.md) — including jump tables the pattern match misses, and privileged registers
 - [Step 5: Building the Runtime](pipeline/05-runtime.md) — manual overrides (replace, don't wrap), and `RECOMP_ABI_CHECK` wiring
-- [Step 6: Iterative Debugging](pipeline/06-debugging.md) — including the ABI checker's standing reports, and guest registers in cdb
+- [Step 6: Iterative Debugging](pipeline/06-debugging.md) — including the ABI checker's standing reports, guest registers in cdb, and the store trace (who wrote an address)
 
 ## Technical Deep Dives
 
@@ -40,13 +40,16 @@ One per stage, in the order you run them.
 
 - [Memory Layout Reproduction](technical/memory-layout.md) — CreateFileMapping, mirror views, and address space tricks
 - [Xbox Kernel Replacement](technical/kernel-replacement.md) — Mapping Xbox kernel ordinals to Win32, and the gotchas
+- [Mods: reference](runtime/mods.md) — The mod API's contract, its calls, and how a mod reaches the game
+- [Write a mod](runtime/mod-howto.md) — A minimal mod with settings, controls, a status panel and a hook; the code is `templates/mod/`
+- [Profiling a frame](runtime/profiling.md) — Splitting a slow scene into game code, toolkit, renderer and GPU time, on the PC and the Deck
 
 ### Graphics
 
 - [D3D8 to D3D11 Translation](technical/d3d-translation.md) — Bridging Xbox's graphics API to modern DirectX
 - [NV2A Shader Translation](technical/nv2a-shaders.md) — Register combiners and vertex microcode to HLSL
 - [D3D8LTCG Device Context](technical/d3d8ltcg-device-context.md) — Device field map, PB ring management, stub calling conventions
-- [Pushbuffer Executor](technical/pushbuffer-executor.md) — Executing a statically linked XDK D3D title's pushbuffer: DMA-engine walk, answering the title, fixed-function transform and lighting, anti-aliased surfaces, render back ends
+- [Pushbuffer Executor](technical/pushbuffer-executor.md) — Executing a statically linked XDK D3D title's pushbuffer: DMA-engine walk, answering the title, fixed-function transform and lighting, anti-aliased surfaces, render back ends (upstream's executor; this fork runs its own, see the note there)
 
 ### Microsoft's own recompiler
 

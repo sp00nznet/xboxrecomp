@@ -181,3 +181,21 @@ py -3 tools/ghidra_naming/merge_names.py --apply
 ```
 
 After applying, regenerate the affected recomp C to pick up the new names.
+
+## Naming projects (`naming_project.py`)
+
+A game's Ghidra project for naming work, with the game's own symbol maps
+imported, rebuilt from tracked inputs at any time:
+
+```bash
+python3 tools/ghidra_naming/naming_project.py --game-root <game> [--python <pyghidra venv python>]
+python3 tools/ghidra_naming/naming_project.py --game-root <game> --reimport   # after a map edit
+```
+
+It seeds the game's `analysis/disasm/functions.json` starts (so Ghidra's
+functions are gen's), runs the analysis, exports Ghidra's own names to
+`analysis/ghidra-naming/export/` (before the maps, so the FID library names
+stay visible), then imports `[pipeline] symbols` and `names` from game.toml
+with `ImportSymbolMap.java` (`[[symbol]]` and `[[name]]` tables). Open
+`analysis/ghidra-naming/project/<slug>.gpr` in the GUI. The CLI's `ghidra`
+stage (`analysis/ghidra/`, whose export feeds gen) is untouched.

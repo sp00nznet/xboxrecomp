@@ -131,7 +131,13 @@ class SsePackedLifterTest(unittest.TestCase):
             Lifter().lift_instruction(
                 _insn("mulss", "xmm0, xmm1",
                       [_xmm("xmm0"), _xmm("xmm1")])),
-            ["xmm0.f[0] = xmm0.f[0] * xmm1.f[0]; /* mulss */"],
+            ["xmm0.f[0] = recomp_mulss(xmm0.f[0], xmm1.f[0]); /* mulss */"],
+        )
+        self.assertEqual(
+            Lifter().lift_instruction(
+                _insn("sqrtsd", "xmm2, xmm3",
+                      [_xmm("xmm2"), _xmm("xmm3")])),
+            ["xmm2.d[0] = recomp_sqrtsd(xmm3.d[0]); /* sqrtsd */"],
         )
 
     def test_no_packed_mnemonic_falls_through_to_a_bare_comment(self):
