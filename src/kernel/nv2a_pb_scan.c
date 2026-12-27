@@ -325,9 +325,13 @@ void nv2a_pb_scan_set_checkpoint(void (*fn)(uint32_t va)) { s_checkpoint = fn; }
  * and every header and parameter word goes into s_pipe_buf, jumps, calls
  * and returns left out, for the render half to run in order. */
 static int s_light;
+extern void nv2a_pb_exec_pipe_role(int role);
+extern int nv2a_pb_exec_pipe_ok(void);
+extern void nv2a_pb_exec_light(uint32_t subch, uint32_t method, uint32_t param);
 static uint32_t *s_pipe_buf;
 static uint32_t s_pipe_n, s_pipe_cap;
 static void pipe_push(uint32_t w);
+static void pipe_push_n(const uint32_t *w, uint32_t n);
 /* det_pipe_guard=copy (the default) or verify: the visible half lists the
  * bytes the segment's draws read (nv2a_pipe_track.h) and the hand-off
  * copies them into s_shadow. */
@@ -409,9 +413,44 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         words++;
 
         if (left) {                           /* a parameter */
+            /* The visible half takes a run of words it has nothing to do
+             * with whole (det-pipe-speed D2): the transform program and
+             * constant windows, and the index, draw-arrays and inline
+             * vertex words. One executor call stands for the run (it only
+             * ends a fence pairing), the words go into the copy in one
+             * move and the tracker reads them in one pass. Bounded as the
+             * stock run below. */
+            if (s_light && left > 1 && subch == 0
+                && ((method >= 0x0B00 && method < 0x0C00)
+                    || (noninc && (method == 0x1800 || method == 0x1808
+                                   || method == 0x1810 || method == 0x1818)))) {
+                uint32_t n = left, room;
+                if (end_va > at && n > (end_va - at) / 4)
+                    n = (end_va - at) / 4;
+                room = (XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE - at) / 4;
+                if (n > room)
+                    n = room;
+                if (n > 0x100000u - words + 1u)
+                    n = 0x100000u - words + 1u;
+                if (!noninc && n > (0x0C00u - method) / 4u)
+                    n = (0x0C00u - method) / 4u;
+                if (n > 1) {
+                    const uint32_t *run = (const uint32_t *)(mem + at);
+                    nv2a_pb_exec_light(subch, method, w);
+                    pipe_push_n(run, n);
+                    if (s_pipe_copy)
+                        nv2a_pipe_track_run(&s_track, &s_ranges, method, noninc, run, n);
+                    va = at + 4 * n;
+                    words += n - 1;
+                    if (!noninc)
+                        method += 4 * n;
+                    left -= n;
+                    continue;
+                }
+            }
             if (s_light) {
                 pipe_push(w);
-                if (s_pipe_copy && subch == 0)
+                if (s_pipe_copy && subch == 0 && nv2a_pipe_track_wants(method))
                     nv2a_pipe_track_method(&s_track, &s_ranges, method, w);
             }
             /* Same walk, two consumers: the survey counts, the executor
@@ -457,7 +496,9 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
                     continue;
                 }
             }
-            if (exec_on) {
+            if (exec_on && s_light)
+                nv2a_pb_exec_light(subch, method, w);
+            else if (exec_on) {
                 uint64_t t = nv2a_pb_cost_start();
                 nv2a_pb_exec_method(subch, method, w);
                 if (t) {
@@ -584,7 +625,18 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
  * guest memory (Metal's write-back, D3D11's blit write-back, a blit into
  * guest memory) lands only with every guest thread parked, in the barrier
  * wait for a word before the barrier and at the next drain otherwise. */
-static int s_pipe_mode = -1;            /* det.pipe, read once */
+/* det.pipe, read once; shutdown clears it from another thread (atomics). */
+static int s_pipe_mode = -1;
+/* No pipe thread could be made: the render half runs on the ack thread at
+ * the next drain instead, the point a pipe thread's would have finished by
+ * at the latest, with the same reads and write-backs, so guest state stays
+ * that of det.pipe (and a session's handshake stays true; det-pipe-speed
+ * D6). */
+static int s_pipe_inline;
+/* 1 while the ack thread is inside pipe_run_inline (shutdown, which may run
+ * before that thread stopped, then leaves guest memory mapped); -1 once
+ * shutdown closed it, so a late drain runs nothing. */
+static int s_inline_running;
 static int s_pipe_guard = -1;           /* det_pipe_guard: PIPE_MARK_* mask */
 static Nv2aPipeSync s_pipe;
 static volatile LONG s_pipe_started;
@@ -603,9 +655,6 @@ static uint64_t s_pipe_light_ns, s_pipe_drain_ns, s_pipe_barrier_ns;
 static uint64_t s_pipe_words, s_pipe_barrier_words;
 static uint32_t s_pipe_segs, s_pipe_stock_segs, s_pipe_barrier_segs, s_pipe_flips;
 static uint32_t s_pipe_marks[NV2A_PIPE_MARK_KINDS];
-
-extern void nv2a_pb_exec_pipe_role(int role);
-extern int nv2a_pb_exec_pipe_ok(void);
 
 /* An unset det.pipe outside the enhance layer: the variable alone. */
 static int pipe_env_on(void)
@@ -650,29 +699,53 @@ static int pipe_mode(void)
 {
     static int said;
 
-    if (s_pipe_mode < 0) {
+    int m = __atomic_load_n(&s_pipe_mode, __ATOMIC_ACQUIRE);
+
+    if (m < 0) {
         int cfg = nv2a_pb_det_pipe_cfg();
-        s_pipe_mode = cfg >= 0 ? cfg : pipe_env_on();
+        m = cfg >= 0 ? cfg : pipe_env_on();
+        /* Only from unset: a shutdown's 0 stays. */
+        if (!__atomic_compare_exchange_n(&s_pipe_mode, &(int){-1}, m, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_ACQUIRE))
+            m = __atomic_load_n(&s_pipe_mode, __ATOMIC_ACQUIRE);
     }
-    if (s_pipe_mode && !said++)
+    if (m > 0 && !said++)
         fprintf(stderr, "  [NV2A] det.pipe: with fixed visibility results the walk's"
                 " render half runs on its own thread (guard: %s)\n", pipe_guard_name());
-    return s_pipe_mode;
+    return m > 0;
+}
+
+static void pipe_reserve(uint32_t n)
+{
+    uint64_t want = (uint64_t)s_pipe_n + n;
+    uint32_t cap = s_pipe_cap ? s_pipe_cap : 65536;
+    uint32_t *nb;
+
+    if (want <= s_pipe_cap)
+        return;
+    while (cap < want)
+        cap *= 2;
+    nb = (uint32_t *)realloc(s_pipe_buf, (size_t)cap * 4);
+    if (!nb) {
+        fprintf(stderr, "[NV2A] det_pipe: out of memory for the copy\n");
+        abort();
+    }
+    s_pipe_buf = nb;
+    s_pipe_cap = cap;
 }
 
 static void pipe_push(uint32_t w)
 {
-    if (s_pipe_n == s_pipe_cap) {
-        uint32_t cap = s_pipe_cap ? s_pipe_cap * 2 : 65536;
-        uint32_t *nb = (uint32_t *)realloc(s_pipe_buf, (size_t)cap * 4);
-        if (!nb) {
-            fprintf(stderr, "[NV2A] det_pipe: out of memory for the copy\n");
-            abort();
-        }
-        s_pipe_buf = nb;
-        s_pipe_cap = cap;
-    }
+    if (s_pipe_n == s_pipe_cap)
+        pipe_reserve(1);
     s_pipe_buf[s_pipe_n++] = w;
+}
+
+static void pipe_push_n(const uint32_t *w, uint32_t n)
+{
+    pipe_reserve(n);
+    memcpy(s_pipe_buf + s_pipe_n, w, (size_t)n * 4);
+    s_pipe_n += n;
 }
 
 /* The visible half ran a method the title can take as "the GPU got here"
@@ -702,9 +775,16 @@ void nv2a_pb_pipe_mark(int kind)
 static uint8_t *s_shadow;
 static uint8_t s_shadow_committed[(1u << (32 - SHADOW_CHUNK_SHIFT)) / 8];
 static int s_shadow_failed;
-/* Pipe thread: a gated write landed this copy, so guest memory moved under
- * the shadow: the rest of the copy reads guest memory. */
+/* Pipe thread: a gated write landed this copy and its bytes could not be
+ * taken into the shadow (no memory to commit): the rest of the copy reads
+ * guest memory, every guest thread parked. */
 static int s_shadow_off;
+/* Pipe thread: the bytes of the last gated write, taken into the shadow
+ * before the render half reads again (pipe_take_written): later draws read
+ * the hand-off's bytes with the write-back over them, as a stock walk's
+ * draws after it read guest memory (det-pipe-speed D5). */
+static int s_wrote;
+static uint32_t s_wrote_lo, s_wrote_pitch, s_wrote_row, s_wrote_rows;
 /* RECOMP_TRACE=flip: per 60 flips. */
 static uint64_t s_copy_bytes, s_copy_ns, s_merge_ns, s_copy_listed, s_copy_ranges;
 static uint32_t s_copy_hits, s_copy_misses, s_read_gates, s_alias_skips;
@@ -738,13 +818,155 @@ static int pipe_range_ok(Nv2aPipeRange r)
     return r.hi <= g_xbox_total_ram;
 }
 
-static int pipe_copy_range(const uint8_t *mem, Nv2aPipeRange r)
+/* The ranges one hand-off copies, gathered once each is committed: the
+ * bytes move after, split with the copy helper when there are enough. */
+static Nv2aPipeRange *s_jobs;
+static uint32_t s_jobs_n, s_jobs_cap;
+static uint64_t s_jobs_bytes;
+
+/* Range r into the shadow's job list, its chunks committed. 0 when it is
+ * outside guest memory or cannot be committed (left to guest memory). */
+static int pipe_copy_range(Nv2aPipeRange r)
 {
     if (!pipe_range_ok(r) || !shadow_commit(r.lo, r.hi))
         return 0;
-    memcpy(s_shadow + r.lo, mem + r.lo, r.hi - r.lo);
-    s_copy_bytes += r.hi - r.lo;
+    if (s_jobs_n == s_jobs_cap) {
+        uint32_t cap = s_jobs_cap ? s_jobs_cap * 2u : 1024u;
+        Nv2aPipeRange *j = (Nv2aPipeRange *)realloc(s_jobs, cap * sizeof *j);
+        if (!j)
+            return 0;
+        s_jobs = j;
+        s_jobs_cap = cap;
+    }
+    s_jobs[s_jobs_n++] = r;
+    s_jobs_bytes += r.hi - r.lo;
     return 1;
+}
+
+/* The copy helper: a second core for the hand-off's bytes. One core's
+ * memcpy reached about a third of the Deck's memory bandwidth, and the
+ * copy is serial time with every guest thread parked (det-pipe-speed D3).
+ * Below PIPE_SPLIT_MIN the helper's wake costs more than it saves. */
+#define PIPE_SPLIT_MIN (512u << 10)
+static HANDLE s_help_h;
+static CRITICAL_SECTION s_help_lock;
+static CONDITION_VARIABLE s_help_cv;
+static int s_help_state;                /* 0 idle, 1 job posted, 2 done, -1 stop */
+static const Nv2aPipeRange *s_help_job;
+static const uint8_t *s_help_mem;
+static uint32_t s_help_n;
+static uint32_t s_help_splits;          /* stats counter */
+
+static int job_cmp(const void *a, const void *b)
+{
+    uint32_t x = ((const Nv2aPipeRange *)a)->lo, y = ((const Nv2aPipeRange *)b)->lo;
+    return x < y ? -1 : x > y;
+}
+
+static void pipe_copy_jobs(const uint8_t *mem, const Nv2aPipeRange *j, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+        memcpy(s_shadow + j[i].lo, mem + j[i].lo, j[i].hi - j[i].lo);
+}
+
+static DWORD WINAPI pipe_help_thread(LPVOID arg)
+{
+    (void)arg;
+    xbox_log_thread_role("nv2a-copy", 0);
+    EnterCriticalSection(&s_help_lock);
+    for (;;) {
+        while (s_help_state != 1 && s_help_state != -1)
+            SleepConditionVariableCS(&s_help_cv, &s_help_lock, INFINITE);
+        if (s_help_state < 0)
+            break;
+        LeaveCriticalSection(&s_help_lock);
+        pipe_copy_jobs(s_help_mem, s_help_job, s_help_n);
+        EnterCriticalSection(&s_help_lock);
+        if (s_help_state == 1)          /* a stop that came meanwhile stays */
+            s_help_state = 2;
+        WakeAllConditionVariable(&s_help_cv);
+    }
+    LeaveCriticalSection(&s_help_lock);
+    return 0;
+}
+
+/* The job list's bytes into the shadow, the guest parked: the second half by
+ * bytes to the helper when the list is large, the first here. */
+static void pipe_copy_run(const uint8_t *mem)
+{
+    uint32_t i, mine = s_jobs_n;
+    uint64_t half, acc = 0;
+
+    /* The array, flip and segment lists can share bytes: one sorted,
+     * coalesced list copies each byte once, and the two halves never write
+     * the same shadow bytes. */
+    if (s_jobs_n > 1) {
+        uint32_t k = 0;
+        qsort(s_jobs, s_jobs_n, sizeof *s_jobs, job_cmp);
+        s_jobs_bytes = 0;
+        for (i = 0; i < s_jobs_n; i++) {
+            if (k && s_jobs[i].lo <= s_jobs[k - 1].hi) {
+                if (s_jobs[i].hi > s_jobs[k - 1].hi)
+                    s_jobs[k - 1].hi = s_jobs[i].hi;
+            } else
+                s_jobs[k++] = s_jobs[i];
+        }
+        s_jobs_n = k;
+        for (i = 0; i < k; i++)
+            s_jobs_bytes += s_jobs[i].hi - s_jobs[i].lo;
+    }
+    s_copy_bytes += s_jobs_bytes;
+    if (s_jobs_bytes >= PIPE_SPLIT_MIN && s_help_h) {
+        half = s_jobs_bytes / 2u;
+        for (i = 0; i < s_jobs_n; i++) {
+            uint64_t len = s_jobs[i].hi - s_jobs[i].lo;
+            if (acc + len >= half) {
+                /* Split range i at the half: [lo, cut) here, [cut, hi) there. */
+                uint32_t cut = s_jobs[i].lo + (uint32_t)(half - acc);
+                if (s_jobs_n == s_jobs_cap) {
+                    mine = i + 1;           /* no room to split: whole ranges */
+                    break;
+                }
+                memmove(&s_jobs[i + 2], &s_jobs[i + 1], (s_jobs_n - i - 1) * sizeof *s_jobs);
+                s_jobs[i + 1].lo = cut;
+                s_jobs[i + 1].hi = s_jobs[i].hi;
+                s_jobs[i].hi = cut;
+                s_jobs_n++;
+                mine = i + 1;
+                break;
+            }
+            acc += len;
+        }
+    }
+    if (mine < s_jobs_n) {
+        EnterCriticalSection(&s_help_lock);
+        if (s_help_state < 0) {         /* stopped under a late ack thread */
+            LeaveCriticalSection(&s_help_lock);
+            pipe_copy_jobs(mem, s_jobs, s_jobs_n);
+            s_jobs_n = 0;
+            s_jobs_bytes = 0;
+            return;
+        }
+        s_help_mem = mem;
+        s_help_job = s_jobs + mine;
+        s_help_n = s_jobs_n - mine;
+        s_help_state = 1;
+        WakeAllConditionVariable(&s_help_cv);
+        LeaveCriticalSection(&s_help_lock);
+        pipe_copy_jobs(mem, s_jobs, mine);
+        EnterCriticalSection(&s_help_lock);
+        while (s_help_state == 1)
+            SleepConditionVariableCS(&s_help_cv, &s_help_lock, INFINITE);
+        if (s_help_state == 2)
+            s_help_state = 0;
+        LeaveCriticalSection(&s_help_lock);
+        s_help_splits++;
+    } else
+        pipe_copy_jobs(mem, s_jobs, s_jobs_n);
+    s_jobs_n = 0;
+    s_jobs_bytes = 0;
 }
 
 /* The ack thread, every guest thread parked: the listed bytes into the
@@ -776,11 +998,11 @@ static void pipe_copy(void)
         return;
     }
     for (i = k = 0; i < s_ranges.n; i++)
-        if (pipe_copy_range(mem, s_ranges.r[i]))
+        if (pipe_copy_range(s_ranges.r[i]))
             s_ranges.r[k++] = s_ranges.r[i];
     s_ranges.n = k;
     for (i = k = 0; i < s_tex_pre.n; i++)
-        if (pipe_copy_range(mem, s_tex_pre.r[i]))
+        if (pipe_copy_range(s_tex_pre.r[i]))
             s_tex_pre.r[k++] = s_tex_pre.r[i];
     s_tex_pre.n = k;
     nflip = s_tex_flip.n;
@@ -788,9 +1010,10 @@ static void pipe_copy(void)
         Nv2aPipeRange r = s_tex_seg.r[i];
         if (nv2a_pipe_ranges_contains(&s_tex_flip, r.lo, r.hi))
             continue;
-        if (pipe_copy_range(mem, r))
+        if (pipe_copy_range(r))
             nv2a_pipe_ranges_add(&s_tex_flip, r.lo, r.hi);
     }
+    pipe_copy_run(mem);
     if (s_tex_flip.n != nflip)
         nv2a_pipe_ranges_merge(&s_tex_flip);
     s_copy_ranges += s_ranges.n + s_tex_seg.n + s_tex_pre.n;
@@ -823,6 +1046,43 @@ static void pipe_verify_check(void)
     s_verify_segs += hit != 0;
 }
 
+/* Any listed byte in [lo, lo + len). */
+static int pipe_overlaps(uint32_t lo, uint32_t len)
+{
+    uint32_t hi = (uint64_t)lo + len > 0xFFFFFFFFull ? 0xFFFFFFFFu : lo + len;
+    return nv2a_pipe_ranges_overlaps(&s_ranges, lo, hi)
+        || nv2a_pipe_ranges_overlaps(&s_tex_flip, lo, hi)
+        || nv2a_pipe_ranges_overlaps(&s_tex_pre, lo, hi);
+}
+
+/* Pipe thread, every guest thread parked (under copy and verify a gate
+ * opens only in a drain, which lasts to the copy's end): the last gated
+ * write's bytes into the shadow. */
+static void pipe_take_written(void)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    Nv2aPipeRange r;
+    uint64_t end;
+    uint32_t y;
+
+    if (!s_wrote)
+        return;
+    s_wrote = 0;
+    /* Only the rows' written bytes: the rest of each pitch keeps the
+     * hand-off's bytes, which the guest may have rewritten since. */
+    end = (uint64_t)s_wrote_lo + (uint64_t)(s_wrote_rows - 1u) * s_wrote_pitch + s_wrote_row;
+    r.lo = s_wrote_lo;
+    r.hi = (uint32_t)end;
+    if (end > 0xFFFFFFFFull || !pipe_range_ok(r) || !shadow_commit(r.lo, r.hi)) {
+        s_shadow_off = 1;
+        return;
+    }
+    for (y = 0; y < s_wrote_rows; y++) {
+        uint32_t a = s_wrote_lo + y * s_wrote_pitch;
+        memcpy(s_shadow + a, mem + a, s_wrote_row);
+    }
+}
+
 static int pipe_holds(uint32_t lo, uint32_t len)
 {
     return s_shadow && (uint64_t)lo + len <= 0xFFFFFFFFull
@@ -837,7 +1097,10 @@ const uint8_t *nv2a_pb_pipe_read_base(uint32_t lo, uint32_t len)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
 
-    if (!t_on_pipe || !s_pipe_copy || s_shadow_off)
+    if (!t_on_pipe || !s_pipe_copy)
+        return mem;
+    pipe_take_written();
+    if (s_shadow_off)
         return mem;
     if (pipe_holds(lo, len)) {
         s_copy_hits++;
@@ -869,7 +1132,10 @@ const uint8_t *nv2a_pb_pipe_held_base(uint32_t lo, uint32_t len)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
 
-    if (!t_on_pipe || !s_pipe_copy || s_shadow_off)
+    if (!t_on_pipe || !s_pipe_copy)
+        return mem;
+    pipe_take_written();
+    if (s_shadow_off)
         return mem;
     if (pipe_holds(lo, len))
         return s_shadow;
@@ -877,16 +1143,43 @@ const uint8_t *nv2a_pb_pipe_held_base(uint32_t lo, uint32_t len)
     return NULL;
 }
 
-/* Two ranges (a texture and its palette) from one base, or guest memory. */
+/* Two ranges (a texture and its palette) from one base. When the copy holds
+ * one and lacks the other, the lacking one is read at the next grant, as any
+ * read the copy lacks, into the shadow beside the held one (unless it shares
+ * bytes with a listed range), so the held one still comes from the hand-off
+ * rather than from guest memory a grant later. */
 const uint8_t *nv2a_pb_pipe_read_base2(uint32_t lo, uint32_t len, uint32_t lo2,
                                        uint32_t len2)
 {
-    const uint8_t *b = nv2a_pb_pipe_read_base(lo, len);
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    int h1, h2;
 
-    if (len2 && b != (const uint8_t *)xbox_GetMemoryOffset()
-            && nv2a_pb_pipe_read_base(lo2, len2) != b)
-        return (const uint8_t *)xbox_GetMemoryOffset();
-    return b;
+    if (!len2 || !t_on_pipe || !s_pipe_copy)
+        return nv2a_pb_pipe_read_base(lo, len);
+    pipe_take_written();
+    if (s_shadow_off)
+        return mem;
+    h1 = pipe_holds(lo, len);
+    h2 = pipe_holds(lo2, len2);
+    if (h1 && h2) {
+        s_copy_hits++;
+        return s_shadow;
+    }
+    s_copy_misses++;
+    s_read_gates++;
+    if (nv2a_pipe_sync_gate(&s_pipe, s_pipe_pos) < 0)
+        return mem;                         /* stopping: nothing drawn matters */
+    if (h1 || h2) {
+        Nv2aPipeRange r;
+        r.lo = h1 ? lo2 : lo;
+        r.hi = h1 ? lo2 + len2 : lo + len;
+        if (r.hi > r.lo && pipe_range_ok(r) && !pipe_overlaps(r.lo, r.hi - r.lo)
+                && shadow_commit(r.lo, r.hi)) {
+            memcpy(s_shadow + r.lo, mem + r.lo, r.hi - r.lo);
+            return s_shadow;
+        }
+    }
+    return mem;
 }
 
 /* The render half: the copy, decoded as nv2a_pb_scan decodes guest words
@@ -951,6 +1244,7 @@ static void pipe_run(void)
     s_pipe_pos = n;
     nv2a_pb_exec_walk_end();
     nv2a_pb_perf_scan_end();
+    pipe_take_written();
     if (s_pipe_verify && s_shadow)
         pipe_verify_check();
 }
@@ -962,11 +1256,33 @@ static DWORD WINAPI pipe_thread(LPVOID arg)
     t_on_pipe = 1;
     nv2a_pb_exec_pipe_role(2 /* PIPE_FULL */);
     while (nv2a_pipe_sync_take(&s_pipe)) {
-        s_shadow_off = 0;
+        s_shadow_off = s_wrote = 0;
         pipe_run();
         nv2a_pipe_sync_done(&s_pipe);
     }
     return 0;
+}
+
+/* No pipe thread (s_pipe_inline): the ack thread at the drain, every guest
+ * thread parked, runs the copy as the pipe thread would have, its gates open
+ * (a drain). The pipe thread's state is this thread's for the run. */
+static void pipe_run_inline(void)
+{
+    /* -1: shutdown closed it, so the held copy is dropped. */
+    if (!__atomic_compare_exchange_n(&s_inline_running, &(int){0}, 1, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return;
+    t_on_pipe = 1;
+    nv2a_pb_exec_pipe_role(2 /* PIPE_FULL */);
+    (void)nv2a_pipe_sync_take(&s_pipe);
+    s_pipe.draining = 1;            /* no other thread: the lock is not needed */
+    s_shadow_off = s_wrote = 0;
+    pipe_run();
+    s_pipe.draining = 0;
+    nv2a_pipe_sync_done(&s_pipe);
+    nv2a_pb_exec_pipe_role(0 /* PIPE_STOCK */);
+    t_on_pipe = 0;
+    __atomic_store_n(&s_inline_running, 0, __ATOMIC_RELEASE);
 }
 
 int nv2a_pb_pipe_busy(void)
@@ -985,7 +1301,11 @@ void nv2a_pb_pipe_drain(void)
     if (!s_pipe_started)
         return;
     t0 = xbox_HostNowNs();
-    nv2a_pipe_sync_drain(&s_pipe);
+    if (s_pipe_inline) {
+        if (nv2a_pipe_sync_busy(&s_pipe))
+            pipe_run_inline();
+    } else
+        nv2a_pipe_sync_drain(&s_pipe);
     s_pipe_drain_ns += xbox_HostNowNs() - t0;
 }
 
@@ -999,8 +1319,31 @@ int nv2a_pb_pipe_shutdown(void)
      * something the quitting thread holds cannot hang the quit; then a
      * bounded wait. A later walk stays stock (s_pipe_mode), and submit
      * refuses once stopped, so a slow ack thread hands over nothing more. */
-    s_pipe_mode = 0;
+    __atomic_store_n(&s_pipe_mode, 0, __ATOMIC_RELEASE);
     nv2a_pipe_sync_stop(&s_pipe);
+    if (s_help_h) {
+        /* It copies only while the ack thread waits on it; that thread may
+         * not have stopped (its stop wait is bounded), so a job in flight
+         * ends first, then the stop. A helper that does not end leaves
+         * guest memory mapped, as the pipe thread's would. */
+        int i;
+        EnterCriticalSection(&s_help_lock);
+        for (i = 0; s_help_state == 1 && i < 20; i++)
+            SleepConditionVariableCS(&s_help_cv, &s_help_lock, 100);
+        s_help_state = -1;
+        WakeAllConditionVariable(&s_help_cv);
+        LeaveCriticalSection(&s_help_lock);
+        if (WaitForSingleObject(s_help_h, 2000) != WAIT_OBJECT_0) {
+            fprintf(stderr, "[NV2A] det.pipe: the copy helper did not end; guest memory"
+                    " stays mapped\n");
+            return 0;
+        }
+        CloseHandle(s_help_h);
+        s_help_h = NULL;
+    }
+    if (s_pipe_inline)              /* a held copy is dropped with its writes */
+        return __atomic_compare_exchange_n(&s_inline_running, &(int){0}, -1, 0,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     if (WaitForSingleObject(s_pipe_thread_h, 2000) != WAIT_OBJECT_0) {
         fprintf(stderr, "[NV2A] det.pipe: the pipe thread did not end; guest memory"
                 " stays mapped\n");
@@ -1017,15 +1360,27 @@ uint32_t nv2a_pb_pipe_contig(void)
     return s_pipe_contig;
 }
 
-/* A backend about to write guest memory: on the pipe thread, not before
- * every guest thread is parked at the point the stream fixes (the barrier
- * wait, or the next drain). Elsewhere a no-op. */
-void nv2a_pb_pipe_guest_write(void)
+/* A backend about to write `rows` rows of `row` bytes, `pitch` apart, from
+ * guest address lo: on the pipe thread,
+ * not before every guest thread is parked at the point the stream fixes (the
+ * barrier wait, or the next drain); the shadow takes the bytes before the
+ * render half reads again. 0 when the gate opened for a stop: nothing is
+ * parked, so the write is dropped. Elsewhere a no-op. */
+int nv2a_pb_pipe_guest_write(uint32_t lo, uint32_t pitch, uint32_t row, uint32_t rows)
 {
     if (!t_on_pipe)
-        return;
-    (void)nv2a_pipe_sync_gate(&s_pipe, s_pipe_pos);
-    s_shadow_off = 1;
+        return 1;
+    pipe_take_written();
+    if (nv2a_pipe_sync_gate(&s_pipe, s_pipe_pos) < 0)
+        return 0;
+    if (s_pipe_copy && s_shadow && row && rows) {
+        s_wrote = 1;
+        s_wrote_lo = lo;
+        s_wrote_pitch = pitch;
+        s_wrote_row = row;
+        s_wrote_rows = rows;
+    }
+    return 1;
 }
 
 /* The visible half's flip (pipe_light_method): the RECOMP_TRACE=flip line. */
@@ -1055,15 +1410,15 @@ void nv2a_pb_pipe_note_flip(void)
     if (s_pipe_copy)
         fprintf(stderr, "[DET-PIPE] copy: per flip %.2f ms (merge %.2f) %.0f KB in %.0f ranges"
                 " (%.0f listed); reads from the copy %u, from guest memory %u (%u waited"
-                " for the next grant); alias checks skipped %u\n",
+                " for the next grant); alias checks skipped %u; split with the helper %u\n",
                 s_copy_ns / 60e6, s_merge_ns / 60e6, s_copy_bytes / 60.0 / 1024.0,
                 s_copy_ranges / 60.0, s_copy_listed / 60.0, s_copy_hits, s_copy_misses,
-                s_read_gates, s_alias_skips);
+                s_read_gates, s_alias_skips, s_help_splits);
     if (s_pipe_verify)
         fprintf(stderr, "[DET-PIPE] verify: run total, copied ranges the guest rewrote while"
                 " drawn %u in %u segments\n", s_verify_ranges, s_verify_segs);
     s_copy_bytes = s_copy_ns = s_merge_ns = s_copy_listed = s_copy_ranges = 0;
-    s_copy_hits = s_copy_misses = s_read_gates = s_alias_skips = 0;
+    s_copy_hits = s_copy_misses = s_read_gates = s_alias_skips = s_help_splits = 0;
     s_pipe_light_ns = s_pipe_drain_ns = s_pipe_barrier_ns = 0;
     s_pipe_words = s_pipe_barrier_words = 0;
     s_pipe_segs = s_pipe_stock_segs = s_pipe_barrier_segs = 0;
@@ -1096,10 +1451,14 @@ void nv2a_pb_scan_det(uint32_t start_va, uint32_t end_va)
         s_track.tex_out = &s_tex_seg;
         s_pipe_thread_h = CreateThread(NULL, 0, pipe_thread, NULL, 0, NULL);
         if (!s_pipe_thread_h) {
-            fprintf(stderr, "[NV2A] det.pipe: no pipe thread; walks stay whole\n");
-            s_pipe_mode = 0;
-            nv2a_pb_scan(start_va, end_va);
-            return;
+            fprintf(stderr, "[NV2A] det.pipe: no pipe thread; the render half runs on"
+                    " this thread at the next drain\n");
+            s_pipe_inline = 1;
+        }
+        if (s_pipe_copy) {
+            InitializeCriticalSection(&s_help_lock);
+            InitializeConditionVariable(&s_help_cv);
+            s_help_h = CreateThread(NULL, 0, pipe_help_thread, NULL, 0, NULL);
         }
         s_pipe_started = 1;
     }
@@ -1130,6 +1489,16 @@ void nv2a_pb_scan_det(uint32_t start_va, uint32_t end_va)
         s_pipe_contig = xbox_ContiguousAllocatedBytes();
     }
     nv2a_pipe_sync_submit(&s_pipe, s_pipe_barrier);
+    if (s_pipe_inline) {
+        /* A barrier guard (fence, all: A/B only) has no thread to wait
+         * for: the copy runs whole in this grant, so its write-backs past
+         * the barrier land a grant earlier than a pipe thread's would. The
+         * handshake does not carry the guard; these arms are never in a
+         * session. */
+        if (s_pipe_barrier != NV2A_PIPE_NO_BARRIER)
+            pipe_run_inline();
+        return;
+    }
     if (nv2a_pipe_sync_barrier(&s_pipe)) {
         s_pipe_barrier_segs++;
         s_pipe_barrier_words += s_pipe_barrier;

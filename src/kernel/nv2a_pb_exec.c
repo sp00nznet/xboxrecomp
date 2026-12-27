@@ -7757,7 +7757,12 @@ void nv2a_pb_blit_guest(const struct nv2a_pb_blit *b)
     uint32_t lo = b->dst + b->out_y * b->dst_pitch;
 
     /* det_pipe: the guest bytes change only with every guest thread parked. */
-    nv2a_pb_pipe_guest_write();
+    /* nv2a_2d_copy writes only SRCCOPY, and BLEND_AND on 32-bit pixels. */
+    int writes = b->operation == NV09F_OP_SRCCOPY
+                 || (b->operation == NV09F_OP_BLEND_AND && b->bpp == 4);
+    if (!nv2a_pb_pipe_guest_write(lo + b->out_x * b->bpp, b->dst_pitch, b->w * b->bpp,
+                                  writes ? b->h : 0))
+        return;
     nv2a_2d_copy((uint8_t *)xbox_GetMemoryOffset(), b, s_2d.beta);
     /* The CPU texture cache rechecks a texture over these bytes at its
      * next bind, as after a draw into them. */
@@ -7994,6 +7999,14 @@ static void pipe_light_method(uint32_t subch, uint32_t method, uint32_t param)
     default:
         return;
     }
+}
+
+/* The visible half's walk calls this directly for each word: the executor
+ * is set up by then (nv2a_pb_exec_pipe_ok), and the word skips
+ * nv2a_pb_exec_method's prologue (det-pipe-speed D2). */
+void nv2a_pb_exec_light(uint32_t subch, uint32_t method, uint32_t param)
+{
+    pipe_light_method(subch, method, param);
 }
 
 /* Whether det_pipe may split this segment: a GPU backend that draws into

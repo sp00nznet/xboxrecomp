@@ -4826,7 +4826,8 @@ static void write_back(RenderTarget *rt, uint32_t addr, uint32_t pitch)
     uint32_t bpp = pitch / rt->w, w = rt->w, y;
 
     /* det_pipe: the guest bytes change only with every guest thread parked. */
-    nv2a_pb_pipe_guest_write();
+    if (!nv2a_pb_pipe_guest_write(addr, pitch, w * (bpp >= 4 ? 4u : bpp == 2 ? 2u : 0u), rt->h))
+        return;
 
     if (bpp >= 4) {
         [rt->tex getBytes:dst bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, w, rt->h)
@@ -4897,7 +4898,8 @@ static void write_back_scaled(RenderTarget *rt, const uint8_t *px, uint32_t addr
     float sh = nv2a_occ_grid_read_shift(occ_grid_on(), rt->w, rt->h, rt->pad, rt->hw, rt->hh);
 
     /* det_pipe: the guest bytes change only with every guest thread parked. */
-    nv2a_pb_pipe_guest_write();
+    if (!nv2a_pb_pipe_guest_write(addr, pitch, w * (bpp >= 4 ? 4u : bpp == 2 ? 2u : 0u), rt->h))
+        return;
 
     px += (size_t)rt->pad * n * 4u;   /* hor+: the guest columns, centred */
     if (bpp >= 4) {

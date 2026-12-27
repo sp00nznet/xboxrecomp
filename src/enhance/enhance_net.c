@@ -469,6 +469,23 @@ static const char *backend_class(void)
     return "cpu";
 }
 
+/* A backend det.pipe splits the walk for (nv2a_pb_exec_pipe_ok): Metal or
+ * D3D11, but not a headless dxvk-native D3D11 run, which run_headless
+ * demotes to the CPU rasteriser before the first walk (det-pipe-speed D6;
+ * native Windows keeps D3D11 headless). */
+static int det_pipe_backend(void)
+{
+    if (pb_backend_is("metal"))
+        return 1;
+    if (!pb_backend_is("d3d11"))
+        return 0;
+#ifdef XBOXRECOMP_DXVK_NATIVE
+    if (recomp_env_on(RENV_HEADLESS))
+        return 0;
+#endif
+    return 1;
+}
+
 int enhance_net_info(char *out, size_t n)
 {
     size_t at = 0;
@@ -499,10 +516,10 @@ int enhance_net_info(char *out, size_t n)
         /* The pipelined walk as it will run (Metal and D3D11 only): guest
          * state matches the stock walk's except where a backend writes
          * guest memory back, which then lands a grant later, so both
-         * players run it or neither (openspec det-pipe D4). */
+         * players run it or neither (openspec det-pipe D4). With no pipe
+         * thread it still runs, on the ack thread (det-pipe-speed D6). */
         appendf(out, n, &at, "det.pipe=%d\n",
-                enhance_cfg_bool("det.pipe", 0)
-                    && (pb_backend_is("metal") || pb_backend_is("d3d11")));
+                enhance_cfg_bool("det.pipe", 0) && det_pipe_backend());
     }
     for (int i = 0; k_sim_keys[i]; i++)
         appendf(out, n, &at, "sim.%s=%s\n", k_sim_keys[i], enhance_cfg_string(k_sim_keys[i], ""));

@@ -19,7 +19,8 @@
  *              still happens to be in its wait"), one with no barrier in the
  *              drain
  *   stop       shutdown: a pipe thread waiting for a copy returns 0 from
- *              take, and a write waiting at the gate is let go
+ *              take, and a write waiting at the gate is let go with -1 (the
+ *              guest is not parked: the caller drops the write)
  *   stress     20000 copies with random lengths, barriers, gates and
  *              jitter on both threads: every write lands in the phase its
  *              position says, and the barrier never returns before the
@@ -293,8 +294,9 @@ static void *stop_take_fn(void *arg)
 static void *stop_gate_fn(void *arg)
 {
     (void)arg;
-    nv2a_pipe_sync_gate(&s_stop_sync, 5);
-    __atomic_store_n(&s_stop_took, 2, __ATOMIC_SEQ_CST);
+    /* -1: stopped, so the caller drops its write (the guest is not parked). */
+    __atomic_store_n(&s_stop_took, nv2a_pipe_sync_gate(&s_stop_sync, 5) == -1 ? 2 : 3,
+                     __ATOMIC_SEQ_CST);
     return NULL;
 }
 

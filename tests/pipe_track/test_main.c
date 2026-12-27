@@ -21,6 +21,16 @@
  *              textures to their own list (tex_out)
  *   persist    registers carry from one draw (and segment) to the next; an
  *              END with no BEGIN draws nothing
+ *   widen      a growing span is one entry, widened in place; after a merge
+ *              reordered the list, or a restart past RANGE_MAX, it is listed
+ *              anew and the old range stays
+ *   tex once   a stage is listed once per list epoch, again after a clear
+ *   run        nv2a_pipe_track_run lists what the same words one by one do
+ *   fast       a draw inside every array's span lists nothing, one outside
+ *              any widens that array, a newly enabled array or a new
+ *              offset gets its span at the next draw; with no stage
+ *              written, a draw lists no texture, and one after a texture
+ *              register write lists that stage again
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -99,6 +109,12 @@ static void case_ranges(void)
     CHECK(!nv2a_pipe_ranges_contains(&s, 200, 350), "across the gap");
     CHECK(!nv2a_pipe_ranges_contains(&s, 260, 270), "in the gap");
     CHECK(nv2a_pipe_ranges_contains(&s, 399, 400), "the last byte");
+    CHECK(nv2a_pipe_ranges_overlaps(&s, 249, 260), "overlaps a range's last byte");
+    CHECK(!nv2a_pipe_ranges_overlaps(&s, 250, 300), "overlaps the gap");
+    CHECK(nv2a_pipe_ranges_overlaps(&s, 0, 1000), "overlaps around both");
+    CHECK(!nv2a_pipe_ranges_overlaps(&s, 0, 100), "overlaps before the first");
+    CHECK(nv2a_pipe_ranges_overlaps(&s, 399, 401) && !nv2a_pipe_ranges_overlaps(&s, 400, 500),
+          "overlaps at the end");
     CHECK(nv2a_pipe_ranges_bytes(&s) == 250, "bytes %llu", (unsigned long long)nv2a_pipe_ranges_bytes(&s));
     nv2a_pipe_ranges_free(&s);
 }
@@ -235,7 +251,8 @@ static void case_cache(void)
     m(0x17FC, 5);
     m(0x17FC, 0);
     CHECK(R.n == 1 && has(0x480000, 0x480000 + ext), "listed again next segment");
-    /* A wider read from the same start is listed; a narrower one is not. */
+    /* A span that grows from the same start is widened in place; a narrower
+     * read adds nothing. */
     fresh();
     m(0x1720, 0x8000);
     m(0x1760, vfmt(NV2A_VTX_FLOAT, 3, 12));
@@ -248,8 +265,7 @@ static void case_cache(void)
     m(0x17FC, 5);
     m(0x1810, (1u << 24) | 0);
     m(0x17FC, 0);
-    CHECK(R.n == 2 && has(0x8000, 0x8000 + 36) && has(0x8000, 0x8000 + 72),
-          "same start: %u ranges", R.n);
+    CHECK(R.n == 1 && has(0x8000, 0x8000 + 72), "same start: %u ranges", R.n);
     if (s_fail)
         dump("cache");
 }
@@ -342,6 +358,167 @@ static void case_persist(void)
     CHECK(T.draws == 2, "draws %u", T.draws);
 }
 
+static void case_widen(void)
+{
+    fresh();
+    m(0x1720, 0x10000);
+    m(0x1760, vfmt(NV2A_VTX_FLOAT, 3, 12));
+    draw(5, 1);
+    draw(3, 1);
+    draw(9, 2);
+    CHECK(R.n == 1 && has(0x10000 + 36, 0x10000 + 11 * 12), "widened: %u", R.n);
+    /* A merge (the copy, or a test) reorders: the slot is stale, so the
+     * next growth is a new entry and the merged range is kept. */
+    m(0x1720 + 4, 0x4000);                       /* attr 1, below attr 0 */
+    m(0x1760 + 4, vfmt(NV2A_VTX_FLOAT, 1, 4));
+    draw(0, 1);
+    nv2a_pipe_ranges_merge(&R);
+    draw(20, 1);
+    CHECK(covers(0x10000 + 36, 0x10000 + 21 * 12), "after a merge: span lost");
+    CHECK(covers(0x4000, 0x4000 + 21 * 4), "after a merge: attr 1");
+    /* A restart past RANGE_MAX keeps the old range. */
+    fresh();
+    m(0x1720, 0x100000);
+    m(0x1760, vfmt(NV2A_VTX_FLOAT, 4, 16));
+    draw(0, 1);
+    draw(2000000, 1);                            /* 32 MB on: restart */
+    CHECK(covers(0x100000, 0x100010), "restart dropped the old span");
+    CHECK(covers(0x100000 + 2000000u * 16, 0x100000 + 2000001u * 16), "restart's span");
+    if (s_fail)
+        dump("widen");
+}
+
+static void case_tex_once(void)
+{
+    uint32_t ext = nv2a_tex_extent(0x06u, 64, 64, 0, 1), i, before;
+
+    fresh();
+    m(0x1B00, 0x400000);
+    m(0x1B04, tfmt(0x06u, 1, 6, 6));
+    m(0x1B0C, 1u << 30);
+    draw(0, 1);
+    before = R.n;
+    /* Fill the dedup memory with other starts: the epoch alone must keep
+     * the stage from being listed again. */
+    for (i = 0; i < 300; i++)
+        nv2a_pipe_ranges_add(&R, 0x40000000u + i * 16u, 0x40000000u + i * 16u + 8u);
+    draw(0, 1);
+    CHECK(R.n == before + 300, "stage listed again in one epoch (%u)", R.n - before);
+    nv2a_pipe_ranges_clear(&R);
+    draw(0, 1);
+    CHECK(R.n == 1 && has(0x400000, 0x400000 + ext), "not listed after a clear: %u", R.n);
+}
+
+static void case_run(void)
+{
+    static const uint32_t idx16[] = { (7u << 16) | 3, (2u << 16) | 900, 5, (40u << 16) | 1 };
+    static const uint32_t idx32[] = { 40000, 39990, 41000 };
+    static const uint32_t prog[] = { 1, 2, 3, 4 };
+    uint32_t inl[] = { 0x3F800000u, 0 };
+
+    fresh();
+    m(0x1720, 0x20000);
+    m(0x1760, vfmt(NV2A_VTX_S1, 2, 4));
+    m(0x17FC, 6);
+    nv2a_pipe_track_run(&T, &R, 0x1800, 1, idx16, 4);
+    m(0x17FC, 0);
+    CHECK(R.n == 1 && has(0x20000, 0x20000 + 900 * 4 + 4), "16-bit run 0..900");
+    fresh();
+    m(0x1720, 0x20000);
+    m(0x1760, vfmt(NV2A_VTX_FLOAT, 1, 4));
+    m(0x17FC, 6);
+    nv2a_pipe_track_run(&T, &R, 0x1808, 1, idx32, 3);
+    m(0x17FC, 0);
+    CHECK(R.n == 1 && has(0x20000 + 39990 * 4, 0x20000 + 41001 * 4), "32-bit run");
+    /* Outside a BEGIN, indices are not a draw's; the program window is
+     * nothing to the tracker; an inline run makes the draw read no array. */
+    fresh();
+    m(0x1720, 0x20000);
+    m(0x1760, vfmt(NV2A_VTX_FLOAT, 1, 4));
+    nv2a_pipe_track_run(&T, &R, 0x1800, 1, idx16, 4);
+    nv2a_pipe_track_run(&T, &R, 0x0B00, 0, prog, 4);
+    m(0x17FC, 6);
+    nv2a_pipe_track_run(&T, &R, 0x1818, 1, inl, 2);
+    m(0x17FC, 0);
+    CHECK(R.n == 0 && !T.have_idx, "indices outside a draw or inline: %u", R.n);
+    /* An incrementing run over the array registers acts word by word. */
+    fresh();
+    {
+        uint32_t regs[] = { 0x30000, 0x30100 };
+        nv2a_pipe_track_run(&T, &R, 0x1720, 0, regs, 2);
+        CHECK(T.attr_off[0] == 0x30000 && T.attr_off[1] == 0x30100, "register run");
+    }
+    if (s_fail)
+        dump("run");
+}
+
+static void case_fast(void)
+{
+    uint32_t n, ext = nv2a_tex_extent(0x06u, 64, 64, 0, 1);
+
+    fresh();
+    m(0x1720, 0x10000);
+    m(0x1760, vfmt(NV2A_VTX_FLOAT, 3, 12));
+    m(0x1720 + 4, 0x50000);
+    m(0x1760 + 4, vfmt(NV2A_VTX_FLOAT, 2, 8));
+    draw(10, 11);                                /* 10..20 */
+    n = R.n;
+    draw(12, 3);                                 /* inside both spans */
+    CHECK(R.n == n && T.cov_ok && T.cov_min == 10 && T.cov_max == 20, "inside: %u", R.n);
+    draw(25, 1);                                 /* outside: both widen in place */
+    CHECK(covers(0x10000 + 10 * 12, 0x10000 + 26 * 12), "attr 0 widened");
+    CHECK(covers(0x50000 + 10 * 8, 0x50000 + 26 * 8), "attr 1 widened");
+    /* A third array enabled mid-segment: the next draw, though inside the
+     * others' spans, lists it. */
+    m(0x1720 + 8, 0x90000);
+    m(0x1760 + 8, vfmt(NV2A_VTX_FLOAT, 1, 4));
+    draw(11, 1);
+    CHECK(covers(0x90000 + 11 * 4, 0x90000 + 12 * 4), "new array not listed");
+    /* A new offset for attr 0: its old span stays, the new one is listed. */
+    m(0x1720, 0x20000);
+    draw(15, 1);
+    CHECK(covers(0x20000 + 15 * 12, 0x20000 + 16 * 12), "new offset not listed");
+    CHECK(covers(0x10000 + 10 * 12, 0x10000 + 26 * 12), "old offset's span lost");
+    /* Disabled array (size 0): not listed, and the others still cover. */
+    m(0x1760 + 8, vfmt(NV2A_VTX_FLOAT, 0, 4));
+    n = R.n;
+    draw(15, 1);
+    CHECK(R.n == n, "disabled array listed");
+
+    fresh();
+    m(0x1B00, 0x400000);
+    m(0x1B04, tfmt(0x06u, 1, 6, 6));
+    m(0x1B0C, 1u << 30);
+    draw(0, 1);
+    CHECK(has(0x400000, 0x400000 + ext) && T.tex_all_ok, "stage 0 listed");
+    n = R.n;
+    draw(0, 1);
+    CHECK(R.n == n, "stage listed twice");
+    m(0x1B00, 0x480000);                         /* a register write: listed again */
+    draw(0, 1);
+    CHECK(has(0x480000, 0x480000 + ext), "new offset not listed: %u", R.n - n);
+    n = R.n;
+    m(0x1E70, 0);                                /* the program: every stage redone */
+    draw(0, 1);
+    CHECK(!T.tex_dirty_any && R.n == n, "redone stage not deduplicated: %u", R.n - n);
+    nv2a_pipe_ranges_clear(&R);
+    draw(0, 1);
+    CHECK(has(0x480000, 0x480000 + ext), "not listed after a clear");
+    /* nv2a_pipe_track_wants (the walk's filter) keeps every method
+     * track_method reads: the array registers, BEGIN_END, the draw words,
+     * all four stages' texture registers and the program. */
+    {
+        static const uint32_t used[] = { 0x1720, 0x175C, 0x1760, 0x179C, 0x17FC, 0x1800,
+                                         0x1808, 0x1810, 0x1818, 0x1B00, 0x1BFC, 0x1E70 };
+        for (n = 0; n < sizeof used / sizeof used[0]; n++)
+            CHECK(nv2a_pipe_track_wants(used[n]), "wants() drops 0x%X", used[n]);
+        CHECK(!nv2a_pipe_track_wants(0x0B00) && !nv2a_pipe_track_wants(0x1D6C),
+              "wants() takes state methods");
+    }
+    if (s_fail)
+        dump("fast");
+}
+
 int main(void)
 {
     case_ranges();
@@ -353,6 +530,10 @@ int main(void)
     case_spans();
     case_more_tex();
     case_persist();
+    case_widen();
+    case_tex_once();
+    case_run();
+    case_fast();
     nv2a_pipe_ranges_free(&R);
     printf("%s\n", s_fail ? "pipe_track: FAIL" : "pipe_track: ok");
     return s_fail != 0;

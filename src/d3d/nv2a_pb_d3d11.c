@@ -9029,7 +9029,8 @@ static int blit_write_back(RenderTarget *rt, uint32_t x, uint32_t y, uint32_t w,
             || rt->pitch < rt->w * bpp || (rt->pad + rt->w) * n > rt->hw || rt->h * n > rt->hh)
         return 0;
     /* det_pipe: the guest bytes change only with every guest thread parked. */
-    nv2a_pb_pipe_guest_write();
+    if (!nv2a_pb_pipe_guest_write(rt->addr + y * rt->pitch + x * bpp, rt->pitch, w * bpp, h))
+        return 0;
     if (row_cap < w) {
         uint32_t *nr = (uint32_t *)realloc(row, (size_t)w * 4u);
         if (!nr)

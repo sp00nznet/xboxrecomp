@@ -1632,7 +1632,26 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_scan.c | - | s_shadow | file_static | keep | - | det.pipe copy guard: host reservation for the shadow, refilled at every hand-off |
 | src/kernel/nv2a_pb_scan.c | - | s_shadow_committed | file_static | keep | - | det.pipe copy guard: committed chunks of the host reservation |
 | src/kernel/nv2a_pb_scan.c | - | s_shadow_failed | file_static | keep | - | det.pipe copy guard: the reservation failed, host side |
-| src/kernel/nv2a_pb_scan.c | - | s_shadow_off | file_static | keep | - | det.pipe copy guard: set inside one copy, cleared at the next |
+| src/kernel/nv2a_pb_scan.c | - | s_shadow_off | file_static | keep | - | det.pipe copy guard: a write-back could not be taken into the shadow; set inside one copy, cleared at the next |
+| src/kernel/nv2a_pb_scan.c | - | s_wrote | file_static | keep | - | det.pipe copy guard: the last gated write's bytes, taken into the shadow before the next read; cleared at every copy |
+| src/kernel/nv2a_pb_scan.c | - | s_wrote_lo | file_static | keep | - | det.pipe copy guard: the last gated write's bytes, taken into the shadow before the next read; cleared at every copy |
+| src/kernel/nv2a_pb_scan.c | - | s_wrote_pitch | file_static | keep | - | det.pipe copy guard: the last gated write's rows, taken into the shadow before the next read; set with s_wrote |
+| src/kernel/nv2a_pb_scan.c | - | s_wrote_row | file_static | keep | - | det.pipe copy guard: the last gated write's rows, taken into the shadow before the next read; set with s_wrote |
+| src/kernel/nv2a_pb_scan.c | - | s_wrote_rows | file_static | keep | - | det.pipe copy guard: the last gated write's rows, taken into the shadow before the next read; set with s_wrote |
+| src/kernel/nv2a_pb_scan.c | - | s_pipe_inline | file_static | keep | - | det.pipe: no pipe thread could be made, process lifetime |
+| src/kernel/nv2a_pb_scan.c | - | s_inline_running | file_static | keep | - | det.pipe: set inside pipe_run_inline, closed (-1) by shutdown at exit |
+| src/kernel/nv2a_pb_scan.c | - | s_jobs | file_static | keep | - | det.pipe copy guard: the hand-off's ranges to copy, refilled at every hand-off |
+| src/kernel/nv2a_pb_scan.c | - | s_jobs_n | file_static | keep | - | det.pipe copy guard: the hand-off's ranges to copy, refilled at every hand-off |
+| src/kernel/nv2a_pb_scan.c | - | s_jobs_cap | file_static | keep | - | det.pipe copy guard: capacity of the job list, host side |
+| src/kernel/nv2a_pb_scan.c | - | s_jobs_bytes | file_static | keep | - | det.pipe copy guard: the job list's bytes, refilled at every hand-off |
+| src/kernel/nv2a_pb_scan.c | - | s_help_h | file_static | keep | - | det.pipe copy helper thread handle, process lifetime |
+| src/kernel/nv2a_pb_scan.c | - | s_help_lock | file_static | keep | - | det.pipe copy helper: its lock, process lifetime |
+| src/kernel/nv2a_pb_scan.c | - | s_help_cv | file_static | keep | - | det.pipe copy helper: its condition, process lifetime |
+| src/kernel/nv2a_pb_scan.c | - | s_help_state | file_static | keep | - | det.pipe copy helper: idle between hand-offs; set and waited for inside one copy |
+| src/kernel/nv2a_pb_scan.c | - | s_help_job | file_static | keep | - | det.pipe copy helper: its share of the job list, set inside one copy |
+| src/kernel/nv2a_pb_scan.c | - | s_help_mem | file_static | keep | - | det.pipe copy helper: guest memory base for its share, set inside one copy |
+| src/kernel/nv2a_pb_scan.c | - | s_help_n | file_static | keep | - | det.pipe copy helper: its share of the job list, set inside one copy |
+| src/kernel/nv2a_pb_scan.c | - | s_help_splits | file_static | keep | - | stats counter |
 | src/kernel/nv2a_pb_scan.c | - | s_copy_bytes | file_static | keep | - | stats counter |
 | src/kernel/nv2a_pb_scan.c | - | s_copy_ns | file_static | keep | - | stats counter |
 | src/kernel/nv2a_pb_scan.c | - | s_merge_ns | file_static | keep | - | stats counter |

@@ -136,8 +136,12 @@ int nv2a_pipe_sync_gate(Nv2aPipeSync *s, uint32_t pos)
     }
     if (in_barrier)
         s->gated_barrier++;
-    else
+    else if (s->draining)
         s->gated_drain++;
+    else {
+        PS_UNLOCK(s);
+        return -1;
+    }
     PS_UNLOCK(s);
     return in_barrier;
 }

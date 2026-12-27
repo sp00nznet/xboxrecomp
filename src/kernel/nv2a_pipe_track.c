@@ -22,6 +22,7 @@ void nv2a_pipe_ranges_clear(Nv2aPipeRanges *s)
 {
     s->n = 0;
     s->merged = 1;
+    s->epoch++;
     if (++s->gen == 0) {              /* the memory's generations wrapped */
         memset(s->seen_gen, 0, sizeof s->seen_gen);
         s->gen = 1;
@@ -79,6 +80,7 @@ void nv2a_pipe_ranges_merge(Nv2aPipeRanges *s)
 
     if (s->merged)
         return;
+    s->epoch++;
     qsort(s->r, s->n, sizeof s->r[0], cmp_lo);
     for (i = 1, k = 0; i < s->n; i++) {
         if (s->r[i].lo <= s->r[k].hi) {
@@ -109,6 +111,25 @@ int nv2a_pipe_ranges_contains(const Nv2aPipeRanges *s, uint32_t lo, uint32_t hi)
     return a > 0 && hi <= s->r[a - 1].hi;
 }
 
+int nv2a_pipe_ranges_overlaps(const Nv2aPipeRanges *s, uint32_t lo, uint32_t hi)
+{
+    uint32_t a = 0, b = s->n;
+
+    if (hi <= lo)
+        return 0;
+    if (!s->merged)
+        return s->n != 0;           /* unsorted: assume the worst */
+    /* The last range starting before hi; the ones before it end earlier. */
+    while (a < b) {
+        uint32_t m = a + (b - a) / 2;
+        if (s->r[m].lo < hi)
+            a = m + 1;
+        else
+            b = m;
+    }
+    return a > 0 && s->r[a - 1].hi > lo;
+}
+
 uint64_t nv2a_pipe_ranges_bytes(const Nv2aPipeRanges *s)
 {
     uint64_t n = 0;
@@ -125,15 +146,40 @@ void nv2a_pipe_track_init(Nv2aPipeTrack *t, nv2a_pipe_resolve_fn resolve)
     t->resolve = resolve;
 }
 
-static void add_span(Nv2aPipeTrack *t, Nv2aPipeRanges *out, uint32_t lo, uint64_t len)
+/* Array i's span as [lo, lo + len): widened in place while it only grows
+ * (the slot still names it), else listed as a new range. A span that
+ * restarted (registers changed, a jump past RANGE_MAX, a new segment) is
+ * never widened over the old one: the earlier draws still read that. */
+static void put_span(Nv2aPipeTrack *t, Nv2aPipeRanges *out, int i, uint32_t lo, uint64_t len,
+                     int fresh)
 {
+    uint32_t hi, n;
+
     if (!len)
         return;
     if (len > NV2A_PIPE_RANGE_MAX || (uint64_t)lo + len > 0xFFFFFFFFull) {
         t->skipped++;
         return;
     }
-    nv2a_pipe_ranges_add(out, lo, lo + (uint32_t)len);
+    hi = lo + (uint32_t)len;
+    if (!fresh && t->span_epoch[i] == out->epoch && t->span_slot[i] < out->n) {
+        Nv2aPipeRange *r = &out->r[t->span_slot[i]];
+        if (lo <= r->lo && hi >= r->hi) {
+            if (lo != r->lo || hi != r->hi) {
+                r->lo = lo;
+                r->hi = hi;
+                out->merged = 0;
+            }
+            return;
+        }
+    }
+    n = out->n;
+    nv2a_pipe_ranges_add(out, lo, hi);
+    if (out->n != n) {
+        t->span_slot[i] = n;
+        t->span_epoch[i] = out->epoch;
+    } else
+        t->span_epoch[i] = out->epoch - 1u;     /* already listed: no slot */
 }
 
 /* The draw that just ended: its vertex arrays over [idx_min, idx_max] and
@@ -144,44 +190,74 @@ static void draw_end(Nv2aPipeTrack *t, Nv2aPipeRanges *out)
     int i;
 
     t->draws++;
-    if (t->have_idx && !t->inline_vtx)
-        for (i = 0; i < NV2A_PIPE_ATTRS; i++) {
-            uint32_t fmt = t->attr_fmt[i], type = fmt & 0xFu, size = (fmt >> 4) & 0xFu;
-            uint32_t stride = (fmt >> 8) & 0xFFu, comp, base;
+    if (t->have_idx && !t->inline_vtx
+            && !(t->cov_ok && t->idx_min >= t->cov_min && t->idx_max <= t->cov_max)) {
+        uint32_t on = t->attr_on, cov_min = 0, cov_max = 0xFFFFFFFFu;
+        while (on) {
+            uint32_t stride, base;
             uint64_t first, last;
-            if (!size || !t->attr_off[i])
-                continue;
-            base = t->resolve(t->attr_off[i]);
+            i = __builtin_ctz(on);
+            on &= on - 1u;
+            /* Inside the span already listed: nothing new to list. */
+            if (t->span_on[i] && t->idx_min >= t->span_min[i] && t->idx_max <= t->span_max[i])
+                goto covered;
+            stride = (t->attr_fmt[i] >> 8) & 0xFFu;
+            if (!(t->base_ok >> i & 1u)) {
+                uint32_t comp;
+                t->attr_base[i] = t->resolve(t->attr_off[i]);
+                t->attr_elem[i] = nv2a_vtx_bytes(t->attr_fmt[i] & 0xFu, (t->attr_fmt[i] >> 4) & 0xFu,
+                                                 &comp);
+                t->base_ok |= 1u << i;
+            }
+            base = t->attr_base[i];
+            int fresh = 0;
             if (!t->span_on[i]) {
                 t->span_on[i] = 1;
                 t->span_min[i] = t->idx_min;
                 t->span_max[i] = t->idx_max;
+                fresh = 1;
             } else {
                 uint32_t lo = t->idx_min < t->span_min[i] ? t->idx_min : t->span_min[i];
                 uint32_t hi = t->idx_max > t->span_max[i] ? t->idx_max : t->span_max[i];
                 /* Draws far apart in one buffer: a span past RANGE_MAX would
                  * list nothing, so start again at this draw (a batch over
                  * both then waits for the next grant). */
-                if (stride && (uint64_t)(hi - lo) * stride > NV2A_PIPE_RANGE_MAX)
+                if (stride && (uint64_t)(hi - lo) * stride > NV2A_PIPE_RANGE_MAX) {
                     lo = t->idx_min, hi = t->idx_max;
+                    fresh = 1;
+                }
                 t->span_min[i] = lo;
                 t->span_max[i] = hi;
             }
             /* Stride 0 is an array of one element (fetch_attr). */
             first = stride ? (uint64_t)t->span_min[i] * stride : 0;
             last = stride ? (uint64_t)t->span_max[i] * stride : 0;
-            if ((uint64_t)base + first > 0xFFFFFFFFull) {
+            if ((uint64_t)base + first > 0xFFFFFFFFull)
                 t->skipped++;
-                continue;
-            }
-            add_span(t, out, base + (uint32_t)first,
-                     last - first + nv2a_vtx_bytes(type, size, &comp));
+            else
+                put_span(t, out, i, base + (uint32_t)first, last - first + t->attr_elem[i],
+                         fresh);
+        covered:
+            if (t->span_min[i] > cov_min)
+                cov_min = t->span_min[i];
+            if (t->span_max[i] < cov_max)
+                cov_max = t->span_max[i];
         }
+        /* Every enabled array has a span now (the loop opened the missing
+         * ones), so their intersection holds for the next draws. */
+        t->cov_ok = cov_min <= cov_max;
+        t->cov_min = cov_min;
+        t->cov_max = cov_max;
+    }
+    if (t->tex_all_ok && !t->tex_dirty_any && t->tex_all_epoch == tex_out->epoch)
+        return;
     for (i = 0; i < NV2A_PIPE_STAGES; i++) {
-        if (t->tex_dirty[i]) {
+        int redo = t->tex_dirty[i];
+        if (redo) {
             struct nv2a_stage s;
             uint64_t bytes = 0;
             t->tex_dirty[i] = 0;
+            t->tex_dirty_any &= ~(1u << i);
             t->tex_r[i].lo = t->tex_r[i].hi = 0;
             t->pal_r[i].lo = t->pal_r[i].hi = 0;
             if (!((t->tex[i][0x0C / 4] >> 30) & 1u))
@@ -204,9 +280,16 @@ static void draw_end(Nv2aPipeTrack *t, Nv2aPipeRanges *out)
                 t->pal_r[i].hi = s.palette + s.pal_len * 4u;
             }
         }
+        /* A segment's draws bind the same few textures thousands of times:
+         * list a stage again only after a redecode or a new list. */
+        if (!redo && t->tex_epoch[i] == tex_out->epoch)
+            continue;
         nv2a_pipe_ranges_add(tex_out, t->tex_r[i].lo, t->tex_r[i].hi);
         nv2a_pipe_ranges_add(tex_out, t->pal_r[i].lo, t->pal_r[i].hi);
+        t->tex_epoch[i] = tex_out->epoch;
     }
+    t->tex_all_ok = 1;
+    t->tex_all_epoch = tex_out->epoch;
 }
 
 static void note_idx(Nv2aPipeTrack *t, uint32_t i)
@@ -225,6 +308,17 @@ static void note_idx(Nv2aPipeTrack *t, uint32_t i)
 void nv2a_pipe_track_segment(Nv2aPipeTrack *t)
 {
     memset(t->span_on, 0, sizeof t->span_on);
+    t->base_ok = 0;
+    t->cov_ok = 0;
+}
+
+static void attr_on_update(Nv2aPipeTrack *t, uint32_t i)
+{
+    t->cov_ok = 0;
+    if (((t->attr_fmt[i] >> 4) & 0xFu) && t->attr_off[i])
+        t->attr_on |= 1u << i;
+    else
+        t->attr_on &= ~(1u << i);
 }
 
 void nv2a_pipe_track_method(Nv2aPipeTrack *t, Nv2aPipeRanges *out, uint32_t method,
@@ -268,16 +362,22 @@ void nv2a_pipe_track_method(Nv2aPipeTrack *t, Nv2aPipeRanges *out, uint32_t meth
     }
     if (method >= M_ARRAY_OFFSET && method < M_ARRAY_OFFSET + 4u * NV2A_PIPE_ATTRS) {
         uint32_t i = (method - M_ARRAY_OFFSET) / 4u;
-        if (t->attr_off[i] != param)
+        if (t->attr_off[i] != param) {
             t->span_on[i] = 0;
+            t->base_ok &= ~(1u << i);
+        }
         t->attr_off[i] = param;
+        attr_on_update(t, i);
         return;
     }
     if (method >= M_ARRAY_FORMAT && method < M_ARRAY_FORMAT + 4u * NV2A_PIPE_ATTRS) {
         uint32_t i = (method - M_ARRAY_FORMAT) / 4u;
-        if (t->attr_fmt[i] != param)
+        if (t->attr_fmt[i] != param) {
             t->span_on[i] = 0;
+            t->base_ok &= ~(1u << i);
+        }
         t->attr_fmt[i] = param;
+        attr_on_update(t, i);
         return;
     }
     if (method >= M_TEXTURE && method < M_TEXTURE + 0x40u * NV2A_PIPE_STAGES) {
@@ -285,6 +385,7 @@ void nv2a_pipe_track_method(Nv2aPipeTrack *t, Nv2aPipeRanges *out, uint32_t meth
         t->tex[n][r] = param;
         t->tex_set[n][r] = 1;
         t->tex_dirty[n] = 1;
+        t->tex_dirty_any |= 1u << n;
         return;
     }
     if (method == M_SHADER_PROGRAM) {
@@ -293,5 +394,48 @@ void nv2a_pipe_track_method(Nv2aPipeTrack *t, Nv2aPipeRanges *out, uint32_t meth
         t->shader_set = 1;
         for (n = 0; n < NV2A_PIPE_STAGES; n++)
             t->tex_dirty[n] = 1;
+        t->tex_dirty_any = (1u << NV2A_PIPE_STAGES) - 1u;
     }
+}
+
+void nv2a_pipe_track_run(Nv2aPipeTrack *t, Nv2aPipeRanges *out, uint32_t method, int noninc,
+                         const uint32_t *w, uint32_t n)
+{
+    uint32_t k;
+
+    if (!n)
+        return;
+    /* Nothing below the array registers is the tracker's (the transform
+     * program and constant windows). */
+    if (!noninc ? method + 4u * n <= M_ARRAY_OFFSET : method < M_ARRAY_OFFSET)
+        return;
+    if (noninc && (method == M_ELEMENT16 || method == M_ELEMENT32)) {
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        if (!t->in_begin)
+            return;
+        /* Branch-free over the run, so the compiler can vectorise it: the
+         * index words are most of a segment's words. */
+        if (method == M_ELEMENT16)
+            for (k = 0; k < n; k++) {
+                uint32_t a = w[k] & 0xFFFFu, b = w[k] >> 16;
+                uint32_t mn = a < b ? a : b, mx = a < b ? b : a;
+                lo = mn < lo ? mn : lo;
+                hi = mx > hi ? mx : hi;
+            }
+        else
+            for (k = 0; k < n; k++) {
+                lo = w[k] < lo ? w[k] : lo;
+                hi = w[k] > hi ? w[k] : hi;
+            }
+        note_idx(t, lo);
+        note_idx(t, hi);
+        return;
+    }
+    if (noninc && method == M_INLINE_ARRAY) {
+        if (t->in_begin)
+            t->inline_vtx = 1;
+        return;
+    }
+    for (k = 0; k < n; k++)
+        nv2a_pipe_track_method(t, out, noninc ? method : method + 4u * k, w[k]);
 }

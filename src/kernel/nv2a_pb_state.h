@@ -465,11 +465,14 @@ struct nv2a_pb_backend {
  * Call before the executor starts, or from the ack thread. */
 void nv2a_pb_set_backend(const struct nv2a_pb_backend *backend);
 /* det.pipe (nv2a_pb_scan.c, openspec det-pipe): a backend about to write
- * guest memory (a render-target write-back, a blit into guest memory) calls
- * this first. On the pipe thread it waits until every guest thread is parked
- * at the point the stream fixes (nv2a_pipe_sync.h); on any other thread it
- * returns at once. */
-void nv2a_pb_pipe_guest_write(void);
+ * guest bytes [lo, lo + len) (a render-target write-back, a blit into guest
+ * memory) calls this first. On the pipe thread it waits until every guest
+ * thread is parked at the point the stream fixes (nv2a_pipe_sync.h), and the
+ * copy guard's shadow takes the written bytes before the render half reads
+ * again, so later draws see them as a stock walk's would; on any other
+ * thread it returns at once. 0: the pipe is shutting down and nothing is
+ * parked, so the caller must not write. */
+int nv2a_pb_pipe_guest_write(uint32_t lo, uint32_t pitch, uint32_t row, uint32_t rows);
 /* det.pipe's guard: the visible half marks each method a title can take as
  * "the GPU got here" (det_pipe_guard picks which ones hold the grant). */
 enum { NV2A_PIPE_MARK_FENCE, NV2A_PIPE_MARK_FLIP, NV2A_PIPE_MARK_NOTIFY,

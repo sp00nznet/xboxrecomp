@@ -95,7 +95,9 @@ void nv2a_pipe_sync_done(Nv2aPipeSync *s);
 /* Pipe thread: a write into (or a read of guest memory the copy does not
  * hold) while running word `pos` (0-based) of the copy; returns once it may
  * land, i.e. with every guest thread parked. 1 when it landed in a barrier
- * wait, 0 in a drain. */
+ * wait, 0 in a drain, -1 when the gate opened because of a stop: nothing is
+ * parked then, so the caller drops the write (or reads what it reads at
+ * exit, when nothing it draws matters). */
 int nv2a_pipe_sync_gate(Nv2aPipeSync *s, uint32_t pos);
 
 static inline void nv2a_pipe_sync_passed(Nv2aPipeSync *s, uint32_t n)
