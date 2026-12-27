@@ -16,6 +16,7 @@
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
 #include "xbox_memory_layout.h"
+#include "../platform/host_thread.h"
 #include "recomp_env.h"
 #include "kernel.h"
 #include "kernel_missing.h"
@@ -3589,6 +3590,7 @@ static void *watch_posix_reprotect(void *unused)
 {
     struct timespec ts = { 0, 200 * 1000 };   /* 200 us window */
     (void)unused;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     for (;;) {
         nanosleep(&ts, NULL);
         if (!g_watch_open)

@@ -169,6 +169,11 @@ fi
 if [ -f "$here/guest_lock_wake/CMakeLists.txt" ]; then
     build_one guest_lock_wake_tsan guest_lock_wake -DGUEST_LOCK_WAKE_TSAN=ON >>"$built"
 fi
+# guest_det the same way: the det ring's targeted wakes, the APU's batch
+# grant and the spin path's unlocked reads (openspec det-sched).
+if [ -f "$here/guest_det/CMakeLists.txt" ]; then
+    build_one guest_det_tsan guest_det -DGUEST_DET_TSAN=ON >>"$built"
+fi
 for d in "$here"/*/; do
     [ -f "$d/CMakeLists.txt" ] || echo "n/a   $(basename "$d"): no CMakeLists.txt, not a ctest"
 done >>"$built"

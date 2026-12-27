@@ -33,6 +33,7 @@ typedef int sock_t;
 #endif
 
 #include "net_discover.h"
+#include "../platform/host_thread.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -515,6 +516,7 @@ static DWORD WINAPI responder_main(LPVOID p)
 #else
 static void *responder_main(void *p)
 {
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     responder_run((net_disc_responder *)p);
     return NULL;
 }

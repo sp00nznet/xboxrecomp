@@ -2,6 +2,7 @@
  * gles_warm.h, gles-warmup design D1-D3). No GL here: the backend's
  * callbacks do the GL work on the worker. */
 #include "gles_warm.h"
+#include "../platform/host_thread.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -102,6 +103,7 @@ static Job *find(uint64_t h, const char *vs, const char *fs)
 static void *worker(void *arg)
 {
     (void)arg;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     if (!s_ops.bind(s_ops.ctx)) {
         pthread_mutex_lock(&s_mu);
         s_dead = 1;

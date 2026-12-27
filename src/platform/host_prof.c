@@ -8,6 +8,7 @@
  * into the static table.
  */
 #include "host_prof.h"
+#include "host_thread.h"
 #include "recomp_env.h"
 #include "recomp_exit_hook.h"
 
@@ -461,6 +462,7 @@ static DWORD WINAPI sampler_main(LPVOID arg)
 static void *sampler_main(void *arg)
 {
     (void)arg;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     pthread_setname_np("host-prof");
     sampler_loop();
     return NULL;

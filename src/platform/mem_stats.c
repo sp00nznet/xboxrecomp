@@ -2,6 +2,7 @@
  * mem_stats.c - the game's RAM and GPU memory for the bench (mem_stats.h).
  */
 #include "mem_stats.h"
+#include "host_thread.h"
 #include "host_time.h"
 #include "recomp_env.h"
 #include "recomp_exit_hook.h"
@@ -396,6 +397,7 @@ static DWORD WINAPI sampler_main(LPVOID arg)
 static void *sampler_main(void *arg)
 {
     (void)arg;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     for (;;) {
         struct timespec ts = {(time_t)(s_every_ms / 1000), (long)(s_every_ms % 1000) * 1000000L};
         while (nanosleep(&ts, &ts) != 0)

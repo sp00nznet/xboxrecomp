@@ -15,6 +15,7 @@
  * with no wheel, so a stock run has no extra thread.
  */
 #include "ffb.h"
+#include "../platform/host_thread.h"
 #include "joy.h"
 #include "recomp_env.h"
 #include "recomp_exit_hook.h"
@@ -86,6 +87,7 @@ static void *force_thread(void *ud)
     uint64_t next = xbox_FfbHostNowMs();
 
     (void)ud;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     while (__atomic_load_n(&g_run, __ATOMIC_ACQUIRE)) {
         uint64_t now;
         if (!xbox_FfbCount() && !__atomic_load_n(&g_tick_hook, __ATOMIC_ACQUIRE)) {

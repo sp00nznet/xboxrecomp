@@ -26,6 +26,7 @@
  */
 #include <math.h>
 #include "recomp_env.h"
+#include "../platform/host_thread.h"
 #include "pb_backend.h"
 #include "img_dump.h"
 #include "recomp_exit_hook.h"
@@ -5235,6 +5236,7 @@ static void *raster_worker(void *arg)
 {
     int k = (int)(intptr_t)arg;
     unsigned seen = 0;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     pthread_mutex_lock(&s_pool.mu);
     for (;;) {
         while (s_pool.gen == seen)

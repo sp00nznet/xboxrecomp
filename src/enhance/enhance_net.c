@@ -2,6 +2,7 @@
  * enhance_net.c - see enhance_net.h.
  */
 #include "enhance_net.h"
+#include "../platform/host_thread.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1415,6 +1416,7 @@ static DWORD WINAPI end_thread(LPVOID arg)
 #else
 static void *end_thread(void *arg)
 {
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     end_work(arg != NULL);
     return NULL;
 }
@@ -1778,6 +1780,7 @@ static DWORD WINAPI browse_dbg_thread(LPVOID arg)
 #else
 static void *browse_dbg_thread(void *arg)
 {
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     (void)arg;
     browse_dbg_work();
     return NULL;

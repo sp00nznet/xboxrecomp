@@ -425,9 +425,21 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 |---|---|---|---|---|---|---|
 | src/kernel/kernel_guest_det.c | - | s_once | once | keep | - | no rerun: det-mode env init only |
 | src/kernel/kernel_guest_det.c | - | s_lock | file_static | keep | - | det-mode host lock, CV and config |
-| src/kernel/kernel_guest_det.c | - | s_cv | file_static | keep | - | det-mode host lock, CV and config |
 | src/kernel/kernel_guest_det.c | - | s_on | file_static | keep | - | det-mode host lock, CV and config |
 | src/kernel/kernel_guest_det.c | - | s_armed | file_static | keep | - | det-mode host lock, CV and config |
+| src/kernel/kernel_guest_det.c | - | s_slot_cv | file_static | keep | - | det ring condition variables, one per slot and per device (host only) |
+| src/kernel/kernel_guest_det.c | - | s_dev_grant_cv | file_static | keep | - | det ring condition variables, one per slot and per device (host only) |
+| src/kernel/kernel_guest_det.c | - | s_dev_done_cv | file_static | keep | - | det ring condition variables, one per slot and per device (host only) |
+| src/kernel/kernel_guest_det.c | - | s_spin_ns | file_static | keep | - | det_spin / det_affinity config, fixed at the mode decision |
+| src/kernel/kernel_guest_det.c | - | s_spinners_max | file_static | keep | - | det_spin / det_affinity config, fixed at the mode decision |
+| src/kernel/kernel_guest_det.c | - | s_spinners | file_static | keep | - | det_spin: waiters spinning now; each spin returns its count before it waits |
+| src/kernel/kernel_guest_det.c | - | s_spin_hits | file_static | keep | - | det_spin: a count of spins that hit, read and cleared by the ctest |
+| src/kernel/kernel_guest_det.c | - | s_aff | file_static | keep | - | det_spin / det_affinity config, fixed at the mode decision |
+| src/kernel/kernel_guest_det.c | - | s_aff_from | file_static | keep | - | det_spin / det_affinity config, fixed at the mode decision |
+| src/kernel/kernel_guest_det.c | - | s_spin_note | file_static | keep | - | det_spin / det_affinity config, fixed at the mode decision |
+| src/kernel/kernel_guest_det.c | - | s_cfg_once | once | keep | - | no rerun: det_spin / det_affinity config, read once |
+| src/kernel/kernel_guest_det.c | - | t_aff_done | tls | keep | - | det_affinity: this host thread is pinned; a reused thread stays on the same CPUs |
+| src/kernel/kernel_guest_det.c | aff_pin | said | local_static | keep | - | det_affinity: the refusal is said once a run |
 | src/kernel/kernel_guest_det.c | - | s_slot | file_static | reset | kernel | det scheduler slots and turn of guest threads |
 | src/kernel/kernel_guest_det.c | - | s_count | file_static | reset | kernel | det scheduler slots and turn of guest threads |
 | src/kernel/kernel_guest_det.c | - | s_turn | file_static | reset | kernel | det scheduler slots and turn of guest threads |
@@ -461,6 +473,14 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_guest_det.c | - | s_pf_catch0 | file_static | keep | - | det trace, snapshot and profile debug state |
 | src/kernel/kernel_guest_det.c | - | s_pf_pass0 | file_static | keep | - | det trace, snapshot and profile debug state |
 | src/kernel/kernel_guest_det.c | - | t_pf_kind | tls | keep | - | det trace, snapshot and profile debug state |
+| src/kernel/kernel_guest_det.c | - | s_pf_pass_at | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_grant_at | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_done_at | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_lat_pass | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_lat_grant | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_lat_done | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_spun | file_static | keep | - | det_profile hand-off latencies, host timing only |
+| src/kernel/kernel_guest_det.c | - | s_pf_slept | file_static | keep | - | det_profile hand-off latencies, host timing only |
 | src/kernel/kernel_guest_det.c | - | t_clock_mark | tls | reset | kernel | per-thread det slot binding and edges |
 | src/kernel/kernel_guest_det.c | - | s_pace | file_static | keep | - | det_pace config from env |
 | src/kernel/kernel_guest_det.c | - | s_pace_due | file_static | keep | - | det_pace host schedule; a stale one restarts itself (slip bound) |

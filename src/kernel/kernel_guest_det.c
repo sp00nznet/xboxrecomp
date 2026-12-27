@@ -71,7 +71,6 @@ typedef struct {
 
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION s_lock;
-static CONDITION_VARIABLE s_cv;
 static volatile LONG s_on = -1;
 static volatile LONG s_armed;
 
@@ -81,6 +80,39 @@ static int s_turn = -1;                 /* the slot holding the token */
 static int s_idle;                      /* turns given up in a row with no progress */
 static DetDevice s_dev[XBOX_DET_DEV_COUNT];
 static long s_steps, s_catchups, s_passes;
+
+/* How a waiter parks (openspec det-sched). Each ring
+ * slot has its own condition variable, and each device one for its grant
+ * and one for its done, so a hand-off wakes the one thread it is for. One
+ * variable for all of them woke every guest and device thread at each of
+ * the ~390 passes a frame, and each went back to sleep: a fifth of the
+ * Mac's det frame. Host scheduling only: the token, the grants and every
+ * predicate are still read and written under s_lock, so which thread runs
+ * next, and where, is what it was. */
+static CONDITION_VARIABLE s_slot_cv[DET_SLOTS];
+static CONDITION_VARIABLE s_dev_grant_cv[XBOX_DET_DEV_COUNT];
+static CONDITION_VARIABLE s_dev_done_cv[XBOX_DET_DEV_COUNT];
+/* det_spin (Windows only, off by default): a waiter first spins on its
+ * predicate up to s_spin_ns, at most s_spinners_max at once, so a token
+ * back within a few us costs no kernel wait. Never with a one-CPU pin
+ * (s_aff): a spinner there takes the core from the thread it waits for. */
+static uint64_t s_spin_ns;
+static int s_spinners_max = 2;
+static volatile LONG s_spinners;
+static volatile LONG s_spin_hits;       /* spins that saw their turn come */
+/* The host CPUs of the det ring (det_affinity): every guest thread at its
+ * join and every det device thread at its first wait. 0: not pinned. */
+static DWORD_PTR s_aff;
+static XBOX_THREAD_LOCAL int t_aff_done;
+/* A write of what a spinner reads without s_lock (s_turn, a device's grant
+ * and done): still under s_lock, but atomic, so the unlocked read is not a
+ * data race. */
+#define DET_SET(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+static const char *s_aff_from = "off";  /* for the mode's line */
+static const char *s_spin_note;
+static INIT_ONCE s_cfg_once = INIT_ONCE_STATIC_INIT;
+static void sched_config(void);
+static void sched_say(void);
 
 /* RECOMP_DEBUG=det_trace=<path>: one line per hand-off, step and catch-up,
  * and at each step and catch-up the hash of every 64 KB page of guest RAM
@@ -132,6 +164,11 @@ static volatile LONGLONG s_pf_hash_ns;
 static volatile LONG s_pf_flips, s_pf_held;
 static long s_pf_catch0, s_pf_pass0;
 static XBOX_THREAD_LOCAL char t_pf_kind;
+/* The hand-off latencies: pass to the target running, grant to
+ * the device running, done to the stepper running; and how waits ended. */
+static uint64_t s_pf_pass_at, s_pf_grant_at[XBOX_DET_DEV_COUNT], s_pf_done_at[XBOX_DET_DEV_COUNT];
+static uint64_t s_pf_lat_pass, s_pf_lat_grant, s_pf_lat_done;
+static long s_pf_spun, s_pf_slept;
 
 int xbox_GuestDetProfileOn(void)
 {
@@ -176,7 +213,8 @@ static void prof_open(void)
         return;
     }
     fprintf(s_prof, "# S step vblank flips held catchups passes wall_us ring_us"
-                    " nv2a_us timer_us ohci_us apu_us hash_us | slot:kind[!]:site:"
+                    " nv2a_us timer_us ohci_us apu_us hash_us | L pass_us grant_us"
+                    " done_us spun slept | slot:kind[!]:site:"
                     "bt0,bt1,bt2,bt3 ...\n# W step slot kind site how(o obj,"
                     " t due, r resumed, y yield) spanned bt0,bt1,bt2,bt3\n");
     s_pf_last_ns = xbox_HostNowNs();
@@ -259,6 +297,12 @@ static void prof_step(void)
             (unsigned long long)(s_pf_dev_ns[XBOX_DET_DEV_OHCI] / 1000),
             (unsigned long long)(s_pf_dev_ns[XBOX_DET_DEV_APU] / 1000),
             (unsigned long long)(hash / 1000));
+    fprintf(s_prof, " L %llu %llu %llu %ld %ld |",
+            (unsigned long long)(s_pf_lat_pass / 1000),
+            (unsigned long long)(s_pf_lat_grant / 1000),
+            (unsigned long long)(s_pf_lat_done / 1000), s_pf_spun, s_pf_slept);
+    s_pf_lat_pass = s_pf_lat_grant = s_pf_lat_done = 0;
+    s_pf_spun = s_pf_slept = 0;
     for (i = 0; i < s_count; i++) {
         DetSlot *sl = &s_slot[i];
         if (sl->state != DET_NEW && sl->state != DET_LIVE)
@@ -279,9 +323,16 @@ static void prof_step(void)
 
 static BOOL CALLBACK det_init(PINIT_ONCE o, PVOID p, PVOID *c)
 {
+    int i;
+
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&s_lock);
-    InitializeConditionVariable(&s_cv);
+    for (i = 0; i < DET_SLOTS; i++)
+        InitializeConditionVariable(&s_slot_cv[i]);
+    for (i = 0; i < XBOX_DET_DEV_COUNT; i++) {
+        InitializeConditionVariable(&s_dev_grant_cv[i]);
+        InitializeConditionVariable(&s_dev_done_cv[i]);
+    }
     return TRUE;
 }
 
@@ -478,7 +529,8 @@ static int decided_off_early(void)
 
 int xbox_GuestDetOn(void)
 {
-    LONG on = s_on;
+    /* Acquire: a thread that sees the mode on sees its config too. */
+    LONG on = __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
 
     if (on < 0) {
         if (!s_armed) {
@@ -487,12 +539,17 @@ int xbox_GuestDetOn(void)
         }
         InitOnceExecuteOnce(&s_once, det_init, NULL, NULL);
         on = xbox_GuestTimeVirtual() && xbox_GuestCpuOn();
+        /* Before any thread reads the mode as on: a device thread that sees
+         * it on pins itself at its first wait. */
+        if (on)
+            sched_config();
         if (InterlockedCompareExchange(&s_on, on, -1) == -1 && on) {
             trace_open();
             prof_open();
             fprintf(stderr, "  [DET] deterministic guest scheduler: the guest"
                             " CPU passes round the threads in ring-slot order,"
                             " and the clock steps when they are all idle\n");
+            sched_say();
             fflush(stderr);
         }
         on = s_on;
@@ -514,13 +571,23 @@ void xbox_GuestDetTestReset(int on)
     memset(s_slot, 0, sizeof s_slot);
     memset(s_dev, 0, sizeof s_dev);
     s_count = 0;
-    s_turn = -1;
+    DET_SET(s_turn, -1);
     s_idle = 0;
     s_steps = s_catchups = s_passes = 0;
     LeaveCriticalSection(&s_lock);
+    s_aff = 0;      /* never pin a ctest's threads; spin: xbox_GuestDetTestSpin */
     InterlockedExchange(&s_on, on);
     t_slot = -1;
     t_bind = 0;
+}
+
+/* ctests: the spin path on any host (det_spin itself is Windows only), so
+ * TSan on POSIX covers its unlocked reads and its lost-wake retest. */
+long xbox_GuestDetTestSpin(unsigned us, int spinners)
+{
+    s_spin_ns = (uint64_t)us * 1000u;
+    s_spinners_max = spinners > 0 ? spinners : 1;
+    return InterlockedExchange(&s_spin_hits, 0);
 }
 
 int xbox_GuestDetThread(void)
@@ -631,12 +698,260 @@ static void watchdog_line(void)
     slots_line();
 }
 
+/* ── Scheduling: placement and parking ────────────────────── */
+
+/* The CPU det_affinity=auto gathers the det ring on: one logical CPU, the
+ * lowest the process may use from cpu 2 up. Not cpu 0, which takes most of
+ * the IRQ work on Linux; not cpu 1, which Windows numbers as cpu 0's SMT
+ * sibling. On Windows, and on Linux hosts with 4 cores or more numbered
+ * n / n + cores (the Steam Deck: cpu 2 is core 2), that is off core 0; a
+ * smaller Linux host may give cpu 0's sibling, which still leaves cpu 0 to
+ * the IRQs. One logical CPU, not both siblings of a core: on the Deck one
+ * gave 26.5 flips/s in a session against 25.4 for two. 0 when
+ * the process has one CPU, or none to name: there is nothing to gather.
+ * The bit math is unsigned: DWORD_PTR is signed on POSIX. */
+DWORD_PTR xbox_GuestDetCpuPick(DWORD_PTR proc)
+{
+    uintptr_t u = (uintptr_t)proc, m;
+
+    if (!u || !(u & (u - 1)))
+        return 0;
+    m = u & ~(uintptr_t)3;
+    if (!m)
+        m = u & ~(uintptr_t)1;
+    return (DWORD_PTR)(m & (~m + 1));
+}
+
+static int one_cpu(DWORD_PTR m)
+{
+    uintptr_t u = (uintptr_t)m;
+
+    return u && !(u & (u - 1));
+}
+
+/* What the keys come to, from the values given (xbox_GuestDetTestSched
+ * runs it on made-up ones). guest: RECOMP_GUEST_CPUS's mask; proc: the
+ * process's; can_pin: the host has thread affinity (an explicit mask
+ * holds); auto_pin: auto may pin here; can_spin: Windows.
+ *
+ * det_affinity unset or auto: the ring on one CPU where a thread can be
+ * pinned (Linux and Windows, Wine with it). The ring runs one thread at a
+ * time, guest code, then the timer, USB, APU and GPU passes, then the next
+ * guest thread, so spread over the cores each looks a quarter busy, and a
+ * host that clocks by load (the Deck's amd-pstate-epp, whose cores share
+ * one clock) stays at 2.4 GHz. On one CPU that CPU is busy and the clock
+ * rises to 3.4: the Deck's replay ran 25.0 -> 30.0 flips/s.
+ * RECOMP_GUEST_CPUS naming a core wins, so the guest threads and the
+ * devices share the core the player picked. An explicit det_affinity mask
+ * wins over it: the guest threads move to the mask at their join. */
+static void sched_decide(const char *a, long spin_us, long spinners, DWORD_PTR guest,
+                         DWORD_PTR proc, int can_pin, int auto_pin, int can_spin)
+{
+    int want_spin = spin_us > 0;
+    DWORD_PTR aff_auto = !can_pin || !auto_pin ? 0 : guest ? guest : xbox_GuestDetCpuPick(proc);
+    const char *auto_from = guest && aff_auto ? "RECOMP_GUEST_CPUS" : "auto";
+
+    s_spin_note = NULL;
+    /* Spinning lost to the one-CPU pin on the Deck, and a
+     * spinner on a Mac's shared cores takes time from the thread it waits
+     * for: an option for Windows only. */
+    if (want_spin && !can_spin) {
+        s_spin_note = "det_spin is Windows only; ignored";
+        want_spin = 0;
+    }
+    s_spinners_max = spinners > 0 ? (int)spinners : 1;
+    if (!a || !*a || !strcmp(a, "auto")) {
+        /* Asked to spin, auto leaves the ring unpinned: the two do not mix. */
+        if (want_spin && !guest) {
+            s_aff = 0;
+            s_aff_from = "auto, unpinned for det_spin";
+        } else {
+            s_aff = aff_auto;
+            s_aff_from = auto_from;
+        }
+    } else if (!strcmp(a, "off") || !strcmp(a, "0")) {
+        s_aff = 0;
+        s_aff_from = "off";
+    } else {
+        char *end = NULL;
+        unsigned long long m = strtoull(a, &end, 0);
+        /* A mask past DWORD_PTR (bit 32 up on 32-bit Windows) would come
+         * to nothing, or to other CPUs. */
+        if (!end || *end || !m || (unsigned long long)(uintptr_t)m != m) {
+            fprintf(stderr, "  [DET] det_affinity=%s: not auto, off or a CPU mask"
+                            " this host can hold; taking auto\n", a);
+            s_aff = aff_auto;
+            s_aff_from = auto_from;
+        } else {
+            s_aff = can_pin ? (DWORD_PTR)(uintptr_t)m : 0;
+            s_aff_from = can_pin ? "det_affinity" : "det_affinity, no thread affinity here";
+        }
+    }
+    /* A spinner on the one CPU the ring is on would hold it from the very
+     * thread whose hand-off it waits for. */
+    if (want_spin && (one_cpu(s_aff) || one_cpu(guest))) {
+        s_spin_note = "det_spin with the ring on one CPU; ignored";
+        want_spin = 0;
+    }
+    s_spin_ns = want_spin ? (uint64_t)spin_us * 1000u : 0;
+}
+
+void xbox_GuestDetTestSched(const char *affinity, long spin_us, DWORD_PTR guest,
+                            DWORD_PTR proc, int can_pin, int can_spin,
+                            DWORD_PTR *aff, unsigned long long *spin_ns)
+{
+    DWORD_PTR aff0 = s_aff;
+    uint64_t spin0 = s_spin_ns;
+    int spinners0 = s_spinners_max;
+    const char *from0 = s_aff_from, *note0 = s_spin_note;
+
+    sched_decide(affinity, spin_us, 2, guest, proc, can_pin, can_pin, can_spin);
+    *aff = s_aff;
+    *spin_ns = s_spin_ns;
+    s_aff = aff0;
+    s_spin_ns = spin0;
+    s_spinners_max = spinners0;
+    s_aff_from = from0;
+    s_spin_note = note0;
+}
+
+/* macOS has no thread affinity. Android has, so an explicit mask holds
+ * there, but auto leaves it alone: its cpu 2 may be a little core, and
+ * thread_place owns placement there. */
+static BOOL CALLBACK sched_config_once(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    DWORD_PTR guest = xbox_GuestCpuMask(), proc = 0, sys = 0;
+    int can_pin = 0, auto_pin = 0, can_spin = 0;
+
+    (void)o; (void)p; (void)c;
+#if defined(_WIN32) || defined(__linux__)
+    can_pin = GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) != 0;
+#endif
+#ifndef __ANDROID__
+    auto_pin = 1;
+#endif
+#ifdef _WIN32
+    can_spin = 1;
+#endif
+    (void)sys;
+    sched_decide(recomp_env(RENV_DET_AFFINITY), recomp_env_int(RENV_DET_SPIN, 0),
+                 recomp_env_int(RENV_DET_SPINNERS, 2), guest, proc, can_pin, auto_pin,
+                 can_spin);
+    return TRUE;
+}
+
+static void sched_config(void)
+{
+    InitOnceExecuteOnce(&s_cfg_once, sched_config_once, NULL, NULL);
+}
+
+/* Part of the mode's first line: where the ring runs and how it parks. */
+static void sched_say(void)
+{
+    if (s_aff)
+        fprintf(stderr, "  [DET] the ring on host cpu mask 0x%llx (%s)",
+                (unsigned long long)s_aff, s_aff_from);
+    else
+        fprintf(stderr, "  [DET] the ring on every host cpu (det_affinity %s)",
+                s_aff_from);
+    if (s_spin_ns)
+        fprintf(stderr, "; waiters spin %llu us first, %d at most",
+                (unsigned long long)(s_spin_ns / 1000), s_spinners_max);
+    fputc('\n', stderr);
+    if (s_spin_note)
+        fprintf(stderr, "  [DET] %s\n", s_spin_note);
+}
+
+/* This thread onto the ring's CPUs, once: a guest thread at its join, a
+ * device thread at its first wait. The pipe thread, its copy helper, audio
+ * and the GPU's own threads are not pinned: they run beside the ring, not
+ * in it. On Linux a thread copies its creator's mask, so a thread a ring
+ * thread starts would land on the ring's CPU: CreateThread resets it to
+ * the process's, and the runtime's pthread_create threads do so first
+ * (host_thread.h). A library's own threads made lazily from a ring thread
+ * (a driver's queue) would not; on the Deck every dxvk and WSI thread was
+ * on all eight CPUs during a det run. */
+static void aff_pin(void)
+{
+    static volatile LONG said;
+
+    if (!s_aff || t_aff_done)
+        return;
+    t_aff_done = 1;
+    if (!SetThreadAffinityMask(GetCurrentThread(), s_aff)
+        && !InterlockedExchange(&said, 1)) {
+        fprintf(stderr, "  [DET] det_affinity 0x%llx refused; the ring stays"
+                        " on every cpu\n", (unsigned long long)s_aff);
+        fflush(stderr);
+    }
+}
+
+/* Lock held: wake every waiter whatever it waits for (an unwind, a device
+ * leaving). */
+static void wake_everyone(void)
+{
+    int i;
+
+    for (i = 0; i < s_count && i < DET_SLOTS; i++)
+        WakeAllConditionVariable(&s_slot_cv[i]);
+    for (i = 0; i < XBOX_DET_DEV_COUNT; i++) {
+        WakeAllConditionVariable(&s_dev_grant_cv[i]);
+        WakeAllConditionVariable(&s_dev_done_cv[i]);
+    }
+}
+
+/* Lock held, the caller's predicate false: with det_spin, drop the lock and
+ * spin on *word (read without the lock; the caller reads it again under
+ * the lock) for up to s_spin_ns, if fewer than s_spinners_max spin
+ * already. Returns with the lock held: 1 when it dropped it, and the
+ * caller must test its predicate again before it sleeps, since a wake sent
+ * while it spun went to nobody (the spike's lost wake, 74eab3e9); 0 when
+ * it did not spin. *tried keeps it to once a wait. The stepper waiting for
+ * a device's done (stepper) always may: there is one, on the critical
+ * path. */
+static int park_spin(int *word, int want, int nonzero, int stepper, int *tried)
+{
+    uint64_t t0;
+    int hit = 0;
+
+    if (!s_spin_ns || *tried)
+        return 0;
+    *tried = 1;
+    if (!stepper && InterlockedIncrement(&s_spinners) > s_spinners_max) {
+        InterlockedDecrement(&s_spinners);
+        return 0;
+    }
+    LeaveCriticalSection(&s_lock);
+    t0 = xbox_HostNowNs();
+    do {
+        int k, v;
+        for (k = 0; k < 64 && !hit; k++) {
+            v = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+            hit = nonzero ? v != 0 : v == want;
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+    } while (!hit && xbox_HostNowNs() - t0 < s_spin_ns);
+    if (!stepper)
+        InterlockedDecrement(&s_spinners);
+    EnterCriticalSection(&s_lock);
+    if (hit) {
+        InterlockedIncrement(&s_spin_hits);
+        if (s_prof)
+            s_pf_spun++;
+    }
+    return 1;
+}
+
 /* Lock held: wait until the token is this thread's. A reset unwinds a
  * waiting thread from here, out of the lock (kernel_guest_unwind.c); its
  * part marks the slot dead, and the token was never its own. */
 static void wait_turn(void)
 {
-    int waited = 0;
+    int waited = 0, slept = 0, tried = 0;
 
     while (s_turn != t_slot) {
         if (xbox_GuestUnwindArmed()) {
@@ -645,10 +960,17 @@ static void wait_turn(void)
             EnterCriticalSection(&s_lock);
             continue;
         }
-        if (!SleepConditionVariableCS(&s_cv, &s_lock, 1000)
+        slept = 1;
+        if (park_spin(&s_turn, t_slot, 0, 0, &tried))
+            continue;
+        if (s_prof)
+            s_pf_slept++;
+        if (!SleepConditionVariableCS(&s_slot_cv[t_slot], &s_lock, 1000)
             && ++waited % 10 == 0)
             watchdog_line();
     }
+    if (s_prof && slept && s_pf_pass_at)
+        s_pf_lat_pass += xbox_HostNowNs() - s_pf_pass_at;
 }
 
 void xbox_GuestDetUnwindWake(void)
@@ -656,17 +978,21 @@ void xbox_GuestDetUnwindWake(void)
     if (s_on != 1)
         return;
     EnterCriticalSection(&s_lock);
-    WakeAllConditionVariable(&s_cv);
+    wake_everyone();
     LeaveCriticalSection(&s_lock);
 }
 
-/* Lock held: hand the token on. */
+/* Lock held: hand the token on, waking only the thread it goes to (to is
+ * -1 when the ring is left empty: nobody to wake). */
 static void pass_locked(int to)
 {
     trace_pass(s_turn, to, s_turn >= 0 ? s_slot[s_turn].site : 0);
-    s_turn = to;
+    DET_SET(s_turn, to);
     s_passes++;
-    WakeAllConditionVariable(&s_cv);
+    if (s_prof)
+        s_pf_pass_at = xbox_HostNowNs();
+    if (to >= 0)
+        WakeConditionVariable(&s_slot_cv[to]);
 }
 
 static void idle_step(void);
@@ -717,6 +1043,7 @@ void xbox_GuestDetJoin(void)
 {
     int i;
 
+    aff_pin();
     EnterCriticalSection(&s_lock);
     i = slot_find(t_bind);
     if (i < 0) {
@@ -738,7 +1065,7 @@ void xbox_GuestDetJoin(void)
         s_slot[i].state = DET_LIVE;
         s_slot[i].tid = (unsigned long)GetCurrentThreadId();
         if (s_turn < 0)
-            s_turn = i;
+            DET_SET(s_turn, i);
         wait_turn();
         s_idle = 0;
     }
@@ -838,54 +1165,88 @@ void xbox_GuestDetDeviceRemove(int id)
     InitOnceExecuteOnce(&s_once, det_init, NULL, NULL);
     EnterCriticalSection(&s_lock);
     s_dev[id].present = 0;
-    s_dev[id].done = 1;
-    s_dev[id].grant = 1;
+    DET_SET(s_dev[id].done, 1);
+    DET_SET(s_dev[id].grant, 1);
     s_dev[id].worked = 0;
-    WakeAllConditionVariable(&s_cv);
+    wake_everyone();
     LeaveCriticalSection(&s_lock);
+}
+
+/* Lock held, a grant there: take one of them. A batch (the APU's frames
+ * for a step) leaves the rest for the thread's next waits. */
+static void grant_take(int id, int slept)
+{
+    if (s_prof && slept && s_pf_grant_at[id])
+        s_pf_lat_grant += xbox_HostNowNs() - s_pf_grant_at[id];
+    DET_SET(s_dev[id].grant, s_dev[id].grant - 1);
 }
 
 void xbox_GuestDetDeviceWait(int id)
 {
+    int slept = 0, tried = 0;
+
+    aff_pin();
     EnterCriticalSection(&s_lock);
-    while (!s_dev[id].grant)
-        SleepConditionVariableCS(&s_cv, &s_lock, INFINITE);
-    s_dev[id].grant = 0;
+    while (!s_dev[id].grant) {
+        slept = 1;
+        if (park_spin(&s_dev[id].grant, 0, 1, 0, &tried))
+            continue;
+        SleepConditionVariableCS(&s_dev_grant_cv[id], &s_lock, INFINITE);
+    }
+    grant_take(id, slept);
     LeaveCriticalSection(&s_lock);
 }
 
 void xbox_GuestDetDeviceWaitIdle(int id, void (*idle)(void))
 {
+    int slept = 0, tried = 0;
+
+    aff_pin();
     EnterCriticalSection(&s_lock);
     while (!s_dev[id].grant) {
-        /* No pass for 100 ms: a guest thread is held outside the ring (a
-         * netplay wait for the partner's pads). idle runs unlocked and
+        slept = 1;
+        if (park_spin(&s_dev[id].grant, 0, 1, 0, &tried))
+            continue;
+        /* No grant for 100 ms: a guest thread is held outside the ring (a
+         * netplay wait for the partner's pads), or the ring is busy with
+         * no catch-up (a long load). Only this device's grant wakes this
+         * variable now, so the second happens too; idle (a window pump, a
+         * re-present) is host-only either way: it runs unlocked and
          * touches nothing the guest can see. */
-        if (!SleepConditionVariableCS(&s_cv, &s_lock, 100) && idle && !s_dev[id].grant) {
+        if (!SleepConditionVariableCS(&s_dev_grant_cv[id], &s_lock, 100)
+            && idle && !s_dev[id].grant) {
             LeaveCriticalSection(&s_lock);
             idle();
             EnterCriticalSection(&s_lock);
         }
     }
-    s_dev[id].grant = 0;
+    grant_take(id, slept);
     LeaveCriticalSection(&s_lock);
 }
 
 void xbox_GuestDetDeviceDone(int id, int worked)
 {
     EnterCriticalSection(&s_lock);
-    s_dev[id].worked = worked;
-    s_dev[id].done = 1;
+    s_dev[id].worked |= worked;
     s_dev[id].rounds++;
-    WakeAllConditionVariable(&s_cv);
+    /* A batch's passes left: the device takes the next at once, and the
+     * stepper sleeps on. */
+    if (s_dev[id].grant > 0 && s_dev[id].present) {
+        LeaveCriticalSection(&s_lock);
+        return;
+    }
+    DET_SET(s_dev[id].done, 1);
+    if (s_prof)
+        s_pf_done_at[id] = xbox_HostNowNs();
+    WakeConditionVariable(&s_dev_done_cv[id]);
     LeaveCriticalSection(&s_lock);
 }
 
-/* One pass of a device thread, waited for. 1 when it did work; -1 when the
- * device has no thread. */
-static int device_round(int id)
+/* n passes of a device thread, back to back, waited for as one. 1 when
+ * any did work; -1 when the device has no thread. */
+static int device_rounds(int id, int n)
 {
-    int worked;
+    int worked, slept = 0, tried = 0;
     uint64_t t0 = s_prof ? xbox_HostNowNs() : 0;
 
     EnterCriticalSection(&s_lock);
@@ -893,17 +1254,31 @@ static int device_round(int id)
         LeaveCriticalSection(&s_lock);
         return -1;
     }
-    s_dev[id].done = 0;
-    s_dev[id].grant = 1;
-    WakeAllConditionVariable(&s_cv);
-    while (!s_dev[id].done)
-        SleepConditionVariableCS(&s_cv, &s_lock, INFINITE);
-    s_dev[id].grant = 0;
+    DET_SET(s_dev[id].done, 0);
+    s_dev[id].worked = 0;
+    DET_SET(s_dev[id].grant, n);
+    if (s_prof)
+        s_pf_grant_at[id] = t0;
+    WakeConditionVariable(&s_dev_grant_cv[id]);
+    while (!s_dev[id].done) {
+        slept = 1;
+        if (park_spin(&s_dev[id].done, 0, 1, 1, &tried))
+            continue;
+        SleepConditionVariableCS(&s_dev_done_cv[id], &s_lock, INFINITE);
+    }
+    if (s_prof && slept && s_pf_done_at[id])
+        s_pf_lat_done += xbox_HostNowNs() - s_pf_done_at[id];
+    DET_SET(s_dev[id].grant, 0);
     worked = s_dev[id].worked;
     if (s_prof)
         s_pf_dev_ns[id] += xbox_HostNowNs() - t0;
     LeaveCriticalSection(&s_lock);
     return worked;
+}
+
+static int device_round(int id)
+{
+    return device_rounds(id, 1);
 }
 
 /* RECOMP_DEBUG=det_pace: hold each vblank step until its due
@@ -1003,13 +1378,11 @@ static void idle_step(void)
      * XAPI then reads its pads at one point of guest progress per frame,
      * which is what a pad script or a record on the poll clock counts. */
     device_round(XBOX_DET_DEV_OHCI);
-    /* The APU's frames for this vblank, after its interrupt and DPCs. */
-    {
-        int k;
-        for (k = 0; k < XBOX_DET_APU_FRAMES_PER_VBLANK; k++)
-            if (device_round(XBOX_DET_DEV_APU) < 0)
-                break;
-    }
+    /* The APU's frames for this vblank, after its interrupt and DPCs, in
+     * one grant: the thread runs them back to back, as it did with a grant
+     * each (nothing ran between them then either, every guest thread
+     * parked), without 24 hand-offs and the stepper's 24 wakes. */
+    device_rounds(XBOX_DET_DEV_APU, XBOX_DET_APU_FRAMES_PER_VBLANK);
     trace_ram('S', s_steps);
     if (s_prof)
         prof_step();

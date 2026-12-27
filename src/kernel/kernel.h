@@ -1091,6 +1091,16 @@ void     xbox_GuestDetStats(long *steps, long *catchups, long *passes);
 /* det_trace inside the det_snap window: one K line per kernel call. */
 void     xbox_GuestDetTraceCall(uint32_t ordinal, uint32_t caller, uint32_t ret);
 void     xbox_GuestDetTestReset(int on);        /* ctests */
+/* ctests: the spin path on any host; returns the spins that ended with a
+ * hit since the last call. */
+long     xbox_GuestDetTestSpin(unsigned us, int spinners);
+/* ctests: what det_affinity / det_spin come to for made-up host values. */
+void     xbox_GuestDetTestSched(const char *affinity, long spin_us, DWORD_PTR guest,
+                                DWORD_PTR proc, int can_pin, int can_spin,
+                                DWORD_PTR *aff, unsigned long long *spin_ns);
+/* det_affinity=auto's CPU out of a process mask: one logical CPU from cpu 2
+ * up (kernel_guest_det.c); 0 for a one-CPU or empty mask. */
+DWORD_PTR xbox_GuestDetCpuPick(DWORD_PTR proc);
 
 /* ============================================================================
  * Synchronization (kernel_sync.c)

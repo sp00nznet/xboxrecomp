@@ -8,6 +8,7 @@
  */
 
 #include "apu.h"
+#include "../platform/host_thread.h"
 #include "recomp_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -342,6 +343,7 @@ static void *apu_trace_reporter(void *unused)
     uint64_t t0 = s_now_ns(), prev_r = 0, prev_w = 0;
     unsigned k = 0;
     (void)unused;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     for (;;) {
         struct timespec ts = { 10, 0 };
         uint64_t r, w, ns, now;

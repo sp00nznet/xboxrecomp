@@ -3,6 +3,7 @@
  * (img_dump.h).
  */
 #include "img_dump.h"
+#include "host_thread.h"
 #include "recomp_exit_hook.h"
 
 #include <stdio.h>
@@ -440,6 +441,7 @@ static void *writer_main(void *arg)
     job *j;
 
     (void)arg;
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     for (;;) {
         LOCK();
         while (!s_head)

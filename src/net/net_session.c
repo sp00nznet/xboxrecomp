@@ -19,6 +19,7 @@
 #endif
 
 #include "net_session.h"
+#include "../platform/host_thread.h"
 #include "net_pace.h"
 
 #include <stdarg.h>
@@ -1198,6 +1199,7 @@ static DWORD WINAPI thread_trampoline(LPVOID p)
 #else
 static void *thread_trampoline(void *p)
 {
+    xbox_HostThreadStart();   /* not its creator's CPUs (host_thread.h) */
     recv_loop((net_session *)p);
     return NULL;
 }

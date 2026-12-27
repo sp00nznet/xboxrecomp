@@ -18,6 +18,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 
 #include "win32_compat.h"
+#include "host_thread.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -1205,8 +1206,9 @@ static DWORD_PTR s_process_mask;
 static DWORD_PTR process_mask_capture(void)
 {
     DWORD_PTR mask = 0;
-    if (s_process_mask)
-        return s_process_mask;
+    DWORD_PTR seen = __atomic_load_n(&s_process_mask, __ATOMIC_ACQUIRE);
+    if (seen)
+        return seen;
 #if defined(__linux__)
     {
         cpu_set_t set;
@@ -1223,9 +1225,29 @@ static DWORD_PTR process_mask_capture(void)
         if (n >= (long)(8 * sizeof mask)) n = (long)(8 * sizeof mask) - 1;
         mask = ((DWORD_PTR)1 << n) - 1;
     }
-    s_process_mask = mask;
+    __atomic_store_n(&s_process_mask, mask, __ATOMIC_RELEASE);
     return mask;
 }
+
+#if defined(__linux__)
+/* The calling thread onto the process mask (host_thread.h), when one was
+ * taken: until a thread asks for a pin nobody is narrower than it. */
+void xbox_HostThreadUnpin(void)
+{
+    /* Atomic: any raw pthread thread reads it, the first pin writes it. */
+    DWORD_PTR m = __atomic_load_n(&s_process_mask, __ATOMIC_ACQUIRE);
+
+    if (m) {
+        cpu_set_t set;
+        int i;
+        CPU_ZERO(&set);
+        for (i = 0; i < (int)(8 * sizeof m) && i < CPU_SETSIZE; i++)
+            if (m & ((DWORD_PTR)1 << i))
+                CPU_SET(i, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    }
+}
+#endif
 
 static void *thread_trampoline(void *arg)
 {
@@ -1233,18 +1255,8 @@ static void *thread_trampoline(void *arg)
     t_self_obj = o;
     t_tid      = o->tid;
 
-#if defined(__linux__)
     /* The process mask, not the creator's: see process_mask_capture. */
-    if (s_process_mask) {
-        cpu_set_t set;
-        int i;
-        CPU_ZERO(&set);
-        for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
-            if (s_process_mask & ((DWORD_PTR)1 << i))
-                CPU_SET(i, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-    }
-#endif
+    xbox_HostThreadStart();
 
     /* CREATE_SUSPENDED gate */
     pthread_mutex_lock(&o->lock);

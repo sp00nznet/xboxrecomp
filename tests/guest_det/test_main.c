@@ -44,17 +44,48 @@
  *    at its second quantum; two pollers that count as they poll, out of
  *    phase, still let the clock step; a poll around a delay loop, whose
  *    quanta end at the delay's edge but for one in 25 at the poll's,
- *    steps the clock (D24).
+ *    steps the clock (D24);
+ *  - the APU's 25 frames of a step come in one grant (openspec det-sched):
+ *    25 passes a step, all on the step's new time, after the USB pass,
+ *    and the step waits for the last; an APU that leaves in the middle of
+ *    a batch (its exit path: a done with frames left, then a remove)
+ *    releases the step, and the clock goes on without it;
+ *  - det_affinity=auto's CPU: one logical CPU from cpu 2 up, none for a
+ *    one-CPU process; what det_affinity and det_spin come to: auto, off,
+ *    a mask, a bad mask, RECOMP_GUEST_CPUS's core, no thread affinity,
+ *    and spin dropped off Windows or with the ring on one CPU;
+ *  - a hammer of six threads yielding round the ring with a device in it,
+ *    once parking only and once spinning first (det_spin's path, forced on
+ *    here since the key is Windows only): every turn in ring order, and no
+ *    lost wake, and the spinning run did spin. tests/posix_ctest.sh runs it all again under TSan
+ *    (guest_det_tsan).
  * A watchdog fails the test instead of hanging it.
  */
 #include "kernel.h"
 #include "guest_time.h"
 #include "recomp_env.h"
 #include "xbox_memory_layout.h"
+#include "guest_det_device.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define GD_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define GD_TSAN 1
+#endif
+#ifdef GD_TSAN
+/* The compat CreateThread makes joinable pthreads that nothing joins (as
+ * in guest_lock_wake): TSan calls each a leak, and on macOS any report
+ * aborts at exit, so only races fail this build. */
+const char *__tsan_default_options(void);
+const char *__tsan_default_options(void) { return "report_thread_leaks=0"; }
+#endif
 
 typedef void (*recomp_func_t)(void);
 recomp_func_t recomp_lookup(uint32_t xbox_va);
@@ -129,15 +160,14 @@ static int all_done(void *ctx)
     return InterlockedCompareExchange(&s_done, 0, 0) == *(LONG *)ctx;
 }
 
-static void run_ring(int n, void (*body)(int), const int *delays)
+/* The ring as it is: a case that set up devices first calls this. */
+static void run_ring_here(int n, void (*body)(int), const int *delays)
 {
     Guest g[8];
     HANDLE t[8];
     LONG want = n;
     int i;
 
-    xbox_GuestTimeTestMode(1);
-    xbox_GuestDetTestReset(1);
     memset(s_log, 0, sizeof s_log);
     s_nlog = 0;
     s_done = 0;
@@ -155,6 +185,13 @@ static void run_ring(int n, void (*body)(int), const int *delays)
     xbox_GuestDetPart();
     for (i = 0; i < n; i++)
         join(t[i]);
+}
+
+static void run_ring(int n, void (*body)(int), const int *delays)
+{
+    xbox_GuestTimeTestMode(1);
+    xbox_GuestDetTestReset(1);
+    run_ring_here(n, body, delays);
 }
 
 /* ── Cases ───────────────────────────────────────────────────────── */
@@ -1068,6 +1105,309 @@ static void idle_shapes(void)
     load_bound();
 }
 
+/* ── The APU's frames in one grant a step (openspec det-sched) ───── */
+
+#define APU_STEPS 3
+#define APU_MAX (APU_STEPS * XBOX_DET_APU_FRAMES_PER_VBLANK + 8)
+static volatile LONG s_apu_quit, s_apu_n, s_seq_n;
+static uint64_t s_apu_vb[APU_MAX];
+static char s_seq[APU_MAX + 16];
+
+static void seq_c(char c)
+{
+    LONG n = InterlockedIncrement(&s_seq_n) - 1;
+    if (n < (LONG)sizeof s_seq - 1)
+        s_seq[n] = c;
+}
+
+static DWORD WINAPI apu_main(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        LONG n;
+        xbox_GuestDetDeviceWait(XBOX_DET_DEV_APU);
+        if (InterlockedCompareExchange(&s_apu_quit, 0, 0))
+            return 0;
+        n = InterlockedIncrement(&s_apu_n) - 1;
+        if (n < APU_MAX)
+            s_apu_vb[n] = xbox_GuestTimeVblanks();
+        seq_c('a');
+        xbox_GuestDetDeviceDone(XBOX_DET_DEV_APU, n % 7 == 0);
+    }
+}
+
+static DWORD WINAPI usb_seq_main(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        xbox_GuestDetDeviceWait(XBOX_DET_DEV_OHCI);
+        if (InterlockedCompareExchange(&s_usb_quit, 0, 0))
+            return 0;
+        seq_c('u');
+        xbox_GuestDetDeviceDone(XBOX_DET_DEV_OHCI, 1);
+    }
+}
+
+static void body_apu_steps(int id)
+{
+    int k;
+
+    (void)id;
+    s_usb_vb0 = xbox_GuestTimeVblanks();
+    for (k = 0; k < APU_STEPS; k++) {
+        xbox_GuestDetWaitVblank(xbox_GuestTimeVblanks(), 0x8200);
+        /* The step waited for its last frame before the token came back. */
+        seq_c('g');
+    }
+    s_vb_after = xbox_GuestTimeVblanks();
+    InterlockedIncrement(&s_done);
+}
+
+static void apu_batch(void)
+{
+    HANDLE da, du, t;
+    long st, cu, pa;
+    int ok, k, i, n;
+    LONG want = 1;
+    Guest g = { 1, body_apu_steps, 0 };
+    char exp[sizeof s_seq];
+
+    s_apu_quit = s_apu_n = s_seq_n = 0;
+    s_usb_quit = 0;
+    memset(s_seq, 0, sizeof s_seq);
+    xbox_GuestTimeTestMode(1);
+    xbox_GuestDetTestReset(1);
+    xbox_GuestDetDeviceAdd(XBOX_DET_DEV_OHCI);
+    xbox_GuestDetDeviceAdd(XBOX_DET_DEV_APU);
+    du = CreateThread(NULL, 0, usb_seq_main, NULL, 0, NULL);
+    da = CreateThread(NULL, 0, apu_main, NULL, 0, NULL);
+    s_done = 0;
+    xbox_GuestDetBind(OBJ(0));
+    xbox_GuestDetJoin();
+    xbox_GuestDetThreadNew(OBJ(1));
+    t = CreateThread(NULL, 0, guest_main, &g, 0, NULL);
+    xbox_GuestDetBlock(all_done, &want, 0, 0x1000);
+    xbox_GuestDetPart();
+    join(t);
+    xbox_GuestDetStats(&st, &cu, &pa);
+    ok = st == APU_STEPS && s_apu_n == APU_STEPS * XBOX_DET_APU_FRAMES_PER_VBLANK;
+    for (k = 0; ok && k < APU_STEPS * XBOX_DET_APU_FRAMES_PER_VBLANK; k++)
+        ok = s_apu_vb[k] == s_usb_vb0 + 1 + (uint64_t)(k / XBOX_DET_APU_FRAMES_PER_VBLANK);
+    check(ok, "apu: 25 frames a step, all on the step's new time");
+    for (n = 0, k = 0; k < APU_STEPS; k++) {
+        exp[n++] = 'u';
+        for (i = 0; i < XBOX_DET_APU_FRAMES_PER_VBLANK; i++)
+            exp[n++] = 'a';
+        exp[n++] = 'g';
+    }
+    exp[n] = 0;
+    check(strcmp(s_seq, exp) == 0,
+          "apu: after the USB pass, and the step waits for the last frame");
+    InterlockedExchange(&s_apu_quit, 1);
+    InterlockedExchange(&s_usb_quit, 1);
+    xbox_GuestDetDeviceRemove(XBOX_DET_DEV_APU);
+    xbox_GuestDetDeviceRemove(XBOX_DET_DEV_OHCI);
+    join(da);
+    join(du);
+}
+
+/* The APU leaves after a few frames of its first batch, as apu_core's
+ * exit path does: a done with frames left (which signals nobody), then a
+ * remove. The step must end, and the next ones run without it. */
+#define APU_EXIT_AFTER 7
+static volatile LONG s_apx_n;
+
+static DWORD WINAPI apu_exit_main(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        xbox_GuestDetDeviceWait(XBOX_DET_DEV_APU);
+        if (InterlockedIncrement(&s_apx_n) == APU_EXIT_AFTER) {
+            Sleep(5);                       /* the stepper is asleep by now */
+            xbox_GuestDetDeviceDone(XBOX_DET_DEV_APU, 0);
+            xbox_GuestDetDeviceRemove(XBOX_DET_DEV_APU);
+            return 0;
+        }
+        xbox_GuestDetDeviceDone(XBOX_DET_DEV_APU, 1);
+    }
+}
+
+static void apu_exit(void)
+{
+    HANDLE da, t;
+    long st, cu, pa;
+    LONG want = 1;
+    Guest g = { 1, body_three_vblanks, 0 };
+
+    s_apx_n = 0;
+    xbox_GuestTimeTestMode(1);
+    xbox_GuestDetTestReset(1);
+    xbox_GuestDetDeviceAdd(XBOX_DET_DEV_APU);
+    da = CreateThread(NULL, 0, apu_exit_main, NULL, 0, NULL);
+    s_done = 0;
+    xbox_GuestDetBind(OBJ(0));
+    xbox_GuestDetJoin();
+    xbox_GuestDetThreadNew(OBJ(1));
+    t = CreateThread(NULL, 0, guest_main, &g, 0, NULL);
+    xbox_GuestDetBlock(all_done, &want, 0, 0x1000);
+    xbox_GuestDetPart();
+    join(t);
+    join(da);
+    xbox_GuestDetStats(&st, &cu, &pa);
+    check(st == 3 && s_apx_n == APU_EXIT_AFTER && s_vb_after == s_usb_vb0 + 3,
+          "apu: leaving mid-batch ends the step; the clock goes on");
+}
+
+/* ── det_affinity and det_spin ───────────────────────────────────── */
+
+static int sched_is(const char *a, long spin, DWORD_PTR guest, DWORD_PTR proc,
+                    int pin, int winspin, DWORD_PTR want_aff, unsigned long long want_spin)
+{
+    DWORD_PTR aff;
+    unsigned long long ns;
+
+    xbox_GuestDetTestSched(a, spin, guest, proc, pin, winspin, &aff, &ns);
+    return aff == want_aff && ns == want_spin;
+}
+
+static void sched_keys(void)
+{
+    check(sched_is(NULL, 0, 0, 0xFF, 1, 0, 0x4, 0)
+              && sched_is("auto", 0, 0, 0xFF, 1, 1, 0x4, 0),
+          "keys: auto pins cpu 2 of eight");
+    check(sched_is(NULL, 0, 0, 0xFF, 0, 0, 0, 0),
+          "keys: auto pins nothing with no thread affinity (macOS)");
+    check(sched_is(NULL, 0, 0x8, 0xFF, 1, 0, 0x8, 0),
+          "keys: auto takes RECOMP_GUEST_CPUS's core");
+    check(sched_is("off", 0, 0, 0xFF, 1, 0, 0, 0)
+              && sched_is("0", 0, 0x8, 0xFF, 1, 0, 0, 0),
+          "keys: off pins nothing");
+    check(sched_is("0x30", 0, 0x8, 0xFF, 1, 0, 0x30, 0)
+              && sched_is("16", 0, 0, 0xFF, 1, 0, 0x10, 0),
+          "keys: a mask, hex or decimal, wins over RECOMP_GUEST_CPUS");
+    check(sched_is("zz", 0, 0, 0xFF, 1, 0, 0x4, 0),
+          "keys: a bad mask is auto");
+    check(sched_is(NULL, 50, 0, 0xFF, 1, 0, 0x4, 0),
+          "keys: det_spin is ignored off Windows");
+    check(sched_is(NULL, 50, 0, 0xFF, 1, 1, 0, 50000),
+          "keys: det_spin on Windows leaves auto unpinned");
+    check(sched_is("0x4", 50, 0, 0xFF, 1, 1, 0x4, 0)
+              && sched_is(NULL, 50, 0x8, 0xFF, 1, 1, 0x8, 0),
+          "keys: det_spin is ignored with the ring on one CPU");
+    check(sched_is("0xC", 50, 0, 0xFF, 1, 1, 0xC, 50000),
+          "keys: det_spin with a mask of two CPUs spins");
+}
+
+/* ── det_affinity=auto's CPU ─────────────────────────────────────── */
+
+static void cpu_pick(void)
+{
+    check(xbox_GuestDetCpuPick(0) == 0 && xbox_GuestDetCpuPick(1) == 0
+              && xbox_GuestDetCpuPick(4) == 0,
+          "affinity: none for an empty or one-CPU process");
+    check(xbox_GuestDetCpuPick(0xFF) == 0x4,
+          "affinity: cpu 2 of eight (the Deck), off core 0 either numbering");
+    check(xbox_GuestDetCpuPick(0x3) == 0x2,
+          "affinity: cpu 1 of two, not cpu 0");
+    check(xbox_GuestDetCpuPick(0xF0) == 0x10,
+          "affinity: the lowest the process may use from cpu 2 up");
+    check(xbox_GuestDetCpuPick(0x9) == 0x8,
+          "affinity: cpu 3 when cpus 1 and 2 are not the process's");
+}
+
+/* ── A hammer: six threads round the ring, a device in it ────────── */
+
+/* Each thread runs HAM_TURNS turns, waiting for a vblank every fifth and
+ * yielding at a new site otherwise; the device works at every third
+ * catch-up. The log of (thread, vblank) at each turn depends only on the
+ * ring, so every run writes the same one, parked or spinning, whatever
+ * the host did between; and no two threads are ever inside at once. */
+#define HAM_TURNS 200
+#define HAM_LOG (6 * HAM_TURNS)
+static volatile LONG s_ham_in, s_ham_bad, s_ham_quit, s_ham_dev, s_ham_n;
+static uint32_t s_ham_log[HAM_LOG], s_ham_ref[HAM_LOG];
+static LONG s_ham_ref_n;
+static long s_ham_spun;
+
+static DWORD WINAPI ham_device(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        xbox_GuestDetDeviceWait(XBOX_DET_DEV_NV2A);
+        if (InterlockedCompareExchange(&s_ham_quit, 0, 0)) {
+            xbox_GuestDetDeviceDone(XBOX_DET_DEV_NV2A, 0);
+            return 0;
+        }
+        xbox_GuestDetDeviceDone(XBOX_DET_DEV_NV2A,
+                                InterlockedIncrement(&s_ham_dev) % 3 == 0);
+    }
+}
+
+static void body_hammer(int id)
+{
+    int k;
+
+    for (k = 0; k < HAM_TURNS; k++) {
+        LONG n;
+        if (InterlockedIncrement(&s_ham_in) != 1)
+            InterlockedIncrement(&s_ham_bad);
+        n = InterlockedIncrement(&s_ham_n) - 1;
+        if (n < HAM_LOG)
+            s_ham_log[n] = (uint32_t)id | (uint32_t)xbox_GuestTimeVblanks() << 4;
+        InterlockedDecrement(&s_ham_in);
+        if (k % 5 == 4)
+            xbox_GuestDetWaitVblank(xbox_GuestTimeVblanks(), 0x3000u + (uint32_t)id);
+        else
+            xbox_GuestDetYield(0x4000u + (uint32_t)(id * 1024 + k));
+    }
+    InterlockedIncrement(&s_done);
+}
+
+/* 1 when the run's log is the first run's (which it keeps). */
+static int hammer(unsigned spin_us, long *steps, long *catchups)
+{
+    static const int delays[6] = { 5, 0, 3, 1, 4, 2 };
+    HANDLE d;
+    long pa;
+    int same;
+
+    s_ham_in = s_ham_bad = s_ham_quit = s_ham_dev = s_ham_n = 0;
+    xbox_GuestTimeTestMode(1);
+    xbox_GuestDetTestReset(1);
+    xbox_GuestDetTestSpin(spin_us, 2);
+    xbox_GuestDetDeviceAdd(XBOX_DET_DEV_NV2A);
+    d = CreateThread(NULL, 0, ham_device, NULL, 0, NULL);
+    run_ring_here(6, body_hammer, delays);
+    xbox_GuestDetStats(steps, catchups, &pa);
+    InterlockedExchange(&s_ham_quit, 1);
+    xbox_GuestDetDeviceRemove(XBOX_DET_DEV_NV2A);
+    join(d);
+    s_ham_spun = xbox_GuestDetTestSpin(0, 2);
+    if (!s_ham_ref_n) {
+        s_ham_ref_n = s_ham_n;
+        memcpy(s_ham_ref, s_ham_log, sizeof s_ham_ref);
+        return 1;
+    }
+    same = s_ham_n == s_ham_ref_n && !memcmp(s_ham_ref, s_ham_log, sizeof s_ham_ref);
+    return same;
+}
+
+static void spin_cases(void)
+{
+    long st = 0, cu = 0;
+    int same;
+
+    hammer(0, &st, &cu);
+    check(s_ham_bad == 0 && s_ham_n == HAM_LOG && st > 0 && cu > 0,
+          "hammer: six threads and a device, one inside at a time");
+    same = hammer(0, &st, &cu);
+    check(same && s_ham_bad == 0, "hammer: a second run, the same turns");
+    xbox_GuestDetTestSpin(0, 2);              /* clears the hit count */
+    same = hammer(50, &st, &cu);
+    check(same && s_ham_bad == 0, "hammer, spinning first: the same turns");
+    check(s_ham_spun > 0, "hammer, spinning first: spins saw their turn come");
+}
+
 int main(void)
 {
     CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
@@ -1095,6 +1435,11 @@ int main(void)
     count_pollers();
     nested_loops();
     idle_shapes();
+    apu_batch();
+    apu_exit();
+    cpu_pick();
+    sched_keys();
+    spin_cases();
     xbox_GuestTimeTestMode(-1);
     printf("guest_det: %s (%d failures)\n", failures ? "FAIL" : "PASS",
            failures);
