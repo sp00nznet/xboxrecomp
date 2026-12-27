@@ -9,6 +9,43 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.18.2] - 2026-12-27
+
+### Added
+- LAN discovery for netplay: a waiting host answers broadcast probes from
+  sources on the same network, and the Netplay page lists the hosts it
+  hears, so joining needs no typed address. On by default
+  (`net.discover`); no socket is opened in normal play or goldens.
+- A netplay session's run holds off the mods that cannot stay in lockstep
+  (a toast and a log line say which) instead of the handshake refusing the
+  session. The player's config is never written, and a normal run keeps
+  the mods as set; the lockstep-safe mods are still compared at the
+  handshake.
+- Session audio goes through a pitch-keeping time stretch (WSOLA,
+  bit-exact at tempo 1), so co-op below full speed no longer starves the
+  audio queue several times a second or plays 5% off pitch. XAudio2 fades
+  only at its last queued buffer. Stock single player is unchanged.
+- `det.pipe` (opt-in; a session never turns it on, and both players of a
+  session must set it alike): in deterministic mode the render half of the
+  pushbuffer walk runs on its own thread over a copied segment while the
+  guest runs; the copy guard keeps it from reading memory the guest
+  rewrote. RAM hashes match the stock walk on Metal, D3D11 and the Steam
+  Deck, and with the speed round it is faster than the stock walk (BLiNX 2
+  2P replay: 5-24% more flips a second).
+- Deterministic scheduling: a condition variable per ring slot and device
+  (direct wakes), the APU's frames of a step granted at once, and on
+  Linux and Windows the deterministic threads pinned to one CPU
+  (`det_affinity=auto`). Deterministic replays run 8-30% faster; guest
+  state is unchanged.
+- Occlusion counts at guest resolution above 1x (`occ_grid`, on by
+  default above 1x): only the host pixels on guest pixel centres count,
+  so flare tests give the same result at every render scale and peers at
+  different scales agree. 1x is bit-identical.
+- Android: the window asks for a 60 Hz display mode, the menu caps
+  `render.scale` by memory, and a thread placement Android refused behind
+  the lock screen is retried at resume. A scripted run on a debuggable
+  build shows over the keyguard.
+
 ### Fixed
 - A render scale past the screen's now smooths edges: on D3D11 and Metal,
   under `present.surface = "window"` (the default outside gamescope), a
@@ -18,6 +55,15 @@ blinx2-v0.3.2; earlier tags are described by their commits.
   jaggies, only slower. Under `"internal"` (gamescope, the Deck's Game
   Mode) the compositor still scales the frame with its own filter. Scale
   1 is unchanged.
+- Above 1x the occlusion settle budget follows the render scale (8 ms a
+  1x step, at most 32 ms), so a game that culls on last frame's results
+  (BLiNX 1) no longer draws a culled object for a frame as a huge
+  translucent plane or white band at high scales.
+- Deterministic mode no longer waits on the wall clock in the APU
+  sequencer hold or the voice-lock wait, and a desync no longer freezes
+  both games: each plays on alone, the session's saves are not copied
+  back, and the desync report keeps this peer's bytes of each differing
+  page.
 
 ## [blinx2-v0.18.1] - 2026-12-25
 
