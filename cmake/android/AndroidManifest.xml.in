@@ -30,7 +30,8 @@
          Native code runs at the same speed, but the Java side (SDL's touch
          and gesture handling) runs in the interpreter, so players get the
          release build. On a debuggable build any app on the device can
-         start the exported activity with xbr.env. -->
+         start the exported activity with xbr.env, which also turns the screen
+         on and shows the game over the keyguard (the device stays locked). -->
     <application android:label="@string/app_name"
         @XBR_ICON_ATTR@
         android:allowBackup="false"

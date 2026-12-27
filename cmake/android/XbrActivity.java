@@ -19,7 +19,9 @@
  * any app on the device, not only adb, can start it with this extra and set
  * any RECOMP_*, XBOXRECOMP_* or SDL_* key (and LOG_KEEP): paths, traces,
  * input scripts, the renderer. Keys outside those prefixes (LD_* and the
- * like) are dropped. Builds are release ones by default
+ * like) are dropped. An extra with at least one accepted key also turns
+ * the screen on and shows the game over the keyguard; the device stays
+ * locked. Builds are release ones by default
  * (XBOXRECOMP_ANDROID_DEBUGGABLE OFF in cmake/android_app.cmake): the
  * manifest says so and the extra is ignored. Configured ON (the CLI's
  * build android --debuggable), the extra is honoured.
@@ -68,6 +70,16 @@ public class XbrActivity extends SDLActivity {
                 }
             }
             Log.i(TAG, "xbr.env: " + n + " key(s) from the intent");
+            /* A scripted run (an agent's, over adb) on a phone left locked:
+             * behind the keyguard the activity never gets focus, so SDL
+             * keeps the guest paused at the host gate and the run measures
+             * nothing. Shown over the keyguard it is the top app;
+             * the device stays locked. Debuggable builds, and only an extra
+             * that set something. */
+            if (n > 0) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            }
         }
         super.onCreate(savedInstanceState);
     }
