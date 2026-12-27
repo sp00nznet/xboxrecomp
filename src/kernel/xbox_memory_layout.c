@@ -1743,6 +1743,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         extern int nv2a_pb_exec_flip_poll(void);
         gpu_rest();
         int flip_held = nv2a_pb_exec_flip_poll();
+        s_rest.held = flip_held;    /* its fault handler answers none either */
         nv2a_ack_busy_bits(flip_held);
         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
             volatile uint32_t *r =

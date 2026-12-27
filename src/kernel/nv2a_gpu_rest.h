@@ -17,6 +17,13 @@
  * thread is polling by then, as it always was. The interrupt words need that.
  * They are write-1-to-clear, and a service routine reads them straight back.
  *
+ * A kickoff needs no such wait. It is a flush, whose bit the title spins on,
+ * and then DMA_PUT. The handler makes these two stores itself and does not
+ * wait, and one that changes nothing wakes nobody: a flush, because all the
+ * GPU does is clear the bit again, and a DMA_PUT that has not moved. Titles
+ * kick off like that while they wait for a flip, some of them thousands of
+ * times a second.
+ *
  * Reads never fault, the pages stay readable. A title that polls a word in RAM
  * instead (a fence or counter mirror, a DSP ack) waits at most one nap.
  *
@@ -27,6 +34,9 @@
 #define NV2A_GPU_REST_H
 
 #include "platform/host_time.h"
+#include "platform/mmio_decode.h"
+#include "platform/mmio_decode_a64.h"
+#include "platform/mmio_decode_x86_64.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,15 +67,19 @@
 #define GPU_REST_START_NS 1000000000ull
 #endif
 
+#define GPU_REST_DMA_PUT  0x800040u
 #define GPU_REST_DMA_GET  0x800044u
+#define GPU_REST_FLUSH    0x100410u
+#define GPU_REST_FLUSHING 0x10000u  /* the bit the title spins on */
 #define GPU_REST_PGRAPH   0x400000u
 #define GPU_REST_LEN      0x4000u   /* one page on a host with 16 KB pages */
 
 /* Where the title's requests go: every register the GPU thread answers
  * (NV2A_ACK, NV2A_IDLE) and DMA_PUT. */
 static const uint32_t GPU_REST_PAGES[] = {
+    0x100000u,          /* PFB, first: a flush stored while they close has to
+                         * open them all again */
     0x000000u,          /* PMC, PBUS, PFIFO */
-    0x100000u,          /* PFB, the flush kick */
     GPU_REST_PGRAPH,
     0x600000u,          /* PCRTC */
     0x800000u,          /* USER, DMA_PUT */
@@ -79,6 +93,7 @@ static struct {
     DWORD    thread;            /* the GPU thread */
     int      handler;           /* the fault handler is installed */
     int      closed;            /* the pages are read-only */
+    int      held;              /* a flip is held: no flush is answered */
     uint32_t get;               /* DMA_GET at the last pass */
     uint64_t busy_ns;           /* the last sign of GPU work */
     volatile LONG rung;         /* a store has opened the pages */
@@ -99,15 +114,80 @@ static int gpu_rest_protect(DWORD prot)
     return ok;
 }
 
+/* This host's store decoder. macOS on Intel has none, and there a kickoff is
+ * two stores like any other. */
+#if defined(_WIN32)
+#define GPU_REST_DECODE mmio_emulate
+#elif defined(__aarch64__)
+#define GPU_REST_DECODE mmio_emulate_a64
+#elif defined(__linux__) && defined(__x86_64__)
+#define GPU_REST_DECODE gpu_rest_decode
+/* clang makes one instruction of the title's `flush |= 0x10000`: OR r/m32,
+ * imm32. The decoder has no form that reads and writes, so that one is here. */
+static int gpu_rest_decode(ucontext_t *uc, uint32_t off, void *dev,
+                           mmio_x86_read_fn rd, mmio_x86_write_fn wr)
+{
+    const uint8_t *op = (const uint8_t *)MMIO_CTX_PC(uc);
+    greg_t *flags = &uc->uc_mcontext.gregs[REG_EFL];
+    int mod, reg, rm, rip_rel, len, ilen;
+    uint32_t v;
+
+    op += (*op & 0xF8) == 0x40;                 /* REX without W */
+    if (op[0] != 0x81 || (op[1] >> 3 & 7) != 1)
+        return mmio_emulate_x86_64(uc, off, dev, rd, wr);
+    len = 1 + mmio_x86_modrm(op + 1, 0, 0, &mod, &reg, &rm, &rip_rel);
+    v = (uint32_t)(rd(dev, off, 4) | mmio_x86_imm(op + len, 4, &ilen));
+    wr(dev, off, v, 4);
+    *flags &= ~(greg_t)0x8C5;                   /* OF, SF, ZF, PF, CF */
+    *flags |= v >> 31 << 7 | !v << 6 | !__builtin_parity(v & 0xFF) << 2;
+    MMIO_CTX_SET_PC(uc, op + len + ilen);
+    return 1;
+}
+#endif
+
+#ifdef GPU_REST_DECODE
+static uint64_t gpu_rest_read(void *dev, uint32_t off, int size)
+{
+    uint64_t v = 0;
+
+    (void)dev;
+    memcpy(&v, s_rest.regs + off, (size_t)size);
+    return v;
+}
+
+/* The title's store to the flush register or to DMA_PUT, made here. */
+static void gpu_rest_write(void *ok, uint32_t off, uint64_t v, int size)
+{
+    volatile uint32_t *reg = (volatile uint32_t *)(s_rest.regs + off);
+    uint32_t left = (uint32_t)v;
+
+    if (off == GPU_REST_FLUSH && !s_rest.held)
+        left &= ~GPU_REST_FLUSHING;     /* the GPU thread's answer */
+    if (size == 4 && *reg == left)
+        return;                         /* nothing to wake it for */
+    if (!gpu_rest_protect(PAGE_READWRITE)) {
+        *(int *)ok = 0;
+        return;
+    }
+    if (size == 4)      /* locked: not before the commands it submits */
+        InterlockedExchange((volatile LONG *)reg, (LONG)v);
+    else
+        memcpy(s_rest.regs + off, &v, (size_t)size);
+    InterlockedExchange(&s_rest.rung, 1);
+    SetEvent(s_rest.bell);
+}
+#endif
+
 /* A store faulted at `addr`. Returns 1 when that was the doorbell and the
- * store can run again, 0 when the fault is somebody else's.
+ * thread can go on, 0 when the fault is somebody else's.
  *
  * The pages are opened before the bell is rung. The other way round a thread
  * held up in between could open them after the GPU thread had closed them
  * again, and nobody would know. */
-static int gpu_rest_fault(uintptr_t addr)
+static int gpu_rest_fault(uintptr_t addr, void *ctx)
 {
     uintptr_t off = addr - (uintptr_t)s_rest.regs;
+    int own;
     uint64_t start;
     size_t i = 0;
 
@@ -116,11 +196,22 @@ static int gpu_rest_fault(uintptr_t addr)
     while (off - GPU_REST_PAGES[i] >= GPU_REST_LEN)
         if (++i == sizeof GPU_REST_PAGES / sizeof GPU_REST_PAGES[0])
             return 0;
+    own = GetCurrentThreadId() == s_rest.thread;
+#ifdef GPU_REST_DECODE
+    if (!own && (off == GPU_REST_FLUSH || off == GPU_REST_DMA_PUT)) {
+        int ok = 1;
+        if (GPU_REST_DECODE(ctx, (uint32_t)off, &ok, gpu_rest_read, gpu_rest_write)
+                && ok)
+            return 1;
+    }
+#else
+    (void)ctx;
+#endif
     if (!gpu_rest_protect(PAGE_READWRITE))
         return 0;
     InterlockedExchange(&s_rest.rung, 1);
-    if (GetCurrentThreadId() == s_rest.thread)
-        return 1;                       /* its own store: it is awake */
+    if (own)
+        return 1;                       /* the GPU thread's own: it is awake */
     SetEvent(s_rest.bell);
     /* Bounded, so a GPU thread the host does not schedule holds nothing up
      * for longer than it would hold up the title's own spin. It must not yield:
@@ -139,7 +230,8 @@ static LONG CALLBACK gpu_rest_veh(PEXCEPTION_POINTERS ep)
 
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION
             && r->ExceptionInformation[0] == 1      /* a write */
-            && gpu_rest_fault((uintptr_t)r->ExceptionInformation[1]))
+            && gpu_rest_fault((uintptr_t)r->ExceptionInformation[1],
+                              ep->ContextRecord))
         return EXCEPTION_CONTINUE_EXECUTION;
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -159,7 +251,7 @@ static void gpu_rest_signal(int sig, siginfo_t *si, void *ucv)
     const struct sigaction *prev =
         sig == SIGBUS ? &s_rest_prev_bus : &s_rest_prev_segv;
 
-    if (gpu_rest_fault((uintptr_t)si->si_addr))
+    if (gpu_rest_fault((uintptr_t)si->si_addr, ucv))
         return;
     if (prev->sa_handler == SIG_DFL || prev->sa_handler == SIG_IGN)
         signal(sig, SIG_DFL);   /* returning re-faults and dies by the signal */

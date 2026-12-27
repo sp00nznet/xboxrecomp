@@ -65,10 +65,13 @@ the thread that would otherwise answer.
   thread sleep. After 0.2 ms without GPU work it makes the register pages it
   answers read-only; the next store to one of them faults, wakes the thread,
   waits until it polls again and then runs, so the title sees no other
-  difference (`nv2a_gpu_rest.h`). An idle runtime went from 100 % of a core to
-  1 % on Linux, and the first kickoff after a sleep took about 70 µs instead
-  of 1. On a host with every core busy it waits for the scheduler's next turn
-  instead, 2 to 4 ms there.
+  difference (`nv2a_gpu_rest.h`). A kickoff does not wait: the fault handler
+  makes its two stores itself, and wakes the thread only if there is work in
+  it. Titles kick off over and over while they wait for a flip, and those
+  kickoffs carry none. An idle runtime went from 100 % of a core to 1 % on
+  Linux. The first kickoff after a sleep took the title 15 to 50 µs instead of
+  less than one, and one without work 2 to 6 µs. On a host with every core busy
+  the GPU side waits for the scheduler's next turn, 2 to 4 ms there.
 - **Fence mirrors.** A project that registers `xbox_Nv2aMirrorFence` has the
   poll thread copy the title's "submitted" fence into its "consumed" one. The
   walk now follows every CALL and JUMP, so a pass can be long, and a mirror

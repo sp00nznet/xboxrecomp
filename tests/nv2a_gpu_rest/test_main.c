@@ -3,8 +3,8 @@
  * and a store to a register it answers wakes it (src/kernel/nv2a_gpu_rest.h).
  *
  *   steps    One thread, one call at a time, on a register file of its own:
- *            what closes the pages, what opens them, and whose faults are
- *            whose.
+ *            what closes the pages, what opens them, what needs no waking,
+ *            and whose faults are whose.
  *   threads  A GPU thread against three threads that store at random moments,
  *            for two seconds and until it has slept often enough: some hosts
  *            take tens of milliseconds to wake a thread. A nap lasts a minute
@@ -122,6 +122,7 @@ static int until_closed(void)
         gpu_rest();
         n++;
     }
+    s_rest.thread = 0;      /* what this thread stores next is the title's */
     return n;
 }
 
@@ -193,6 +194,31 @@ static void steps(void)
     *reg(0x009000) = 0x55;                  /* PTIMER: not one of the pages */
     check(s_rest.rung && *reg(0x600800) == 0x55 && *reg(0x009000) == 0x55,
           "other registers keep their stores");
+
+    /* A kickoff as a title makes them while it waits for a flip. Both
+     * registers are as the loop above left them. */
+    gpu_rest();
+    until_closed();
+#ifdef GPU_REST_DECODE
+    *reg(PFB_FLUSH) = 0x10055;
+    ok = *reg(PFB_FLUSH) == 0x55;
+#if defined(__linux__) && defined(__x86_64__)
+    __asm__ ("orl $0x10000, %0" : "+m"(*reg(PFB_FLUSH)) : : "cc");  /* clang's */
+    ok &= *reg(PFB_FLUSH) == 0x55;
+#endif
+    *reg(DMA_PUT) = 0x55;
+    check(ok && *reg(DMA_PUT) == 0x55 && s_rest.closed && !s_rest.rung,
+          "a kickoff without work is answered and rings nothing");
+#endif
+    *(volatile uint16_t *)reg(DMA_PUT) = 0x66;
+    check(s_rest.rung && *reg(DMA_PUT) == 0x66, "a 16-bit store is not lost");
+    s_rest.held = 1;
+    gpu_rest();
+    until_closed();
+    *reg(PFB_FLUSH) = 0x10055;
+    check(s_rest.rung && *reg(PFB_FLUSH) == 0x10055,
+          "with a flip held, a flush stays unanswered");
+    s_rest.held = 0;
 
     gpu_rest();
     until_closed();
@@ -280,6 +306,9 @@ static DWORD WINAPI title_thread(LPVOID arg)
             ;
         if (arg == 0 && (rnd & 1)) {        /* one thread owns the ring */
             LONG put = 0x1000 + (LONG)(rnd >> 12) * 4;
+            *reg(PFB_FLUSH) |= 0x10000;
+            if (!answered(reg(PFB_FLUSH), 0x10000, 0))
+                s_late = 1;
             *reg(DMA_PUT) = put;
             if (!answered(reg(DMA_GET), -1, put))
                 s_late = 1;
@@ -337,14 +366,18 @@ static double cpu_ms(void)
 #endif
 }
 
+/* As D3D does it: the flush, its answer, then DMA_PUT. */
 static int kick(uint32_t put)
 {
     volatile uint32_t *flush = xbox_Nv2aRegPtr(PFB_FLUSH);
     uint64_t end = xbox_HostNowNs() + 5000000000ull;
 
-    *xbox_Nv2aRegPtr(DMA_PUT) = put;
     *flush |= 0x10000u;
-    while (*flush & 0x10000u || *xbox_Nv2aRegPtr(DMA_GET) != put)
+    while (*flush & 0x10000u)
+        if (xbox_HostNowNs() > end)
+            return 0;
+    *xbox_Nv2aRegPtr(DMA_PUT) = put;
+    while (*xbox_Nv2aRegPtr(DMA_GET) != put)
         if (xbox_HostNowNs() > end)
             return 0;
     return 1;
