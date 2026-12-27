@@ -35,11 +35,11 @@
 #include <signal.h>
 #endif
 
-/* Keep polling this long after the last submission. The store that ends a
- * sleep takes 30 to 80 us (Linux, in a VM), so even a title that submits just
- * after the thread has gone to sleep, every time, loses only a few percent. */
+/* Keep polling this long after the last work. Nearly every wait for the next
+ * submission is either under 50 us or over 1 ms (ten titles, in play), so a
+ * longer time would poll more and save hardly any wake. */
 #ifndef GPU_REST_SPIN_NS
-#define GPU_REST_SPIN_NS 1000000ll
+#define GPU_REST_SPIN_NS 200000ll
 #endif
 /* A store that submits nothing, to an interrupt word say, keeps it up for this
  * long: the vblank alone makes sixty a second. */
@@ -57,7 +57,7 @@
 #define GPU_REST_START_NS 1000000000ull
 #endif
 
-#define GPU_REST_DMA_PUT  0x800040u
+#define GPU_REST_DMA_GET  0x800044u
 #define GPU_REST_PGRAPH   0x400000u
 #define GPU_REST_LEN      0x4000u   /* one page on a host with 16 KB pages */
 
@@ -79,7 +79,7 @@ static struct {
     DWORD    thread;            /* the GPU thread */
     int      handler;           /* the fault handler is installed */
     int      closed;            /* the pages are read-only */
-    uint32_t put;               /* DMA_PUT at the last pass */
+    uint32_t get;               /* DMA_GET at the last pass */
     uint64_t busy_ns;           /* the last sign of GPU work */
     volatile LONG rung;         /* a store has opened the pages */
     volatile LONG asleep;
@@ -242,7 +242,7 @@ static void gpu_rest_init(void *regs)
     s_rest.pgraph_trapped = trap && *trap == '1';
     s_rest.closed = 0;
     s_rest.rung = 0;
-    s_rest.put = 0;
+    s_rest.get = 0;
     s_rest.busy_ns = xbox_HostNowNs() + GPU_REST_START_NS;
     s_rest.regs = (char *)regs;
     fprintf(stderr, "  GPU rest: the GPU thread sleeps while the title gives it"
@@ -253,19 +253,19 @@ static void gpu_rest_init(void *regs)
 static void gpu_rest(void)
 {
     uint64_t now;
-    uint32_t put;
+    uint32_t get;
 
     if (!s_rest.regs)
         return;
     now = xbox_HostNowNs();
-    put = *(volatile uint32_t *)(s_rest.regs + GPU_REST_DMA_PUT);
+    get = *(volatile uint32_t *)(s_rest.regs + GPU_REST_DMA_GET);
     if (s_rest.rung) {
         InterlockedExchange(&s_rest.rung, 0);
         s_rest.closed = 0;
         s_rest.busy_ns = now - GPU_REST_SPIN_NS + GPU_REST_RING_NS;
     }
-    if (put != s_rest.put) {
-        s_rest.put = put;
+    if (get != s_rest.get) {    /* the last pass did some, and may have been long */
+        s_rest.get = get;
         s_rest.busy_ns = now;
     }
     if ((int64_t)(now - s_rest.busy_ns) < GPU_REST_SPIN_NS)
