@@ -158,7 +158,7 @@ static void steps(void)
     s_nap_ms = 1;
     t = xbox_HostNowNs();
     for (i = 0; i < 50; i++)
-        gpu_rest_nap();
+        gpu_rest_nap(GPU_REST_NAP_MS);
     t = xbox_HostNowNs() - t;
     s_nap_ms = 60000;
     printf("  50 naps of 1 ms took %.0f ms\n", (double)t / 1e6);
@@ -222,6 +222,20 @@ static void steps(void)
 
     gpu_rest();
     until_closed();
+    *reg(DMA_PUT) = 0x77;
+    s_rest.ringing = 1;                     /* the GPU thread has its core */
+    gpu_rest();
+    check(s_rest.closed && !s_rest.rung, "while the title still rings, they close at once");
+    s_rest.ringing = 0;
+
+    *reg(0x600800) = 0x66;
+    s_rest.waiting = 1;                     /* as if it had not run since */
+    while (s_rest.waiting)
+        gpu_rest();
+    check(!s_rest.closed, "they stay open for a store that has yet to run");
+    until_closed();
+    check(s_rest.closed && *reg(0x600800) == 0x66, "and close after it");
+
     VirtualProtect(s_foreign, 0x10000, PAGE_NOACCESS, &old);
     cell = s_foreign + 0x1234;
     *cell = 1;
@@ -274,7 +288,6 @@ static DWORD WINAPI gpu_thread(LPVOID unused)
         put = *reg(DMA_PUT);
         if (*reg(DMA_GET) != put)
             *reg(DMA_GET) = put;
-        Sleep(0);
     }
     return 0;
 }

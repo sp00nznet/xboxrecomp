@@ -97,6 +97,8 @@ static struct {
     uint32_t get;               /* DMA_GET at the last pass */
     uint64_t busy_ns;           /* the last sign of GPU work */
     volatile LONG rung;         /* a store has opened the pages */
+    volatile LONG ringing;      /* the title is still in SetEvent */
+    volatile LONG waiting;      /* a store has yet to run in the open pages */
     volatile LONG asleep;
 } s_rest;
 
@@ -173,8 +175,10 @@ static void gpu_rest_write(void *ok, uint32_t off, uint64_t v, int size)
         InterlockedExchange((volatile LONG *)reg, (LONG)v);
     else
         memcpy(s_rest.regs + off, &v, (size_t)size);
+    s_rest.ringing = 1;
     InterlockedExchange(&s_rest.rung, 1);
     SetEvent(s_rest.bell);
+    s_rest.ringing = 0;
 }
 #endif
 
@@ -212,6 +216,7 @@ static int gpu_rest_fault(uintptr_t addr, void *ctx)
     InterlockedExchange(&s_rest.rung, 1);
     if (own)
         return 1;                       /* the GPU thread's own: it is awake */
+    s_rest.waiting = 1;
     SetEvent(s_rest.bell);
     /* Bounded, so a GPU thread the host does not schedule holds nothing up
      * for longer than it would hold up the title's own spin. It must not yield:
@@ -220,6 +225,7 @@ static int gpu_rest_fault(uintptr_t addr, void *ctx)
     start = xbox_HostNowNs();
     while (s_rest.asleep && xbox_HostNowNs() - start < 2000000u)
         ;
+    s_rest.waiting = 0;
     return 1;
 }
 
@@ -281,7 +287,7 @@ static int gpu_rest_handler(void)
 }
 #endif
 
-static void gpu_rest_nap(void)
+static void gpu_rest_nap(int ms)
 {
 #if defined(_WIN32)
     /* A timeout of 1 ms lasts up to 15.6 ms unless the process has raised the
@@ -290,11 +296,11 @@ static void gpu_rest_nap(void)
     HANDLE any[2] = { s_rest.bell, s_rest.timer };
     LARGE_INTEGER due;
 
-    due.QuadPart = -10000ll * GPU_REST_NAP_MS;
+    due.QuadPart = -10000ll * ms;
     if (SetWaitableTimer(s_rest.timer, &due, 0, NULL, NULL, FALSE))
         WaitForMultipleObjects(2, any, FALSE, INFINITE);
 #else
-    WaitForSingleObject(s_rest.bell, GPU_REST_NAP_MS);
+    WaitForSingleObject(s_rest.bell, (DWORD)ms);
 #endif
 }
 
@@ -360,13 +366,23 @@ static void gpu_rest(void)
         s_rest.get = get;
         s_rest.busy_ns = now;
     }
-    if ((int64_t)(now - s_rest.busy_ns) < GPU_REST_SPIN_NS)
+    /* Still ringing: with every core busy this thread woke on the title's, and
+     * polling there would hold up the one that has the work for it. */
+    if ((int64_t)(now - s_rest.busy_ns) < GPU_REST_SPIN_NS && !s_rest.ringing)
         return;
     if (!gpu_rest_handler()) {
         gpu_rest_protect(PAGE_READWRITE);
         s_rest.regs = NULL;
         fprintf(stderr, "  GPU rest: off, another fault handler was installed"
                         " after it\n");
+        return;
+    }
+    if (s_rest.waiting && !s_rest.ringing) {
+        /* It has not run yet: this thread has its core. Closed now, the pages
+         * would only send it back here, time after time. So they stay open for
+         * a millisecond, and it gets the core back. */
+        s_rest.waiting = 0;
+        gpu_rest_nap(1);
         return;
     }
     if (!s_rest.closed) {
@@ -376,7 +392,7 @@ static void gpu_rest(void)
         return;     /* one more pass, for what was stored before they closed */
     }
     InterlockedExchange(&s_rest.asleep, 1);
-    gpu_rest_nap();
+    gpu_rest_nap(GPU_REST_NAP_MS);
     InterlockedExchange(&s_rest.asleep, 0);
 }
 
