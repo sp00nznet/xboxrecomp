@@ -20,6 +20,7 @@
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "nv2a_gpu_rest.h"        /* RECOMP_GPU_REST */
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
 #include <stdlib.h>
@@ -1740,7 +1741,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * its segment and the two are the same; a segment carrying two
          * flips paces only the last. */
         extern int nv2a_pb_exec_flip_poll(void);
+        gpu_rest();
         int flip_held = nv2a_pb_exec_flip_poll();
+        s_rest.held = flip_held;    /* its fault handler answers none either */
         nv2a_ack_busy_bits(flip_held);
         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
             volatile uint32_t *r =
@@ -1924,7 +1927,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                + g_memory_offset) = GetTickCount();
 
-        Sleep(0);  /* yield; the waiter is spinning on another core */
+        /* Yield; the waiter is spinning on another core. Not any more once
+         * RECOMP_GPU_REST has put this thread to sleep: up for a moment at a
+         * time, it would lose its core for milliseconds on a busy host. */
+        if (!s_rest.regs || !s_rest.thread)
+            Sleep(0);
     }
     return 0;
 }
@@ -1932,6 +1939,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 static void xbox_Nv2aAckStart(void)
 {
     dsp_ack_init();
+    gpu_rest_init(g_nv2a_memory);
     poke_init();
     g_nv2a_ack_stop = 0;
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
