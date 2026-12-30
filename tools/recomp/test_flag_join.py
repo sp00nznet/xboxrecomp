@@ -127,3 +127,23 @@ def test_ors_into_different_registers_join_on_each_edge():
         code = translate(bytes.fromhex('85c9740689d109d9eb0209da' + jcc + '0140c3'))
         assert code.count(f'_jf_0001000C = ({cond}) ? 1 : 0;') == 2, code
         assert 'if (_flags' not in code, code
+
+
+def test_zero_flag_merge_does_not_shadow_the_edges():
+    # Prince of Persia: Warrior Within, 0x00433850 (minimum of a float
+    # array): `sub eax, 4; jle join` on one edge, `add eax, 4` falling in on
+    # the other, SSE between, then jle. Both write eax, so the two merge on
+    # ZF alone -- which jle cannot use -- and the branch was never taken:
+    # the loop after it read one element past the end.
+    # test ecx,ecx; jz alt; sub eax,4; jmp join; alt: add eax,4;
+    # join: movaps xmm1,xmm0; jcc +1; inc ebx; ret
+    head = '85c9740583e804eb0383c004' + '0f28c8'
+    code = translate(bytes.fromhex(head + '7e01' + '43c3'))
+    assert 'if (_jf_0001000C /* jle' in code, code
+    assert code.count('_jf_0001000C = (') == 2, code
+    assert '(_fa + _fb)' in code and '(_fa - _fb)' in code, code
+    assert 'if (_flags' not in code, code
+    # je needs only ZF, and keeps the merged answer without a variable.
+    code = translate(bytes.fromhex(head + '7401' + '43c3'))
+    assert 'if ((eax == 0)) goto' in code, code
+    assert '_jf_' not in code and 'if (_flags' not in code, code

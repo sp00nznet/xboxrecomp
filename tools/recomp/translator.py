@@ -3447,8 +3447,14 @@ class FunctionTranslator:
             # answer. An entry that reads its caller's flags knows that edge
             # too: it arrives with g_eflags, so the variable starts with that
             # edge's answer.
+            #
+            # A join that agreed on ZF alone (_merge_zero_flag) counts too:
+            # that marker answers je and jne, and any other jcc after it
+            # still lifts to the fallback. When it does answer, no _flags is
+            # emitted and the plan below replaces nothing.
             entry = bb.start == start
-            if (incoming is None and bb.start not in unseen_entries
+            if ((incoming is None or incoming[0] == "__zf_from_dest")
+                    and bb.start not in unseen_entries
                     and (not entry or caller_flags)):
                 plan = _edge_flag_plan(
                     bb, [*preds[bb.start], None] if entry else preds[bb.start],
