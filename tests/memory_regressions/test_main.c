@@ -44,6 +44,8 @@
  *  10. (default too) NtAllocateVirtualMemory with no base returns a 64 KB-
  *      aligned address, as on the console. It returned page-aligned ones.
  *
+ *   heap-reclaim-zero RECOMP_HEAP_RECLAIM=0 is off: the default checks hold.
+ *
  *   ext-vma       RECOMP_EXT_VMA=1. A title that reserves a specific address
  *                 above the RAM mirrors gets it, can commit inside it and use
  *                 the memory, is told the truth when it asks, and is refused
@@ -217,6 +219,7 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "default";
     const char *path = argc > 2 ? argv[2] : "tools/conformance/test.xbe";
     int reclaim = !strcmp(mode, "heap-reclaim");
+    int reclaim_zero = !strcmp(mode, "heap-reclaim-zero");
     int ext128 = !strcmp(mode, "ext-vma-128");
     int ext = ext128 || !strcmp(mode, "ext-vma");
     int avoid = !strcmp(mode, "contig-avoid-image");
@@ -227,12 +230,15 @@ int main(int argc, char **argv)
     int i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (!reclaim && !ext && !avoid && !split_off && strcmp(mode, "default")) {
+    if (!reclaim && !reclaim_zero && !ext && !avoid && !split_off
+        && strcmp(mode, "default")) {
         printf("unknown mode '%s'\n", mode);
         return 2;
     }
     if (reclaim)
         set_env("RECOMP_HEAP_RECLAIM", "1");
+    if (reclaim_zero)
+        set_env("RECOMP_HEAP_RECLAIM", "0");
     if (ext)
         set_env("RECOMP_EXT_VMA", "1");
     if (avoid)

@@ -4109,13 +4109,16 @@ static SRWLOCK g_heap_lock = SRWLOCK_INIT;
  * and freeing skips over the empty slots that merging leaves behind, so a
  * title that allocates and frees a lot drains the heap far faster than it
  * uses it. Fixing that changes which address every later allocation gets, in
- * every title that ever frees, so it is off unless asked for. Read once: the
- * heap is hit constantly and the answer does not change. */
+ * every title that ever frees, so it is off unless asked for, and "0" is not
+ * asking. Read once: the heap is hit constantly and the answer does not
+ * change. */
 int xbox_HeapReclaimEnabled(void)
 {
     static int on = -1;
-    if (on < 0)
-        on = getenv("RECOMP_HEAP_RECLAIM") != NULL;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_HEAP_RECLAIM");
+        on = e != NULL && e[0] != '0';
+    }
     return on;
 }
 
