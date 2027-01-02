@@ -86,6 +86,22 @@ the thread that would otherwise answer.
   is not the value it last wrote means the title moved it (the ring reset), and
   the walk follows it rather than overwriting it.
 
+## The 2D Engine's Copy
+
+D3D's `CopyRects` is not a draw. It goes to the 2D engine: the two surfaces as
+`NV_CONTEXT_SURFACES_2D` on subchannel 3 and the rectangle as `NV_IMAGE_BLIT`
+on subchannel 2, where writing `SIZE` makes the copy. With `RECOMP_IMAGE_BLIT=1`
+the executor makes it in guest memory. Without the copy a title that draws a
+glow from its finished scene paints an empty picture over the screen: the 3D
+world is black and only the HUD, drawn after, is there. The switch is off by
+default, because it changes what a title that uses the copy shows.
+
+Only `SRCCOPY` is done. Another operation or colour format, and a rectangle
+that is not guest memory, is counted as unhandled. A source that was drawn as
+a depth buffer is copied as guest memory has it, and so is one that only a
+registered back end drew, unless it is the surface its `present_sync` writes
+back: that is called before each copy, on the executor's thread. `tests/nv2a_image_blit` has the cases.
+
 ## Switches Read Once
 
 The NV2A poll thread paid for `getenv()` on every method — it scans the whole
