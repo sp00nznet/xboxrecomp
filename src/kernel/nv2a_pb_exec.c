@@ -2050,6 +2050,19 @@ static int lit_color(uint32_t index, float out[4])
 #define TEXGEN_EYE_LINEAR     0x2400u
 #define TEXGEN_OBJECT_LINEAR  0x2401u
 
+/* RECOMP_FFP_TEXGEN, off by default: the linear modes, Q and the infinite viewer.
+ * Without it those coordinates stay the stream's and the viewer is local. */
+static int ffp_texgen(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FFP_TEXGEN");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
 /* A linear mode's coordinate: the vertex's position, in eye space or its own,
  * against SET_TEXGEN_PLANE_S, T, R or Q, four floats each. The stream's
  * coordinate stays for a vertex that cannot be read. */
@@ -2084,7 +2097,8 @@ static void texture_generation(uint32_t index, Nv2aVshOutput *out)
 
         for (i = 0; i < 4; i++) {
             if (mode[i] == TEXGEN_EYE_LINEAR || mode[i] == TEXGEN_OBJECT_LINEAR) {
-                texgen_linear(index, st, i, mode[i] == TEXGEN_EYE_LINEAR, &out->tex[st][i]);
+                if (ffp_texgen())
+                    texgen_linear(index, st, i, mode[i] == TEXGEN_EYE_LINEAR, &out->tex[st][i]);
                 continue;
             }
             if (i == 3 || known < 0
@@ -2110,7 +2124,7 @@ static void texture_generation(uint32_t index, Nv2aVshOutput *out)
                 if (s_reg[0x03A4 / 4] && len > 1e-8f)    /* SET_NORMALIZATION_ENABLE */
                     for (k = 0; k < 3; k++)
                         n[k] /= len;
-                if (s_reg[0x09CC / 4] == 1) {            /* SET_TEXGEN_VIEW_MODEL: */
+                if (s_reg[0x09CC / 4] == 1 && ffp_texgen()) {   /* SET_TEXGEN_VIEW_MODEL: */
                     u[0] = u[1] = 0.0f;                  /* an infinite viewer looks */
                     u[2] = 1.0f;                         /* along z everywhere */
                 }

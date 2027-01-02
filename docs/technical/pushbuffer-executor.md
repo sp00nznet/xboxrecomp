@@ -137,6 +137,9 @@ by what OpenGL's modes make of the vertex:
   vertex's own (`0x2401`). The planes are at `0x0840`, `0x40` a stage and `0x10` a
   coordinate, four floats each.
 
+The linear modes, Q and the infinite viewer need `RECOMP_FFP_TEXGEN=1`. They are off by
+default, because they change how a title that uses them looks.
+
 Reflection is checked by eye on a game's windows, the others by
 `tests/nv2a_ffp_backend` and `tests/nv2a_ffp_texgen` alone.
 

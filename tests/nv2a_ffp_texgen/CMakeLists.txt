@@ -11,4 +11,9 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-ffp-texgen-test PRIVATE m pthread)
 endif()
+# The switch is read once, so each setting is a run of its own. Without it the
+# executor draws as it did before, which these checks must notice.
 add_test(NAME nv2a-ffp-texgen COMMAND nv2a-ffp-texgen-test)
+add_test(NAME nv2a-ffp-texgen-off COMMAND nv2a-ffp-texgen-test)
+set_tests_properties(nv2a-ffp-texgen PROPERTIES ENVIRONMENT "RECOMP_FFP_TEXGEN=1")
+set_tests_properties(nv2a-ffp-texgen-off PROPERTIES ENVIRONMENT "RECOMP_FFP_TEXGEN=0" WILL_FAIL TRUE)
