@@ -44,6 +44,7 @@
 #include "nv2a_vsh_interp.h"
 #include "nv2a_combiner.h"
 #include "nv2a_backend.h"
+#include "nv2a_wbuffer.h"
 #if defined(_WIN32)
 #include <windows.h>
 #define NV_TLS __declspec(thread)
@@ -377,6 +378,19 @@ static float reg_f(uint32_t method)
     float f;
     memcpy(&f, &s_reg[method / 4], 4);
     return f;
+}
+
+/* RECOMP_WBUFFER=1: obey SET_CONTROL0's Z_PERSPECTIVE_ENABLE. Off, the
+ * default, depth is the window z for every title. */
+static int w_buffer_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_WBUFFER");
+        on = e && *e && *e != '0';
+    }
+    return on && (s_reg[0x0290 / 4] >> 16 & 1);
 }
 
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE lands; see nv2a_backend.h. */
@@ -829,6 +843,7 @@ static void current_render_state(Nv2aRenderState *r)
     r->cull_face         = s_reg[0x039C / 4];        /* SET_CULL_FACE */
     r->front_face        = s_reg[0x03A0 / 4];        /* SET_FRONT_FACE */
     r->zeta_va           = s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0;
+    r->w_buffer          = w_buffer_on();
     r->depth_min         = reg_f(0x0394);            /* SET_CLIP_MIN */
     r->depth_max         = reg_f(0x0398);            /* SET_CLIP_MAX */
     r->stencil_enable    = s_reg[0x032C / 4];        /* SET_STENCIL_TEST_ENABLE */
@@ -2834,6 +2849,8 @@ typedef struct {
     float dl[3][2];                  /* d(l0,l1,l2)/dx and /dy, for texel gradients */
     float zlo, zhi;                  /* the corners' depth range */
     float zmax;                      /* largest depth the zeta format holds */
+    int wbuf, wclip;                 /* depth is w; see depth_of_w */
+    float wmin, wmax;                /* SET_CLIP_MIN/MAX */
     float *zb;
     int minx, maxx, miny, maxy, use_rc, textured;
     float zoff;                      /* polygon offset; stays in [0, zmax] */
@@ -2850,6 +2867,28 @@ static float xf_step_l(const XfTri *T, float l0, float l1, float l2, int axis,
     *m1 = l1 + T->dl[1][axis];
     *m2 = l2 + T->dl[2][axis];
     return *m0 * T->iw[0] + *m1 * T->iw[1] + *m2 * T->iw[2];
+}
+
+/* A w-buffer's depth at a pixel (see nv2a_wbuffer.h), polygon offset included;
+ * 0 when SET_CLIP_MIN/MAX cut the pixel away. Kept within the corners' own w,
+ * so that a surface at one w has one depth. */
+static int depth_of_w(const XfTri *T, float l0, float l1, float l2, float *z)
+{
+    double w = 1.0 / ((double)l0 * T->iw[0] + (double)l1 * T->iw[1]
+                    + (double)l2 * T->iw[2]);
+
+    w = w > T->zhi ? T->zhi : (w < T->zlo ? T->zlo : w);
+    if (T->wclip) {
+        int out = w < T->wmin || w > T->wmax;
+        if (out && T->wclip == 1)
+            return 0;
+        if (out)
+            w = w < T->wmin ? T->wmin : T->wmax;
+    }
+    w = floor(w + T->zoff);
+    /* Past the last step fails LESS against a cleared buffer, as a z does. */
+    *z = w < 0.0 ? 0.0f : (float)(T->zoff != 0.0f && w > T->zmax ? T->zmax : w);
+    return 1;
 }
 
 /* Texture coordinate of stage `st` one pixel over, as the pixel loop makes it. */
@@ -2905,7 +2944,9 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
              * still fail the test against a cleared buffer. */
             if (z > T->zhi) z = T->zhi;
             else if (z < T->zlo) z = T->zlo;
-            if (T->zoff != 0.0f) {        /* polygon offset, see raster_xf_triangle */
+            if (T->wbuf && !depth_of_w(T, l0, l1, l2, &z))
+                continue;
+            if (T->zoff != 0.0f && !T->wbuf) { /* polygon offset, see raster_xf_triangle */
                 z += T->zoff;
                 z = z < 0.0f ? 0.0f : (z > T->zmax ? T->zmax : z);
             }
@@ -3398,6 +3439,15 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     }
     s_gpu.xf_drawn++;
     T.inv_area = 1.0f / area;
+    T.wbuf = w_buffer_on();
+    if (T.wbuf) {
+        T.zlo = fminf(a[3], fminf(b[3], c[3]));
+        T.zhi = fmaxf(a[3], fmaxf(b[3], c[3]));
+    }
+    T.wmin = reg_f(0x0394);                  /* SET_CLIP_MIN, _MAX */
+    T.wmax = reg_f(0x0398);
+    if (T.wmax > T.wmin)                     /* SET_ZMIN_MAX_CONTROL: clamp or cut */
+        T.wclip = s_reg[0x1D78 / 4] & 0x10 ? 2 : 1;
     /* The edge functions are linear, so a barycentric moves by a constant per
      * pixel step. l0 = w1/area, l1 = w2/area, l2 = w0/area as in xf_rows. */
     T.dl[0][0] = -(c[1] - b[1]) * T.inv_area;  T.dl[0][1] = (c[0] - b[0]) * T.inv_area;
@@ -3413,6 +3463,10 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
         double dzdy = T.dl[0][1] * (double)a[2] + T.dl[1][1] * (double)b[2]
                     + T.dl[2][1] * (double)c[2];
         double m = fmax(fabs(dzdx), fabs(dzdy));
+        if (w_buffer_on()) {
+            const float px[3] = { a[0], b[0], c[0] }, py[3] = { a[1], b[1], c[1] };
+            m = nv2a_wbuffer_slope(px, py, T.iw, T.minx, T.miny, T.maxx, T.maxy);
+        }
         T.zoff = (float)(reg_f(0x0384) * m + reg_f(0x0388));  /* SCALE_FACTOR, BIAS */
     }
 
@@ -3469,9 +3523,11 @@ static void xf_lerp(const Nv2aVshOutput *a, const Nv2aVshOutput *b, float s,
 }
 
 /* Signed distance of a vertex in (x*w, y*w, z*w, w) to clip plane `pl`:
- * 0 is w = NV_CLIP_W, 1 the near plane. */
+ * 0 is w = NV_CLIP_W, 1 the near plane, which a w-buffer does not have. */
 static float xf_clip_dist(const Nv2aVshOutput *v, int pl)
 {
+    if (pl == 1 && w_buffer_on())
+        return 1.0f;
     return pl == 0 ? v->pos[3] - NV_CLIP_W : v->pos[2] - s_xf_o[2] * v->pos[3];
 }
 
