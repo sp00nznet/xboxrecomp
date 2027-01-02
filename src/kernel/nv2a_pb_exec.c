@@ -2501,6 +2501,46 @@ static uint32_t pack_color(const float c[4])
     return (b[3] << 24) | (b[0] << 16) | (b[1] << 8) | b[2];
 }
 
+/* RECOMP_DEPTH_CLEAR_RECT=1: a depth clear fills SET_CLEAR_RECT alone. Off, the
+ * default, every depth clear fills the whole buffer.
+ *
+ * The rectangle counts the title's pixels, its far side included, and like a
+ * colour clear of a swizzled surface it is not cut to the surface clip. Two
+ * players on one screen each clear their own half: clearing the other half too
+ * lets what is drawn there next show through what was in front of it.
+ *
+ * Returns 1 when it has cleared; 0 leaves it to zbuf_clear(), as for a buffer
+ * nothing was drawn to yet. */
+static int zbuf_clear_rect(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_DEPTH_CLEAR_RECT");
+        on = e && *e && *e != '0';
+    }
+    if (!on || (s_gpu.clear_rect_set & 3) != 3)
+        return 0;
+    {
+        uint32_t sx = s_gpu.aa_sx > 1.5f ? 2 : 1, sy = s_gpu.aa_sy > 1.5f ? 2 : 1;
+        uint32_t x0 = (s_gpu.clear_rect_h & 0xFFFF) * sx, x, y;
+        uint32_t x1 = ((s_gpu.clear_rect_h >> 16) + 1) * sx;
+        uint32_t y1 = ((s_gpu.clear_rect_v >> 16) + 1) * sy;
+        float v = zclear_value();
+        int i;
+
+        for (i = 0; i < 4; i++)
+            if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset)
+                break;
+        if (i == 4)
+            return 0;
+        for (y = (s_gpu.clear_rect_v & 0xFFFF) * sy; y < y1 && y < NV_ZBUF_H; y++)
+            for (x = x0; x < x1 && x < NV_ZBUF_W; x++)
+                s_zbufs[i].z[(size_t)y * NV_ZBUF_W + x] = v;
+    }
+    return 1;
+}
+
 static uint32_t modulate(uint32_t t, const float c[4])
 {
     float f[4];
@@ -4723,6 +4763,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                     s_gpu.clear_color, 10);
         clear_surface(param);
+        if ((param & 0x01) && zbuf_clear_rect())
+            param &= ~0x01u;
         if (param & 0x01)                         /* Z */
             zbuf_clear();
         break;
