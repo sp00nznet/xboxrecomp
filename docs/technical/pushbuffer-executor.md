@@ -231,7 +231,8 @@ black at their far end came out black. `tests/nv2a_persp_color` checks it.
   executor, with per-vertex colour, `1/w`, and texel-space UVs — whichever path
   produced them (program, fixed-function or pre-transformed);
 - the texture the batch samples (`nv2a_backend_decode_texture` decodes every
-  format the executor can sample), with its mip level count and filter word;
+  format the executor can sample), with its mip level count and filter word
+  (`nv2a_backend_texture_level` gives each level as a texture of its own);
 - blend, alpha, depth, colour-mask, cull and stencil state in the NV2A's own
   enum values.
 

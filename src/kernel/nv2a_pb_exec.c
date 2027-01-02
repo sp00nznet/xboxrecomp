@@ -2543,6 +2543,30 @@ static uint32_t tex_face_stride(const Texture *t)
     return (total + 127u) & ~127u;
 }
 
+int nv2a_backend_texture_level(const Nv2aTexture *tex, uint32_t level, Nv2aTexture *out)
+{
+    uint32_t block = d3d8_format_dxt_block_bytes(tex->color), w = tex->width, h = tex->height;
+    uint32_t levels = tex->levels ? tex->levels : 1, at = tex->offset, i;
+
+    if (!tex_size_from_format(tex->color))
+        levels = 1;                        /* a linear texture is one level */
+    else if (!block && tex->color != 0x0B && linear_twin(tex->color) == tex->color)
+        return 0;                          /* swizzled, but of no known size */
+    if (level >= levels)
+        return 0;
+    for (i = 0; i < level; i++) {
+        at += block ? ((w + 3) / 4) * ((h + 3) / 4) * block : w * h * tex_texel_bytes(tex->color);
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    *out = *tex;
+    out->offset = at;
+    out->width  = w;
+    out->height = h;
+    out->levels = levels - level;
+    return 1;
+}
+
 /* One texel at normalised (swizzled/DXT) or texel (linear) coordinates, as
  * floats. An unusable stage reads white, so a missing texture multiplies
  * through instead of blacking the pixel out. */
