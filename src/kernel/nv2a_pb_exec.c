@@ -828,6 +828,12 @@ static void current_render_state(Nv2aRenderState *r)
     r->cull_enable       = s_reg[0x0308 / 4];        /* SET_CULL_FACE_ENABLE */
     r->cull_face         = s_reg[0x039C / 4];        /* SET_CULL_FACE */
     r->front_face        = s_reg[0x03A0 / 4];        /* SET_FRONT_FACE */
+    if (s_reg[0x0338 / 4] & 1) {                     /* SET_POLY_OFFSET_FILL_ENABLE */
+        r->poly_offset_scale = reg_f(0x0384);        /* SET_POLYGON_OFFSET_SCALE_FACTOR */
+        r->poly_offset_bias  = reg_f(0x0388);        /* SET_POLYGON_OFFSET_BIAS */
+    } else {
+        r->poly_offset_scale = r->poly_offset_bias = 0.0f;
+    }
     r->zeta_va           = s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0;
     r->depth_min         = reg_f(0x0394);            /* SET_CLIP_MIN */
     r->depth_max         = reg_f(0x0398);            /* SET_CLIP_MAX */

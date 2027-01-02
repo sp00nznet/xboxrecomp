@@ -233,7 +233,9 @@ black at their far end came out black. `tests/nv2a_persp_color` checks it.
 - the texture the batch samples (`nv2a_backend_decode_texture` decodes every
   format the executor can sample), with its mip level count and filter word;
 - blend, alpha, depth, colour-mask, cull and stencil state in the NV2A's own
-  enum values.
+  enum values;
+- the polygon offset for filled triangles (`poly_offset_scale`,
+  `poly_offset_bias`), in steps of the depth buffer, both 0 when it is off.
 
 All calls come from the NV2A poll thread, one at a time, so a back end can
 create its window and device lazily and pump messages from `flip`.

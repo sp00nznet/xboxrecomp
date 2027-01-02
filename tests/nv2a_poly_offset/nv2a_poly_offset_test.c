@@ -8,7 +8,9 @@
  *   - the stored depth is the moved one: the plane 94 steps back still
  *     passes LESS everywhere, 96 steps back nowhere;
  *   - with the enable off, the receiver fails LESS everywhere;
- *   - a negative bias stops at depth 0 (EQUAL against 0 passes).
+ *   - a negative bias stops at depth 0 (EQUAL against 0 passes);
+ *   - a registered back end is handed the same scale and bias with the draw,
+ *     and zeros while the enable is off.
  *
  * Before the offset was applied, the receiver met its own depths: a strict
  * compare failed everywhere, and in a shadow map a lit floor shadowed itself
@@ -120,8 +122,33 @@ static int receiver(float z0, float slope, uint32_t func)
     return n;
 }
 
+/* What a back end is told: the state of the last draw it was given. */
+static Nv2aRenderState s_seen;
+static int s_draws;
+static void seen_draw(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    (void)s;
+    s_seen = *b->state;
+    s_draws++;
+}
+
+static void told(int enable, float scale, float bias, float want_scale, float want_bias)
+{
+    int before = s_draws;
+
+    m(0x0338, enable ? 1u : 0u);
+    mf(0x0384, scale);
+    mf(0x0388, bias);
+    plane(100000.0f, SLOPE);
+    CHECK(s_draws == before + 1, "back end: %d draws, want 1", s_draws - before);
+    CHECK(s_seen.poly_offset_scale == want_scale && s_seen.poly_offset_bias == want_bias,
+          "back end, enable %d: told scale %g bias %g, want %g and %g", enable,
+          s_seen.poly_offset_scale, s_seen.poly_offset_bias, want_scale, want_bias);
+}
+
 int main(void)
 {
+    static const Nv2aBackend backend = { .draw = seen_draw };
     static const float I[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     const float z0 = 100000.0f;
     int x, n;
@@ -169,6 +196,15 @@ int main(void)
     n = receiver(0.0f, 0.0f, EQUAL);
     printf("clamped: %d of %d pixels at 0\n", n, W * H);
     CHECK(n == W * H, "negative bias: %d of %d pixels at depth 0", n, W * H);
+
+    /* The same registers reach a back end. */
+    m(0x0210, COLOR_AT);
+    nv2a_backend_register(&backend);
+    told(1, 2.0f, 20.0f, 2.0f, 20.0f);
+    told(0, 2.0f, 20.0f, 0.0f, 0.0f);              /* off: whatever the values hold */
+    told(1, 0.0f, -4.5f, 0.0f, -4.5f);
+    nv2a_backend_register(NULL);
+    printf("back end: %d draws with their offset\n", s_draws);
 
     if (!s_fail)
         printf("nv2a poly offset: ok\n");

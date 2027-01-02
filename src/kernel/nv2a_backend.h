@@ -72,6 +72,13 @@ typedef struct {
     uint32_t cull_enable, cull_face, front_face;
     uint32_t zeta_va;                                    /* 0: no depth surface */
     float    depth_min, depth_max;                       /* SET_CLIP_MIN/MAX */
+    /* Polygon offset for filled triangles: each pixel's depth moves by
+     * poly_offset_scale times the steeper of the triangle's two depth slopes
+     * per pixel, plus poly_offset_bias, both in the depth buffer's own steps,
+     * and stays within the buffer's range. Both 0 when the title has it off,
+     * so 0 changes nothing. A back end that ignores them lets a decal fight
+     * with the wall it is on, and a shadow map shadow its own caster. */
+    float    poly_offset_scale, poly_offset_bias;
     /* SET_STENCIL_*: compare function as above; ops GL_KEEP 0x1E00, GL_ZERO 0,
      * GL_REPLACE 0x1E01, GL_INCR 0x1E02, GL_DECR 0x1E03, GL_INVERT 0x150A,
      * GL_INCR_WRAP 0x8507, GL_DECR_WRAP 0x8508. Reset values GL_ALWAYS, masks
