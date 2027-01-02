@@ -363,6 +363,7 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
     memcpy(out->tex[1], outregs[10], sizeof out->tex[1]);
     memcpy(out->tex[2], outregs[11], sizeof out->tex[2]);
     memcpy(out->tex[3], outregs[12], sizeof out->tex[3]);
+    out->pts = outregs[6][0];
 }
 
 static void vsh_init_regs(vec4 temp[12], vec4 *opos, float outregs[13][4])
