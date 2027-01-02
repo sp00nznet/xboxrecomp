@@ -4513,6 +4513,128 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
     return 1;
 }
 
+/* ---- The 2D engine's copy -------------------------------------------- */
+
+/* D3D's CopyRects is not a draw: it goes to the 2D engine, as
+ * NV_CONTEXT_SURFACES_2D (0x62: both surfaces) and NV_IMAGE_BLIT (0x9F: the
+ * rectangle), which the XDK's D3D binds to subchannels 3 and 2. A title that
+ * copies its finished scene, draws a glow from the copy and paints the two
+ * back over the screen shows a black world when the copy is not made.
+ *
+ * RECOMP_IMAGE_BLIT=1 makes it, off by default: without it these methods are
+ * counted as unhandled, as before. The offsets and values are nv2a_regs.h's.
+ *
+ * Only SRCCOPY is done; the blending operation stays unhandled. A source that
+ * was drawn as a depth buffer is copied as guest memory has it, and so is one
+ * that only a registered back end drew, unless it is the surface its
+ * present_sync writes back. */
+#define SUBCH_IMAGE_BLIT    2u
+#define SUBCH_SURFACES_2D   3u
+#define NV062_SET_COLOR_FORMAT      0x0300
+#define NV062_SET_PITCH             0x0304
+#define NV062_SET_OFFSET_SOURCE     0x0308
+#define NV062_SET_OFFSET_DESTIN     0x030C
+#define NV09F_SET_OPERATION         0x02FC
+#define NV09F_CONTROL_POINT_IN      0x0300
+#define NV09F_CONTROL_POINT_OUT     0x0304
+#define NV09F_SIZE                  0x0308
+#define NV09F_OPERATION_SRCCOPY     3u
+
+static struct {
+    uint32_t format, pitch, src, dst;       /* NV_CONTEXT_SURFACES_2D */
+    uint32_t op, in, out;                   /* NV_IMAGE_BLIT */
+} s_blit = { 0, 0, 0, 0, NV09F_OPERATION_SRCCOPY, 0, 0 };
+
+/* Bytes per pixel of a SET_COLOR_FORMAT; 0 for one that is not known. */
+static uint32_t blit_bpp(uint32_t format)
+{
+    if (format == 0x01)
+        return 1;                           /* Y8 */
+    if (format >= 0x02 && format <= 0x04)
+        return 2;                           /* X1R5G5B5, R5G6B5 */
+    if (format >= 0x05 && format <= 0x0B)
+        return 4;                           /* X8R8G8B8, A8R8G8B8, Y32 */
+    return 0;
+}
+
+/* The guest address of a surface's pixel `at` (y << 16 | x), or 0 when the
+ * rectangle from there is not all guest memory the GPU may use. */
+static uint32_t blit_rect(uint32_t offset, uint32_t pitch, uint32_t at, uint32_t bpp,
+                          uint32_t w, uint32_t h)
+{
+    uint64_t first = (uint64_t)(at >> 16) * pitch + (uint64_t)(at & 0xFFFF) * bpp;
+    uint64_t bytes = (uint64_t)(h - 1) * pitch + (uint64_t)w * bpp;
+    uint32_t base = dma_resolve(offset);
+
+    if (!offset || first + bytes > XBOX_CONTIG_SIZE
+        || surface_hits_image(base, (uint32_t)(first + bytes)))
+        return 0;
+    return base + (uint32_t)first;
+}
+
+static int image_blit(uint32_t size)
+{
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t w = size & 0xFFFF, h = size >> 16, bpp = blit_bpp(s_blit.format);
+    uint32_t src_pitch = s_blit.pitch & 0xFFFF, dst_pitch = s_blit.pitch >> 16;
+    uint32_t src, dst, y;
+
+    if (!w || !h)
+        return 1;
+    if (!bpp || s_blit.op != NV09F_OPERATION_SRCCOPY)
+        return 0;
+    src = blit_rect(s_blit.src, src_pitch, s_blit.in, bpp, w, h);
+    dst = blit_rect(s_blit.dst, dst_pitch, s_blit.out, bpp, w, h);
+    if (!src || !dst)
+        return 0;
+    if (s_backend_present_sync)
+        s_backend_present_sync();
+    /* Down the rows, or up them when the destination starts inside the source
+     * and a row would be overwritten before it is read. */
+    for (y = 0; y < h; y++) {
+        uint32_t r = dst > src ? h - 1 - y : y;
+        memmove(mem + dst + (size_t)r * dst_pitch, mem + src + (size_t)r * src_pitch, (size_t)w * bpp);
+    }
+    return 1;
+}
+
+static int image_blit_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_IMAGE_BLIT");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
+/* A method of the 2D engine; 0 when it is not one that is modelled. */
+static int blit_method(uint32_t subch, uint32_t method, uint32_t param)
+{
+    if (!image_blit_on())
+        return 0;
+    if (subch == SUBCH_SURFACES_2D) {
+        switch (method) {
+        case NV062_SET_COLOR_FORMAT:  s_blit.format = param; return 1;
+        case NV062_SET_PITCH:         s_blit.pitch = param;  return 1;
+        case NV062_SET_OFFSET_SOURCE: s_blit.src = param;    return 1;
+        case NV062_SET_OFFSET_DESTIN: s_blit.dst = param;    return 1;
+        default: return 0;
+        }
+    }
+    if (subch == SUBCH_IMAGE_BLIT) {
+        switch (method) {
+        case NV09F_SET_OPERATION:     s_blit.op = param;     return 1;
+        case NV09F_CONTROL_POINT_IN:  s_blit.in = param;     return 1;
+        case NV09F_CONTROL_POINT_OUT: s_blit.out = param;    return 1;
+        case NV09F_SIZE:              return image_blit(param);
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
@@ -4620,7 +4742,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         return;
     }
     if (subch != 0) {                      /* 3D class lives on subchannel 0 */
-        note_unhandled(method, param);
+        if (!blit_method(subch, method, param))
+            note_unhandled(method, param);
         return;
     }
     switch (method) {
