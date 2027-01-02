@@ -261,6 +261,30 @@ end sees stage 0 and the diffuse colour), so effects that need a second stage
 or a combiner program only appear on the CPU rasteriser. Extend `Nv2aBatch`
 when it matters rather than adding callbacks.
 
+## Lines
+
+With `RECOMP_LINES=1` the software rasteriser draws `LINES`, `LINE_LOOP` and
+`LINE_STRIP`, and outlines triangles, quads and polygons whose
+`SET_FRONT_POLYGON_MODE` or `SET_BACK_POLYGON_MODE` is "line". Without the
+switch lines draw nothing and outlines are filled. The rules are a console's,
+read off the pictures published with `nxdk_pgraph_tests` ("Line width"):
+
+- **Shape.** A rectangle around the segment, square at both ends, with the ends
+  cut to sixteenths of a pixel. A pixel is drawn when its middle is inside.
+- **Width.** `SET_LINE_WIDTH` eighths of a pixel, but the hardware takes
+  `max(|dx|, |dy|) + min(|dx|, |dy|) / 2` for the length of the segment, so a
+  slanted line is a little wider. Width 0 draws nothing. A value over nine bits
+  changes nothing.
+- **On a side.** A middle exactly on a side counts on the right, or on top of a
+  level line.
+- **Outlines.** A quad and a polygon have no inner lines. The triangles of a
+  strip or fan each have all three.
+
+Colours and coordinates run along a line and do not change across it. Lines have
+their own polygon offset switch and are never culled; an outlined polygon is.
+A back end gets a line as two triangles, culling off. Smooth lines and edge flags
+are not done. `tests/nv2a_lines` checks it against the console's pictures.
+
 ## Switches
 
 | Variable | Does |
