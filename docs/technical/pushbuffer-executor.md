@@ -203,6 +203,9 @@ wide enough for 1280×960.
 
 ## Points
 
+`RECOMP_POINTS=1` turns this on. It is off by default, because it changes how a title
+that uses it looks; without it the executor draws as before.
+
 A point is drawn as a square of `SET_POINT_SIZE` eighths of a pixel around its
 position. The rules are the console's, read off the pictures published with
 `nxdk_pgraph_tests`:

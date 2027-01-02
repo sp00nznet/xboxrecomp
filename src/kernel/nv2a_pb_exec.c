@@ -811,6 +811,19 @@ static void current_surface(Nv2aSurface *out)
 /* Render state in the NV2A's own values, gathered from what the executor
  * tracks and from the register mirror for what it does not (culling, the
  * depth range). */
+/* RECOMP_POINTS, off by default: without it a batch of points draws nothing, as
+ * before. */
+static int draws_points(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_POINTS");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
 static void current_render_state(Nv2aRenderState *r)
 {
     r->blend_enable      = s_gpu.blend_enable;
@@ -825,7 +838,7 @@ static void current_render_state(Nv2aRenderState *r)
     r->depth_func        = s_gpu.depth_func;
     r->depth_write       = s_gpu.depth_mask;
     r->color_mask        = s_gpu.color_mask;
-    r->cull_enable       = s_gpu.prim != 1           /* a point has no back */
+    r->cull_enable       = s_gpu.prim != 1 || !draws_points()   /* a point has no back */
                          ? s_reg[0x0308 / 4] : 0;    /* SET_CULL_FACE_ENABLE */
     r->cull_face         = s_reg[0x039C / 4];        /* SET_CULL_FACE */
     r->front_face        = s_reg[0x03A0 / 4];        /* SET_FRONT_FACE */
@@ -3859,7 +3872,7 @@ static void raster_batch_program(void)
 
     switch (s_gpu.prim) {
     case NV_PRIM_POINTS:
-        for (i = 0; i < n; i++)
+        for (i = 0; i < n && draws_points(); i++)
             raster_xf_point(s_gpu.idx[i], &s_xf[i]);
         break;
     case NV_PRIM_TRIANGLES:
@@ -3906,7 +3919,7 @@ static void raster_batch(void)
     uint32_t before = s_gpu.tris_drawn;
     int textured = 0;
 
-    if (s_gpu.idx_count < (s_gpu.prim == NV_PRIM_POINTS ? 1u : 3u))
+    if (s_gpu.idx_count < (s_gpu.prim == NV_PRIM_POINTS && draws_points() ? 1u : 3u))
         return;
     if (batch_uses_program() || batch_is_ffp()) {
         raster_batch_program();

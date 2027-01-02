@@ -12,4 +12,9 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-points-test PRIVATE m pthread)
 endif()
+# The switch is read once, so each setting is a run of its own. Without it the
+# executor draws as it did before, which these checks must notice.
 add_test(NAME nv2a-points COMMAND nv2a-points-test)
+add_test(NAME nv2a-points-off COMMAND nv2a-points-test)
+set_tests_properties(nv2a-points PROPERTIES ENVIRONMENT "RECOMP_POINTS=1")
+set_tests_properties(nv2a-points-off PROPERTIES ENVIRONMENT "RECOMP_POINTS=0" WILL_FAIL TRUE)
