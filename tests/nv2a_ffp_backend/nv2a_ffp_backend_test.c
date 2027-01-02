@@ -35,11 +35,14 @@ ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)s_mem; }
 uint32_t g_xbox_image_lo, g_xbox_image_hi;
 uint32_t g_xbox_stack_base, g_xbox_stack_size;   /* #189 made the stack placement runtime state */
 uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
+static int s_dma_walk = 1;
+static uint32_t s_d3d_sem_va;                         /* D3D's semaphore, if any */
+static uint32_t d3d_sem_va(void) { return s_d3d_sem_va; }
 void xbox_FramebufferWindowSet(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
 void xbox_FramebufferWindowSetAA(uint32_t sy) { (void)sy; }
 static uint32_t s_fence_va;                           /* the mirrored fence word, if any */
 uint32_t xbox_Nv2aFenceWordVa(void) { return s_fence_va; }
-int nv2a_pb_dma_walk(void) { return 1; }             /* RECOMP_PB_WALK=dma: 0x0310 is latched */
+int nv2a_pb_dma_walk(void) { return s_dma_walk; }    /* RECOMP_PB_WALK=dma: 0x0310 is latched */
 void xbox_FramebufferWindowStart(void) {}
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
 void xbox_FramebufferWindowPresent(uint32_t va, uint32_t pitch) { (void)va; (void)pitch; }
@@ -69,6 +72,7 @@ static void m(uint32_t method, uint32_t param) { nv2a_pb_exec_method(0, method, 
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static void mf(uint32_t method, float f) { m(method, f2u(f)); }
 static void put32(uint32_t at, uint32_t v) { memcpy(s_mem + at, &v, 4); }
+static uint32_t get32(uint32_t at) { uint32_t v; memcpy(&v, s_mem + at, 4); return v; }
 static void putf(uint32_t at, float f) { memcpy(s_mem + at, &f, 4); }
 
 /* A vertex program instruction's source `which` (A, B, C): mux 1 temp, 2 input,
@@ -413,6 +417,44 @@ int main(void)
     s_fence_va = 0;                                   /* no mirror: the marker as it is */
     nv2a_pb_exec_method(5, 0x0310, 0x11111111u);
     CHECK(s_pgraph_400b10 == 0x11111111u);
+
+    /* RECOMP_D3D_CAUGHT_UP_FILL=1 extends the latch to every walker and to
+     * the D3D semaphore, while off keeps the old PB_WALK=dma-only path. */
+    s_dma_walk = 0;
+    nv2a_pb_exec_method(5, 0x0310, 0x22222222u);
+    CHECK(s_pgraph_400b10 == 0x11111111u);
+    nv2a_pb_set_d3d_semaphore(d3d_sem_va, 1);
+    s_d3d_sem_va = 0x6000;
+    put32(0x6000, 0x1234566Fu);                       /* low 5 bits 0x0F */
+    nv2a_pb_exec_method(5, 0x0310, 0x22222222u | 0x7Cu);
+    CHECK(((s_pgraph_400b10 >> 2) & 0x1Fu) == 0x0Fu);
+    CHECK((s_pgraph_400b10 & ~0x7Cu) == (0x22222222u & ~0x7Cu));
+    /* With a semaphore target set, the fill path keeps the latch aligned with
+     * the word the executor releases into. */
+    nv2a_pb_set_semaphore_target(0x5000);
+    put32(0x5000, 0x12345669u);                       /* low 5 bits 0x09 */
+    nv2a_pb_exec_method(5, 0x0310, 0x33333333u | 0x7Cu);
+    CHECK(((s_pgraph_400b10 >> 2) & 0x1Fu) == 0x09u);
+    CHECK((s_pgraph_400b10 & ~0x7Cu) == (0x33333333u & ~0x7Cu));
+
+    /* Releases: into the target when there is one, else into D3D's word, else
+     * nowhere. */
+    nv2a_pb_set_d3d_semaphore(d3d_sem_va, 0);
+    put32(0x5000, 0);
+    put32(0x6000, 0);
+    nv2a_pb_exec_method(0, 0x1D70, 0x51u);
+    CHECK(get32(0x5000) == 0x51u && get32(0x6000) == 0);
+    nv2a_pb_set_semaphore_target(0);
+    nv2a_pb_exec_method(0, 0x1D70, 0x52u);
+    CHECK(get32(0x5000) == 0x51u && get32(0x6000) == 0x52u);
+    s_d3d_sem_va = 0;                                 /* D3D has not built it yet */
+    nv2a_pb_exec_method(0, 0x1D70, 0x53u);
+    s_d3d_sem_va = 0x6000;
+    nv2a_pb_set_d3d_semaphore(NULL, 0);
+    nv2a_pb_exec_method(0, 0x1D70, 0x54u);
+    CHECK(get32(0x5000) == 0x51u && get32(0x6000) == 0x52u);
+    s_d3d_sem_va = 0;
+    s_dma_walk = 1;
     nv2a_pb_set_semaphore_target(0x5000);
 
     /* The same vertices through the fixed function and through a program as
