@@ -122,7 +122,11 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * there is none. It is asked each time, since D3D moves the word on a device
  * reset. With `fill`, method 0x0310's fence bits follow that word under every
  * walker. RECOMP_D3D_DEVICE sets this up (xbox_memory_layout.c); NULL, 0 turns
- * it off, as at the start. */
+ * it off, as at the start.
+ *
+ * Threading: `va` is called on the NV2A poll thread, while it executes a
+ * method, so it must return at once and not wait for the title or a host GPU.
+ * Call nv2a_pb_set_d3d_semaphore itself before that thread starts. */
 void nv2a_pb_set_d3d_semaphore(uint32_t (*va)(void), int fill);
 
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
