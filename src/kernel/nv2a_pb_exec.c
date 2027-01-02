@@ -264,6 +264,7 @@ typedef struct {
 typedef struct {
     uint32_t offset;                    /* guest address of texel (0,0)  */
     uint32_t width, height;             /* from IMAGE_RECT               */
+    uint32_t depth, addr_w;             /* volume: slices (else 0), wrap */
     uint32_t pitch;                     /* bytes per row, from CONTROL1  */
     uint32_t color;                     /* NV097 colour-format code      */
     uint32_t addr_u, addr_v;            /* wrap mode per axis            */
@@ -2632,6 +2633,103 @@ static uint32_t depth_texel_bits(uint32_t fmt)
     }
 }
 
+/* ---- volume textures (RECOMP_VOLUME_TEXTURES=1) ---------------------------
+ *
+ * A texture with three dimensions, which only the 3D_PROJECTIVE stage mode
+ * reads. Swizzled, the bits of x, y and z take turns. Compressed, it is VTC
+ * (GL_NV_texture_compression_vtc): up to four slices form a group, and the
+ * blocks of a group that lie behind one another are stored together. Linear,
+ * the slices follow one another.
+ * ponytail: level 0 only, like every texture here; RECOMP_TEX_ANISO does not
+ * apply. */
+
+/* Is the switch on? Off, the default, the mode reads the first slice as a
+ * two-dimensional texture, as it always did. */
+static int volume_textures_on(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_VOLUME_TEXTURES");
+        on = e && *e && *e != '0';
+    }
+    return on;
+}
+
+static int volume_texel(const Texture *t, int32_t u, int32_t v, int32_t s,
+                        uint32_t *argb)
+{
+    uint32_t x, y, z, block = d3d8_format_dxt_block_bytes(t->color);
+    Texture one = *t;                   /* a 2D texture that holds the texel */
+
+    if (t->border_color
+        && ((t->addr_u == 4 && (uint32_t)u >= t->width)
+         || (t->addr_v == 4 && (uint32_t)v >= t->height)
+         || (t->addr_w == 4 && (uint32_t)s >= t->depth))) {
+        *argb = t->border;
+        return 1;
+    }
+    x = wrap_coord((uint32_t)u, t->width, t->addr_u);
+    y = wrap_coord((uint32_t)v, t->height, t->addr_v);
+    z = wrap_coord((uint32_t)s, t->depth, t->addr_w);
+    if (block) {
+        uint32_t bw = (t->width + 3) / 4, bh = (t->height + 3) / 4;
+        uint32_t first = z & ~3u, group = t->depth - first;
+        if (group > 4)
+            group = 4;
+        one.offset += ((first * bh + y / 4 * group) * bw + x / 4 * group
+                       + (z - first)) * block;
+        one.width = one.height = 4;
+        x &= 3; y &= 3;
+    } else if (tex_size_from_format(t->color)) {
+        one.offset += xbox_swizzle_offset_3d(x, y, z, t->width, t->height, t->depth)
+                    * tex_texel_bytes(t->color);
+        one.width = one.height = 1;
+        x = y = 0;
+    } else {
+        one.offset += z * t->height * t->pitch;
+    }
+    return sample_tex(&one, 0, x, y, argb);
+}
+
+/* A volume at normalised (linear formats: texel) coordinates; the slice is
+ * always normalised. Filtered when the title asks for it, as rc_texel does,
+ * between two slices as well. An unusable one reads white. */
+static void rc_volume(const Texture *t, float u, float v, float p, float out[4])
+{
+    uint32_t texel, mag = (t->filter >> 24) & 0xF, min = (t->filter >> 16) & 0xFF;
+    float f[3], w[3], c[4];
+    int32_t i[3];
+    int k, j, bilinear, aniso, corners;
+
+    tex_filter_config(&bilinear, &aniso);
+    if (tex_size_from_format(t->color)) {
+        u *= (float)t->width;
+        v *= (float)t->height;
+    }
+    f[0] = u; f[1] = v; f[2] = p * (float)t->depth;
+    corners = bilinear || mag == 2 || min == 2 || min == 4 || min == 6 ? 8 : 1;
+    for (k = 0; k < 3; k++) {
+        float at = floorf(corners == 8 ? f[k] - 0.5f : f[k]);
+        w[k] = f[k] - 0.5f - at;
+        i[k] = (int32_t)at;
+    }
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    for (k = 0; k < corners; k++) {
+        float by = corners == 1 ? 1.0f
+                 : (k & 1 ? w[0] : 1.0f - w[0]) * (k & 2 ? w[1] : 1.0f - w[1])
+                 * (k & 4 ? w[2] : 1.0f - w[2]);
+        if (by == 0.0f)
+            continue;
+        if (volume_texel(t, i[0] + (k & 1), i[1] + (k >> 1 & 1), i[2] + (k >> 2), &texel))
+            nv2a_rc_unpack(texel, c);
+        else
+            c[0] = c[1] = c[2] = c[3] = 1.0f;
+        for (j = 0; j < 4; j++)
+            out[j] += c[j] * by;
+    }
+}
+
 /* The depth at texel (u, v) of a depth texture. A title samples the depth
  * buffer it drew (shadow maps): the rasteriser keeps that one on the host,
  * not in guest memory, so it is read from there when the texture's address is
@@ -2723,6 +2821,10 @@ static int rc_stage_fetch(int st, const float c[4], const float *cx,
     case 1: case 2:                               /* PROJECT2D / 3D */
         if (depth_texel_bits(t->color) && t->valid) {
             rc_shadow(t, c[0] / q, c[1] / q, c[2] / q, depth_texel_bits(t->color), out);
+            return 1;
+        }
+        if (mode == 2 && t->depth && volume_textures_on()) {
+            rc_volume(t, c[0] / q, c[1] / q, c[2] / q, out);
             return 1;
         }
         if (cx && cy) {                           /* neighbours: the gradient */
@@ -4324,6 +4426,7 @@ static void tex_stage_method(uint32_t method, uint32_t param)
             t->width  = 1u << ((param >> 20) & 0xF);
             t->height = 1u << ((param >> 24) & 0xF);
         }
+        t->depth = (param >> 4 & 0xF) == 3 ? 1u << (param >> 28) : 0;   /* three dimensions */
         break;
     case NV097_SET_TEXTURE_PALETTE:
         /* The low six bits carry the DMA context and the entry count. */
@@ -4334,6 +4437,7 @@ static void tex_stage_method(uint32_t method, uint32_t param)
          * (the border colour when FORMAT selects it, else clamped). */
         t->addr_u =  param        & 0xF;
         t->addr_v = (param >>  8) & 0xF;
+        t->addr_w = (param >> 16) & 0xF;
         break;
     case NV097_SET_TEXTURE_CONTROL1:
         t->pitch = param >> 16;          /* linear formats only */
