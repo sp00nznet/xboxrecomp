@@ -12,4 +12,9 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-stencil-test PRIVATE m pthread)
 endif()
+# The switch is read once, so each setting is a run of its own. Without it the
+# executor draws as it did before, which these checks must notice.
 add_test(NAME nv2a-stencil COMMAND nv2a-stencil-test)
+add_test(NAME nv2a-stencil-off COMMAND nv2a-stencil-test)
+set_tests_properties(nv2a-stencil PROPERTIES ENVIRONMENT "RECOMP_STENCIL=1")
+set_tests_properties(nv2a-stencil-off PROPERTIES ENVIRONMENT "RECOMP_STENCIL=0" WILL_FAIL TRUE)

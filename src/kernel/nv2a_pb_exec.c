@@ -1704,13 +1704,26 @@ enum { XF_PASSES, XF_ZFAIL, XF_SFAIL };
 
 static float *zbuf_current(uint8_t **stencil);
 
+/* RECOMP_STENCIL, off by default: without it the CPU rasteriser has no stencil
+ * test, as before. */
+static int cpu_stencil(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_STENCIL");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
 /* The bound surface's stencil bytes and the test's registers, or NULL with
  * SET_STENCIL_TEST_ENABLE off; a Z16 surface has no stencil. */
 static uint8_t *stencil_begin(StencilState *st)
 {
     uint8_t *s;
 
-    if (!(s_reg[0x032C / 4] & 1) || ((s_gpu.format >> 4) & 0xF) == 1 || !zbuf_current(&s))
+    if (!cpu_stencil() || !(s_reg[0x032C / 4] & 1) || ((s_gpu.format >> 4) & 0xF) == 1 || !zbuf_current(&s))
         return NULL;
     st->func = s_reg[0x0364 / 4];                    /* SET_STENCIL_FUNC */
     st->ref = s_reg[0x0368 / 4] & 0xFF;              /* SET_STENCIL_FUNC_REF */
@@ -4885,7 +4898,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             fprintf(stderr, "[FTRACE] clear %X surf %08X %ux%u colour %08X%c",
                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                     s_gpu.clear_color, 10);
-        if (param & 0x02)
+        if ((param & 0x02) && cpu_stencil())
             stencil_clear();
         clear_surface(param);
         if (param & 0x01)                         /* Z */

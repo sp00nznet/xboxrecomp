@@ -190,6 +190,9 @@ are not read, and the host buffer holds z, so a map drawn into a w-buffer
 
 ## Stencil on the CPU
 
+`RECOMP_STENCIL=1` turns this on. It is off by default, because it changes how a title
+that uses it looks; without it the executor draws as before.
+
 The CPU rasteriser keeps a byte of stencil beside each `Z24S8` depth buffer and
 runs the test before the depth test, with the operation for a failed stencil,
 a failed depth or a pass (`SET_STENCIL_OP_FAIL`, `_ZFAIL`, `_ZPASS`) applied
