@@ -275,6 +275,25 @@ when it matters rather than adding callbacks.
 | `RECOMP_FFP_FLIP_NORMALS` | light the side of a fixed-function mesh that faces the viewer, even when the title left two-sided lighting off. Not hardware behaviour: a compatibility option for a game project to turn on, off by default |
 | `RECOMP_STRIP_ALT_WINDING` | emit every odd triangle of a triangle strip with its first two vertices swapped, so all of a strip's triangles wind the same way, as a strip does on hardware. Off by default: the executor emits `(i, i+1, i+2)` for every `i`. A back end that culls, or lights two-sided, from the winding drops or back-lights every second strip triangle without it |
 
+## W-Buffers
+
+With `SET_CONTROL0` bit 16 (`Z_PERSPECTIVE_ENABLE`, Direct3D's `D3DZB_USEW`) the
+depth buffer holds the clip w. `RECOMP_WBUFFER=1` obeys it; without the switch,
+depth is the window z for every title. The rules, read off the console pictures
+of [nxdk_pgraph_tests](https://github.com/abaire/nxdk_pgraph_tests) (suite
+"W buffering") and kept in `nv2a_wbuffer.h`:
+
+- 1/w is linear on the screen; the depth is 1 over it, rounded down.
+- `SET_CLIP_MIN`/`MAX` are limits on w. z is not looked at, so it does not clip
+  at the near plane either.
+- Polygon offset adds its bias in depth steps. Its slope is one number per
+  triangle, w's slope where the console starts to draw it, although w's slope
+  changes from pixel to pixel. Thin slivers start elsewhere on the console in a
+  way that is not known, so their offset can differ.
+
+A back end is told through `Nv2aRenderState.w_buffer`. Not covered: float depth
+formats, and batches drawn without a transform, which keep z.
+
 ## The DMA Walk Is Opt-In
 
 `RECOMP_PB_WALK=dma` turns on the DMA-engine walk; without it the executor
