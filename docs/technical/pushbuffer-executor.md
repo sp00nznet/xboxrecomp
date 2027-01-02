@@ -214,6 +214,9 @@ contiguous window); a read outside it returns no vertex and the batch is dropped
 
 ## Dot-Product Stages
 
+`RECOMP_DOT_STAGES=1` turns this on. It is off by default, because it changes how a title
+that uses it looks; without it the executor draws as before.
+
 A texture stage in a dot-product mode multiplies its coordinate (s, t, r) by the
 colour an earlier stage read, a normal map as a rule, and two or three such
 stages in a row multiply a normal by a matrix. The last one reads its texture

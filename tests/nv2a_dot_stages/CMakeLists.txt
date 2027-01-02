@@ -12,4 +12,9 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-dot-stages-test PRIVATE m pthread)
 endif()
+# The switch is read once, so each setting is a run of its own. Without it the
+# executor draws as it did before, which these checks must notice.
 add_test(NAME nv2a-dot-stages COMMAND nv2a-dot-stages-test)
+add_test(NAME nv2a-dot-stages-off COMMAND nv2a-dot-stages-test)
+set_tests_properties(nv2a-dot-stages PROPERTIES ENVIRONMENT "RECOMP_DOT_STAGES=1")
+set_tests_properties(nv2a-dot-stages-off PROPERTIES ENVIRONMENT "RECOMP_DOT_STAGES=0" WILL_FAIL TRUE)

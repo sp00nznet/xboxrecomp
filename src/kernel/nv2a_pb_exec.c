@@ -2621,6 +2621,19 @@ static void rc_texel(const Texture *t, uint32_t face, float u, float v,
         out[0] = out[1] = out[2] = out[3] = 1.0f;
 }
 
+/* RECOMP_DOT_STAGES, off by default: without it the dot-product and dependent stages
+ * read as before. */
+static int dot_stages(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_DOT_STAGES");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
 /* The texel of cube map `t` in the direction (x, y, z); of any other texture
  * the one at (x, y). No direction at all is the first texel of the +X face, as
  * on a console (nxdk_pgraph_tests' "CubemapZeroVector"). */
@@ -2641,8 +2654,11 @@ static void rc_cube(const Texture *t, float x, float y, float z, float out[4])
         face = z > 0 ? 4 : 5; ma = az; sc = z > 0 ? x : -x; tc = -y;
     }
     if (ma == 0.0f) {
-        rc_texel(t, 0, 0.0f, 0.0f, NULL, out);
-        return;
+        if (dot_stages()) {
+            rc_texel(t, 0, 0.0f, 0.0f, NULL, out);
+            return;
+        }
+        ma = 1.0f;
     }
     rc_texel(t, face * tex_face_stride(t), (sc / ma + 1.0f) * 0.5f,
              (tc / ma + 1.0f) * 0.5f, NULL, out);
@@ -3126,7 +3142,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                                 t[st][3] = 1.0f;
                                 continue;
                             }
-                            if (rc_is_dot_mode(rc_stage_mode(st))) {
+                            if (rc_is_dot_mode(rc_stage_mode(st)) && dot_stages()) {
                                 const float l[3] = { l0, l1, l2 };
                                 rc_dot_stage(T, st, l, pw, t);
                                 continue;
