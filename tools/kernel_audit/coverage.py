@@ -72,9 +72,14 @@ DATA_EXPORTS = {
 
 
 def bridge_routes():
+    """Ordinals with a bridge that does the call. One that ends in
+    BRIDGE_NOT_IMPLEMENTED only answers it, so it counts as missing."""
     src = open(BRIDGE_C, encoding="utf-8", errors="replace").read()
-    return {int(o) for o in re.findall(
-        r"case\s+(\d+):\s*return\s+bridge_[A-Za-z_]", src)}
+    missing = set(re.findall(
+        r"^static void bridge_(\w+)\(void\)\n\{\n(?:[^}\n].*\n)*?"
+        r"    BRIDGE_NOT_IMPLEMENTED\(", src, re.M))
+    return {int(o) for o, name in re.findall(
+        r"case\s+(\d+):\s*return\s+bridge_(\w+)", src) if name not in missing}
 
 
 def bridge_arg_sizes():
