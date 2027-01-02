@@ -1534,6 +1534,8 @@ done:
     return out;
 }
 
+static int s_hrtf_sides = -1;              /* RECOMP_APU_HRTF_SIDES, once read */
+
 /* ============================================================
  * Voice processing (main per-voice function)
  * ============================================================ */
@@ -1717,11 +1719,28 @@ static void voice_process(MCPXAPUState *d,
     }
 
     /* Mix into bins */
+    if (s_hrtf_sides < 0) {
+        const char *e = getenv("RECOMP_APU_HRTF_SIDES");
+        s_hrtf_sides = !(e && e[0] == '0');
+    }
+    const int hrtf_sides = s_hrtf_sides;
+
     for (int b = 0; b < 8; b++) {
         float g = ea_value;
         float hr;
+        /* Which of the voice's two channels this slot takes. The slots
+         * alternate left, right, except a 3D voice's first four, the HRTF
+         * submixes. DirectSound programs those front left, back left, front
+         * right, back right (0x09070806 in SET_HRTF_SUBMIXES), so the first
+         * two are the left ear's and the next two the right ear's.
+         * Alternating here gave both front speakers the left ear, and every
+         * 3D sound came out in the middle. RECOMP_APU_HRTF_SIDES=0 goes back
+         * to that. */
+        int ch = b;
         if ((v < MCPX_HW_MAX_3D_VOICES) && (b < 4)) {
             hr = (float)(1 << d->vp.hrtf_headroom);
+            if (hrtf_sides)
+                ch = b >> 1;
         } else {
             hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
         }
@@ -1737,7 +1756,7 @@ static void voice_process(MCPXAPUState *d,
         f->gain_prev[b] = g;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
             mixbins[bin[b]][i] +=
-                (g0 + step * (i + 1)) * samples[i][b % output_channels];
+                (g0 + step * (i + 1)) * samples[i][ch % output_channels];
         }
     }
     d->vp.filters[v].gain_valid = true;
