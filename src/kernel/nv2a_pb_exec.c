@@ -896,6 +896,37 @@ static void surface_swizzle_update(void)
                            &s_swz_mx, &s_swz_my);
 }
 
+void nv2a_backend_draw_rect(Nv2aRect *out)
+{
+    out->x0 = s_gpu.clip_x;
+    out->y0 = s_gpu.clip_y;
+    out->x1 = s_gpu.clip_x + s_gpu.clip_w;
+    out->y1 = s_gpu.clip_y + s_gpu.clip_h;
+}
+
+/* The pixels clear_surface fills below. */
+void nv2a_backend_clear_rect(Nv2aRect *out)
+{
+    uint32_t sw, sh;
+
+    nv2a_backend_draw_rect(out);
+    surface_swizzle_update();
+    if (!s_swz_on)
+        return;
+    if ((s_gpu.clear_rect_set & 3) == 3) {
+        out->x0 = s_gpu.clear_rect_h & 0xFFFF;
+        out->x1 = (s_gpu.clear_rect_h >> 16) + 1;
+        out->y0 = s_gpu.clear_rect_v & 0xFFFF;
+        out->y1 = (s_gpu.clear_rect_v >> 16) + 1;
+    }
+    sw = 1u << ((s_gpu.format >> 16) & 0xF);
+    sh = 1u << ((s_gpu.format >> 24) & 0xF);
+    if (out->x1 > sw) out->x1 = sw;
+    if (out->y1 > sh) out->y1 = sh;
+    if (out->x0 > out->x1) out->x0 = out->x1;
+    if (out->y0 > out->y1) out->y0 = out->y1;
+}
+
 static void clear_surface(uint32_t param)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();

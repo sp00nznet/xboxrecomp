@@ -98,6 +98,25 @@ typedef struct {
     void (*flip)(void);
 } Nv2aBackend;
 
+/* Which pixels a draw or a clear may touch: x0 <= x < x1, y0 <= y < y1, in real
+ * pixels from color_va, and nothing when x0 == x1 or y0 == y1. Nv2aSurface has
+ * only the size of the clip rectangle, not where it starts: a title can narrow
+ * the clip to a window of a bigger surface (a list scrolled inside a frame), and
+ * a back end that ignores this draws and clears outside that window.
+ *
+ *   draw rect:  SET_SURFACE_CLIP. Use it as the scissor.
+ *   clear rect: what CLEAR_SURFACE fills, the same as the draw rect, except on a
+ *               swizzled surface when the title sent both halves of
+ *               SET_CLEAR_RECT. Then it is that, cut to the surface.
+ *
+ * Ask from inside draw() or clear(), on the thread that calls them: the answer
+ * is the surface's being drawn or cleared now. */
+typedef struct {
+    uint32_t x0, y0, x1, y1;
+} Nv2aRect;
+void nv2a_backend_draw_rect(Nv2aRect *out);
+void nv2a_backend_clear_rect(Nv2aRect *out);
+
 /* Register (or, with NULL, remove) the back end. Call before the title starts
  * submitting work; the executor must also be enabled (RECOMP_PB_EXEC). */
 void nv2a_backend_register(const Nv2aBackend *backend);
