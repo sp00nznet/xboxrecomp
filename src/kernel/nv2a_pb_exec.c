@@ -777,6 +777,12 @@ static void surface_apply_clip(void)
 
 /* ---- Render back end (nv2a_backend.h) ------------------------------- */
 
+/* No colour surface, only a depth one: a shadow map being drawn. */
+static int depth_only(void)
+{
+    return !s_gpu.color_offset && s_gpu.zeta_offset;
+}
+
 static const Nv2aBackend *s_backend;
 static void (*s_backend_present_sync)(void);
 
@@ -799,11 +805,12 @@ static int backend_draws(void)
 
 static void current_surface(Nv2aSurface *out)
 {
-    out->color_va        = dma_resolve(s_gpu.color_offset);
+    out->color_va        = s_gpu.color_offset ? dma_resolve(s_gpu.color_offset) : 0;
     out->width           = s_gpu.clip_w;
     out->height          = s_gpu.clip_h;
-    out->pitch           = s_gpu.pitch;
-    out->bytes_per_pixel = surface_bpp();
+    /* Without a colour surface, the depth surface's pitch. */
+    out->pitch           = s_gpu.color_offset ? s_gpu.pitch : s_reg[NV097_SET_SURFACE_PITCH / 4] >> 16;
+    out->bytes_per_pixel = s_gpu.color_offset ? surface_bpp() : 0;
     out->aa_sx           = s_gpu.aa_sx > 1.5f ? 2 : 1;
     out->aa_sy           = s_gpu.aa_sy > 1.5f ? 2 : 1;
 }
@@ -908,8 +915,13 @@ static void clear_surface(uint32_t param)
         Nv2aSurface surf;
         Nv2aRenderState rs;
 
-        if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0)
+        if (depth_only()) {
+            param &= ~NV097_CLEAR_COLOR_MASK;
+            if (!param || !s_gpu.clip_h)
+                return;
+        } else if (!s_gpu.color_offset || !s_gpu.pitch || !s_gpu.clip_h || bpp == 0) {
             return;
+        }
         current_surface(&surf);
         current_render_state(&rs);
         s_backend->clear(&surf, &rs, param, s_gpu.clear_color,
@@ -2307,6 +2319,10 @@ static void backend_flush(int textured)
 
     if (!s_bcount)
         return;
+    if (!s_gpu.color_offset && !s_gpu.zeta_offset) {       /* nothing to draw into */
+        s_bcount = 0;
+        return;
+    }
     current_surface(&surf);
     current_render_state(&rs);
     batch.vertices = s_bverts;
@@ -2328,7 +2344,8 @@ static void backend_flush(int textured)
     s_backend->draw(&surf, &batch);
     s_gpu.tris_drawn += s_bcount / 3;
     s_bcount = 0;
-    note_drawn();
+    if (s_gpu.color_offset)                /* a depth-only pass is no picture to show */
+        note_drawn();
 }
 
 /* One triangle by vertex index: gather position and, if the batch has one,
@@ -3327,7 +3344,7 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
     T.a = a; T.b = b; T.c = c;
     T.zlo = fminf(a[2], fminf(b[2], c[2]));
     T.zhi = fmaxf(a[2], fmaxf(b[2], c[2]));
-    if (T.bpp != 4 && T.bpp != 2)
+    if (T.bpp != 4 && T.bpp != 2 && !(backend_draws() && depth_only()))
         return;
     if (a[3] <= 0.0f || b[3] <= 0.0f || c[3] <= 0.0f) {
         s_gpu.tris_behind++;

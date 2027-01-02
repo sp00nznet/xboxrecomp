@@ -226,7 +226,9 @@ black at their far end came out black. `tests/nv2a_persp_color` checks it.
 `nv2a_backend.h` is the interface. A game project registers `clear`, `draw` and
 `flip`, and receives:
 
-- the colour surface and its anti-aliasing factor;
+- the colour surface and its anti-aliasing factor. A pass that draws a shadow
+  map has no colour surface: `color_va` is 0 and `pitch` is the depth
+  surface's. `tests/nv2a_backend_depth_only` checks it;
 - triangle lists in surface pixels, **already clipped at the near plane** by the
   executor, with per-vertex colour, `1/w`, and texel-space UVs — whichever path
   produced them (program, fixed-function or pre-transformed);
