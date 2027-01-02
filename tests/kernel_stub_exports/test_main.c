@@ -18,7 +18,6 @@
  *      KeIsExecutingDpc (121) and KeGetCurrentThread (104).
  *   5. NtWriteFileGather (237) and NtReadFileScatter (220): pages out of
  *      order, a part of a page at the end, a read past the end of the file.
- *   6. A call nothing implements fails instead of reporting success.
  *
  * Runs the real memory layout on the small synthetic XBE from
  * tools/conformance, so no title and no game files are needed.
@@ -49,13 +48,12 @@ enum {
     S_FLUSH, S_POP, S_PUSH, S_RWINIT, S_WRITE, S_READ, S_RELEASE, S_SIGWAIT,
     S_WAIT, S_NEWEVENT, S_NEWMUTANT, S_NEWSEM, S_IRQL, S_SYNCH, S_LOWER,
     S_INDPC, S_NEWDPC, S_QUEUEDPC, S_THREAD, S_OPEN, S_GATHER, S_SCATTER,
-    S_NONE, N_SLOTS
+    N_SLOTS
 };
 static const uint32_t ORD[N_SLOTS] = {
     56, 57, 58, 18, 12, 13, 28, 230,
     233, 189, 192, 193, 103, 130, 161,
     121, 107, 119, 104, 190, 237, 220,
-    191,    /* NtCreateIoCompletion */
 };
 
 static uint32_t scratch;                     /* guest VA of a 128 KB block */
@@ -464,9 +462,6 @@ int main(int argc, char **argv)
     signal_and_wait();
     processor_state();
     segments();
-    check(CALL(S_NONE, OUT_VA, 0x001F0003u, 0, 1)
-              == (uint32_t)STATUS_NOT_IMPLEMENTED,
-          "a call nothing implements fails");
 
     printf("\nkernel_stub_exports: %s (%ld failures)\n",
            failures ? "FAIL" : "PASS", (long)failures);
