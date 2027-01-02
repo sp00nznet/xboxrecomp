@@ -221,13 +221,24 @@ static void gain_ramps_across_a_frame(void)
     }
 }
 
+static void mono_hrtf_routes(int sides);
 static void mono_hrtf_keeps_binaural_channels(void)
+{
+    mono_hrtf_routes(0);
+    mono_hrtf_routes(1);
+}
+
+static void mono_hrtf_routes(int sides)
 {
     static MCPXAPUState d;
     static float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
     const uint16_t v = 0;
+    /* RECOMP_APU_HRTF_SIDES=0 alternates the ears over the slots instead:
+     * both front bins get the left one and both back bins the right one. */
+    const float front_right = sides ? -1.0f : 1.0f;
     HrtfFilter *hrtf;
 
+    s_hrtf_sides = sides;
     memset(s_ram, 0, RAM_SIZE);
     memset(&d, 0, sizeof(d));
     memset(mixbins, 0, sizeof(mixbins));
@@ -261,13 +272,14 @@ static void mono_hrtf_keeps_binaural_channels(void)
     voice_process(&d, mixbins, d.vp.sample_buf, v, 0);
     for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
         if (fabsf(mixbins[6][i] - 1.0f) > 1e-6f ||
-            fabsf(mixbins[7][i] + 1.0f) > 1e-6f ||
-            fabsf(mixbins[8][i] - 1.0f) > 1e-6f ||
+            fabsf(mixbins[7][i] - front_right) > 1e-6f ||
+            fabsf(mixbins[8][i] + front_right) > 1e-6f ||
             fabsf(mixbins[9][i] + 1.0f) > 1e-6f) {
             CHECK(0,
                   "mono HRTF sample %d routed left/right as %f/%f in front and "
-                  "%f/%f behind, expected 1/-1 in both",
-                  i, mixbins[6][i], mixbins[7][i], mixbins[8][i], mixbins[9][i]);
+                  "%f/%f behind, expected 1/%g and %g/-1",
+                  i, mixbins[6][i], mixbins[7][i], mixbins[8][i], mixbins[9][i],
+                  front_right, -front_right);
             break;
         }
     }
