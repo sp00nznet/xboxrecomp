@@ -2547,6 +2547,9 @@ static void bridge_HalReadSMCTrayState(void)
  * mattered for anything here yet; when it does, the upgrade is a real queue
  * drained by the thread that lowered IRQL, not a second call site.
  */
+/* Whether this thread is inside a DPC routine, for KeIsExecutingDpc. */
+static RECOMP_TLS int g_dpc_active;
+
 /* Run a DPC's deferred routine on the calling thread.
  *
  * VOID DeferredRoutine(PKDPC, PVOID Context, PVOID Arg1, PVOID Arg2),
@@ -2589,7 +2592,9 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
         g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = dpc_va;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
+        g_dpc_active++;
         { int _irql = xbox_IrqlEnterInterrupt(2); fn(); xbox_IrqlLeaveInterrupt(_irql); }
+        g_dpc_active--;
         callback_regs_restore(&saved, 0);
     }
     return 1;
@@ -7915,26 +7920,71 @@ static void bridge_DbgUnLoadImageSymbols(void)
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
-/* --- ExAcquireReadWriteLockExclusive (ordinal 12, 1 arg = 4 bytes) --- */
+/* --- Read-write locks (ordinals 12, 13, 18, 28, 1 arg = 4 bytes each) ---
+ *
+ * ERWLOCK starts { LONG LockCount; ULONG WritersWaitingCount;
+ * ULONG ReadersWaitingCount; ULONG ReadersEntryCount; }: LockCount is -1 when
+ * the lock is free and grows by one per holder, ReadersEntryCount counts the
+ * readers inside, so it is 0 under a writer. A waiting writer keeps new
+ * readers out. Waiters sleep on one host condition variable, not on the event
+ * and the semaphore behind those fields. */
+static CRITICAL_SECTION   g_erw_cs;
+static INIT_ONCE          g_erw_once = INIT_ONCE_STATIC_INIT;
+static CONDITION_VARIABLE g_erw_cv = CONDITION_VARIABLE_INIT;
+
+static BOOL CALLBACK erw_init(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_erw_cs);
+    return TRUE;
+}
+
+/* A writer waits for anyone inside, a reader for a writer inside or waiting. */
+static int erw_must_wait(uint32_t lock, int shared)
+{
+    int held = (LONG)BRIDGE_MEM32(lock) >= 0;
+
+    if (!shared)
+        return held;
+    return BRIDGE_MEM32(lock + 4) || (held && !BRIDGE_MEM32(lock + 12));
+}
+
+static void erw_acquire(uint32_t lock, int shared)
+{
+    uint32_t waiting = lock + (shared ? 8 : 4);
+
+    InitOnceExecuteOnce(&g_erw_once, erw_init, NULL, NULL);
+    EnterCriticalSection(&g_erw_cs);
+    BRIDGE_MEM32(waiting)++;
+    while (erw_must_wait(lock, shared)) {
+        xbox_GuestCpuBlocked();
+        SleepConditionVariableCS(&g_erw_cv, &g_erw_cs, INFINITE);
+    }
+    BRIDGE_MEM32(waiting)--;
+    BRIDGE_MEM32(lock)++;
+    if (shared)
+        BRIDGE_MEM32(lock + 12)++;
+    LeaveCriticalSection(&g_erw_cs);
+    g_eax = 0;
+}
+
 static void bridge_ExAcquireReadWriteLockExclusive(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    erw_acquire(STACK_ARG(0), 0);
 }
 
-/* --- ExAcquireReadWriteLockShared (ordinal 13, 1 arg = 4 bytes) --- */
 static void bridge_ExAcquireReadWriteLockShared(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    erw_acquire(STACK_ARG(0), 1);
 }
 
-/* --- ExInitializeReadWriteLock (ordinal 18, 1 arg = 4 bytes) --- */
 static void bridge_ExInitializeReadWriteLock(void)
 {
     uint32_t lock_va = STACK_ARG(0);
-    if (lock_va)
+    if (lock_va) {
         memset(XBOX_TO_NATIVE(lock_va), 0, 24);
+        BRIDGE_MEM32(lock_va) = 0xFFFFFFFFu;    /* LockCount: free */
+    }
     g_eax = 0;
 }
 
@@ -8045,24 +8095,32 @@ static void bridge_ExReadWriteRefurbInfo(void)
     g_eax = 0;
 }
 
-/* --- ExRaiseException (ordinal 26, 1 arg = 4 bytes) --- */
+/* --- ExRaiseException (ordinal 26), ExRaiseStatus (ordinal 27), 1 arg = 4 bytes
+ * What RtlRaiseException and RtlRaiseStatus do, and like them without a
+ * handler to run yet: the log names what was raised. */
+static void bridge_RtlRaiseStatus(void);
+
 static void bridge_ExRaiseException(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    bridge_RtlRaiseException();
 }
 
-/* --- ExRaiseStatus (ordinal 27, 1 arg = 4 bytes) --- */
 static void bridge_ExRaiseStatus(void)
 {
-    (void)STACK_ARG(0);
-    g_eax = 0;
+    bridge_RtlRaiseStatus();
 }
 
-/* --- ExReleaseReadWriteLock (ordinal 28, 1 arg = 4 bytes) --- */
 static void bridge_ExReleaseReadWriteLock(void)
 {
-    (void)STACK_ARG(0);
+    uint32_t lock = STACK_ARG(0);
+
+    InitOnceExecuteOnce(&g_erw_once, erw_init, NULL, NULL);
+    EnterCriticalSection(&g_erw_cs);
+    if (BRIDGE_MEM32(lock + 12))
+        BRIDGE_MEM32(lock + 12)--;
+    BRIDGE_MEM32(lock)--;
+    LeaveCriticalSection(&g_erw_cs);
+    WakeAllConditionVariable(&g_erw_cv);
     g_eax = 0;
 }
 
@@ -8260,26 +8318,44 @@ static void bridge_InterlockedExchangeAdd(void)
     g_eax = (uint32_t)InterlockedExchangeAdd(dst, (LONG)g_edx);
 }
 
-/* --- InterlockedFlushSList (ordinal 56, fastcall) --- */
+/* --- Interlocked singly linked lists (ordinals 56, 57, 58, fastcall) ---
+ *
+ * SLIST_HEADER is { PSLIST_ENTRY Next; USHORT Depth; USHORT Sequence; }. The
+ * console swaps all eight bytes at once; one lock does the same here, because
+ * nothing but these three exports changes a header in use. */
+static SRWLOCK g_slist_lock = SRWLOCK_INIT;
+
+/* The whole chain comes off, the sequence number stays. */
 static void bridge_InterlockedFlushSList(void)
 {
-    (void)g_ecx;
-    g_eax = 0;
+    AcquireSRWLockExclusive(&g_slist_lock);
+    g_eax = BRIDGE_MEM32(g_ecx);
+    BRIDGE_MEM32(g_ecx) = 0;
+    BRIDGE_MEM16(g_ecx + 4) = 0;
+    ReleaseSRWLockExclusive(&g_slist_lock);
 }
 
-/* --- InterlockedPopEntrySList (ordinal 57, fastcall) --- */
 static void bridge_InterlockedPopEntrySList(void)
 {
-    (void)g_ecx;
-    g_eax = 0;
+    AcquireSRWLockExclusive(&g_slist_lock);
+    g_eax = BRIDGE_MEM32(g_ecx);
+    if (g_eax) {
+        BRIDGE_MEM32(g_ecx) = BRIDGE_MEM32(g_eax);
+        BRIDGE_MEM16(g_ecx + 4)--;
+    }
+    ReleaseSRWLockExclusive(&g_slist_lock);
 }
 
-/* --- InterlockedPushEntrySList (ordinal 58, fastcall) --- */
+/* Returns the entry that was on top. */
 static void bridge_InterlockedPushEntrySList(void)
 {
-    (void)g_ecx;
-    (void)g_edx;
-    g_eax = 0;
+    AcquireSRWLockExclusive(&g_slist_lock);
+    g_eax = BRIDGE_MEM32(g_ecx);
+    BRIDGE_MEM32(g_edx) = g_eax;
+    BRIDGE_MEM32(g_ecx) = g_edx;
+    BRIDGE_MEM16(g_ecx + 4)++;
+    BRIDGE_MEM16(g_ecx + 6)++;
+    ReleaseSRWLockExclusive(&g_slist_lock);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -8772,7 +8848,7 @@ static void bridge_KeInsertQueueApc(void)
 /* --- KeIsExecutingDpc (ordinal 121, 0 args = 0 bytes) --- */
 static void bridge_KeIsExecutingDpc(void)
 {
-    g_eax = 0;
+    g_eax = (uint32_t)g_dpc_active;
 }
 
 /* --- KeLeaveCriticalRegion (ordinal 122, 0 args = 0 bytes) --- */
@@ -8781,10 +8857,11 @@ static void bridge_KeLeaveCriticalRegion(void)
     g_eax = 0;
 }
 
-/* --- KeRaiseIrqlToSynchLevel (ordinal 130, 0 args = 0 bytes) --- */
+/* --- KeRaiseIrqlToSynchLevel (ordinal 130, 0 args = 0 bytes)
+ * SYNCH_LEVEL is DISPATCH_LEVEL on a machine with one processor. */
 static void bridge_KeRaiseIrqlToSynchLevel(void)
 {
-    g_eax = 0;  /* PASSIVE_LEVEL; IRQL is not modelled */
+    g_eax = (uint32_t)xbox_KfRaiseIrql(DISPATCH_LEVEL);
 }
 
 /* --- KeRemoveByKeyDeviceQueue (ordinal 133, 2 args = 8 bytes) --- */
@@ -8884,17 +8961,16 @@ static void bridge_KiUnlockDispatcherDatabase(void)
 }
 
 /* --- KeGetCurrentIrql (ordinal 103, 0 args = 0 bytes)
- * Stack-based with 0 args (not the Kf* fastcall form). IRQL is unmounted, so
- * report PASSIVE_LEVEL. */
+ * Stack-based with 0 args (not the Kf* fastcall form). */
 static void bridge_KeGetCurrentIrql(void)
 {
-    g_eax = 0;  /* PASSIVE_LEVEL */
+    g_eax = (uint32_t)xbox_IrqlCurrent();
 }
 
 /* --- KeGetCurrentThread (ordinal 104, 0 args = 0 bytes) --- */
 static void bridge_KeGetCurrentThread(void)
 {
-    g_eax = 0;
+    g_eax = thobj_current();
 }
 
 /* --- KeSetDisableBoostThread (ordinal 144, 2 args = 8 bytes) --- */
@@ -9140,18 +9216,68 @@ static void bridge_NtQueryTimer(void)
     g_eax = 0;
 }
 
-/* --- NtReadFileScatter (ordinal 220, 8 args = 32 bytes) --- */
+/* --- NtReadFileScatter (ordinal 220), NtWriteFileGather (ordinal 237),
+ * 8 args = 32 bytes: NtReadFile and NtWriteFile with an array of page
+ * addresses in the buffer's place, one 4-byte element per 4 KB of Length. */
+static void bridge_file_segments(int write, const char *name)
+{
+    HANDLE   handle    = bridge_resolve_handle(STACK_ARG(0));
+    uint32_t iostatus  = STACK_ARG(4);
+    uint32_t segments  = STACK_ARG(5);
+    uint32_t left      = STACK_ARG(6);
+    uint32_t offset_va = STACK_ARG(7);
+    uint32_t done = 0;
+    int async = bridge_async_io_enabled() && bridge_handle_is_async(STACK_ARG(0));
+    LARGE_INTEGER off = {0};
+    XBOX_FILE_POSITION_INFORMATION pos;
+    XBOX_IO_STATUS_BLOCK pios;
+    NTSTATUS st = STATUS_SUCCESS;
+
+    if (offset_va) {
+        off.LowPart  = BRIDGE_MEM32(offset_va);
+        off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
+    }
+    if (async && xbox_NtQueryInformationFile(handle, &pios, &pos, sizeof pos,
+                     XboxFilePositionInformation) != STATUS_SUCCESS)
+        async = 0;
+    if (!bridge_buf_ok(segments, (left / 4096 + (left % 4096 != 0)) * 4, name))
+        st = (NTSTATUS)0xC0000005;          /* STATUS_ACCESS_VIOLATION */
+    while (left && st == STATUS_SUCCESS) {
+        XBOX_IO_STATUS_BLOCK ios = {0};
+        uint32_t page = BRIDGE_MEM32(segments), n = left < 4096 ? left : 4096;
+
+        if (!bridge_buf_ok(page, n, name)) {
+            st = (NTSTATUS)0xC0000005;
+            break;
+        }
+        st = (write ? xbox_NtWriteFile : xbox_NtReadFile)(
+                handle, NULL, NULL, NULL, &ios, XBOX_TO_NATIVE(page), n,
+                offset_va ? &off : NULL);
+        done += (uint32_t)ios.Information;
+        if (ios.Information < n)            /* the end of the file */
+            break;
+        off.QuadPart += n;
+        segments += 4;
+        left -= n;
+    }
+    if (async)                      /* its position stays, see NtReadFile */
+        xbox_NtSetInformationFile(handle, &pios, &pos, sizeof pos,
+                                  XboxFilePositionInformation);
+    /* Past the first page an end of file is a short read, as in NtReadFile. */
+    if (done && st == STATUS_END_OF_FILE)
+        st = STATUS_SUCCESS;
+    g_eax = (uint32_t)st;
+    if (st != STATUS_SUCCESS)               /* a refused request completes nothing */
+        return;
+    bridge_write_iostatus(iostatus, st, done);
+    bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3), iostatus);
+    if (async)
+        g_eax = STATUS_PENDING;
+}
+
 static void bridge_NtReadFileScatter(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    (void)STACK_ARG(5);
-    (void)STACK_ARG(6);
-    (void)STACK_ARG(7);
-    g_eax = 0;
+    bridge_file_segments(0, "NtReadFileScatter");
 }
 
 /* --- NtRemoveIoCompletion (ordinal 223, 5 args = 20 bytes) --- */
@@ -9216,29 +9342,36 @@ static void bridge_NtSetTimerEx(void)
     g_eax = SetWaitableTimer(h, &due, period, NULL, NULL, FALSE) ? 0 : 0xC000000Du;
 }
 
-/* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes) --- */
+/* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes)
+ * NTSTATUS NtSignalAndWaitForSingleObjectEx(HANDLE SignalHandle,
+ *     HANDLE WaitHandle, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable,
+ *     PLARGE_INTEGER Timeout);
+ * XAPI's SignalObjectAndWait: sets the event, or releases the semaphore or the
+ * mutant once, then waits. Without the signal nothing starts the wait. */
 static void bridge_NtSignalAndWaitForSingleObjectEx(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    g_eax = 0;
+    HANDLE   signal      = bridge_resolve_handle(STACK_ARG(0));
+    HANDLE   handle      = bridge_resolve_handle(STACK_ARG(1));
+    uint32_t wait_mode   = STACK_ARG(2);
+    uint32_t alertable   = STACK_ARG(3);
+    uint32_t timeout_ptr = STACK_ARG(4);
+
+    /* The handle does not say what it is, but each call refuses the others. */
+    if (!SetEvent(signal) && !ReleaseSemaphore(signal, 1, NULL)) {
+        g_eax = (uint32_t)xbox_NtReleaseMutant(signal, NULL);
+        if (g_eax)
+            return;
+    }
+    if (bridge_run_io_apcs(alertable, wait_mode))
+        return;
+    g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
+        handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
+        XBOX_TO_NATIVE(timeout_ptr));
 }
 
-/* --- NtWriteFileGather (ordinal 237, 8 args = 32 bytes) --- */
 static void bridge_NtWriteFileGather(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    (void)STACK_ARG(5);
-    (void)STACK_ARG(6);
-    (void)STACK_ARG(7);
-    g_eax = 0;
+    bridge_file_segments(1, "NtWriteFileGather");
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

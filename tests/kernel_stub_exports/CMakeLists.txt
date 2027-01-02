@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.20)
+project(kernel_stub_exports_test C)
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(kernel_stub_exports_test test_main.c)
+target_include_directories(kernel_stub_exports_test PRIVATE ../../src/kernel)
+target_link_libraries(kernel_stub_exports_test PRIVATE xboxrecomp)
+enable_testing()
+add_test(NAME kernel_stub_exports_test COMMAND kernel_stub_exports_test
+         ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/conformance/test.xbe)
