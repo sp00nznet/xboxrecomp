@@ -11,4 +11,9 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-ffp-lighting-test PRIVATE m pthread)
 endif()
+# The switch is read once, so each setting is a run of its own. Without it the
+# executor draws as it did before, which these checks must notice.
 add_test(NAME nv2a-ffp-lighting COMMAND nv2a-ffp-lighting-test)
+add_test(NAME nv2a-ffp-lighting-off COMMAND nv2a-ffp-lighting-test)
+set_tests_properties(nv2a-ffp-lighting PROPERTIES ENVIRONMENT "RECOMP_FFP_LIGHTING=1")
+set_tests_properties(nv2a-ffp-lighting-off PROPERTIES ENVIRONMENT "RECOMP_FFP_LIGHTING=0" WILL_FAIL TRUE)

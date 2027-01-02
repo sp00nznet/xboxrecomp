@@ -150,6 +150,11 @@ mirror of the last value written to every 3D-class method (`s_reg`), because
 lights and material colours are the kind of state the executor does not model
 one field at a time. There is no skinning.
 
+The points below need `RECOMP_FFP_LIGHTING=1`. Without it a vertex gets the sum above
+alone, with its normal through the model-view matrix: no highlights, no spot
+cone and no back colours. It is off by default, because it changes how a lit
+title looks.
+
 - **Normals** go through the inverse model-view matrix (`0x0580`; the
   model-view matrix itself for a title that never sent one) and are made unit
   vectors only with `SET_NORMALIZATION_ENABLE` (`0x03A4`). A title that scales a
