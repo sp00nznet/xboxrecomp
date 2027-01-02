@@ -172,6 +172,9 @@ lit from the wrong side.
 
 ### Vertex Blending
 
+`RECOMP_FFP_SKINNING=1` turns this on. It is off by default, because it changes how a title
+that uses it looks; without it the executor draws as before.
+
 `SET_SKIN_MODE` (`0x0328`) makes the unit blend up to four model-view matrices
 for each vertex, with the weights in attribute 1:
 

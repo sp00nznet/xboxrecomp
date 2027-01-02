@@ -2133,9 +2133,22 @@ static void texture_matrix(uint32_t st, float tc[4])
 #define NV_MODEL_VIEW        (0x0480 / 4)      /* 16 floats a matrix, four of them */
 #define NV_INV_MODEL_VIEW    (0x0580 / 4)
 
+/* RECOMP_FFP_SKINNING, off by default: without it a skinned batch is drawn as before,
+ * as if SET_SKIN_MODE were 0. */
+static int ffp_skinning(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_FFP_SKINNING");
+        on = e && e[0] && e[0] != '0';
+    }
+    return on;
+}
+
 static uint32_t ffp_skin_mode(void)
 {
-    return s_reg[NV097_SET_SKIN_MODE / 4] & 7;
+    return ffp_skinning() ? s_reg[NV097_SET_SKIN_MODE / 4] & 7 : 0;
 }
 
 /* The matrices this vertex blends and their weights. Without a weight array the

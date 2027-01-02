@@ -14,4 +14,9 @@ if(MSVC)
 elseif(NOT WIN32)
     target_link_libraries(nv2a-ffp-skinning-test PRIVATE m pthread)
 endif()
+# The switch is read once, so each setting is a run of its own. Without it the
+# executor draws as it did before, which these checks must notice.
 add_test(NAME nv2a-ffp-skinning COMMAND nv2a-ffp-skinning-test)
+add_test(NAME nv2a-ffp-skinning-off COMMAND nv2a-ffp-skinning-test)
+set_tests_properties(nv2a-ffp-skinning PROPERTIES ENVIRONMENT "RECOMP_FFP_SKINNING=1")
+set_tests_properties(nv2a-ffp-skinning-off PROPERTIES ENVIRONMENT "RECOMP_FFP_SKINNING=0" WILL_FAIL TRUE)
