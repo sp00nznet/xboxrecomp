@@ -60,6 +60,15 @@ typedef struct {
     float    u, v;              /* texels */
 } Nv2aVertex;
 
+/* Mip level `level` of tex as a texture of its own: where it starts, its size
+ * and the levels from there on, ready for nv2a_backend_decode_texture, or for
+ * copying as it is when it is compressed. The levels follow one another with
+ * no padding, each at least 1x1 (a compressed one at least one 4x4 block).
+ * Returns 0 for a level the texture does not have and for a format the
+ * executor cannot sample. It reads nothing but *tex, so any thread may call
+ * it; `out` may be `tex`. */
+int nv2a_backend_texture_level(const Nv2aTexture *tex, uint32_t level, Nv2aTexture *out);
+
 /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
  * blend factors GL_ZERO/GL_ONE/0x300..0x308/0x8001..0x8004, equations
  * GL_FUNC_ADD 0x8006 etc., compare functions GL_NEVER 0x200 .. GL_ALWAYS 0x207.
