@@ -1468,6 +1468,37 @@ static int surface_begin_batch(const uint8_t *mem)
 
 static uint32_t pack_color(const float c[4]);
 
+/* The logic op in force, 0x1500 (CLEAR) .. 0x150F (SET), or 0 for none.
+ * RECOMP_LOGIC_OP=1 turns them on; off, the default, they are ignored. */
+static uint32_t logic_op(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_LOGIC_OP");
+        on = e && *e && *e != '0';
+    }
+    if (!on || !(s_reg[0x17BC / 4] & 1)                  /* SET_LOGIC_OP_ENABLE */
+        || (s_reg[0x17C0 / 4] & ~0xFu) != 0x1500)       /* SET_LOGIC_OP */
+        return 0;
+    return s_reg[0x17C0 / 4];
+}
+
+/* src and dst combined bit by bit. The GL enums count through the operations in
+ * an order of their own, so each is its truth table: bit 3 says what becomes of
+ * src 1 over dst 1, bit 2 of 1 over 0, bit 1 of 0 over 1, bit 0 of 0 over 0. */
+static uint32_t logic_result(uint32_t op, uint32_t src, uint32_t dst)
+{
+    static const uint8_t table[16] = {
+        0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE,     /* CLEAR AND AND_REVERSE COPY AND_INVERTED NOOP XOR OR */
+        0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF,     /* NOR EQUIV INVERT OR_REVERSE COPY_INVERTED OR_INVERTED NAND SET */
+    };
+    uint32_t t = table[op & 0xF];
+
+    return (t & 8 ? src & dst : 0) | (t & 4 ? src & ~dst : 0)
+         | (t & 2 ? ~src & dst : 0) | (t & 1 ? ~src & ~dst : 0);
+}
+
 /* One GL blend factor, per channel (r g b a). */
 static void blend_factor(uint32_t f, const float s[4], const float d[4],
                          float out[4])
@@ -1516,6 +1547,7 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
     if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
         s_gpu.pixel_max = argb;
     xi = surface_index(x, y, &row);
+    uint32_t logic = logic_op(), src = argb;
 
     /* Blending, with the GL factor set and equations the NV2A takes.
      *
@@ -1553,6 +1585,12 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
             }
         }
         argb = pack_color(out);
+    }
+    if (logic) {                            /* it takes the place of blending */
+        uint32_t t = bpp == 4 ? ((const uint32_t *)row)[xi] : ((const uint16_t *)row)[xi];
+        if (bpp != 4)
+            t = ((t & 0xF800u) << 8) | ((t & 0x07E0u) << 5) | ((t & 0x001Fu) << 3);
+        argb = logic_result(logic, src, t);
     }
 
     if (s_gpu.color_mask != 0x01010101u) {
