@@ -31,7 +31,12 @@
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
- * size the title thinks it renders at (e.g. 640x480). */
+ * size the title thinks it renders at (e.g. 640x480).
+ *
+ * A title draws a shadow map with no colour surface. color_va and
+ * bytes_per_pixel are then 0, pitch is the depth surface's own (its address is
+ * Nv2aRenderState.zeta_va), a clear has only the Z and stencil bits, and only
+ * depth and stencil are drawn. */
 typedef struct {
     uint32_t color_va;          /* guest address of pixel (0,0) */
     uint32_t width, height;     /* clip rectangle size, real pixels */
