@@ -199,13 +199,16 @@ void mcpx_apu_dsp_ack_poll(MCPXAPUState *d)
  * Reset registers and program memory are in the DSPs' windows, which are
  * plain guest memory (xbox_memory_layout.c), so the frame thread looks for a
  * release once a pass. It misses a reset that is over before the next pass;
- * the program of the release before is still there then. */
+ * the program of the release before is still there then.
+ *
+ * On by default; RECOMP_APU_DSP_BOOT=0 leaves program memory alone. */
 #define DSP_PROGRAM_WORDS 0x800u
 #define DSP_PAGE_WORDS    (0x1000u / 4)
 
 extern void *xbox_GetMcpxBase(void);      /* xbox_memory_layout.h */
 
 static int s_dsp_running[2];              /* GP, EP: released, as last seen */
+static int s_dsp_boot = 1;                /* RECOMP_APU_DSP_BOOT, read at init */
 
 static void dsp_load_program(MCPXAPUState *d, volatile uint32_t *program,
                              uint32_t table_reg, uint32_t last_reg)
@@ -239,7 +242,7 @@ void mcpx_apu_dsp_boot_poll(MCPXAPUState *d)
     uint8_t *mcpx = (uint8_t *)xbox_GetMcpxBase();
     int i;
 
-    if (!mcpx)
+    if (!mcpx || !s_dsp_boot)
         return;
     for (i = 0; i < 2; i++) {
         volatile uint32_t *mem = (volatile uint32_t *)(mcpx + dsp[i].window);
@@ -263,6 +266,10 @@ void mcpx_apu_dsp_init(MCPXAPUState *d)
     s_dsp_ack_auto_page = 0;
     s_gp_in_reset = 0;
     s_dsp_running[0] = s_dsp_running[1] = 0;
+    {
+        const char *e = getenv("RECOMP_APU_DSP_BOOT");
+        s_dsp_boot = !(e && e[0] == '0');
+    }
 
     /* Allocate minimal DSP state for GP and EP.
      * We need these to exist so reset doesn't crash,

@@ -108,6 +108,15 @@ static void wipe(uint32_t dsp)
 
 static void reset(uint32_t dsp, uint32_t val) { *guest(dsp + RESET) = val; }
 
+static void set_env(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 static unsigned char *load_file(const char *path, size_t *len)
 {
     FILE *f = fopen(path, "rb");
@@ -239,6 +248,24 @@ int main(int argc, char **argv)
     wipe(EP);
     mcpx_apu_dsp_boot_poll(d);
     check(loaded(EP, 0x00300000u) == WORDS, "a new instance loads a DSP it finds running");
+
+    /* Switched off, program memory stays as it was. Read at init. */
+    mcpx_apu_shutdown(d);
+    set_env("RECOMP_APU_DSP_BOOT", "0");
+    d = mcpx_apu_init_standalone((uint8_t *)(uintptr_t)xbox_GetMemoryOffset());
+    if (!d) return 2;
+    d->regs[NV_PAPU_EPSADDR] = phys(next.table);
+    d->regs[NV_PAPU_EPSMAXSGE] = 1;
+    wipe(EP);
+    mcpx_apu_dsp_boot_poll(d);
+    check(loaded(EP, 0x00300000u) == 0, "RECOMP_APU_DSP_BOOT=0: nothing is loaded");
+    mcpx_apu_shutdown(d);
+    set_env("RECOMP_APU_DSP_BOOT", "1");
+    d = mcpx_apu_init_standalone((uint8_t *)(uintptr_t)xbox_GetMemoryOffset());
+    if (!d) return 2;
+    d->regs[NV_PAPU_EPSADDR] = phys(next.table);
+    d->regs[NV_PAPU_EPSMAXSGE] = 1;
+    mcpx_apu_dsp_boot_poll(d);
 
     /* The frame thread does it by itself. The tone keeps the thread awake. */
     wipe(EP);
